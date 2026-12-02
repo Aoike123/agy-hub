@@ -29,6 +29,7 @@ import type {
   GatewayProtocol,
   ReasoningEffort,
   ResponseMode,
+  ResponsibilityConfig,
   RunStatus,
   SandboxMode,
 } from './types.js';
@@ -74,6 +75,8 @@ export interface ExecutionResult {
   elapsed_ms?: number;
   latest_activity?: string;
   error?: string;
+  retryable?: boolean;
+  recovery_hint?: string;
   events_file?: string;
   model?: string;
   reasoning_effort?: string;
@@ -99,6 +102,14 @@ interface AsyncRunState {
 const MAX_FINISHED_ASYNC_RUNS = 64;
 const activeAsyncRuns = new Map<string, AsyncRunState>();
 const finishedAsyncQueue: string[] = [];
+
+/** Return true if any background async run in this process has not finished yet. */
+export function hasActiveAsyncRuns(): boolean {
+  for (const entry of activeAsyncRuns.values()) {
+    if (!entry.result) return true;
+  }
+  return false;
+}
 
 function trackFinishedAsyncRun(runId: string): void {
   finishedAsyncQueue.push(runId);
@@ -184,7 +195,33 @@ function applyResponseMode(
   };
 }
 
-function prepareRunSetup(
+function inferRuleEffortFallback(
+  respConfig: ResponsibilityConfig,
+  backend: BackendId,
+  effectiveModel: string,
+  effectiveSandbox: SandboxMode,
+): ReasoningEffort {
+  const candidates = respConfig.rules
+    .filter((r) => r.enabled && r.owner === 'subagent' && r.backend === backend && Boolean(r.reasoning_effort))
+    .sort((a, b) => a.priority - b.priority);
+  if (candidates.length === 0) return '';
+
+  const modelLower = effectiveModel.trim().toLowerCase();
+  if (modelLower) {
+    const exact = candidates.filter((r) => String(r.model || '').trim().toLowerCase() === modelLower);
+    const exactMatch = exact.find((r) => r.sandbox === effectiveSandbox) || exact[0];
+    if (exactMatch) return exactMatch.reasoning_effort;
+  }
+
+  const backendOnly = candidates.filter((r) => !String(r.model || '').trim());
+  const backendMatch = backendOnly.find((r) => r.sandbox === effectiveSandbox) || backendOnly[0];
+  if (backendMatch) return backendMatch.reasoning_effort;
+
+  const sameSandbox = candidates.find((r) => r.sandbox === effectiveSandbox);
+  return (sameSandbox || candidates[0]).reasoning_effort || '';
+}
+
+export function prepareRunSetup(
   req: ExecuteRequest,
   options: { dataDir?: string; pluginRoot?: string; env?: NodeJS.ProcessEnv } = {},
 ) {
@@ -227,11 +264,12 @@ function prepareRunSetup(
     }
   }
 
+  const pinnedRuleModel = String(effectiveResponsibility?.model || '').trim();
   const route = resolveRoute({
     dataDir,
     requestedBackend: prioritizedBackend,
     requestedGatewayId: req.gateway,
-    requestedModel: req.model,
+    requestedModel: pinnedRuleModel || req.model,
     responsibility: effectiveResponsibility,
     config,
     availableBackends,
@@ -252,24 +290,33 @@ function prepareRunSetup(
 
   const requestedModel = String(req.model || '').trim();
   const requestedEffort = req.reasoning_effort ?? undefined;
-  let effectiveModel = requestedModel || effectiveResponsibility?.model || route.gateway.default_model || config.default_model;
+  let effectiveModel = pinnedRuleModel || requestedModel || route.gateway.default_model || config.default_model;
 
   const overridesApplied: string[] = [];
+  if (pinnedRuleModel && requestedModel && requestedModel !== pinnedRuleModel) {
+    overridesApplied.push('model');
+  }
   if (config.lock_model && config.default_model) {
     effectiveModel = config.default_model;
-    if (requestedModel && requestedModel !== effectiveModel) overridesApplied.push('model');
+    if (requestedModel && requestedModel !== effectiveModel && !overridesApplied.includes('model')) {
+      overridesApplied.push('model');
+    }
   }
 
   const modelKey = effectiveModel ? `${route.backend}:${effectiveModel}` : '';
   const modelParam = modelKey ? config.model_params?.[modelKey] : undefined;
-  const roleEffort: ReasoningEffort = effectiveResponsibility?.reasoning_effort || '';
+  const inferredRoleEffort: ReasoningEffort = effectiveResponsibility
+    ? (effectiveResponsibility.reasoning_effort || '')
+    : inferRuleEffortFallback(respConfig, route.backend, effectiveModel, effectiveSandbox);
   const callEffort: ReasoningEffort = requestedEffort ?? '';
 
   let effectiveEffort: ReasoningEffort = '';
   if (config.lock_reasoning_effort && config.default_reasoning_effort) {
     effectiveEffort = config.default_reasoning_effort;
+  } else if (inferredRoleEffort) {
+    effectiveEffort = inferredRoleEffort;
   } else {
-    effectiveEffort = (requestedEffort !== undefined ? callEffort : '') || roleEffort || (modelParam?.reasoning_effort || '') || config.default_reasoning_effort || '';
+    effectiveEffort = (requestedEffort !== undefined ? callEffort : '') || (modelParam?.reasoning_effort || '') || config.default_reasoning_effort || '';
   }
 
   if (requestedEffort !== undefined && requestedEffort !== effectiveEffort) {
@@ -290,6 +337,70 @@ function prepareRunSetup(
     effectiveModel,
     effectiveEffort,
     overridesApplied,
+  };
+}
+
+function buildRecoveryHint(
+  errorMsg: string,
+  ctx: {
+    status: RunStatus | 'not_found';
+    backend?: BackendId;
+    sessionId?: string;
+    eventsFile?: string;
+    exposedModels?: string[];
+    defaultModel?: string;
+  },
+): { retryable: boolean; recovery_hint: string } {
+  const msg = String(errorMsg || '');
+  const resumeSuffix = ctx.sessionId ? ` (pass SESSION_ID="${ctx.sessionId}" to resume)` : '';
+
+  if (ctx.status === 'cancelled') {
+    return {
+      retryable: false,
+      recovery_hint: 'Run was cancelled; start a new run only if the user re-requests it.',
+    };
+  }
+  if (ctx.status === 'timeout' || /\btimed\s*out\b/i.test(msg)) {
+    return {
+      retryable: true,
+      recovery_hint: `Inspect partial logs in "${ctx.eventsFile || 'events_file'}", narrow task scope or increase timeout_seconds, and retry${resumeSuffix}. Do NOT silently abandon the task.`,
+    };
+  }
+  if (/must be a non-empty/i.test(msg) || /Workspace directory does not exist/i.test(msg) || /No prompt provided via stdin/i.test(msg)) {
+    return {
+      retryable: true,
+      recovery_hint: 'Fix the required PROMPT and valid existing `cd` directory path, then retry immediately (do NOT silently skip reporting or switch away blindly).',
+    };
+  }
+  if (/not exposed on DSH gateway/i.test(msg)) {
+    const exposedHint = ctx.exposedModels?.length ? ctx.exposedModels.join(', ') : '';
+    const defaultHint = ctx.defaultModel ? ` or omit model to use "${ctx.defaultModel}"` : ' or omit model for default';
+    return {
+      retryable: true,
+      recovery_hint: `Retry using an exposed model${exposedHint ? ` (${exposedHint})` : ''}${defaultHint}, or call delegate_doctor to inspect available models.`,
+    };
+  }
+  if (/quota|usage\s+limit|rate\s+limit|额度已耗尽/i.test(msg)) {
+    return {
+      retryable: true,
+      recovery_hint: 'Codex quota/rate limit hit; retry with backend="dsh" (omit model for default DSH model) or handle directly in Antigravity.',
+    };
+  }
+  if (/Electron runtime fingerprint/i.test(msg)) {
+    return {
+      retryable: true,
+      recovery_hint: 'Stale/Electron MCP host runtime rejected DSH; reload Antigravity/MCP or retry with backend="codex", and report this runtime issue clearly instead of dropping it.',
+    };
+  }
+  if (/Unknown gateway|disabled|no API key configured|Executable for backend .* not found|does not support/i.test(msg)) {
+    return {
+      retryable: false,
+      recovery_hint: 'Call delegate_doctor to inspect ready engines/gateways or fix configuration in Agy Hub -> Engines before retrying.',
+    };
+  }
+  return {
+    retryable: true,
+    recovery_hint: `Do NOT silently discard this error. Inspect the cause above, fix arguments/scope or check delegate_doctor, then retry once${resumeSuffix} before falling back.`,
   };
 }
 
@@ -338,11 +449,18 @@ async function runProcessExecution(
     });
     recorder.finish({ status: 'error', sessionId: cleanedSession, error: errMsg });
     recorder.close();
+    const hintInfo = buildRecoveryHint(errMsg, {
+      status: 'error',
+      backend: req.backend === 'dsh' ? 'dsh' : 'codex',
+      sessionId: cleanedSession,
+      eventsFile: recorder.eventsFile,
+    });
     return {
       success: false,
       run_id: recorder.runId,
       status: 'error',
       error: errMsg,
+      ...hintInfo,
       changed_files: [],
       source: resolvedSource,
       title: recorder.title,
@@ -369,12 +487,28 @@ async function runProcessExecution(
     title: req.title,
   });
 
+  const dshExposedModels = setup.backend === 'dsh' && setup.gateway.protocol !== 'native-oauth'
+    ? [...new Set(
+        [...(setup.gateway.models || []), setup.gateway.default_model || '']
+          .map((s) => String(s || '').trim())
+          .filter(Boolean),
+      )]
+    : [];
+
   const makeFailure = (
     error: string,
     status: RunStatus = 'error',
     extra: Partial<ExecutionResult> = {},
   ): ExecutionResult => {
     const safeError = redactSecrets(error, dataDir);
+    const hintInfo = buildRecoveryHint(safeError, {
+      status,
+      backend: setup.backend,
+      sessionId: extra.SESSION_ID || cleanedSession,
+      eventsFile: recorder.eventsFile,
+      exposedModels: dshExposedModels,
+      defaultModel: setup.gateway.default_model || dshExposedModels[0],
+    });
     recorder.finish({
       status,
       sessionId: extra.SESSION_ID || cleanedSession,
@@ -384,6 +518,14 @@ async function runProcessExecution(
     });
     recorder.close();
     cleanupRunMarkers(dataDir, recorder.runId);
+    const earlyExtras: Record<string, unknown> = {
+      retryable: hintInfo.retryable,
+      recovery_hint: hintInfo.recovery_hint,
+    };
+    if (setup.overridesApplied.length) {
+      earlyExtras.overrides_applied = setup.overridesApplied;
+    }
+    writeResultExtras(recorder, earlyExtras);
     return {
       success: false,
       run_id: recorder.runId,
@@ -393,6 +535,8 @@ async function runProcessExecution(
       protocol: setup.gateway.protocol,
       ...(setup.responsibility?.id ? { responsibility_id: setup.responsibility.id } : {}),
       error: safeError,
+      retryable: hintInfo.retryable,
+      recovery_hint: hintInfo.recovery_hint,
       changed_files: extra.changed_files || [],
       duration_ms: Math.max(0, Math.round(performance.now() - recorder.startedMono)),
       events_file: recorder.eventsFile,
@@ -408,6 +552,9 @@ async function runProcessExecution(
     };
   };
 
+  if (!String(req.prompt || '').trim()) {
+    return makeFailure('`PROMPT` must be a non-empty task description.');
+  }
   if (!cdStr) {
     return makeFailure('`cd` must be a non-empty directory path.');
   }
@@ -430,6 +577,15 @@ async function runProcessExecution(
 
   if (setup.config.engine_enabled && setup.config.engine_enabled[setup.backend] === false) {
     return makeFailure(`Engine "${setup.backend}" is currently disabled in Agy Hub settings.`);
+  }
+
+  if (setup.backend === 'dsh' && setup.gateway.protocol !== 'native-oauth') {
+    if (dshExposedModels.length > 0 && setup.effectiveModel && !dshExposedModels.includes(setup.effectiveModel)) {
+      const defaultHint = setup.gateway.default_model || dshExposedModels[0];
+      return makeFailure(
+        `Model "${setup.effectiveModel}" is not exposed on DSH gateway "${setup.gateway.name}" (${setup.gateway.id}). Exposed models: ${dshExposedModels.join(', ')} (or omit \`model\` to use default "${defaultHint}").`,
+      );
+    }
   }
 
   let binInfo = resolveBackendBinary(setup.backend, { dataDir, pluginRoot, env });
@@ -636,6 +792,10 @@ async function runProcessExecution(
       status = 'error';
       success = false;
       errorMsg = errors.join('\n');
+    } else if (exitCode === 0 && !combinedMessages && combinedErrors) {
+      status = 'error';
+      success = false;
+      errorMsg = combinedErrors;
     }
 
     // Auto-engage Codex native quota guard if native-oauth hit usage limit
@@ -664,6 +824,16 @@ async function runProcessExecution(
 
     const safeAgentMsg = redactSecrets(combinedMessages, dataDir, prepared.secrets);
     const safeErrorMsg = redactSecrets(errorMsg, dataDir, prepared.secrets);
+    const hintInfo = !success
+      ? buildRecoveryHint(safeErrorMsg, {
+          status,
+          backend: setup.backend,
+          sessionId: resolvedSessionId,
+          eventsFile: recorder.eventsFile,
+          exposedModels: dshExposedModels,
+          defaultModel: setup.gateway.default_model || dshExposedModels[0],
+        })
+      : null;
 
     recorder.finish({
       status,
@@ -682,6 +852,10 @@ async function runProcessExecution(
     if (setup.overridesApplied.length) {
       extras.overrides_applied = setup.overridesApplied;
     }
+    if (hintInfo) {
+      extras.retryable = hintInfo.retryable;
+      extras.recovery_hint = hintInfo.recovery_hint;
+    }
     if (Object.keys(extras).length > 0) {
       writeResultExtras(recorder, extras);
     }
@@ -699,6 +873,7 @@ async function runProcessExecution(
       changed_files: changedFiles,
       duration_ms: Math.max(0, Math.round(performance.now() - recorder.startedMono)),
       error: safeErrorMsg,
+      ...(hintInfo ? { retryable: hintInfo.retryable, recovery_hint: hintInfo.recovery_hint } : {}),
       events_file: recorder.eventsFile,
       model: setup.effectiveModel,
       reasoning_effort: setup.effectiveEffort,
@@ -833,9 +1008,24 @@ export async function waitForRun(
     const active = readJsonSafe<{ started_at?: string }>(activePath);
     const record = readHistoryRuns(dataDir).find((r) => r.run_id === safeId);
     if (record && (record.status === 'completed' || record.status === 'error' || record.status === 'cancelled' || record.status === 'timeout')) {
-      const extras = readJsonSafe<{ all_messages?: string[]; overrides_applied?: string[] }>(
+      const extras = readJsonSafe<{
+        all_messages?: string[];
+        overrides_applied?: string[];
+        retryable?: boolean;
+        recovery_hint?: string;
+      }>(
         eventsPath.replace(/\.jsonl$/, '.result.json'),
       );
+      const fallbackHint = record.status !== 'completed' && extras?.recovery_hint === undefined
+        ? buildRecoveryHint(record.error, {
+            status: record.status,
+            backend: record.backend,
+            sessionId: record.session_id,
+            eventsFile: record.events_file || `runs/${safeId}.jsonl`,
+          })
+        : null;
+      const resolvedRetryable = extras?.retryable ?? fallbackHint?.retryable;
+      const resolvedHint = extras?.recovery_hint ?? fallbackHint?.recovery_hint;
       const res: ExecutionResult = {
         success: record.status === 'completed',
         run_id: safeId,
@@ -849,6 +1039,8 @@ export async function waitForRun(
         changed_files: record.changed_files,
         duration_ms: record.duration_ms,
         error: record.error,
+        ...(resolvedRetryable !== undefined ? { retryable: resolvedRetryable } : {}),
+        ...(resolvedHint ? { recovery_hint: resolvedHint } : {}),
         events_file: record.events_file || `runs/${safeId}.jsonl`,
         model: record.model,
         reasoning_effort: record.reasoning_effort,

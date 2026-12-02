@@ -430,7 +430,21 @@ export function normalizeResponsibilityRule(raw: unknown, index = 0): Responsibi
   };
 }
 
-export function validateResponsibilityConfig(raw: unknown): ResponsibilityConfig {
+export function hasEnabledRuleForPriority(
+  rules: ResponsibilityRule[],
+  priority: UsagePriority = 'matrix',
+): boolean {
+  if (priority === 'matrix') return true;
+  if (priority === 'antigravity') return rules.some((r) => r.enabled && r.owner === 'antigravity');
+  if (priority === 'codex') return rules.some((r) => r.enabled && r.owner === 'subagent' && r.backend === 'codex');
+  if (priority === 'dsh') return rules.some((r) => r.enabled && r.owner === 'subagent' && r.backend === 'dsh');
+  return true;
+}
+
+export function validateResponsibilityConfig(
+  raw: unknown,
+  options: { strict?: boolean } = {},
+): ResponsibilityConfig {
   if (!raw || typeof raw !== 'object') {
     throw new Error('Responsibilities config must be an object');
   }
@@ -442,7 +456,7 @@ export function validateResponsibilityConfig(raw: unknown): ResponsibilityConfig
     : 'custom';
 
   const priorityRaw = String(c.usage_priority || 'matrix').trim().toLowerCase();
-  const usage_priority: UsagePriority = ALLOWED_USAGE_PRIORITIES.has(priorityRaw)
+  let usage_priority: UsagePriority = ALLOWED_USAGE_PRIORITIES.has(priorityRaw)
     ? (priorityRaw as UsagePriority)
     : 'matrix';
 
@@ -474,6 +488,17 @@ export function validateResponsibilityConfig(raw: unknown): ResponsibilityConfig
   });
 
   rules.sort((a, b) => a.priority - b.priority);
+
+  if (options.strict) {
+    if (!hasEnabledRuleForPriority(rules, 'antigravity')) {
+      throw new Error('主助手分组必须保留至少一条已启用场景，无法清空。');
+    }
+    if (usage_priority !== 'matrix' && !hasEnabledRuleForPriority(rules, usage_priority)) {
+      throw new Error('无法切换到该算力优先级：对应引擎分组必须至少有一条已启用场景。');
+    }
+  } else if (usage_priority !== 'matrix' && !hasEnabledRuleForPriority(rules, usage_priority)) {
+    usage_priority = 'matrix';
+  }
 
   return {
     schema_version: 1,
@@ -508,7 +533,6 @@ export function compileAgentsRoutingBlock(config: ResponsibilityConfig, _dataDir
   const usagePriority: UsagePriority = config.usage_priority && ALLOWED_USAGE_PRIORITIES.has(config.usage_priority)
     ? config.usage_priority
     : 'matrix';
-  const modeLabel = `preset=\`${config.preset}\` · 优先级=\`${usagePriority}\` · 委派子代理=\`${config.default_delegation_model}\` · 等待=\`${config.default_wait_mode}\` · 兜底=\`${config.fallback_owner}\``;
   const baselineCallout = '> **推进底线**：按任务性质自主判断职责（不死卡路径）· 最小必要改动 · **按风险精准测试（拒 Test Slop，先局部后收口，并行子代理仅跑局部验收）** · 阻塞/返工超过 2 轮立即止损汇报。';
   const priorityCallout = usagePriority === 'antigravity'
     ? '> **临时算力优先级：优先消耗 Antigravity 主控**（临近刷新/余量充裕时生效：常规开发、改造与排查优先由 Antigravity 主控直接完成，仅极端疑难或用户明确要求时再委派外部引擎）。'
@@ -517,16 +541,18 @@ export function compileAgentsRoutingBlock(config: ResponsibilityConfig, _dataDir
       : usagePriority === 'dsh'
         ? '> **临时算力优先级：优先消耗 DSH**（除前端 UI 视觉外，优先将后端、调研与常规改造委派至 **DSH 网关**；未显式指定引擎时默认优先走 `dsh`，保护主控与 Codex 额度）。'
         : '';
+  const fallbackLabel = config.fallback_owner === 'subagent' ? '并发引擎子代理' : 'Antigravity 主控';
+  const dispatchCallout = `> **调度约定**：派单传 \`responsibility_id\`；括号内已写定的模型与思考深度按表执行，标注「自动选模 / 跟随默认」时由主控自主选择（查看开放模型池调 \`delegate_doctor\`）；未命中场景默认归 ${fallbackLabel}。`;
   const hasAnyGlobs = activeRules.some((r) => r.path_globs.length > 0);
   const lines = [
-    modeLabel,
-    '',
     baselineCallout,
     ...(priorityCallout ? ['', priorityCallout] : []),
     '',
+    dispatchCallout,
+    '',
     hasAnyGlobs
-      ? '| ID | 职责与判断标准 | 路径范围 | 归属 / 引擎 / 网关 | 沙箱 / 思考 |'
-      : '| ID | 职责与判断标准 | 归属 / 引擎 / 网关 | 沙箱 / 思考 |',
+      ? '| ID | 职责与判断标准 | 路径范围 | 归属 / 引擎（模型 · 思考） | 权限 |'
+      : '| ID | 职责与判断标准 | 归属 / 引擎（模型 · 思考） | 权限 |',
     hasAnyGlobs
       ? '| :--- | :--- | :--- | :--- | :--- |'
       : '| :--- | :--- | :--- | :--- |',
@@ -536,12 +562,25 @@ export function compileAgentsRoutingBlock(config: ResponsibilityConfig, _dataDir
 
   for (const r of activeRules) {
     const desc = sanitizeCell(r.match_description + (r.notes ? ` (${r.notes})` : ''));
-    const route = r.owner === 'antigravity'
-      ? '**Antigravity 主控**'
-      : `**${r.backend || 'auto'}**${r.gateway_id ? ` @ \`${sanitizeCell(r.gateway_id)}\`` : ''}${r.model ? ` (\`${sanitizeCell(r.model)}\`)` : ''}`;
-    const execOpts = r.owner === 'antigravity'
-      ? '—'
-      : `\`${r.sandbox}\`${r.reasoning_effort ? ` / \`${r.reasoning_effort}\`` : ''}${r.strict_guard ? ' 🔒' : ''}`;
+    let route: string;
+    let execOpts: string;
+    if (r.owner === 'antigravity') {
+      route = '**Antigravity 主控**';
+      execOpts = '—';
+    } else {
+      const engPrefix = `**${r.backend || 'auto'}**${r.gateway_id ? ` @ \`${sanitizeCell(r.gateway_id)}\`` : ''}`;
+      const modelText = sanitizeCell(r.model || '');
+      const effortText = sanitizeCell(r.reasoning_effort || '');
+      const detail = modelText && effortText
+        ? `（\`${modelText}\` · \`${effortText}\`）`
+        : modelText
+          ? `（\`${modelText}\` · 思考跟随默认）`
+          : effortText
+            ? `（自动选模 · \`${effortText}\`）`
+            : '（自动选模 · 思考跟随默认）';
+      route = `${engPrefix}${detail}`;
+      execOpts = `\`${r.sandbox}\`${r.strict_guard ? ' 🔒' : ''}`;
+    }
     if (hasAnyGlobs) {
       const globs = r.path_globs.length ? sanitizeCell(r.path_globs.join(', ')) : '—';
       lines.push(`| \`${r.id}\` | ${sanitizeCell(r.name)}: ${desc} | ${globs} | ${route} | ${execOpts} |`);
@@ -585,7 +624,7 @@ export function saveResponsibilities(
   pluginRoot: string,
   nextRaw: unknown,
 ): ResponsibilityConfig {
-  const validated = validateResponsibilityConfig(nextRaw);
+  const validated = validateResponsibilityConfig(nextRaw, { strict: true });
   validated.updated_at = new Date().toISOString();
   atomicWriteJson(getResponsibilitiesFilePath(dataDir), validated);
   syncResponsibilitiesToPlugin(pluginRoot, validated);
@@ -604,6 +643,9 @@ export function applyResponsibilityPreset(
     default_delegation_model: existing.default_delegation_model,
     default_wait_mode: existing.default_wait_mode,
   }, pool);
+  if (next.usage_priority !== 'matrix' && !hasEnabledRuleForPriority(next.rules, next.usage_priority)) {
+    next.usage_priority = 'matrix';
+  }
   atomicWriteJson(getResponsibilitiesFilePath(dataDir), next);
   syncResponsibilitiesToPlugin(pluginRoot, next);
   return next;

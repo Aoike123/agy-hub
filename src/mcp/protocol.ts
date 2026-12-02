@@ -16,6 +16,7 @@ export interface McpServerOptions {
   version: string;
   stdin?: NodeJS.ReadableStream;
   stdout?: NodeJS.WritableStream;
+  onIdleAfterCall?: () => void;
 }
 
 const SUPPORTED_PROTOCOL_VERSIONS = new Set([
@@ -30,6 +31,7 @@ export class StdioMcpServer {
   private readonly version: string;
   private readonly stdin: NodeJS.ReadableStream;
   private readonly stdout: NodeJS.WritableStream;
+  private readonly onIdleAfterCall?: () => void;
   private readonly tools = new Map<string, { def: McpToolDefinition; handler: McpToolHandler }>();
   private readonly inFlight = new Map<string | number, AbortController>();
 
@@ -38,6 +40,11 @@ export class StdioMcpServer {
     this.version = options.version;
     this.stdin = options.stdin || process.stdin;
     this.stdout = options.stdout || process.stdout;
+    this.onIdleAfterCall = options.onIdleAfterCall;
+  }
+
+  get inFlightCount(): number {
+    return this.inFlight.size;
   }
 
   registerTool(def: McpToolDefinition, handler: McpToolHandler): void {
@@ -131,6 +138,9 @@ export class StdioMcpServer {
         });
       } finally {
         this.inFlight.delete(id);
+        if (this.inFlight.size === 0) {
+          this.onIdleAfterCall?.();
+        }
       }
       return;
     }

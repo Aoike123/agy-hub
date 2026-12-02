@@ -1517,7 +1517,34 @@ async function boot(): Promise<void> {
 
   let respSaveSeq = 0;
 
-  async function saveResponsibilitiesObject(nextCfg: NonNullable<AppState['responsibilities']>): Promise<void> {
+  function hasEnabledInLane(rules: ResponsibilityRule[], priority: UsagePriority): boolean {
+    if (priority === 'matrix') return true;
+    if (priority === 'antigravity') return rules.some((r) => r.enabled && r.owner === 'antigravity');
+    if (priority === 'codex') return rules.some((r) => r.enabled && r.owner === 'subagent' && r.backend === 'codex');
+    if (priority === 'dsh') return rules.some((r) => r.enabled && r.owner === 'subagent' && r.backend === 'dsh');
+    return true;
+  }
+
+  function resolveGuardedPriority(
+    nextRules: ResponsibilityRule[],
+    currentPriority: UsagePriority = 'matrix',
+  ): { usage_priority: UsagePriority; customNote?: string } {
+    if (currentPriority !== 'matrix' && !hasEnabledInLane(nextRules, currentPriority)) {
+      return { usage_priority: 'matrix', customNote: t('usagePriorityAutoReset') };
+    }
+    return { usage_priority: currentPriority };
+  }
+
+  function showAgyKeepOneError(): void {
+    state.respNote = t('laneAgyKeepOne');
+    state.respNoteErr = true;
+    render(true);
+  }
+
+  async function saveResponsibilitiesObject(
+    nextCfg: NonNullable<AppState['responsibilities']>,
+    options: { customNote?: string } = {},
+  ): Promise<void> {
     const prevCfg = state.responsibilities;
     const seq = ++respSaveSeq;
     state.responsibilities = nextCfg;
@@ -1532,7 +1559,7 @@ async function boot(): Promise<void> {
       if (seq === respSaveSeq) {
         state.responsibilities = res.config;
         state.respPreview = res.compiled_preview || '';
-        state.respNote = t('rolesSavedNote');
+        state.respNote = options.customNote || t('rolesSavedNote');
         state.respNoteErr = false;
       }
     } catch (err) {
@@ -3012,7 +3039,12 @@ async function boot(): Promise<void> {
         const nextRules = state.responsibilities.rules.map((r) => (
           r.id === rid ? applyTargetToRule(r, targetStr) : r
         ));
-        void saveResponsibilitiesObject({ ...state.responsibilities, preset: 'custom', rules: nextRules });
+        if (!hasEnabledInLane(nextRules, 'antigravity')) {
+          showAgyKeepOneError();
+          return;
+        }
+        const { usage_priority, customNote } = resolveGuardedPriority(nextRules, state.responsibilities.usage_priority);
+        void saveResponsibilitiesObject({ ...state.responsibilities, preset: 'custom', usage_priority, rules: nextRules }, { customNote });
         return;
       }
 
@@ -3042,6 +3074,12 @@ async function boot(): Promise<void> {
       const usagePriBtn = target.closest('[data-action="resp-usage-priority"]') as HTMLElement | null;
       if (usagePriBtn && usagePriBtn.dataset.priority && state.responsibilities) {
         const nextPriority = usagePriBtn.dataset.priority as UsagePriority;
+        if (!hasEnabledInLane(state.responsibilities.rules, nextPriority)) {
+          state.respNote = t('usagePriorityNeedRule');
+          state.respNoteErr = true;
+          render(true);
+          return;
+        }
         void saveResponsibilitiesObject({
           ...state.responsibilities,
           usage_priority: nextPriority,
@@ -3156,12 +3194,19 @@ async function boot(): Promise<void> {
       const delRuleBtn = target.closest('[data-action="resp-delete-rule"]') as HTMLElement | null;
       if (delRuleBtn && delRuleBtn.dataset.ruleId && state.responsibilities) {
         const rid = delRuleBtn.dataset.ruleId;
+        const nextRules = state.responsibilities.rules.filter((r) => r.id !== rid);
+        if (!hasEnabledInLane(nextRules, 'antigravity')) {
+          showAgyKeepOneError();
+          return;
+        }
+        const { usage_priority, customNote } = resolveGuardedPriority(nextRules, state.responsibilities.usage_priority);
         const nextCfg = {
           ...state.responsibilities,
           preset: 'custom' as const,
-          rules: state.responsibilities.rules.filter((r) => r.id !== rid),
+          usage_priority,
+          rules: nextRules,
         };
-        void saveResponsibilitiesObject(nextCfg);
+        void saveResponsibilitiesObject(nextCfg, { customNote });
         return;
       }
 
@@ -3628,7 +3673,13 @@ async function boot(): Promise<void> {
         const nextRules = state.responsibilities.rules.map((r) => (
           r.id === rid ? { ...r, enabled: checked } : r
         ));
-        void saveResponsibilitiesObject({ ...state.responsibilities, preset: 'custom', rules: nextRules });
+        if (!hasEnabledInLane(nextRules, 'antigravity')) {
+          (target as HTMLInputElement).checked = true;
+          showAgyKeepOneError();
+          return;
+        }
+        const { usage_priority, customNote } = resolveGuardedPriority(nextRules, state.responsibilities.usage_priority);
+        void saveResponsibilitiesObject({ ...state.responsibilities, preset: 'custom', usage_priority, rules: nextRules }, { customNote });
         return;
       }
 
@@ -3737,11 +3788,17 @@ async function boot(): Promise<void> {
         const nextRules = existingIdx >= 0
           ? state.responsibilities.rules.map((r, i) => (i === existingIdx ? updatedRule : r))
           : [...state.responsibilities.rules, updatedRule];
+        if (!hasEnabledInLane(nextRules, 'antigravity')) {
+          showAgyKeepOneError();
+          return;
+        }
+        const { usage_priority, customNote } = resolveGuardedPriority(nextRules, state.responsibilities.usage_priority);
         void saveResponsibilitiesObject({
           ...state.responsibilities,
           preset: 'custom',
+          usage_priority,
           rules: nextRules,
-        });
+        }, { customNote });
         return;
       }
       if (form.id === 'dsh-provider-form' && state.dshProviderDraft) {
@@ -3856,7 +3913,12 @@ async function boot(): Promise<void> {
       const nextRules = state.responsibilities.rules.map((r) => (
         r.id === rid ? applyTargetToRule(r, targetStr) : r
       ));
-      void saveResponsibilitiesObject({ ...state.responsibilities, preset: 'custom', rules: nextRules });
+      if (!hasEnabledInLane(nextRules, 'antigravity')) {
+        showAgyKeepOneError();
+        return;
+      }
+      const { usage_priority, customNote } = resolveGuardedPriority(nextRules, state.responsibilities.usage_priority);
+      void saveResponsibilitiesObject({ ...state.responsibilities, preset: 'custom', usage_priority, rules: nextRules }, { customNote });
     });
 
     root.addEventListener('scroll', (ev: Event) => {

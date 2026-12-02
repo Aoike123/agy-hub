@@ -2114,6 +2114,10 @@ h2 .hint {
   white-space: nowrap;
 }
 .seg-btn:hover:not(:disabled) { color: var(--fg); background: var(--raise); }
+.seg-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
 .seg-btn[aria-selected="true"] {
   color: var(--fg);
   font-weight: 500;
@@ -4520,6 +4524,11 @@ select, option {
 }
 .lane-del-btn {
   padding: 2px 4px;
+}
+.lane-del-btn:disabled,
+.hub-rule-toggle:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
 }
 .lane-quick-form {
   display: flex;

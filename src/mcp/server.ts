@@ -5,12 +5,18 @@ import { computeStats } from '../core/history.js';
 import { resolveDataDir, resolvePluginRoot } from '../core/paths.js';
 import {
   executeRun,
+  hasActiveAsyncRuns,
   startRunBackground,
   waitForRun,
   type ExecuteRequest,
 } from '../core/runner.js';
 import type { ReasoningEffort, ResponseMode, SandboxMode } from '../core/types.js';
 import { StdioMcpServer } from './protocol.js';
+
+const VALID_BACKENDS = new Set(['', 'auto', 'codex', 'dsh']);
+const VALID_SANDBOXES = new Set(['read-only', 'workspace-write', 'danger-full-access']);
+const VALID_EFFORTS = new Set(['', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+const VALID_RESPONSE_MODES = new Set(['summary', 'full']);
 
 function readPackageVersion(): string {
   try {
@@ -24,25 +30,40 @@ function readPackageVersion(): string {
 const DELEGATE_INPUT_SCHEMA: Record<string, unknown> = {
   type: 'object',
   properties: {
-    PROMPT: { type: 'string', description: 'Concise pointer-style task prompt with file paths, contracts, and checks.' },
-    cd: { type: 'string', description: 'Absolute path to target workspace or git worktree.' },
-    backend: { type: 'string', enum: ['', 'auto', 'codex', 'dsh'], description: 'Engine override: auto | dsh | codex.' },
+    PROMPT: {
+      type: 'string',
+      minLength: 1,
+      description: 'Required non-empty concise pointer-style task prompt with file paths, contracts, and local verification commands.',
+    },
+    cd: {
+      type: 'string',
+      minLength: 1,
+      description: 'Required non-empty absolute path to an existing workspace or git worktree directory.',
+    },
+    backend: {
+      type: 'string',
+      enum: ['', 'auto', 'codex', 'dsh'],
+      description: 'Optional engine override: auto | dsh | codex. Omit to follow Responsibility Matrix / priority.',
+    },
     gateway: { type: 'string', description: 'Optional gateway ID from gateways.json.' },
     responsibility_id: { type: 'string', description: 'Optional responsibility rule ID to inherit backend/gateway/sandbox/effort.' },
     sandbox: { type: 'string', enum: ['read-only', 'workspace-write', 'danger-full-access'], description: 'Sandbox permission.' },
     SESSION_ID: { type: 'string', description: 'Optional previous SESSION_ID to resume and reuse context cache.' },
-    model: { type: 'string', description: 'Optional model slug override.' },
+    model: {
+      type: 'string',
+      description: 'Optional model slug override. Omit to use the rule/gateway default model; call delegate_doctor to list user-exposed models when choosing freely. Overridden if the matched responsibility rule specifies a model.',
+    },
     reasoning_effort: {
       type: 'string',
       enum: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
-      description: 'Optional reasoning effort.',
+      description: 'Optional reasoning effort override. Omit to inherit from matching responsibility rule or panel default. Overridden if the matched responsibility rule specifies an effort.',
     },
     response_mode: {
       type: 'string',
       enum: ['summary', 'full'],
       description: 'Return mode: summary (<=1500 chars default) or full.',
     },
-    timeout_seconds: { type: 'number', description: 'Optional execution timeout in seconds.' },
+    timeout_seconds: { type: 'number', minimum: 10, maximum: 3600, description: 'Optional execution timeout in seconds (10-3600).' },
     source: { type: 'string', description: 'Origin tag: delegate | dsh | codex | teamwork.' },
     conversation_id: { type: 'string', description: 'Antigravity conversation ID for dashboard grouping.' },
     title: { type: 'string', description: 'Short task title (<=40 chars).' },
@@ -54,71 +75,177 @@ const DELEGATE_INPUT_SCHEMA: Record<string, unknown> = {
   required: ['PROMPT', 'cd'],
 };
 
-function toExecuteRequest(args: Record<string, unknown>): ExecuteRequest {
+function parseAndValidateDelegateArgs(
+  args: Record<string, unknown>,
+): { ok: true; request: ExecuteRequest } | { ok: false; error: string } {
+  const rawPrompt = args.PROMPT !== undefined ? args.PROMPT : args.prompt;
+  if (typeof rawPrompt !== 'string' || !rawPrompt.trim()) {
+    return { ok: false, error: 'Invalid arguments: "PROMPT" is required and must be a non-empty string.' };
+  }
+
+  const rawCd = args.cd !== undefined ? args.cd : args.cwd;
+  if (typeof rawCd !== 'string' || !rawCd.trim()) {
+    return { ok: false, error: 'Invalid arguments: "cd" is required and must be a non-empty directory path.' };
+  }
+
+  let backend: string | undefined;
+  if (args.backend !== undefined) {
+    if (typeof args.backend !== 'string' || !VALID_BACKENDS.has(args.backend)) {
+      return { ok: false, error: 'Invalid arguments: "backend" must be one of "", "auto", "codex", "dsh".' };
+    }
+    backend = args.backend;
+  }
+
+  let sandbox: SandboxMode | null = null;
+  if (args.sandbox !== undefined && args.sandbox !== null && args.sandbox !== '') {
+    if (typeof args.sandbox !== 'string' || !VALID_SANDBOXES.has(args.sandbox)) {
+      return { ok: false, error: 'Invalid arguments: "sandbox" must be "read-only", "workspace-write", or "danger-full-access".' };
+    }
+    sandbox = args.sandbox as SandboxMode;
+  }
+
+  let reasoningEffort: ReasoningEffort | null = null;
+  if (args.reasoning_effort !== undefined && args.reasoning_effort !== null) {
+    if (typeof args.reasoning_effort !== 'string' || !VALID_EFFORTS.has(args.reasoning_effort)) {
+      return { ok: false, error: 'Invalid arguments: "reasoning_effort" must be one of none, minimal, low, medium, high, xhigh, max, ultra.' };
+    }
+    reasoningEffort = args.reasoning_effort as ReasoningEffort;
+  }
+
+  let responseMode: ResponseMode = 'summary';
+  if (args.response_mode !== undefined && args.response_mode !== null && args.response_mode !== '') {
+    if (typeof args.response_mode !== 'string' || !VALID_RESPONSE_MODES.has(args.response_mode)) {
+      return { ok: false, error: 'Invalid arguments: "response_mode" must be "summary" or "full".' };
+    }
+    responseMode = args.response_mode as ResponseMode;
+  }
+
+  let timeoutSeconds: number | null = null;
+  if (args.timeout_seconds !== undefined && args.timeout_seconds !== null) {
+    if (typeof args.timeout_seconds !== 'number' || !Number.isFinite(args.timeout_seconds) || args.timeout_seconds < 10 || args.timeout_seconds > 3600) {
+      return { ok: false, error: 'Invalid arguments: "timeout_seconds" must be a finite number between 10 and 3600.' };
+    }
+    timeoutSeconds = args.timeout_seconds;
+  }
+
+  let image: string[] = [];
+  if (args.image !== undefined && args.image !== null) {
+    if (!Array.isArray(args.image) || args.image.some((item) => typeof item !== 'string')) {
+      return { ok: false, error: 'Invalid arguments: "image" must be an array of string paths.' };
+    }
+    image = args.image;
+  }
+
+  const rawSessionId = args.SESSION_ID !== undefined ? args.SESSION_ID : args.session_id;
   return {
-    prompt: String(args.PROMPT ?? ''),
-    cd: String(args.cd ?? ''),
-    backend: typeof args.backend === 'string' ? args.backend : undefined,
-    gateway: typeof args.gateway === 'string' ? args.gateway : undefined,
-    responsibility_id: typeof args.responsibility_id === 'string' ? args.responsibility_id : undefined,
-    sandbox: typeof args.sandbox === 'string' ? (args.sandbox as SandboxMode) : null,
-    session_id: typeof args.SESSION_ID === 'string' ? args.SESSION_ID : '',
-    skip_git_repo_check: args.skip_git_repo_check === undefined ? true : Boolean(args.skip_git_repo_check),
-    return_all_messages: Boolean(args.return_all_messages),
-    response_mode: args.response_mode === 'full' ? 'full' : ('summary' as ResponseMode),
-    image: Array.isArray(args.image) ? args.image.map(String) : [],
-    model: typeof args.model === 'string' ? args.model : '',
-    reasoning_effort: typeof args.reasoning_effort === 'string' ? (args.reasoning_effort as ReasoningEffort) : null,
-    timeout_seconds: typeof args.timeout_seconds === 'number' ? args.timeout_seconds : null,
-    yolo: Boolean(args.yolo),
-    source: typeof args.source === 'string' ? args.source : 'delegate',
-    conversation_id: typeof args.conversation_id === 'string' ? args.conversation_id : '',
-    title: typeof args.title === 'string' ? args.title : '',
+    ok: true,
+    request: {
+      prompt: rawPrompt,
+      cd: rawCd.trim(),
+      backend,
+      gateway: typeof args.gateway === 'string' ? args.gateway : undefined,
+      responsibility_id: typeof args.responsibility_id === 'string' ? args.responsibility_id : undefined,
+      sandbox,
+      session_id: typeof rawSessionId === 'string' ? rawSessionId : '',
+      skip_git_repo_check: args.skip_git_repo_check === undefined ? true : Boolean(args.skip_git_repo_check),
+      return_all_messages: Boolean(args.return_all_messages),
+      response_mode: responseMode,
+      image,
+      model: typeof args.model === 'string' ? args.model : '',
+      reasoning_effort: reasoningEffort,
+      timeout_seconds: timeoutSeconds,
+      yolo: Boolean(args.yolo),
+      source: typeof args.source === 'string' ? args.source : 'delegate',
+      conversation_id: typeof args.conversation_id === 'string' ? args.conversation_id : '',
+      title: typeof args.title === 'string' ? args.title : '',
+    },
   };
 }
 
-export function createAgyHubMcpServer(options?: { stdin?: NodeJS.ReadableStream; stdout?: NodeJS.WritableStream }): StdioMcpServer {
+export function createAgyHubMcpServer(options?: {
+  stdin?: NodeJS.ReadableStream;
+  stdout?: NodeJS.WritableStream;
+  onIdleAfterCall?: () => void;
+}): StdioMcpServer {
+  const bootVersion = readPackageVersion();
   const server = new StdioMcpServer({
     name: 'agy-hub',
-    version: readPackageVersion(),
+    version: bootVersion,
     stdin: options?.stdin,
     stdout: options?.stdout,
+    onIdleAfterCall: options?.onIdleAfterCall,
   });
 
   server.registerTool(
     {
       name: 'delegate',
-      description: 'Run a subagent task on Codex or Minimal DSH with gateway isolation and git changed_files reporting.',
+      description: 'Run a synchronous subagent task on Codex or DSH. Required: PROMPT, cd. Optional: responsibility_id, backend, model, reasoning_effort, sandbox, SESSION_ID, timeout_seconds.',
       inputSchema: DELEGATE_INPUT_SCHEMA,
     },
-    async (args) => (await executeRun(toExecuteRequest(args))) as unknown as Record<string, unknown>,
+    async (args) => {
+      const parsed = parseAndValidateDelegateArgs(args);
+      if (!parsed.ok) {
+        return {
+          success: false,
+          status: 'error',
+          error_code: 'invalid_arguments',
+          retryable: true,
+          error: parsed.error,
+          recovery_hint: `Fix the tool arguments and retry: pass non-empty "PROMPT" and valid existing "cd" directory (see tool inputSchema).`,
+        };
+      }
+      return (await executeRun(parsed.request)) as unknown as Record<string, unknown>;
+    },
   );
 
   server.registerTool(
     {
       name: 'delegate_start',
-      description: 'Start a background subagent run immediately and return run_id (prefer `cli.mjs wait <run_id>` or `delegate_wait`).',
+      description: 'Start a background subagent run immediately and return run_id. Required: PROMPT, cd. Wait via `cli.mjs wait <run_id>` (preferred) or `delegate_wait`.',
       inputSchema: DELEGATE_INPUT_SCHEMA,
     },
-    async (args) => (await startRunBackground(toExecuteRequest(args))) as unknown as Record<string, unknown>,
+    async (args) => {
+      const parsed = parseAndValidateDelegateArgs(args);
+      if (!parsed.ok) {
+        return {
+          success: false,
+          status: 'error',
+          error_code: 'invalid_arguments',
+          retryable: true,
+          error: parsed.error,
+          recovery_hint: `Fix the tool arguments and retry: pass non-empty "PROMPT" and valid existing "cd" directory (see tool inputSchema).`,
+        };
+      }
+      return (await startRunBackground(parsed.request)) as unknown as Record<string, unknown>;
+    },
   );
 
   server.registerTool(
     {
       name: 'delegate_wait',
-      description: 'Fallback waiter for an async run_id; returns final result or a 1-line progress summary.',
+      description: 'Fallback waiter for an async run_id started by delegate_start. Required: run_id. Optional: wait_seconds (1-1800, default 120), response_mode (summary|full).',
       inputSchema: {
         type: 'object',
         properties: {
-          run_id: { type: 'string', description: 'Run ID from delegate_start.' },
-          wait_seconds: { type: 'number', description: 'Max wait seconds (default 120).' },
+          run_id: { type: 'string', minLength: 1, description: 'Run ID from delegate_start.' },
+          wait_seconds: { type: 'number', minimum: 1, maximum: 1800, description: 'Max wait seconds (default 120).' },
           response_mode: { type: 'string', enum: ['summary', 'full'] },
         },
         required: ['run_id'],
       },
     },
     async (args) => {
-      const runId = String(args.run_id ?? '');
+      const runId = typeof args.run_id === 'string' ? args.run_id.trim() : '';
+      if (!runId) {
+        return {
+          success: false,
+          status: 'error',
+          error_code: 'invalid_arguments',
+          retryable: true,
+          error: 'Invalid arguments: "run_id" is required and must be a non-empty string.',
+          recovery_hint: 'Pass the exact non-empty `run_id` returned by `delegate_start` and retry.',
+        };
+      }
       const waitSeconds = typeof args.wait_seconds === 'number' ? args.wait_seconds : 120;
       const responseMode = args.response_mode === 'full' ? 'full' : 'summary';
       return (await waitForRun(runId, waitSeconds, { responseMode })) as unknown as Record<string, unknown>;
@@ -128,7 +255,7 @@ export function createAgyHubMcpServer(options?: { stdin?: NodeJS.ReadableStream;
   server.registerTool(
     {
       name: 'delegate_doctor',
-      description: 'Run <2s diagnostics across Codex + Minimal DSH, upstream updates, gateways, responsibilities, and hooks.',
+      description: 'Return ready engines (Codex + DSH), user-exposed models (`models_catalog`), enabled gateways, version status, and diagnostics. Call when choosing exposed models or troubleshooting failures.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -136,19 +263,32 @@ export function createAgyHubMcpServer(options?: { stdin?: NodeJS.ReadableStream;
         },
       },
     },
-    async (args) => (await runDoctor({ forceRefresh: Boolean(args.refresh) })) as unknown as Record<string, unknown>,
+    async (args) => {
+      const report = await runDoctor({ forceRefresh: Boolean(args.refresh) });
+      const diskVersion = readPackageVersion();
+      const issues = [...(report.issues || [])];
+      if (diskVersion !== bootVersion) {
+        issues.push(`Running MCP server (v${bootVersion}) differs from installed plugin (v${diskVersion}); reload Antigravity or wait for idle MCP auto-restart.`);
+      }
+      return {
+        ...report,
+        issues,
+        running_mcp_version: bootVersion,
+        disk_plugin_version: diskVersion,
+      } as unknown as Record<string, unknown>;
+    },
   );
 
   server.registerTool(
     {
       name: 'delegate_stats',
-      description: 'Inspect invocation audit stats by source, backend, gateway, and responsibility.',
+      description: 'Inspect invocation audit stats and recent failures. Optional filters: limit (1-500), source, backend (codex|dsh), gateway.',
       inputSchema: {
         type: 'object',
         properties: {
-          limit: { type: 'number', description: 'Max recent runs (default 20).' },
+          limit: { type: 'number', minimum: 1, maximum: 500, description: 'Max recent runs (default 20).' },
           source: { type: 'string', description: 'Filter by source.' },
-          backend: { type: 'string', description: 'Filter by backend (codex | dsh).' },
+          backend: { type: 'string', enum: ['codex', 'dsh'], description: 'Filter by backend (codex | dsh).' },
           gateway: { type: 'string', description: 'Filter by gateway_id.' },
         },
       },
@@ -168,6 +308,27 @@ export function createAgyHubMcpServer(options?: { stdin?: NodeJS.ReadableStream;
 }
 
 export async function main(): Promise<void> {
-  const server = createAgyHubMcpServer();
-  await server.listen();
+  const bootVersion = readPackageVersion();
+  let restartScheduled = false;
+  let server: StdioMcpServer | null = null;
+
+  const maybeRestartIfStale = () => {
+    if (restartScheduled || !server) return;
+    if (server.inFlightCount > 0 || hasActiveAsyncRuns()) return;
+    const diskVersion = readPackageVersion();
+    if (diskVersion !== bootVersion) {
+      restartScheduled = true;
+      setTimeout(() => process.exit(0), 150);
+    }
+  };
+
+  server = createAgyHubMcpServer({ onIdleAfterCall: maybeRestartIfStale });
+  const versionCheckTimer = setInterval(maybeRestartIfStale, 15_000);
+  versionCheckTimer.unref();
+
+  try {
+    await server.listen();
+  } finally {
+    clearInterval(versionCheckTimer);
+  }
 }

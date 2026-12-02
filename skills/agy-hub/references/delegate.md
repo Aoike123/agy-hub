@@ -16,3 +16,8 @@
    - **测试写/跑边界**：验收命令应精确到单文件/受影响用例与静态检查（优先精简/仅失败输出防灌爆上下文）；仅在修非显而易见的 Bug 或改动核心逻辑时要求补最小行为回归用例；禁止子代理私自触发全量慢测/E2E、越界修无关历史红灯或放宽既有断言凑绿。
 4. 耗时较长任务使用 `delegate_start` 后，通过 `run_command` 运行 `node <PLUGIN_ROOT>/bin/run-node.cjs <PLUGIN_ROOT>/dist/cli.mjs wait <run_id>` 零轮询阻塞等待。
 5. 续改/修复失败用例时，必须带回上次返回的 `SESSION_ID` 原地续跑以复用上下文缓存；跨模块收口与全量快速测试留待主控统一执行。
+
+## 3. 报错排查与容错
+
+- 若 `delegate` / `delegate_start` / `wait` 返回 `retryable: true` 与 `recovery_hint`，必须按提示修正入参（如 `PROMPT`/`cd`/开放模型名）、缩小范围或重用 `SESSION_ID` 重试；
+- 若出现通道/版本/额度报错，先调用 `delegate_doctor` 检查就绪引擎、运行版本差异与开放模型池后再决定切流或汇报阻塞，禁止静默吞错。

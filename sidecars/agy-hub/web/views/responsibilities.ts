@@ -142,6 +142,7 @@ function renderRuleEditor(
   slots: { codexModels: TreeSlotOption[]; dshModels: TreeSlotOption[] },
   state: AppState,
   t: Translator,
+  canDelete = true,
 ): string {
   const effortChoices: string[] = [...CORE_EFFORT_CHOICES];
   if (rule.reasoning_effort && !effortChoices.includes(rule.reasoning_effort)) {
@@ -206,7 +207,7 @@ function renderRuleEditor(
       '  </label>',
     ].join('\n') : '',
     '  <div class="lane-editor-acts">',
-    `    <button type="button" class="quiet-btn danger-text" data-action="resp-delete-rule" data-rule-id="${esc(rule.id)}" data-testid="resp-rule-delete"${state.respSaving ? ' disabled' : ''}>${esc(t('rolesDeleteRule'))}</button>`,
+    `    <button type="button" class="quiet-btn danger-text" data-action="resp-delete-rule" data-rule-id="${esc(rule.id)}" data-testid="resp-rule-delete"${!canDelete ? ` title="${esc(t('laneAgyKeepOne'))}"` : ''}${state.respSaving || !canDelete ? ' disabled' : ''}>${esc(t('rolesDeleteRule'))}</button>`,
     '    <div class="lane-editor-acts-r">',
     `      <button type="button" class="quiet-btn" data-action="resp-cancel-edit" data-testid="resp-rule-cancel">${esc(t('close'))}</button>`,
     `      <button type="submit" class="btn-xs btn-primary" data-testid="resp-rule-save"${state.respSaving ? ' disabled' : ''}>${esc(t('rolesSaveRule'))}</button>`,
@@ -302,15 +303,39 @@ function renderQuickForm(targetStr: string, t: Translator): string {
   ].join('\n');
 }
 
+interface LaneGuardInfo {
+  agyTotal: number;
+  enabledAgyCount: number;
+}
+
+function getAgyRuleGuards(rule: ResponsibilityRule, guards: LaneGuardInfo): {
+  canDelete: boolean;
+  canDisable: boolean;
+  canDrag: boolean;
+} {
+  if (rule.owner !== 'antigravity') {
+    return { canDelete: true, canDisable: true, canDrag: true };
+  }
+  const isLastEnabled = rule.enabled && guards.enabledAgyCount <= 1;
+  const isSole = guards.agyTotal <= 1;
+  return {
+    canDelete: !(isLastEnabled || isSole),
+    canDisable: !isLastEnabled,
+    canDrag: !(isLastEnabled || isSole),
+  };
+}
+
 function renderLaneItem(
   rule: ResponsibilityRule,
   slots: { codexModels: TreeSlotOption[]; dshModels: TreeSlotOption[] },
   state: AppState,
   t: Translator,
+  guards: LaneGuardInfo,
 ): string {
+  const { canDelete, canDisable, canDrag } = getAgyRuleGuards(rule, guards);
   const isEditing = state.respEditingRule && !state.respIsNewRule && state.respEditingRule.id === rule.id;
   if (isEditing && state.respEditingRule) {
-    return renderRuleEditor(state.respEditingRule, slots, state, t);
+    return renderRuleEditor(state.respEditingRule, slots, state, t, canDelete);
   }
 
   const metaParts: string[] = [];
@@ -329,15 +354,15 @@ function renderLaneItem(
   const metaText = metaParts.join(' · ');
 
   return [
-    `<div class="lane-item${rule.enabled ? '' : ' is-disabled'}" draggable="true" data-drag-rule-id="${esc(rule.id)}" data-testid="resp-rule-${esc(rule.id)}">`,
+    `<div class="lane-item${rule.enabled ? '' : ' is-disabled'}" draggable="${canDrag ? 'true' : 'false'}" data-drag-rule-id="${esc(rule.id)}" data-testid="resp-rule-${esc(rule.id)}">`,
     `  <span class="lane-grip" aria-hidden="true">${GRIP_SVG}</span>`,
-    `  <input type="checkbox" class="hub-rule-toggle" data-action="resp-toggle-rule" data-rule-id="${esc(rule.id)}" ${rule.enabled ? 'checked' : ''} aria-label="${esc(t('rolesRuleEnabled'))}">`,
+    `  <input type="checkbox" class="hub-rule-toggle" data-action="resp-toggle-rule" data-rule-id="${esc(rule.id)}" ${rule.enabled ? 'checked' : ''}${!canDisable ? ` disabled title="${esc(t('laneAgyKeepOne'))}"` : ''} aria-label="${esc(t('rolesRuleEnabled'))}">`,
     `  <button type="button" class="lane-item-btn" data-action="resp-edit-rule" data-rule-id="${esc(rule.id)}">`,
     `    <span class="ellipsis lane-item-name">${esc(rule.name)}</span>`,
     metaText ? `    <span class="lane-item-meta ellipsis">${esc(metaText)}</span>` : '',
     '  </button>',
     '  <div class="lane-item-acts">',
-    `    <button type="button" class="quiet-btn danger-text lane-del-btn" data-action="resp-delete-rule" data-rule-id="${esc(rule.id)}" aria-label="${esc(t('rolesDeleteRule'))}"${state.respSaving ? ' disabled' : ''}>${CROSS_SVG}</button>`,
+    `    <button type="button" class="quiet-btn danger-text lane-del-btn" data-action="resp-delete-rule" data-rule-id="${esc(rule.id)}" aria-label="${esc(t('rolesDeleteRule'))}"${!canDelete ? ` title="${esc(t('laneAgyKeepOne'))}"` : ''}${state.respSaving || !canDelete ? ' disabled' : ''}>${CROSS_SVG}</button>`,
     '  </div>',
     '</div>',
   ].filter(Boolean).join('\n');
@@ -357,14 +382,19 @@ export function renderRolesPane(state: AppState, t: Translator): string {
   const dshRules = rules.filter((r) => r.owner === 'subagent' && r.backend === 'dsh');
   const autoRules = rules.filter((r) => r.owner === 'subagent' && r.backend !== 'codex' && r.backend !== 'dsh');
 
+  const enabledAgyCount = agyRules.filter((r) => r.enabled).length;
+  const enabledCodexCount = codexRules.filter((r) => r.enabled).length;
+  const enabledDshCount = dshRules.filter((r) => r.enabled).length;
+  const laneGuards: LaneGuardInfo = { agyTotal: agyRules.length, enabledAgyCount };
+
   const usagePriority: UsagePriority = cfg.usage_priority || 'matrix';
   const resetCreditCount = state.quota?.reset_credits?.available_count ?? 0;
   const hasCodexReset = resetCreditCount > 0;
-  const priorityOpts: Array<{ id: UsagePriority; label: string; desc: string }> = [
-    { id: 'matrix', label: t('usagePriorityMatrix'), desc: t('usagePriorityDescMatrix') },
-    { id: 'antigravity', label: t('usagePriorityAgy'), desc: t('usagePriorityDescAgy') },
-    { id: 'codex', label: t('usagePriorityCodex'), desc: t('usagePriorityDescCodex') },
-    { id: 'dsh', label: t('usagePriorityDsh'), desc: t('usagePriorityDescDsh') },
+  const priorityOpts: Array<{ id: UsagePriority; label: string; desc: string; disabled: boolean }> = [
+    { id: 'matrix', label: t('usagePriorityMatrix'), desc: t('usagePriorityDescMatrix'), disabled: false },
+    { id: 'antigravity', label: t('usagePriorityAgy'), desc: t('usagePriorityDescAgy'), disabled: enabledAgyCount === 0 },
+    { id: 'codex', label: t('usagePriorityCodex'), desc: t('usagePriorityDescCodex'), disabled: enabledCodexCount === 0 },
+    { id: 'dsh', label: t('usagePriorityDsh'), desc: t('usagePriorityDescDsh'), disabled: enabledDshCount === 0 },
   ];
   const activePriorityDesc = priorityOpts.find((o) => o.id === usagePriority)?.desc || '';
 
@@ -376,7 +406,7 @@ export function renderRolesPane(state: AppState, t: Translator): string {
     '  </div>',
     '  <div class="seg seg-4" role="group">',
     ...priorityOpts.map((opt) => (
-      `<button type="button" class="seg-btn" data-action="resp-usage-priority" data-priority="${opt.id}" data-testid="usage-priority-${opt.id}" aria-selected="${usagePriority === opt.id}"${state.respSaving ? ' disabled' : ''}>${esc(opt.label)}</button>`
+      `<button type="button" class="seg-btn" data-action="resp-usage-priority" data-priority="${opt.id}" data-testid="usage-priority-${opt.id}" aria-selected="${usagePriority === opt.id}"${opt.disabled ? ` aria-disabled="true" title="${esc(t('usagePriorityNeedRule'))}"` : ''}${state.respSaving || opt.disabled ? ' disabled' : ''}>${esc(opt.label)}</button>`
     )),
     '  </div>',
     `  <p class="usage-priority-desc">${esc(activePriorityDesc)}</p>`,
@@ -406,7 +436,7 @@ export function renderRolesPane(state: AppState, t: Translator): string {
     return [
       adding ? renderQuickForm(targetStr, t) : '',
       list.length > 0
-        ? `<div class="lane-items">${list.map((r) => renderLaneItem(r, slots, state, t)).join('\n')}</div>`
+        ? `<div class="lane-items">${list.map((r) => renderLaneItem(r, slots, state, t, laneGuards)).join('\n')}</div>`
         : (!adding ? `<div class="lane-empty">${esc(emptyHint)}</div>` : ''),
     ].filter(Boolean).join('\n');
   };

@@ -405,9 +405,14 @@ function gatewayMatchesModel(
   const m = String(model || '').trim();
   if (!m) return false;
   if (gateway.default_model === m) return true;
-  if (Array.isArray(gateway.models) && gateway.models.includes(m)) return true;
-  const cached = cache[gateway.id]?.models;
-  return Array.isArray(cached) && cached.includes(m);
+  if (Array.isArray(gateway.models) && gateway.models.length > 0) {
+    return gateway.models.includes(m);
+  }
+  if (!gateway.default_model) {
+    const cached = cache[gateway.id]?.models;
+    return Array.isArray(cached) && cached.includes(m);
+  }
+  return false;
 }
 
 export function resolveRoute(options: {

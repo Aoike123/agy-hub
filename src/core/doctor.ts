@@ -4,7 +4,6 @@ import { ALLOWED_REASONING_EFFORTS, loadRuntimeConfig, readHooksState } from './
 import { readJsonSafe } from './fs-atomic.js';
 import {
   listMaskedGateways,
-  readGatewayModelsCache,
 } from './gateways.js';
 import {
   getCodexModelsCachePath,
@@ -340,13 +339,13 @@ export async function runDoctor(options: {
     },
   };
 
-  // Merge Codex models_cache.json + custom gateway cached/configured models
+  // Merge Codex models_cache.json + user-exposed models from enabled DSH/custom gateways
   const codexCatalog = readCodexModelsCatalog(getCodexModelsCachePath(env, dataDir));
-  const gwModelCache = readGatewayModelsCache(dataDir);
   const seenSlugs = new Set(codexCatalog.map((m) => m.slug));
   const combinedCatalog: ModelCatalogEntry[] = [...codexCatalog];
   for (const gw of gwList.gateways) {
-    const models = [...gw.models, ...(gwModelCache[gw.id]?.models || [])];
+    if (!gw.enabled || gw.protocol === 'native-oauth') continue;
+    const models = gw.models.length > 0 ? gw.models : (gw.default_model ? [gw.default_model] : []);
     for (const slug of models) {
       if (slug && !seenSlugs.has(slug)) {
         seenSlugs.add(slug);
