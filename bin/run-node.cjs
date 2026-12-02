@@ -347,6 +347,7 @@ function main() {
 
   if (cmd === '--typecheck') {
     var tsc = findTscCli();
+    runSyncOrExit(nodeInfo, [path.join(REPO_ROOT, 'scripts', 'build-core.mjs')], REPO_ROOT);
     runSyncOrExit(nodeInfo, [tsc, '--noEmit', '-p', 'tsconfig.json'], REPO_ROOT);
     runSyncOrExit(nodeInfo, [tsc, '--noEmit', '-p', 'tsconfig.json'], SIDECAR_ROOT);
     runSyncOrExit(nodeInfo, [tsc, '--noEmit', '-p', 'tsconfig.web.json'], SIDECAR_ROOT);
