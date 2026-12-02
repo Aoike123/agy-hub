@@ -4515,6 +4515,10 @@ select, option {
 .lane-item-acts:focus-within .lane-del-btn {
   opacity: 1;
 }
+.lane-item:hover .lane-del-btn:disabled,
+.lane-item-acts:focus-within .lane-del-btn:disabled {
+  opacity: 0.35;
+}
 .lane-item:has(.hub-popover-menu),
 .lane-editor:has(.hub-popover-menu),
 .lane-sec:has(.hub-popover-menu),
@@ -4773,4 +4777,108 @@ select, option {
 .detail-stream.is-drilldown {
   padding: 0;
   overflow: hidden;
+}
+
+/* Floating non-layout-shifting toast */
+.hub-toast[hidden] {
+  display: none;
+}
+.hub-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 36px;
+  transform: translateX(-50%);
+  z-index: 220;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: calc(100vw - 24px);
+  padding: 7px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--surface) 94%, black);
+  color: var(--fg);
+  font-size: 12px;
+  line-height: 1.35;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  pointer-events: none;
+}
+.hub-toast-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--ok, #4ade80);
+}
+.hub-toast.is-err {
+  border-color: color-mix(in srgb, var(--crit) 55%, var(--line));
+  color: var(--crit);
+}
+.hub-toast.is-err .hub-toast-dot {
+  background: var(--crit);
+}
+
+/* Hover tooltip wrapper (works reliably on disabled controls) */
+.hub-tip-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.hub-tip-wrap.is-seg-cell {
+  display: flex;
+  min-width: 0;
+}
+.hub-tip-wrap.is-seg-cell > .seg-btn {
+  width: 100%;
+  height: 100%;
+}
+.hub-tip-wrap[data-tip] {
+  cursor: not-allowed;
+}
+.hub-tip-wrap[data-tip] > :disabled {
+  pointer-events: none;
+}
+.hub-tip-wrap[data-tip]::after {
+  content: attr(data-tip);
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 6px);
+  transform: translateX(-50%);
+  z-index: 210;
+  width: max-content;
+  max-width: 240px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--fg);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.35;
+  white-space: normal;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.42);
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.12s ease;
+}
+.hub-tip-wrap.is-tip-l[data-tip]::after {
+  left: 0;
+  transform: none;
+}
+.hub-tip-wrap.is-tip-r[data-tip]::after {
+  left: auto;
+  right: 0;
+  transform: none;
+}
+.hub-tip-wrap[data-tip]:hover::after,
+.hub-tip-wrap[data-tip]:focus-within::after {
+  opacity: 1;
+  visibility: visible;
+}
+.usage-priority-box:has(.hub-tip-wrap[data-tip]:hover),
+.lane-item:has(.hub-tip-wrap[data-tip]:hover),
+.lane-editor:has(.hub-tip-wrap[data-tip]:hover) {
+  position: relative;
+  z-index: 70;
 }

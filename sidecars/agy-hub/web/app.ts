@@ -368,6 +368,7 @@ async function boot(): Promise<void> {
   let t = createTranslator(state.lang);
   let copyResetTimer: ReturnType<typeof setTimeout> | null = null;
   let stripNoteTimer: ReturnType<typeof setTimeout> | null = null;
+  let respToastTimer: ReturnType<typeof setTimeout> | null = null;
   let streamTimer: ReturnType<typeof setTimeout> | null = null;
   let liveTickTimer: ReturnType<typeof setInterval> | null = null;
   let updateProgressTimer: ReturnType<typeof setInterval> | null = null;
@@ -497,6 +498,7 @@ async function boot(): Promise<void> {
       !isDshDrill ? renderReviewDrawerShell(selectedRun, state, t) : '',
       '    </aside>',
       '  </section>',
+      '  <div id="region-toast" class="hub-toast" role="status" aria-live="polite" data-testid="resp-note" hidden></div>',
       '</div>',
     ].join('\n');
   }
@@ -569,6 +571,43 @@ async function boot(): Promise<void> {
       });
     } catch {
       return new Date(resetsAt).toISOString();
+    }
+  }
+
+  function renderRespToast(): void {
+    const el = getElById('region-toast');
+    if (!el) return;
+    const msg = String(state.respNote || '').trim();
+    if (!msg) {
+      el.hidden = true;
+      el.classList?.toggle('is-err', false);
+      patchRegion(el, '', 'hidden');
+      return;
+    }
+    el.hidden = false;
+    el.classList?.toggle('is-err', Boolean(state.respNoteErr));
+    const html = `<span class="hub-toast-dot" aria-hidden="true"></span><span>${esc(msg)}</span>`;
+    patchRegion(el, html, `${state.respNoteErr ? 'err' : 'ok'}:${msg}`);
+  }
+
+  function showRespToast(msg: string, isErr = false, autoHideMs?: number): void {
+    if (respToastTimer !== null && typeof clearTimeout === 'function') {
+      clearTimeout(respToastTimer);
+      respToastTimer = null;
+    }
+    state.respNote = msg;
+    state.respNoteErr = isErr;
+    renderRespToast();
+    const delay = autoHideMs !== undefined ? autoHideMs : (isErr ? 3600 : 2200);
+    if (msg && delay > 0 && typeof setTimeout === 'function') {
+      respToastTimer = setTimeout(() => {
+        respToastTimer = null;
+        if (state.respNote === msg && state.respNoteErr === isErr) {
+          state.respNote = '';
+          state.respNoteErr = false;
+          renderRespToast();
+        }
+      }, delay);
     }
   }
 
@@ -775,6 +814,7 @@ async function boot(): Promise<void> {
       }
       renderUpdateBanner();
       renderQuotaBanner();
+      renderRespToast();
       syncComposerHeight();
       updateLiveDurations();
       updateRelativeTimes();
@@ -901,6 +941,7 @@ async function boot(): Promise<void> {
       }
       renderUpdateBanner();
       renderQuotaBanner();
+      renderRespToast();
       updateLiveDurations();
       updateRelativeTimes();
       return;
@@ -1016,6 +1057,7 @@ async function boot(): Promise<void> {
 
     renderUpdateBanner();
     renderQuotaBanner();
+    renderRespToast();
     syncComposerHeight();
     updateLiveDurations();
     updateRelativeTimes();
@@ -1536,9 +1578,7 @@ async function boot(): Promise<void> {
   }
 
   function showAgyKeepOneError(): void {
-    state.respNote = t('laneAgyKeepOne');
-    state.respNoteErr = true;
-    render(true);
+    showRespToast(t('laneAgyKeepOne'), true);
   }
 
   async function saveResponsibilitiesObject(
@@ -1548,10 +1588,9 @@ async function boot(): Promise<void> {
     const prevCfg = state.responsibilities;
     const seq = ++respSaveSeq;
     state.responsibilities = nextCfg;
-    state.respNote = '';
-    state.respNoteErr = false;
     state.respEditingRule = null;
     state.respIsNewRule = false;
+    showRespToast('', false, 0);
     render(true);
     try {
       const res = await saveResponsibilitiesApi(nextCfg);
@@ -1559,14 +1598,12 @@ async function boot(): Promise<void> {
       if (seq === respSaveSeq) {
         state.responsibilities = res.config;
         state.respPreview = res.compiled_preview || '';
-        state.respNote = options.customNote || t('rolesSavedNote');
-        state.respNoteErr = false;
+        showRespToast(options.customNote || t('rolesSavedNote'), false);
       }
     } catch (err) {
       if (seq === respSaveSeq) {
         if (prevCfg) state.responsibilities = prevCfg;
-        state.respNote = err instanceof Error ? err.message : String(err);
-        state.respNoteErr = true;
+        showRespToast(err instanceof Error ? err.message : String(err), true);
       }
     } finally {
       if (seq === respSaveSeq) {
@@ -3075,9 +3112,7 @@ async function boot(): Promise<void> {
       if (usagePriBtn && usagePriBtn.dataset.priority && state.responsibilities) {
         const nextPriority = usagePriBtn.dataset.priority as UsagePriority;
         if (!hasEnabledInLane(state.responsibilities.rules, nextPriority)) {
-          state.respNote = t('usagePriorityNeedRule');
-          state.respNoteErr = true;
-          render(true);
+          showRespToast(t('usagePriorityNeedRule'), true);
           return;
         }
         void saveResponsibilitiesObject({
@@ -3092,22 +3127,19 @@ async function boot(): Promise<void> {
         const preset = presetBtn.dataset.preset as Exclude<ResponsibilityPreset, 'custom'>;
         state.openHubMenu = '';
         state.respSaving = true;
-        state.respNote = t('saving');
-        state.respNoteErr = false;
+        showRespToast(t('saving'), false, 0);
         render(true);
         void applyResponsibilityPresetApi(preset)
           .then((res) => {
             if (res?.ok && res.config) {
               state.responsibilities = res.config;
               state.respPreview = res.compiled_preview || '';
-              state.respNote = t('rolesSavedNote');
-              state.respNoteErr = false;
               state.respEditingRule = null;
+              showRespToast(t('rolesSavedNote'), false);
             }
           })
           .catch((err) => {
-            state.respNote = err instanceof Error ? err.message : String(err);
-            state.respNoteErr = true;
+            showRespToast(err instanceof Error ? err.message : String(err), true);
           })
           .finally(() => {
             state.respSaving = false;
@@ -3619,23 +3651,20 @@ async function boot(): Promise<void> {
         if (!preset) return;
         sel.value = '';
         state.respSaving = true;
-        state.respNote = t('saving');
-        state.respNoteErr = false;
         state.respQuickAddLane = null;
+        showRespToast(t('saving'), false, 0);
         render(true);
         void applyResponsibilityPresetApi(preset)
           .then((res) => {
             if (res?.ok && res.config) {
               state.responsibilities = res.config;
               state.respPreview = res.compiled_preview || '';
-              state.respNote = t('rolesSavedNote');
-              state.respNoteErr = false;
               state.respEditingRule = null;
+              showRespToast(t('rolesSavedNote'), false);
             }
           })
           .catch((err) => {
-            state.respNote = err instanceof Error ? err.message : String(err);
-            state.respNoteErr = true;
+            showRespToast(err instanceof Error ? err.message : String(err), true);
           })
           .finally(() => {
             state.respSaving = false;

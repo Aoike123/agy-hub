@@ -166,6 +166,11 @@ function renderRuleEditor(
         ? 'is-dsh'
         : 'is-auto';
 
+  const editorDeleteBtn = `<button type="button" class="quiet-btn danger-text" data-action="resp-delete-rule" data-rule-id="${esc(rule.id)}" data-testid="resp-rule-delete"${!canDelete ? ` aria-label="${esc(t('laneAgyKeepOne'))}"` : ''}${state.respSaving || !canDelete ? ' disabled' : ''}>${esc(t('rolesDeleteRule'))}</button>`;
+  const wrappedEditorDelete = !canDelete
+    ? `<span class="hub-tip-wrap is-tip-l" data-tip="${esc(t('laneAgyKeepOne'))}">${editorDeleteBtn}</span>`
+    : editorDeleteBtn;
+
   return [
     `<form id="resp-rule-form" class="lane-editor" data-testid="resp-rule-form">`,
     '  <div class="lane-editor-head">',
@@ -207,7 +212,7 @@ function renderRuleEditor(
       '  </label>',
     ].join('\n') : '',
     '  <div class="lane-editor-acts">',
-    `    <button type="button" class="quiet-btn danger-text" data-action="resp-delete-rule" data-rule-id="${esc(rule.id)}" data-testid="resp-rule-delete"${!canDelete ? ` title="${esc(t('laneAgyKeepOne'))}"` : ''}${state.respSaving || !canDelete ? ' disabled' : ''}>${esc(t('rolesDeleteRule'))}</button>`,
+    `    ${wrappedEditorDelete}`,
     '    <div class="lane-editor-acts-r">',
     `      <button type="button" class="quiet-btn" data-action="resp-cancel-edit" data-testid="resp-rule-cancel">${esc(t('close'))}</button>`,
     `      <button type="submit" class="btn-xs btn-primary" data-testid="resp-rule-save"${state.respSaving ? ' disabled' : ''}>${esc(t('rolesSaveRule'))}</button>`,
@@ -353,16 +358,25 @@ function renderLaneItem(
   }
   const metaText = metaParts.join(' · ');
 
+  const toggleEl = `<input type="checkbox" class="hub-rule-toggle" data-action="resp-toggle-rule" data-rule-id="${esc(rule.id)}" ${rule.enabled ? 'checked' : ''}${!canDisable ? ' disabled' : ''} aria-label="${esc(t('rolesRuleEnabled'))}">`;
+  const wrappedToggle = !canDisable
+    ? `<span class="hub-tip-wrap is-tip-l" data-tip="${esc(t('laneAgyKeepOne'))}">${toggleEl}</span>`
+    : toggleEl;
+  const delEl = `<button type="button" class="quiet-btn danger-text lane-del-btn" data-action="resp-delete-rule" data-rule-id="${esc(rule.id)}" aria-label="${esc(t('rolesDeleteRule'))}"${state.respSaving || !canDelete ? ' disabled' : ''}>${CROSS_SVG}</button>`;
+  const wrappedDel = !canDelete
+    ? `<span class="hub-tip-wrap is-tip-r" data-tip="${esc(t('laneAgyKeepOne'))}">${delEl}</span>`
+    : delEl;
+
   return [
     `<div class="lane-item${rule.enabled ? '' : ' is-disabled'}" draggable="${canDrag ? 'true' : 'false'}" data-drag-rule-id="${esc(rule.id)}" data-testid="resp-rule-${esc(rule.id)}">`,
     `  <span class="lane-grip" aria-hidden="true">${GRIP_SVG}</span>`,
-    `  <input type="checkbox" class="hub-rule-toggle" data-action="resp-toggle-rule" data-rule-id="${esc(rule.id)}" ${rule.enabled ? 'checked' : ''}${!canDisable ? ` disabled title="${esc(t('laneAgyKeepOne'))}"` : ''} aria-label="${esc(t('rolesRuleEnabled'))}">`,
+    `  ${wrappedToggle}`,
     `  <button type="button" class="lane-item-btn" data-action="resp-edit-rule" data-rule-id="${esc(rule.id)}">`,
     `    <span class="ellipsis lane-item-name">${esc(rule.name)}</span>`,
     metaText ? `    <span class="lane-item-meta ellipsis">${esc(metaText)}</span>` : '',
     '  </button>',
     '  <div class="lane-item-acts">',
-    `    <button type="button" class="quiet-btn danger-text lane-del-btn" data-action="resp-delete-rule" data-rule-id="${esc(rule.id)}" aria-label="${esc(t('rolesDeleteRule'))}"${!canDelete ? ` title="${esc(t('laneAgyKeepOne'))}"` : ''}${state.respSaving || !canDelete ? ' disabled' : ''}>${CROSS_SVG}</button>`,
+    `    ${wrappedDel}`,
     '  </div>',
     '</div>',
   ].filter(Boolean).join('\n');
@@ -405,9 +419,12 @@ export function renderRolesPane(state: AppState, t: Translator): string {
     hasCodexReset ? `    <span class="pill-mini is-ok">${esc(t('usagePriorityResetHint'))} ×${resetCreditCount}</span>` : '',
     '  </div>',
     '  <div class="seg seg-4" role="group">',
-    ...priorityOpts.map((opt) => (
-      `<button type="button" class="seg-btn" data-action="resp-usage-priority" data-priority="${opt.id}" data-testid="usage-priority-${opt.id}" aria-selected="${usagePriority === opt.id}"${opt.disabled ? ` aria-disabled="true" title="${esc(t('usagePriorityNeedRule'))}"` : ''}${state.respSaving || opt.disabled ? ' disabled' : ''}>${esc(opt.label)}</button>`
-    )),
+    ...priorityOpts.map((opt) => {
+      const btn = `<button type="button" class="seg-btn" data-action="resp-usage-priority" data-priority="${opt.id}" data-testid="usage-priority-${opt.id}" aria-selected="${usagePriority === opt.id}"${opt.disabled ? ' aria-disabled="true"' : ''}${state.respSaving || opt.disabled ? ' disabled' : ''}>${esc(opt.label)}</button>`;
+      return opt.disabled
+        ? `<span class="hub-tip-wrap is-seg-cell${opt.id === 'dsh' ? ' is-tip-r' : ''}" data-tip="${esc(t('usagePriorityNeedRule'))}">${btn}</span>`
+        : btn;
+    }),
     '  </div>',
     `  <p class="usage-priority-desc">${esc(activePriorityDesc)}</p>`,
     '</div>',
@@ -425,10 +442,6 @@ export function renderRolesPane(state: AppState, t: Translator): string {
         ].join('\n')),
         '</div>',
       ].join('\n')
-    : '';
-
-  const noteHtml = state.respNote
-    ? `<p class="${state.respNoteErr ? 'error' : 'ctrl-note'}" style="margin:0 0 6px;" data-testid="resp-note">${esc(state.respNote)}</p>`
     : '';
 
   const renderFlatBranch = (targetStr: string, list: ResponsibilityRule[], emptyHint: string) => {
@@ -450,7 +463,6 @@ export function renderRolesPane(state: AppState, t: Translator): string {
     presetMenuHtml,
     '    </div>',
     '  </div>',
-    noteHtml,
     priorityBarHtml,
     '  <div class="lane-board" data-testid="resp-rules-list">',
     // 1. Main Assistant
