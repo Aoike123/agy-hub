@@ -148,6 +148,25 @@ const session = (id, model = 'gpt-6.2-sol') => ({ type: 'session_meta', payload:
 const weekly = (end, used_percent) => ({ window_minutes: 10080, resets_at: end / 1000, used_percent });
 const inputs = n => ({ input_tokens: n });
 
+test('weekly capacity compares with the last valued cycle across an empty cycle', async t => {
+  const dir = sandbox(t);
+  const now = Date.UTC(2026, 10, 29, 12);
+  const weeklyInputs = [292e6, 215e6, 0, 215e6];
+  for (const [i, tokens] of weeklyInputs.entries()) {
+    const time = now - (3 - i) * 7 * dayMs;
+    const id = `week-${i}`;
+    writeRows(join(dir, id + '.jsonl'), [session(id),
+      sample(time, tokens ? inputs(tokens) : null, weekly(time + dayMs, tokens ? 100 : 0))]);
+  }
+  const { cycles } = await readCodexQuota(now, { skipLive: true });
+  assert.deepEqual(cycles.map(c => c.capacity_usd), [584, 430, null, 430]);
+  const [, , empty, current] = cycles;
+  assert.equal(empty.used_percent, 0);
+  assert.equal(empty.previous_change_pct, null);
+  assert.equal(current.previous_change_pct, 0);
+  assert.equal(current.peak_change_pct, (430 / 584 - 1) * 100);
+});
+
 test('compressed rollouts restore earlier weekly cycles and survive rotation without double counting', async t => {
   const dir = sandbox(t);
   const opts = { dataDir: join(resolveCodexHome(), 'ledger'), skipLive: true };

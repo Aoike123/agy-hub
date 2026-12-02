@@ -1,7 +1,7 @@
 {
   "name": "agy-hub",
   "displayName": "Agy Hub",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Zero-dependency TypeScript multi-engine subagent hub for Antigravity: customizable Responsibility Matrix, universal API gateway isolation, OpenAI Codex CLI + Minimal DSH Headless CLI with automatic upstream update detection, zero-poll wait wakeup, and Sidecar live dashboard.",
   "logo": "assets/logo.svg",
   "author": {

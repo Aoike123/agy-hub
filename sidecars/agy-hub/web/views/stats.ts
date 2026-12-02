@@ -365,9 +365,10 @@ function fmtDeltaPct(p: number | null | undefined): string {
 
 function deltaLevel(p: number | null | undefined): string {
   if (!isNum(p)) return '';
-  if (p <= -10) return 'crit';
-  if (p < 0) return 'warn';
-  if (p > 0) return 'ok';
+  const r = Math.round(p * 10) / 10;
+  if (r <= -10) return 'crit';
+  if (r < 0) return 'warn';
+  if (r > 0) return 'ok';
   return '';
 }
 
@@ -458,7 +459,7 @@ function renderLimit(
   if (showValuation && (w.spend_usd != null || w.capacity_usd != null)) {
     const leftTxt = w.spend_usd != null ? t('cycleSpent', fmtUsd(w.spend_usd)) : '';
     const rightBase = w.capacity_usd != null ? t('weeklyEstValue', fmtUsd(w.capacity_usd)) : '';
-    const deltaVal = w.previous_change_pct ?? w.peak_change_pct;
+    const deltaVal = w.previous_change_pct ?? null;
     const dStr = fmtDeltaPct(deltaVal);
     const dLvl = deltaLevel(deltaVal);
     const tipParts: string[] = [t(w.cost_partial ? 'partialCost' : 'cycleSpendTip')];
@@ -814,10 +815,29 @@ function renderCyclesSection(
   const curValHtml = current && isNum(current.capacity_usd) && current.capacity_usd > 0
     ? `<span class="wcy-cur-grp"><span class="wtag">${esc(t('currentValue'))}</span><span class="wcy-cur">${esc(fmtUsd(current.capacity_usd))}</span></span>`
     : '';
-  const deltaVal = current?.previous_change_pct ?? latest?.previous_change_pct ?? current?.peak_change_pct ?? null;
+  const deltaSrc = (current && isNum(current.previous_change_pct))
+    ? current
+    : (latest && isNum(latest.previous_change_pct))
+      ? latest
+      : null;
+  const deltaVal = deltaSrc ? deltaSrc.previous_change_pct : null;
+  let prevValued: QuotaCycle | null = null;
+  if (deltaSrc) {
+    const srcKey = cycleKeyOf(deltaSrc);
+    const srcIdx = q.cycles.findIndex((c) => cycleKeyOf(c) === srcKey);
+    const scanEnd = srcIdx >= 0 ? srcIdx : q.cycles.length;
+    for (let i = scanEnd - 1; i >= 0; i -= 1) {
+      const candidate = q.cycles[i];
+      if (isValued(candidate)) {
+        prevValued = candidate;
+        break;
+      }
+    }
+  }
   const dStr = fmtDeltaPct(deltaVal);
   const dLvl = deltaLevel(deltaVal);
-  const deltaHtml = dStr ? `<span class="wdelta${dLvl ? ` ${dLvl}` : ''}">${esc(dStr)}</span>` : '';
+  const dTip = prevValued && isNum(prevValued.capacity_usd) ? t('deltaTip', fmtUsd(prevValued.capacity_usd)) : '';
+  const deltaHtml = dStr ? `<span class="wdelta${dLvl ? ` ${dLvl}` : ''}"${dTip ? ` title="${esc(dTip)}"` : ''}>${esc(dStr)}</span>` : '';
   const joinedMeta = [peakHtml, curValHtml].filter(Boolean).join('<span class="wcy-sep" aria-hidden="true">·</span>');
   const overMeta = joinedMeta || deltaHtml
     ? `<div class="wcy-head-over">${joinedMeta}${deltaHtml}</div>`

@@ -791,7 +791,7 @@ function cyclesOf(cycles: Cycle[], kind: Kind): QuotaCycle[] {
     };
     if (kind === 'weekly') drillDown(c, result);
     if (capacity !== null) peak = Math.max(peak ?? 0, capacity);
-    previous = capacity;
+    if (capacity !== null) previous = capacity;
     return result;
   });
 }
