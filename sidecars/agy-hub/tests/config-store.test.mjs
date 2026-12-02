@@ -90,7 +90,7 @@ test('resolveDataDir and resolvePluginRoot enforce isolation for agy-hub', () =>
   );
   assert.equal(
     resolveDataDir({ ANTIGRAVITY_EXECUTABLE_DATA_DIR: 'C:\\Users\\x\\.gemini\\antigravity\\plugin_data\\agy-hub' }),
-    resolve('C:\\Users\\x\\.gemini\\antigravity\\plugin_data', 'agy-hub'),
+    resolve('C:\\Users\\x\\.gemini\\antigravity\\plugin_data\\agy-hub'),
   );
 });
 

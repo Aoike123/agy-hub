@@ -229,6 +229,22 @@ else
 fi
 
 if [ "$LEGACY_TARGET_DIR" != "$TARGET_DIR" ] && [ -e "$LEGACY_TARGET_DIR" ]; then
+  if [ -f "${LEGACY_TARGET_DIR}/hooks.json" ] && [ -f "${TARGET_DIR}/hooks.json" ]; then
+    node -e '
+      const fs = require("node:fs");
+      const [legacyPath, targetPath] = process.argv.slice(1);
+      try {
+        const oldHooks = JSON.parse(fs.readFileSync(legacyPath, "utf8"));
+        if (oldHooks["codex-path-guard"] && oldHooks["codex-path-guard"].enabled === true) {
+          const nextHooks = JSON.parse(fs.readFileSync(targetPath, "utf8"));
+          if (nextHooks["agy-hub-path-guard"]) {
+            nextHooks["agy-hub-path-guard"].enabled = true;
+            fs.writeFileSync(targetPath, JSON.stringify(nextHooks, null, 2) + "\n", "utf8");
+          }
+        }
+      } catch {}
+    ' "${LEGACY_TARGET_DIR}/hooks.json" "${TARGET_DIR}/hooks.json" || true
+  fi
   echo "Removing legacy agy-codex plugin folder: ${LEGACY_TARGET_DIR}"
   rm -rf "$LEGACY_TARGET_DIR" || true
 fi

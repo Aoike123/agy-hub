@@ -211,6 +211,22 @@ try {
     }
 
     if (($LegacyTargetDir -ne $TargetDir) -and (Test-Path -LiteralPath $LegacyTargetDir)) {
+        $LegacyHooksFile = Join-Path $LegacyTargetDir "hooks.json"
+        $TargetHooksFile = Join-Path $TargetDir "hooks.json"
+        if ((Test-Path -LiteralPath $LegacyHooksFile) -and (Test-Path -LiteralPath $TargetHooksFile)) {
+            try {
+                $LegacyHooks = Get-Content -LiteralPath $LegacyHooksFile -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ($LegacyHooks.'codex-path-guard' -and $LegacyHooks.'codex-path-guard'.enabled -eq $true) {
+                    $TargetHooks = Get-Content -LiteralPath $TargetHooksFile -Raw -Encoding UTF8 | ConvertFrom-Json
+                    if ($TargetHooks.'agy-hub-path-guard') {
+                        $TargetHooks.'agy-hub-path-guard'.enabled = $true
+                        $TargetHooks | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $TargetHooksFile -Encoding UTF8
+                    }
+                }
+            } catch {
+                Write-Host "Warning: Failed to carry over legacy hooks.json toggle: $($_.Exception.Message)" -ForegroundColor Yellow
+            }
+        }
         Write-Host "Removing legacy agy-codex plugin folder: $LegacyTargetDir" -ForegroundColor Yellow
         Remove-Item -LiteralPath $LegacyTargetDir -Recurse -Force -ErrorAction SilentlyContinue
     }

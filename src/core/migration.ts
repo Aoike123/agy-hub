@@ -31,6 +31,10 @@ export interface MigrationReport {
   copied_runs: number;
   copied_config: boolean;
   copied_quota_guard: boolean;
+  copied_usage_ledger: boolean;
+  copied_quota_snapshots: boolean;
+  copied_conversation_cache: boolean;
+  copied_conversations: boolean;
   created_responsibilities: boolean;
   migrated_at: string;
 }
@@ -74,6 +78,10 @@ export function migrateFromLegacyAgyCodex(options: {
     copied_runs: 0,
     copied_config: false,
     copied_quota_guard: false,
+    copied_usage_ledger: false,
+    copied_quota_snapshots: false,
+    copied_conversation_cache: false,
+    copied_conversations: false,
     created_responsibilities: false,
     migrated_at: new Date().toISOString(),
   };
@@ -157,18 +165,44 @@ export function migrateFromLegacyAgyCodex(options: {
   if (!existsSync(targetRespPath)) {
     const preset = mapLegacyDelegationToPreset(legacyCfg?.delegation_preference);
     const resp = buildPresetConfig(preset);
+    if (Array.isArray(legacyCfg?.guard_dirs)) {
+      const normalizedGlobs = legacyCfg.guard_dirs
+        .map((d) => String(d || '').trim().replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, ''))
+        .filter(Boolean)
+        .map((d) => (d.includes('*') ? d : `${d}/**`));
+      if (normalizedGlobs.length > 0) {
+        const strictRule = resp.rules.find((r) => r.enabled && r.strict_guard);
+        if (strictRule) {
+          strictRule.path_globs = normalizedGlobs;
+        }
+      }
+    }
     atomicWriteJson(targetRespPath, resp);
     syncResponsibilitiesToPlugin(pluginRoot, resp);
     report.created_responsibilities = true;
   }
 
-  // 4. Copy quota-guard.json if present
+  // 4. Copy quota-guard.json, usage-ledger.json, quota-snapshots.json, conversation-cache.json, conversations.json
   const legacyGuard = join(legacyDir, 'quota-guard.json');
   const targetGuard = join(targetDir, 'quota-guard.json');
   if (existsSync(legacyGuard) && !existsSync(targetGuard)) {
-    const guardData = readFileSync(legacyGuard, 'utf8');
-    writeFileSync(targetGuard, guardData, 'utf8');
+    writeFileSync(targetGuard, readFileSync(legacyGuard, 'utf8'), 'utf8');
     report.copied_quota_guard = true;
+  }
+
+  const extraFiles: Array<[string, 'copied_usage_ledger' | 'copied_quota_snapshots' | 'copied_conversation_cache' | 'copied_conversations']> = [
+    ['usage-ledger.json', 'copied_usage_ledger'],
+    ['quota-snapshots.json', 'copied_quota_snapshots'],
+    ['conversation-cache.json', 'copied_conversation_cache'],
+    ['conversations.json', 'copied_conversations'],
+  ];
+  for (const [filename, field] of extraFiles) {
+    const src = join(legacyDir, filename);
+    const dst = join(targetDir, filename);
+    if (existsSync(src) && !existsSync(dst)) {
+      copyFileSync(src, dst);
+      report[field] = true;
+    }
   }
 
   report.migrated = Boolean(
@@ -176,6 +210,10 @@ export function migrateFromLegacyAgyCodex(options: {
     || report.copied_runs > 0
     || report.copied_config
     || report.copied_quota_guard
+    || report.copied_usage_ledger
+    || report.copied_quota_snapshots
+    || report.copied_conversation_cache
+    || report.copied_conversations
     || report.created_responsibilities,
   );
   atomicWriteJson(markerPath, report);
