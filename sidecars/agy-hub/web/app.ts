@@ -356,7 +356,7 @@ async function boot(): Promise<void> {
     directGatewayId: '',
     directModel: '',
     directEffort: '',
-    directSandbox: 'workspace-write',
+    directSandbox: '',
     directSending: false,
     directNote: '',
     directNoteErr: false,
@@ -1641,7 +1641,7 @@ async function boot(): Promise<void> {
         gateway_id: state.directGatewayId || undefined,
         model: model || undefined,
         reasoning_effort: state.directEffort || undefined,
-        sandbox: state.directSandbox,
+        sandbox: state.directSandbox || undefined,
         conversation_id: state.conversationId || undefined,
       });
       if (!res?.ok || !res.run_id) {
@@ -3745,7 +3745,7 @@ async function boot(): Promise<void> {
         return;
       }
       if (target.id === 'direct-sandbox-select') {
-        state.directSandbox = (target as HTMLSelectElement).value as SandboxMode;
+        state.directSandbox = (target as HTMLSelectElement).value as AppState['directSandbox'];
       }
     });
 

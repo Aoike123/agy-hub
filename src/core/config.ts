@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { atomicWriteJson, readJsonSafe } from './fs-atomic.js';
+import { atomicWriteJson, readJsonSafe, withFileLock } from './fs-atomic.js';
 import {
   getCodexTomlPath,
   getConfigFilePath,
@@ -369,6 +369,12 @@ export function updateRuntimeConfig(
   const env = options.env || process.env;
   const dataDir = options.dataDir || resolveDataDir(env);
   const pluginRoot = options.pluginRoot || resolvePluginRoot(env);
+  return withFileLock(getConfigFilePath(dataDir), () => applyConfigPatch(patch, dataDir, pluginRoot, env));
+}
+
+function applyConfigPatch(
+  patch: ConfigPatch, dataDir: string, pluginRoot: string, env: NodeJS.ProcessEnv,
+): RuntimeConfig & { hook_enabled: boolean } {
   const current = loadRuntimeConfig({ dataDir, env, includeToml: false });
 
   const next: RuntimeConfig = { ...current, schema_version: 2 };

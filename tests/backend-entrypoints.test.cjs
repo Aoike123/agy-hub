@@ -1,0 +1,162 @@
+const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const { once } = require('node:events');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { createInterface } = require('node:readline');
+const { PassThrough } = require('node:stream');
+const test = require('node:test');
+
+function tempDir(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-entrypoints-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+test('MCP rejects incomplete tasks before recording them and refuses new work on an outdated connection', async t => {
+  const { createAgyHubMcpServer } = await import('../dist/mcp/server.js');
+  const root = tempDir(t);
+  const dataDir = path.join(root, 'data');
+  for (const [key, value] of Object.entries({ AGY_HUB_DATA_DIR: dataDir, AGY_HUB_PLUGIN_ROOT: root })) {
+    const previous = process.env[key];
+    process.env[key] = value;
+    t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+  }
+  const manifest = path.join(root, 'plugin.json');
+  fs.writeFileSync(manifest, '{"version":"1.0.0"}');
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const replies = createInterface({ input: stdout });
+  const server = createAgyHubMcpServer({ stdin, stdout });
+  const listening = server.listen();
+  t.after(async () => { stdin.end(); await listening; replies.close(); });
+  let id = 0;
+  async function call(name, args) {
+    const reply = once(replies, 'line');
+    stdin.write(JSON.stringify({ jsonrpc: '2.0', id: ++id, method: 'tools/call', params: { name, arguments: args } }) + '\n');
+    const [line] = await reply;
+    const msg = JSON.parse(line);
+    assert.equal(msg.id, id);
+    return msg.result;
+  }
+  for (const args of [{ cd: root, title: 'only a title' }, { PROMPT: ' \n ', cd: root },
+    { PROMPT: 'read', cd: root, yolo: 'false' }]) {
+    const result = await call('delegate_start', args);
+    assert.equal(result.isError, true);
+    assert.equal(result.structuredContent.error_code, 'invalid_arguments');
+  }
+  fs.writeFileSync(manifest, '{"version":"1.0.1"}');
+  const valid = { PROMPT: 'read sample.txt', cd: root };
+  for (const name of ['delegate', 'delegate_start']) {
+    assert.equal((await call(name, valid)).structuredContent.error_code, 'stale_mcp');
+  }
+  assert.equal(fs.existsSync(path.join(dataDir, 'history.jsonl')), false);
+});
+
+test('CLI wait distinguishes an expired wait from task completion', t => {
+  const dir = tempDir(t);
+  const runId = 'still-working';
+  fs.mkdirSync(path.join(dir, 'active'));
+  fs.writeFileSync(path.join(dir, 'active', runId + '.json'), JSON.stringify({ pid: process.pid }));
+  const result = spawnSync(process.execPath, [
+    path.join(__dirname, '../dist/cli.mjs'), 'wait', runId, '--timeout', '0.1',
+  ], { env: { ...process.env, AGY_HUB_DATA_DIR: dir }, encoding: 'utf8', timeout: 5000, windowsHide: true });
+  assert.equal(result.status, 124, result.stderr);
+  assert.equal(JSON.parse(result.stdout).status, 'running');
+});
+
+test('an expired zero-usage snapshot does not wake a new subscription cycle', async () => {
+  const { isCodexWeeklyPendingStart } = await import('../dist/core/codex-wake.js');
+  const start = Date.UTC(2026, 0, 1);
+  const end = start + 7 * 86400_000;
+  const quota = { observed_at: start, weekly: { resets_at: end, window_minutes: 7 * 1440, used_percent: 0 } };
+  assert.equal(isCodexWeeklyPendingStart(quota, start), true);
+  assert.equal(isCodexWeeklyPendingStart(quota, end), false);
+});
+
+test('a staged runtime that fails its version probe leaves the previous installation intact', async t => {
+  const { installOrUpgradeBackend } = await import('../dist/core/runtimes.js');
+  const { runSubprocess } = await import('../dist/core/subprocess.js');
+  const dir = tempDir(t);
+  const target = path.join(dir, 'runtimes', 'dsh');
+  fs.mkdirSync(target, { recursive: true });
+  fs.writeFileSync(path.join(target, 'original'), 'installed');
+  const result = await installOrUpgradeBackend('dsh', {
+    dataDir: dir, pluginRoot: dir, env: { ...process.env, NPM_CONFIG_USERCONFIG: path.join(dir, 'npmrc') },
+    runCommand: async (command, args, options) => {
+      if (!args.includes('install')) return runSubprocess(command, args, options);
+      const pkg = path.join(options.cwd, 'node_modules', '@deepseek-ai', 'dsh');
+      fs.mkdirSync(pkg, { recursive: true });
+      fs.writeFileSync(path.join(pkg, 'package.json'), '{"bin":"dsh.cjs","version":"2.0.0"}');
+      fs.writeFileSync(path.join(pkg, 'dsh.cjs'), "console.error('fixture cannot start'); process.exitCode = 2;");
+      return { exitCode: 0, stdout: '', stderr: '' };
+    },
+  });
+  assert.equal(result.ok, false);
+  assert.match(result.error, /fixture cannot start/);
+  assert.equal(fs.readFileSync(path.join(target, 'original'), 'utf8'), 'installed');
+  assert.deepEqual(fs.readdirSync(path.dirname(target)), ['dsh']);
+});
+
+test('a fresh managed Codex home can select the Windows sandbox while existing preferences survive', async t => {
+  const { codexAdapter } = await import('../dist/backends/codex.js');
+  const dataDir = tempDir(t);
+  const input = { gateway: { id: 'codex-native', protocol: 'native-oauth' }, sandbox: 'read-only',
+    prompt: 'inspect', cd: dataDir, image: [], model: '', reasoningEffort: '', dataDir, baseEnv: {} };
+  const managed = codexAdapter.prepareIsolation(input);
+  const command = codexAdapter.buildCommand(input, managed);
+  assert.equal(command.args.includes('features.prefer_mxc=true'), process.platform === 'win32');
+  assert.equal(command.args[command.args.indexOf('--sandbox') + 1], 'read-only');
+  assert.equal(command.stdinText, 'inspect');
+  const config = path.join(managed.isolatedHomeDir, 'config.toml');
+  fs.writeFileSync(config, '[windows]\nsandbox = "elevated"\n');
+  const configured = codexAdapter.prepareIsolation(input);
+  assert.ok(!codexAdapter.buildCommand(input, configured).args.includes('features.prefer_mxc=true'));
+  assert.match(fs.readFileSync(config, 'utf8'), /elevated/);
+  const external = codexAdapter.prepareIsolation({ ...input, baseEnv: { CODEX_HOME: path.join(dataDir, 'external') } });
+  assert.ok(!codexAdapter.buildCommand(input, external).args.includes('features.prefer_mxc=true'));
+});
+
+test('gateway edits retain shared credentials and colliding display IDs get independent DSH keys', async t => {
+  const { saveGatewayProfile, deleteGatewayProfile, resolveGatewaySecret, resolveRoute, syncDshNativeProviders } =
+    await import('../dist/core/gateways.js');
+  const dir = tempDir(t);
+  const previous = process.env.DSH_HOME;
+  process.env.DSH_HOME = path.join(dir, 'dsh');
+  t.after(() => { if (previous === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = previous; });
+  const profile = { protocol: 'openai-completions', base_url: 'http://localhost', secret_ref: 'shared' };
+  saveGatewayProfile(dir, { ...profile, id: 'dev.one', api_key: 'fixture-a' });
+  saveGatewayProfile(dir, { ...profile, id: 'dev-one', secret_ref: 'second', api_key: 'fixture-b' });
+  saveGatewayProfile(dir, { ...profile, id: 'kept', set_default: true });
+  const { dshHome } = syncDshNativeProviders(dir);
+  const creds = fs.readFileSync(path.join(dshHome, '.credentials.yaml'), 'utf8');
+  const keys = [...creds.matchAll(/^(AGY_DSH_KEY_\w+):/gm)].map(match => match[1]);
+  assert.equal(new Set(keys).size, 3);
+  deleteGatewayProfile(dir, 'dev.one');
+  const { gateway } = resolveRoute({ dataDir: dir, config: { default_gateway_id: 'dev.one' } });
+  assert.equal(gateway.id, 'kept');
+  assert.equal(resolveGatewaySecret(dir, gateway), 'fixture-a');
+});
+
+test('doctor reports readiness using enabled gateways and enabled engines', async t => {
+  const { runDoctor, invalidateDoctorCache } = await import('../dist/core/doctor.js');
+  const dataDir = tempDir(t);
+  const dsh = path.join(dataDir, 'runtimes/dsh/node_modules/@deepseek-ai/dsh');
+  fs.mkdirSync(dsh, { recursive: true });
+  fs.writeFileSync(path.join(dsh, 'package.json'), '{"bin":"dsh.cjs","version":"1.0.0"}');
+  fs.writeFileSync(path.join(dsh, 'dsh.cjs'), '');
+  const gateway = { id: 'g', base_url: 'http://localhost', auth_type: 'env', secret_ref: 'FIXTURE_KEY' };
+  const env = { PATH: '', AGY_HUB_DISABLE_UPSTREAM_CHECK: '1', FIXTURE_KEY: 'fixture', CODEX_HOME: path.join(dataDir, 'home') };
+  async function check(gatewayEnabled, dshEnabled) {
+    fs.writeFileSync(path.join(dataDir, 'gateways.json'), JSON.stringify({ gateways: [{ ...gateway, enabled: gatewayEnabled }] }));
+    fs.writeFileSync(path.join(dataDir, 'config.json'), JSON.stringify({ engine_enabled: { codex: false, dsh: dshEnabled } }));
+    invalidateDoctorCache();
+    return runDoctor({ dataDir, pluginRoot: dataDir, env, skipAuthProbe: true });
+  }
+  assert.equal((await check(true, true)).ok, true);
+  assert.equal((await check(true, false)).ok, false);
+  const disabled = await check(false, true);
+  assert.equal(disabled.ok, false);
+  assert.equal(disabled.backends.dsh.authenticated, false);
+});

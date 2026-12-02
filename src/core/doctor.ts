@@ -41,6 +41,12 @@ export function patchCachedDoctor(
   if (!cachedDoctor || cachedDoctor.key !== key) return null;
   let report = cachedDoctor.report;
   if (patch.config) {
+    if ((patch.config.default_gateway_id && patch.config.default_gateway_id !== report.defaults.gateway_id)
+      || patch.config.engine_enabled?.codex !== report.defaults.engine_enabled?.codex
+      || patch.config.engine_enabled?.dsh !== report.defaults.engine_enabled?.dsh) {
+      invalidateDoctorCache();
+      return null;
+    }
     report = {
       ...report,
       checked_at: new Date().toISOString(),
@@ -252,8 +258,9 @@ export async function runDoctor(options: {
   const respConfig = loadResponsibilities(dataDir);
   const strictPatterns = collectStrictGuardPatterns(dataDir, config.guard_dirs);
   const gwList = listMaskedGateways(dataDir, env);
-  const activeGatewayId = config.default_gateway_id || gwList.default_gateway_id;
-  const activeGateway = gwList.gateways.find((g) => g.id === activeGatewayId) || gwList.gateways[0] || null;
+  const enabledGateways = gwList.gateways.filter(g => g.enabled);
+  const activeGateway = enabledGateways.find(g => g.id === config.default_gateway_id)
+    || enabledGateways.find(g => g.id === gwList.default_gateway_id) || enabledGateways[0] || null;
   const quotaGuard = readQuotaGuard(dataDir);
 
   const runtimeCheck = await checkAllRuntimesStatus({
@@ -298,11 +305,8 @@ export async function runDoctor(options: {
     }
   }
 
-  const customGatewayReady = Boolean(
-    activeGateway && activeGateway.protocol !== 'native-oauth' && activeGateway.has_secret,
-  );
   const dshAuthed = Boolean(
-    dshInfo.found && (customGatewayReady || gwList.gateways.some((g) => g.protocol !== 'native-oauth' && g.has_secret)),
+    dshInfo.found && enabledGateways.some(g => g.protocol !== 'native-oauth' && g.has_secret),
   );
   const dshAuthText = !dshInfo.found
     ? 'DSH CLI missing'
@@ -310,6 +314,8 @@ export async function runDoctor(options: {
       ? 'Gateway API key ready'
       : 'Configure a gateway API key in Settings';
 
+  const nativeReady = codexAuthed && enabledGateways.some(g => g.protocol === 'native-oauth');
+  const codexGatewayReady = enabledGateways.some(g => g.protocol === 'openai-responses' && g.has_secret);
   const backends: Record<BackendId, BackendDoctorInfo> = {
     codex: {
       id: 'codex',
@@ -320,8 +326,8 @@ export async function runDoctor(options: {
       version: codexInfo.installed_version || '',
       latest_version: codexInfo.latest_version,
       update_available: codexInfo.update_available,
-      authenticated: codexAuthed || Boolean(activeGateway?.protocol === 'openai-responses' && activeGateway.has_secret),
-      auth_text: codexAuthText,
+      authenticated: nativeReady || codexGatewayReady,
+      auth_text: !nativeReady && codexGatewayReady ? 'Gateway API key ready' : codexAuthText,
       supported_protocols: codexInfo.supported_protocols,
     },
     dsh: {
@@ -379,8 +385,8 @@ export async function runDoctor(options: {
     issues.push(`Codex native quota exhausted; resets at ${new Date(quotaGuard.resets_at).toLocaleString()}.`);
   }
 
-  const anyEngineReady = (codexInfo.found && backends.codex.authenticated)
-    || (dshInfo.found && backends.dsh.authenticated);
+  const anyEngineReady = (config.engine_enabled?.codex !== false && codexInfo.found && backends.codex.authenticated)
+    || (config.engine_enabled?.dsh !== false && dshInfo.found && dshAuthed);
 
   const report: DoctorReport = {
     ok: anyEngineReady,
@@ -407,7 +413,7 @@ export async function runDoctor(options: {
     responsibilities_count: respConfig.rules.filter((r) => r.enabled).length,
     defaults: {
       backend: config.default_backend,
-      gateway_id: activeGatewayId,
+      gateway_id: activeGateway?.id || '',
       model: config.default_model,
       reasoning_effort: config.default_reasoning_effort,
       sandbox: config.default_sandbox,

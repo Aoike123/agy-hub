@@ -1,7 +1,7 @@
 import { unlinkSync } from 'node:fs';
-import { join } from 'node:path';
-import { atomicWriteJson, readJsonSafe } from './fs-atomic.js';
-import { loadResponsibilities, replaceAgentsManagedBlock, syncResponsibilitiesToPlugin } from './responsibilities.js';
+import { atomicWriteJson, withFileLock } from './fs-atomic.js';
+import { quotaGuardPath, readQuotaGuard } from './quota-state.js';
+import { applyQuotaRoutingPolicy, loadResponsibilities, syncResponsibilitiesToPlugin } from './responsibilities.js';
 import type { QuotaGuard } from './types.js';
 
 export interface QuotaWindowSnapshot {
@@ -18,19 +18,18 @@ export interface QuotaSnapshot {
   credits?: { unlimited?: boolean; has_credits?: boolean } | null;
 }
 
-export function readQuotaGuard(dataDir: string, now = Date.now()): QuotaGuard | null {
-  const guard = readJsonSafe<QuotaGuard>(join(dataDir, 'quota-guard.json'));
-  if (!guard || guard.paused !== true) return null;
-  if (!Number.isSafeInteger(guard.resets_at) || guard.resets_at <= now) return null;
-  return guard;
-}
+export { readQuotaGuard };
 
 export function writeQuotaGuard(
   dataDir: string,
   guard: QuotaGuard,
+  pluginRoot?: string,
 ): QuotaGuard {
-  atomicWriteJson(join(dataDir, 'quota-guard.json'), guard);
-  return guard;
+  const path = quotaGuardPath(dataDir);
+  return withFileLock(path, () => {
+    atomicWriteJson(path, guard);
+    return pluginRoot ? applyQuotaRoutingPolicy(dataDir, pluginRoot, guard) : guard;
+  });
 }
 
 export function evaluateQuota(
@@ -50,10 +49,14 @@ export function evaluateQuota(
 }
 
 export function resumeQuotaGuard(dataDir: string, pluginRoot: string): boolean {
+  return withFileLock(quotaGuardPath(dataDir), () => restoreResponsibilities(dataDir, pluginRoot));
+}
+
+function restoreResponsibilities(dataDir: string, pluginRoot: string): boolean {
   const resp = loadResponsibilities(dataDir);
   syncResponsibilitiesToPlugin(pluginRoot, resp);
   try {
-    unlinkSync(join(dataDir, 'quota-guard.json'));
+    unlinkSync(quotaGuardPath(dataDir));
     return true;
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
@@ -67,7 +70,11 @@ export function syncQuotaGuard(
   snapshot: QuotaSnapshot | null,
   now = Date.now(),
 ): QuotaGuard | null {
-  const path = join(dataDir, 'quota-guard.json');
+  return withFileLock(quotaGuardPath(dataDir), () => updateQuotaGuard(dataDir, pluginRoot, snapshot, now));
+}
+
+function updateQuotaGuard(dataDir: string, pluginRoot: string, snapshot: QuotaSnapshot | null, now: number): QuotaGuard | null {
+  const path = quotaGuardPath(dataDir);
   let guard = readQuotaGuard(dataDir, -Infinity);
   const updated = Boolean(
     snapshot
@@ -89,19 +96,8 @@ export function syncQuotaGuard(
       atomicWriteJson(path, guard);
     }
   } else if (guard && (guard.resets_at <= now || updated)) {
-    resumeQuotaGuard(dataDir, pluginRoot);
+    restoreResponsibilities(dataDir, pluginRoot);
     return null;
   }
-  if (guard && !guard.policy_applied) {
-    const local = new Date(guard.resets_at).toLocaleString();
-    const applied = replaceAgentsManagedBlock(
-      pluginRoot,
-      `> **Codex 订阅额度暂已耗尽**（预计 ${local} 重置）：\`codex-native\` 网关暂停，请将子任务路由至 **DSH + 第三方网关** 或由 Antigravity 直接完成。`,
-    );
-    if (applied) {
-      guard = { ...guard, policy_applied: true };
-      atomicWriteJson(path, guard);
-    }
-  }
-  return guard;
+  return guard ? applyQuotaRoutingPolicy(dataDir, pluginRoot, guard) : null;
 }

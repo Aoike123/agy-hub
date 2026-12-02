@@ -1,19 +1,16 @@
 import {
   appendFileSync,
   chmodSync,
-  closeSync,
-  constants as fsConstants,
   existsSync,
   mkdirSync,
-  openSync,
+  readdirSync,
   readFileSync,
   renameSync,
-  rmSync,
   unlinkSync,
   writeFileSync,
-  writeSync,
 } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { dirname, join, resolve } from 'node:path';
 
 function sleepSync(ms: number): void {
   const buf = new SharedArrayBuffer(4);
@@ -85,49 +82,55 @@ export function readJsonSafe<T = unknown>(targetPath: string): T | null {
   }
 }
 
-export function appendJsonlRecord(targetPath: string, record: Record<string, unknown>, timeoutMs = 5000): void {
-  const resolved = resolve(targetPath);
-  mkdirSync(dirname(resolved), { recursive: true });
-  const line = JSON.stringify(record) + '\n';
-  const lockPath = `${resolved}.lock`;
-  const deadline = Date.now() + Math.max(100, timeoutMs);
+// Each contender owns a unique ticket file. Publishing a zero ticket before choosing
+// its number lets concurrent processes order themselves even when they choose the same number.
+export function withFileLock<T>(targetPath: string, operation: () => T, timeoutMs = 5000): T {
+  const queue = resolve(targetPath) + '.lock.d';
+  mkdirSync(queue, { recursive: true });
+  const owner = process.pid + '-' + randomUUID();
+  let claim = join(queue, owner + '.0');
+  writeFileSync(claim, '', { flag: 'wx', mode: 0o600 });
+  try {
+    const ticketOf = (name: string) => Number(name.split('.').at(-1));
+    let ticket = 1;
+    for (const name of readdirSync(queue)) {
+      const priority = ticketOf(name);
+      if (Number.isSafeInteger(priority)) ticket = Math.max(ticket, priority + 1);
+    }
+    const name = owner + '.' + ticket;
+    const ready = join(queue, name);
+    renameSync(claim, ready);
+    claim = ready;
 
-  let lockAcquired = false;
-  while (!lockAcquired) {
-    try {
-      const fd = openSync(lockPath, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600);
+    const blocks = (other: string): boolean => {
+      const priority = ticketOf(other);
+      if (priority > ticket || (priority === ticket && other >= name)) return false;
+      const pid = Number(other.split('-')[0]);
+      if (!Number.isSafeInteger(pid) || pid <= 0 || !Number.isSafeInteger(priority)) return false;
       try {
-        writeSync(fd, `${process.pid}\n`);
-      } finally {
-        closeSync(fd);
+        process.kill(pid, 0);
+        return true;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ESRCH') return true;
       }
-      lockAcquired = true;
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (code !== 'EEXIST') {
-        throw err;
+      // Dead processes cannot republish this unique claim. Concurrent cleanup is safe.
+      try { unlinkSync(join(queue, other)); } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
       }
-      if (Date.now() >= deadline) {
-        // Stale lock recovery if lock file is older than timeout
-        try {
-          rmSync(lockPath, { force: true });
-          continue;
-        } catch {
-          throw new Error(`Timed out waiting for lock file: ${lockPath}`);
-        }
-      }
+      return false;
+    };
+    const deadline = Date.now() + Math.max(100, timeoutMs);
+    while (readdirSync(queue).some(blocks)) {
+      if (Date.now() >= deadline) throw new Error(`Timed out waiting for lock: ${targetPath}`);
       sleepSync(4 + Math.floor(Math.random() * 10));
     }
-  }
-
-  try {
-    const payload = Buffer.from(line, 'utf8');
-    appendFileSync(resolved, payload);
+    return operation();
   } finally {
-    try {
-      unlinkSync(lockPath);
-    } catch {
-      // ignore
-    }
+    unlinkSync(claim);
   }
+}
+
+export function appendJsonlRecord(targetPath: string, record: Record<string, unknown>, timeoutMs = 5000): void {
+  const line = JSON.stringify(record) + '\n';
+  withFileLock(targetPath, () => appendFileSync(targetPath, line, 'utf8'), timeoutMs);
 }

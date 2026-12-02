@@ -61,6 +61,7 @@ async function cmdWait(rest: string[]): Promise<number> {
     pollIntervalMs: Number.isFinite(pollMs) ? pollMs : 250,
   });
   process.stdout.write(JSON.stringify(result) + '\n');
+  if (result.status === 'running') return 124;
   return result.success ? 0 : 1;
 }
 

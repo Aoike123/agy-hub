@@ -1,0 +1,131 @@
+const assert = require('node:assert/strict');
+const { spawn, spawnSync } = require('node:child_process');
+const { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
+const { tmpdir } = require('node:os');
+const { join } = require('node:path');
+const { once } = require('node:events');
+const test = require('node:test');
+
+function fixture(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-storage-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+test('overlapping config patches retain both changes', async (t) => {
+  const { loadRuntimeConfig, updateRuntimeConfig } = await import('../dist/core/config.js');
+  const dir = fixture(t);
+  const child = spawn(process.execPath, ['--input-type=module', '-e', `
+    import { existsSync } from 'node:fs';
+    import { join } from 'node:path';
+    import { updateRuntimeConfig } from './dist/core/config.js';
+    const dataDir = process.argv[1];
+    const signal = join(dataDir, 'start');
+    process.send('ready');
+    while (!existsSync(signal)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+    updateRuntimeConfig({ timeout_seconds: 99 }, { dataDir, pluginRoot: dataDir, env: {} });
+  `, dir], { cwd: join(__dirname, '..'), stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+  t.after(() => child.kill());
+  const exited = once(child, 'exit');
+  await Promise.race([once(child, 'message'), exited.then(() => { throw new Error('worker exited before ready'); })]);
+  let signalled = false;
+  updateRuntimeConfig({
+    get default_model() {
+      if (!signalled) {
+        signalled = true;
+        writeFileSync(join(dir, 'start'), '');
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);
+      }
+      return 'fixture-model';
+    },
+  }, { dataDir: dir, pluginRoot: dir, env: {} });
+  assert.equal((await exited)[0], 0);
+  const config = loadRuntimeConfig({ dataDir: dir, includeToml: false, env: {} });
+  assert.equal(config.default_model, 'fixture-model');
+  assert.equal(config.timeout_seconds, 99);
+});
+
+test('a live JSONL writer keeps its lock and a dead writer releases it on recovery', async (t) => {
+  const { appendJsonlRecord, withFileLock } = await import('../dist/core/fs-atomic.js');
+  const target = join(fixture(t), 'history.jsonl');
+  withFileLock(target, () => {
+    assert.throws(() => appendJsonlRecord(target, { interrupted: true }, 100), /Timed out/);
+  });
+  const stopped = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { withFileLock } from './dist/core/fs-atomic.js';
+    withFileLock(process.argv[1], () => process.exit(7));
+  `, target], { cwd: join(__dirname, '..'), encoding: 'utf8' });
+  assert.equal(stopped.status, 7, stopped.stderr);
+  appendJsonlRecord(target, { recovered: true }, 1000);
+  assert.deepEqual(JSON.parse(readFileSync(target, 'utf8')), { recovered: true });
+});
+
+test('parallel workers append each history record exactly once', async (t) => {
+  const target = join(fixture(t), 'history.jsonl');
+  const workers = Array.from({ length: 8 }, () => spawn(process.execPath, ['--input-type=module', '-e', `
+    import { appendJsonlRecord } from './dist/core/fs-atomic.js';
+    for (let i = 0; i < 12; i++) appendJsonlRecord(process.argv[1], { pid: process.pid, i });
+  `, target], { cwd: join(__dirname, '..'), stdio: ['ignore', 'ignore', 'inherit'], windowsHide: true }));
+  const exits = await Promise.all(workers.map(worker => once(worker, 'exit')));
+  assert.ok(exits.every(([code]) => code === 0));
+  const records = readFileSync(target, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(records.length, 96);
+  assert.equal(new Set(records.map(record => record.pid + ':' + record.i)).size, 96);
+});
+
+test('history keeps append order for same-second turns and sorts mixed timestamp precision', async (t) => {
+  const { buildSessionTree, computeStats, readHistoryRuns } = await import('../dist/core/history.js');
+  const dir = fixture(t);
+  const ids = ['turn-z', 'turn-a', 'turn-b'];
+  const records = ids.map((run_id, i) => ({
+    run_id, session_id: 'fixture-session', event: 'run.finished',
+    timestamp: i < 2 ? '2025-01-01T00:00:00Z' : '2025-01-01T00:00:00.500Z',
+  }));
+  writeFileSync(join(dir, 'history.jsonl'), records.map(record => JSON.stringify(record)).join('\n'));
+  const runs = readHistoryRuns(dir);
+  const [session] = buildSessionTree(runs);
+  assert.deepEqual(session.runs.map(turn => turn.run_id), ids);
+  assert.equal(session.latest_run_id, 'turn-b');
+  assert.deepEqual(computeStats(runs).recent_runs.map(turn => turn.run_id), ids.slice().reverse());
+});
+
+test('migration retries when the legacy data arrives after a prior empty check', async (t) => {
+  const { migrateFromLegacyAgyCodex } = await import('../dist/core/migration.js');
+  const dir = fixture(t);
+  const dataDir = join(dir, 'new');
+  const legacyDir = join(dir, 'old');
+  const opts = { targetDataDir: dataDir, legacyDataDir: legacyDir, pluginRoot: dir, env: {} };
+  assert.equal(migrateFromLegacyAgyCodex(opts).migrated, false);
+  mkdirSync(legacyDir);
+  writeFileSync(join(legacyDir, 'history.jsonl'), '{"run_id":"legacy"}\n');
+  assert.equal(migrateFromLegacyAgyCodex(opts).copied_history, true);
+  assert.equal(readFileSync(join(dataDir, 'history.jsonl'), 'utf8'), '{"run_id":"legacy"}\n');
+  assert.equal(migrateFromLegacyAgyCodex(opts).already_migrated, true);
+});
+
+test('quota pause stays in the routing rules across saves, presets and startup, then restores the latest rules', async (t) => {
+  const { readQuotaGuard, resumeQuotaGuard, syncQuotaGuard, writeQuotaGuard } = await import('../dist/core/quota-guard.js');
+  const {
+    applyResponsibilityPreset, buildPresetConfig, compileAgentsRoutingBlock, saveResponsibilities,
+    syncStoredRoutingPolicy, RESPONSIBILITIES_START_MARKER, RESPONSIBILITIES_END_MARKER,
+  } = await import('../dist/core/responsibilities.js');
+  const dir = fixture(t);
+  const rules = join(dir, 'rules', 'AGENTS.md');
+  const initial = 'custom header\n' + RESPONSIBILITIES_START_MARKER + '\n\n' + RESPONSIBILITIES_END_MARKER + '\n';
+  mkdirSync(join(dir, 'rules'));
+  writeFileSync(rules, initial);
+  const guard = syncQuotaGuard(dir, dir, { primary: { used_percent: 100, resets_at: Date.now() + 60_000 } });
+  assert.equal(guard.policy_applied, true);
+  const pausedText = readFileSync(rules, 'utf8');
+  saveResponsibilities(dir, dir, buildPresetConfig('flagship'));
+  assert.equal(readFileSync(rules, 'utf8'), pausedText);
+  const preset = applyResponsibilityPreset(dir, dir, 'balanced');
+  assert.equal(readFileSync(rules, 'utf8'), pausedText);
+  writeFileSync(rules, initial);
+  writeQuotaGuard(dir, { ...guard, policy_applied: false });
+  assert.equal(syncStoredRoutingPolicy(dir, dir), true);
+  assert.equal(readFileSync(rules, 'utf8'), pausedText);
+  assert.equal(readQuotaGuard(dir).policy_applied, true);
+  assert.equal(resumeQuotaGuard(dir, dir), true);
+  assert.ok(readFileSync(rules, 'utf8').includes(compileAgentsRoutingBlock(preset)));
+});

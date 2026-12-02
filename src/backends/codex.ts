@@ -1,7 +1,7 @@
-import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync } from 'node:fs';
+import { join, relative } from 'node:path';
 import { atomicWriteText } from '../core/fs-atomic.js';
-import { getIsolatedHomeDir, resolveCodexHome } from '../core/paths.js';
+import { getBackendHomeDir, getIsolatedHomeDir, resolveCodexHome } from '../core/paths.js';
 import type { GatewayProtocol } from '../core/types.js';
 import type {
   AdapterExecutionInput,
@@ -63,6 +63,11 @@ export const codexAdapter: BackendAdapter = {
       return {
         env,
         isolatedHomeDir: managedHome,
+        // Standalone Codex can select no Windows sandbox in a fresh plugin home.
+        // An existing or user-supplied home retains its own sandbox preferences.
+        preferWindowsMxc: process.platform === 'win32'
+          && relative(getBackendHomeDir(dataDir, 'codex'), managedHome) === ''
+          && !existsSync(join(managedHome, 'config.toml')),
         secrets,
       };
     }
@@ -104,16 +109,20 @@ export const codexAdapter: BackendAdapter = {
     return {
       env,
       isolatedHomeDir,
+      preferWindowsMxc: process.platform === 'win32',
       secrets,
     };
   },
 
-  buildCommand(input: AdapterExecutionInput): { args: string[]; stdinText: string } {
+  buildCommand(input: AdapterExecutionInput, prepared: PreparedIsolation): { args: string[]; stdinText: string } {
     const args: string[] = ['exec'];
     if (input.yolo) {
       args.push('--dangerously-bypass-approvals-and-sandbox');
     } else {
       args.push('--sandbox', input.sandbox, '-c', 'approval_policy="never"');
+      if (prepared.preferWindowsMxc && input.sandbox !== 'danger-full-access') {
+        args.push('-c', 'features.prefer_mxc=true');
+      }
     }
     if (input.reasoningSummary && input.reasoningSummary !== 'none') {
       args.push('-c', `model_reasoning_summary="${input.reasoningSummary}"`);
@@ -166,6 +175,7 @@ export const codexAdapter: BackendAdapter = {
     }
 
     if (eventType === 'turn.completed') {
+      out.completed = true;
       if (payload.usage && typeof payload.usage === 'object') {
         const u = payload.usage as Record<string, unknown>;
         out.usage = {

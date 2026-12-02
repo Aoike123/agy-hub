@@ -21,6 +21,7 @@ export interface CanonicalEvent {
 }
 
 export interface ParsedLineOutput {
+  completed?: boolean;
   sessionId?: string;
   usage?: Partial<UsageTotals>;
   events: CanonicalEvent[];
@@ -32,6 +33,7 @@ export interface PreparedIsolation {
   env: NodeJS.ProcessEnv;
   isolatedHomeDir: string;
   patchFilePath?: string;
+  preferWindowsMxc?: boolean;
   secrets: string[];
 }
 

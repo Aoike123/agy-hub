@@ -1,31 +1,15 @@
 import { spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ALLOWED_REASONING_EFFORTS, ALLOWED_SANDBOXES } from '../../../dist/core/config.js';
 import { atomicWriteText } from '../../../dist/core/fs-atomic.js';
-import { readHistoryRuns, readHistorySnapshot, readRunEvents } from '../../../dist/core/history.js';
+import { makeRunId, readHistoryRuns, readHistorySnapshot, readPendingRun, readRunEvents } from '../../../dist/core/history.js';
 import { assertSafeRunId } from '../../../dist/core/paths.js';
-import { cancelRun } from '../../../dist/core/runner.js';
+import { cancelRun, prepareRunSetup } from '../../../dist/core/runner.js';
 import { resolveModernNodeAndNpm } from '../../../dist/core/runtimes.js';
-import type { BackendId, DirectRequest, HistoryRecord } from '../../../dist/core/types.js';
+import type { DirectRequest, HistoryRecord, ReasoningEffort, SandboxMode } from '../../../dist/core/types.js';
 
-export { cancelRun };
-
-export function readPendingRun(dataDir: string, id: string): HistoryRecord | undefined {
-  let safeId: string;
-  try {
-    safeId = assertSafeRunId(id);
-  } catch {
-    return undefined;
-  }
-  try {
-    const run = JSON.parse(readFileSync(join(dataDir, 'pending', safeId + '.json'), 'utf8'));
-    return run?.run_id === safeId && run.event === 'pending' ? run : undefined;
-  } catch (err) {
-    if (!(err instanceof SyntaxError) && (err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-  }
-}
+export { cancelRun, readPendingRun };
 
 export function readRunsWithPending(dataDir: string): HistoryRecord[] {
   return readRunsSnapshot(dataDir).runs;
@@ -52,7 +36,7 @@ export type DirectLauncher = (request: DirectRequest, pluginRoot: string, dataDi
 
 const launchDirect: DirectLauncher = async (request, pluginRoot, dataDir) => {
   const cliPath = join(pluginRoot, 'dist', 'cli.mjs');
-  const resolvedNode = resolveModernNodeAndNpm(pluginRoot);
+  const resolvedNode = resolveModernNodeAndNpm(pluginRoot, dataDir);
   const childEnv: NodeJS.ProcessEnv = {
     ...process.env,
     AGY_HUB_DATA_DIR: dataDir,
@@ -167,19 +151,15 @@ export async function startDirectRun(
   const fields = validateCommonDirectFields(body);
   if (!fields.ok) return fields;
 
-  const timestamp = new Date().toISOString();
-  const stamp = timestamp.slice(0, 19).replace(/[-:]/g, '') + 'Z';
-  const run_id = assertSafeRunId(stamp + '-' + randomBytes(4).toString('hex'));
-
   const request: DirectRequest = {
-    run_id,
+    run_id: makeRunId(),
     prompt,
     cd,
     backend: (fields.backend || 'auto') as DirectRequest['backend'],
     gateway_id: fields.gateway_id,
     responsibility_id: typeof body.responsibility_id === 'string' ? body.responsibility_id.trim() : '',
     session_id: typeof body.session_id === 'string' ? body.session_id.trim() : '',
-    sandbox: fields.sandbox || 'workspace-write',
+    sandbox: fields.sandbox,
     source: 'direct',
     model: fields.model,
     reasoning_effort: fields.effort,
@@ -187,25 +167,41 @@ export async function startDirectRun(
     title: typeof body.title === 'string' ? body.title.trim().slice(0, 80) : '',
   };
 
-  const pendingBackend: BackendId = fields.backend === 'dsh' ? 'dsh' : 'codex';
+  return dispatchDirectRun(request, pluginRoot, dataDir, launcher);
+}
+
+async function dispatchDirectRun(request: DirectRequest, pluginRoot: string, dataDir: string, launcher: DirectLauncher) {
+  const { run_id, prompt } = request;
+  let setup: ReturnType<typeof prepareRunSetup> | undefined;
+  try {
+    setup = prepareRunSetup({
+      ...request,
+      gateway: request.gateway_id,
+      sandbox: request.sandbox as SandboxMode || null,
+      reasoning_effort: request.reasoning_effort as ReasoningEffort || null,
+    }, { pluginRoot, dataDir });
+  } catch {
+    // The worker records setup failures in history under the returned run ID.
+  }
   const pending: HistoryRecord = {
     schema_version: 2,
     event: 'pending',
     status: 'running',
-    timestamp,
+    timestamp: new Date().toISOString(),
     finished_at: '',
     duration_ms: 0,
     run_id,
     cd: request.cd,
     conversation_id: request.conversation_id,
     source: request.source,
-    backend: pendingBackend,
-    gateway_id: request.gateway_id || 'codex-native',
-    protocol: pendingBackend === 'dsh' ? 'openai-completions' : 'native-oauth',
+    backend: setup?.backend || (request.backend === 'dsh' ? 'dsh' : 'codex'),
+    gateway_id: setup?.gateway.id || request.gateway_id || '',
+    protocol: setup?.gateway.protocol || (request.backend === 'dsh' ? 'openai-completions' : 'native-oauth'),
+    responsibility_id: request.responsibility_id || undefined,
     title: request.title || prompt.slice(0, 60),
-    model: request.model,
-    reasoning_effort: request.reasoning_effort,
-    sandbox: request.sandbox,
+    model: setup?.effectiveModel ?? request.model,
+    reasoning_effort: setup?.effectiveEffort ?? request.reasoning_effort,
+    sandbox: setup?.reportedSandbox ?? request.sandbox,
     mode: process.platform === 'win32' ? 'windows' : 'posix',
     session_id: request.session_id,
     parent_session_id: request.session_id,
@@ -274,21 +270,17 @@ export async function followup(
   }
   if (note) prompt = action === 'resume' ? note : prompt + '\n\n' + note;
 
-  const timestamp = new Date().toISOString();
-  const stamp = timestamp.slice(0, 19).replace(/[-:]/g, '') + 'Z';
-  const run_id = assertSafeRunId(stamp + '-' + randomBytes(4).toString('hex'));
-
   const effectiveBackend = (fields.backend || run.backend || 'auto') as DirectRequest['backend'];
   const effectiveGateway = fields.gateway_id || run.gateway_id || '';
   const request: DirectRequest = {
-    run_id,
+    run_id: makeRunId(),
     prompt,
     cd: run.cd,
     backend: effectiveBackend,
     gateway_id: effectiveGateway,
     responsibility_id: run.responsibility_id || '',
     session_id: action === 'retry' ? '' : run.session_id,
-    sandbox: action === 'review' ? 'read-only' : fields.sandbox || run.sandbox || 'workspace-write',
+    sandbox: action === 'review' ? 'read-only' : fields.sandbox || run.sandbox || '',
     source: run.source || 'direct',
     model: fields.model || run.model || '',
     reasoning_effort: fields.effort || run.reasoning_effort || '',
@@ -296,47 +288,5 @@ export async function followup(
     title: run.title,
   };
 
-  const pending: HistoryRecord = {
-    schema_version: 2,
-    event: 'pending',
-    status: 'running',
-    timestamp,
-    finished_at: '',
-    duration_ms: 0,
-    run_id,
-    cd: request.cd,
-    conversation_id: request.conversation_id,
-    source: request.source,
-    backend: effectiveBackend === 'dsh' ? 'dsh' : run.backend || 'codex',
-    gateway_id: effectiveGateway || run.gateway_id || 'codex-native',
-    protocol: run.protocol || 'native-oauth',
-    responsibility_id: run.responsibility_id,
-    title: request.title,
-    model: request.model,
-    reasoning_effort: request.reasoning_effort,
-    sandbox: request.sandbox,
-    mode: run.mode,
-    session_id: request.session_id,
-    parent_session_id: request.session_id,
-    is_continuation: Boolean(request.session_id),
-    prompt_preview: prompt.slice(0, 240),
-    events_file: 'runs/' + run_id + '.jsonl',
-    summary: '',
-    error: '',
-    changed_files_count: 0,
-    changed_files: [],
-  };
-
-  const dir = join(dataDir, 'pending');
-  const path = join(dir, run_id + '.json');
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(path, JSON.stringify(pending), { encoding: 'utf8', flag: 'wx' });
-  try {
-    if (existsSync(join(dataDir, pending.events_file))) throw new Error('Duplicate run_id: ' + run_id);
-    await launcher(request, pluginRoot, dataDir);
-  } catch (err) {
-    rmSync(path, { force: true });
-    throw err;
-  }
-  return { ok: true, started: true, delivered: true, run_id, message_text: prompt } as const;
+  return dispatchDirectRun(request, pluginRoot, dataDir, launcher);
 }

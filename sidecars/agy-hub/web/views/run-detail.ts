@@ -624,9 +624,12 @@ export function renderDirectComposerHtml(state: AppState, t: Translator): string
     `<option value="${esc(ef)}"${state.directEffort === ef ? ' selected' : ''}>${esc(ef ? fmtEffort(ef, state.lang) : t('followupEffortDefault'))}</option>`
   ));
   effortOpts.unshift(`<option value=""${!state.directEffort ? ' selected' : ''}>${esc(t('followupEffortDefault'))}</option>`);
-  const sandboxOpts = SANDBOX_MODES.map((sb) => (
-    `<option value="${esc(sb)}"${state.directSandbox === sb ? ' selected' : ''}>${esc(fmtSandbox(sb, state.lang))}</option>`
-  )).join('');
+  const sandboxOpts = [
+    `<option value=""${!state.directSandbox ? ' selected' : ''}>${esc(t('followupEffortDefault'))}</option>`,
+    ...SANDBOX_MODES.map((sb) => (
+      `<option value="${esc(sb)}"${state.directSandbox === sb ? ' selected' : ''}>${esc(fmtSandbox(sb, state.lang))}</option>`
+    )),
+  ].join('');
   const noteHtml = state.directNote
     ? `<p class="${state.directNoteErr ? 'error' : 'ctrl-note'}" data-testid="direct-note">${esc(state.directNote)}</p>`
     : '';

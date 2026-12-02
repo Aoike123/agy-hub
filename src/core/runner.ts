@@ -2,14 +2,17 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createAdapterStreamState, getBackendAdapter } from '../backends/index.js';
 import { loadRuntimeConfig } from './config.js';
 import { atomicWriteJson, atomicWriteText, readJsonSafe } from './fs-atomic.js';
 import { redactSecrets, resolveGatewaySecret, resolveRoute } from './gateways.js';
 import { captureGitSnapshot, diffGitSnapshots } from './git.js';
 import {
+  applyLiveness,
   makeRunId,
   readHistoryRuns,
+  readPendingRun,
   RunStreamRecorder,
 } from './history.js';
 import {
@@ -21,7 +24,7 @@ import {
   resolvePluginRoot,
 } from './paths.js';
 import { readQuotaGuard, writeQuotaGuard } from './quota-guard.js';
-import { findResponsibilityRule, loadResponsibilities, replaceAgentsManagedBlock } from './responsibilities.js';
+import { findResponsibilityRule, loadResponsibilities } from './responsibilities.js';
 import { buildBackendSpawnSpec, buildModernCliEnv, installOrUpgradeBackend, resolveBackendBinary } from './runtimes.js';
 import { killProcessTree } from './subprocess.js';
 import type {
@@ -167,15 +170,23 @@ function registerActiveMarker(dataDir: string, runId: string, pid: number, start
   const activeDir = getActiveDirPath(dataDir);
   mkdirSync(activeDir, { recursive: true });
   const markerPath = join(activeDir, `${runId}.json`);
-  atomicWriteJson(markerPath, { run_id: runId, pid, started_at: startedAt });
+  atomicWriteJson(markerPath, { run_id: runId, pid, owner_pid: process.pid, started_at: startedAt });
   return markerPath;
+}
+
+function removeRunFile(path: string): void {
+  try {
+    rmSync(path, { force: true });
+  } catch (err) {
+    console.error(`Failed to remove Agy Hub run file: ${(err as Error).message}`);
+  }
 }
 
 function cleanupRunMarkers(dataDir: string, runId: string): void {
   const activeDir = getActiveDirPath(dataDir);
-  rmSync(join(activeDir, `${runId}.json`), { force: true });
-  rmSync(join(activeDir, `${runId}.cancel`), { force: true });
-  rmSync(join(getPendingDirPath(dataDir), `${runId}.json`), { force: true });
+  removeRunFile(join(activeDir, `${runId}.json`));
+  removeRunFile(join(activeDir, `${runId}.cancel`));
+  removeRunFile(join(getPendingDirPath(dataDir), `${runId}.json`));
 }
 
 function applyResponseMode(
@@ -238,7 +249,7 @@ export function prepareRunSetup(
   if (resolveBackendBinary('codex', { dataDir, pluginRoot, env }).found) availableBackends.add('codex');
   if (resolveBackendBinary('dsh', { dataDir, pluginRoot, env }).found) availableBackends.add('dsh');
 
-  const hasExplicitTarget = Boolean(req.backend || req.gateway || req.model);
+  const hasExplicitTarget = Boolean((req.backend && req.backend !== 'auto') || req.gateway || req.model);
   const usagePriority = respConfig.usage_priority || 'matrix';
   let prioritizedBackend: string | undefined = req.backend;
   let effectiveResponsibility = responsibility;
@@ -276,14 +287,9 @@ export function prepareRunSetup(
   });
 
   const globalSandbox: SandboxMode = config.default_sandbox || 'workspace-write';
-  const effectiveSandbox: SandboxMode = req.sandbox
-    ? req.sandbox
-    : globalSandbox === 'read-only'
-      ? 'read-only'
-      : effectiveResponsibility?.sandbox === 'read-only'
-        ? 'read-only'
-        : globalSandbox;
-  const reportedSandbox = req.yolo ? 'danger-full-access' : effectiveSandbox;
+  const readOnly = globalSandbox === 'read-only' || effectiveResponsibility?.sandbox === 'read-only' || req.sandbox === 'read-only';
+  const effectiveSandbox: SandboxMode = readOnly ? 'read-only' : req.sandbox || globalSandbox;
+  const reportedSandbox = req.yolo && !readOnly ? 'danger-full-access' : effectiveSandbox;
   const effectiveTimeout = req.timeout_seconds && req.timeout_seconds > 0
     ? req.timeout_seconds
     : config.timeout_seconds;
@@ -305,19 +311,19 @@ export function prepareRunSetup(
 
   const modelKey = effectiveModel ? `${route.backend}:${effectiveModel}` : '';
   const modelParam = modelKey ? config.model_params?.[modelKey] : undefined;
-  const inferredRoleEffort: ReasoningEffort = effectiveResponsibility
-    ? (effectiveResponsibility.reasoning_effort || '')
-    : inferRuleEffortFallback(respConfig, route.backend, effectiveModel, effectiveSandbox);
-  const callEffort: ReasoningEffort = requestedEffort ?? '';
-
-  let effectiveEffort: ReasoningEffort = '';
-  if (config.lock_reasoning_effort && config.default_reasoning_effort) {
-    effectiveEffort = config.default_reasoning_effort;
-  } else if (inferredRoleEffort) {
-    effectiveEffort = inferredRoleEffort;
-  } else {
-    effectiveEffort = (requestedEffort !== undefined ? callEffort : '') || (modelParam?.reasoning_effort || '') || config.default_reasoning_effort || '';
-  }
+  const modelEffort = modelParam?.reasoning_effort || '';
+  const roleEffort = effectiveResponsibility?.reasoning_effort || '';
+  const callEffort = requestedEffort || '';
+  const inferredEffort = effectiveResponsibility ? '' : inferRuleEffortFallback(respConfig, route.backend, effectiveModel, effectiveSandbox);
+  const effectiveEffort: ReasoningEffort =
+    (config.lock_reasoning_effort && config.default_reasoning_effort)
+    || roleEffort
+    || (modelParam?.override_caller && modelEffort)
+    || callEffort
+    || modelEffort
+    || inferredEffort
+    || config.default_reasoning_effort
+    || '';
 
   if (requestedEffort !== undefined && requestedEffort !== effectiveEffort) {
     overridesApplied.push('reasoning_effort');
@@ -404,9 +410,72 @@ function buildRecoveryHint(
   };
 }
 
+async function prepareBackendProcess(req: ExecuteRequest, setup: ReturnType<typeof prepareRunSetup>) {
+  const { dataDir, pluginRoot, env } = setup;
+  let binInfo = resolveBackendBinary(setup.backend, { dataDir, pluginRoot, env });
+  const disableAutoPull = env.AGY_HUB_DISABLE_AUTO_PULL === '1'
+    || /^(1|true|yes)$/i.test(String(env.AGY_HUB_DISABLE_UPSTREAM_CHECK || ''));
+  if ((!binInfo.found || !binInfo.bin) && setup.config.auto_update_engines !== false && !disableAutoPull) {
+    await installOrUpgradeBackend(setup.backend, { dataDir, pluginRoot, env });
+    binInfo = resolveBackendBinary(setup.backend, { dataDir, pluginRoot, env });
+  }
+  if (!binInfo.found || !binInfo.bin) {
+    throw new Error(
+      `Executable for backend "${setup.backend}" not found. Open Agy Hub -> Engines to install or enable auto-pull.`,
+    );
+  }
+
+  const secret = resolveGatewaySecret(dataDir, setup.gateway, env);
+  if (setup.gateway.protocol !== 'native-oauth' && !secret) {
+    throw new Error(
+      `Gateway "${setup.gateway.name}" (${setup.gateway.id}) has no API key configured.`,
+    );
+  }
+
+  const adapter = getBackendAdapter(setup.backend);
+  const baseEnv = buildModernCliEnv(env, pluginRoot);
+  const prepared = adapter.prepareIsolation({
+    dataDir,
+    gateway: setup.gateway,
+    secret,
+    model: setup.effectiveModel,
+    sandbox: setup.reportedSandbox,
+    reasoningEffort: setup.effectiveEffort,
+    baseEnv,
+  });
+
+  const { args, stdinText } = adapter.buildCommand(
+    {
+      prompt: req.prompt,
+      cd: req.cd.trim(),
+      bin: binInfo.bin,
+      sandbox: setup.reportedSandbox,
+      sessionId: String(req.session_id || '').trim(),
+      model: setup.effectiveModel,
+      reasoningEffort: setup.effectiveEffort,
+      reasoningSummary: setup.config.reasoning_summary,
+      skipGitRepoCheck: req.skip_git_repo_check !== false,
+      yolo: Boolean(req.yolo && setup.reportedSandbox === 'danger-full-access'),
+      image: req.image || [],
+      gateway: setup.gateway,
+      secret,
+    },
+    prepared,
+  );
+
+  const spec = buildBackendSpawnSpec(binInfo.bin, args, {
+    backend: setup.backend,
+    source: binInfo.source,
+    dataDir,
+    pluginRoot,
+    env: prepared.env,
+  });
+  return { adapter, prepared, stdinText, spec };
+}
+
 async function runProcessExecution(
   req: ExecuteRequest,
-  options: { dataDir?: string; pluginRoot?: string; env?: NodeJS.ProcessEnv; background?: boolean } = {},
+  options: { dataDir?: string; pluginRoot?: string; env?: NodeJS.ProcessEnv; background?: boolean; signal?: AbortSignal } = {},
 ): Promise<ExecutionResult> {
   const env = options.env || process.env;
   const dataDir = options.dataDir || resolveDataDir(env);
@@ -449,6 +518,7 @@ async function runProcessExecution(
     });
     recorder.finish({ status: 'error', sessionId: cleanedSession, error: errMsg });
     recorder.close();
+    cleanupRunMarkers(dataDir, recorder.runId);
     const hintInfo = buildRecoveryHint(errMsg, {
       status: 'error',
       backend: req.backend === 'dsh' ? 'dsh' : 'codex',
@@ -509,6 +579,15 @@ async function runProcessExecution(
       exposedModels: dshExposedModels,
       defaultModel: setup.gateway.default_model || dshExposedModels[0],
     });
+    const earlyExtras: Record<string, unknown> = {
+      retryable: hintInfo.retryable,
+      recovery_hint: hintInfo.recovery_hint,
+      ...(extra.quota_exhausted ? { quota_exhausted: true, resets_at: extra.resets_at } : {}),
+    };
+    if (setup.overridesApplied.length) {
+      earlyExtras.overrides_applied = setup.overridesApplied;
+    }
+    writeResultExtras(recorder, earlyExtras);
     recorder.finish({
       status,
       sessionId: extra.SESSION_ID || cleanedSession,
@@ -518,14 +597,6 @@ async function runProcessExecution(
     });
     recorder.close();
     cleanupRunMarkers(dataDir, recorder.runId);
-    const earlyExtras: Record<string, unknown> = {
-      retryable: hintInfo.retryable,
-      recovery_hint: hintInfo.recovery_hint,
-    };
-    if (setup.overridesApplied.length) {
-      earlyExtras.overrides_applied = setup.overridesApplied;
-    }
-    writeResultExtras(recorder, earlyExtras);
     return {
       success: false,
       run_id: recorder.runId,
@@ -538,7 +609,7 @@ async function runProcessExecution(
       retryable: hintInfo.retryable,
       recovery_hint: hintInfo.recovery_hint,
       changed_files: extra.changed_files || [],
-      duration_ms: Math.max(0, Math.round(performance.now() - recorder.startedMono)),
+      duration_ms: recorder.durationMs,
       events_file: recorder.eventsFile,
       model: setup.effectiveModel,
       reasoning_effort: setup.effectiveEffort,
@@ -588,81 +659,25 @@ async function runProcessExecution(
     }
   }
 
-  let binInfo = resolveBackendBinary(setup.backend, { dataDir, pluginRoot, env });
-  const disableAutoPull = env.AGY_HUB_DISABLE_AUTO_PULL === '1'
-    || /^(1|true|yes)$/i.test(String(env.AGY_HUB_DISABLE_UPSTREAM_CHECK || ''));
-  if ((!binInfo.found || !binInfo.bin) && setup.config.auto_update_engines !== false && !disableAutoPull) {
-    await installOrUpgradeBackend(setup.backend, { dataDir, pluginRoot, env });
-    binInfo = resolveBackendBinary(setup.backend, { dataDir, pluginRoot, env });
+  const cancelledFailure = () => makeFailure('Run cancelled by user.', 'cancelled', { cancelled: true });
+  if (options.signal?.aborted || isRunCancelled(dataDir, recorder.runId)) return cancelledFailure();
+  let launch: Awaited<ReturnType<typeof prepareBackendProcess>>;
+  try {
+    launch = await prepareBackendProcess(req, setup);
+  } catch (err) {
+    return makeFailure((err as Error).message);
   }
-  if (!binInfo.found || !binInfo.bin) {
-    return makeFailure(
-      `Executable for backend "${setup.backend}" not found. Open Agy Hub -> Engines to install or enable auto-pull.`,
-    );
-  }
-
-  const secret = resolveGatewaySecret(dataDir, setup.gateway, env);
-  if (setup.gateway.protocol !== 'native-oauth' && !secret) {
-    return makeFailure(
-      `Gateway "${setup.gateway.name}" (${setup.gateway.id}) has no API key configured.`,
-    );
-  }
-
-  const adapter = getBackendAdapter(setup.backend);
-  const baseEnv = buildModernCliEnv(env, pluginRoot);
-  const prepared = adapter.prepareIsolation({
-    dataDir,
-    gateway: setup.gateway,
-    secret,
-    model: setup.effectiveModel,
-    sandbox: setup.effectiveSandbox,
-    reasoningEffort: setup.effectiveEffort,
-    baseEnv,
-  });
-
-  const { args, stdinText } = adapter.buildCommand(
-    {
-      prompt: req.prompt,
-      cd: cdStr,
-      bin: binInfo.bin,
-      sandbox: setup.effectiveSandbox,
-      sessionId: cleanedSession,
-      model: setup.effectiveModel,
-      reasoningEffort: setup.effectiveEffort,
-      reasoningSummary: setup.config.reasoning_summary,
-      skipGitRepoCheck: req.skip_git_repo_check !== false,
-      yolo: Boolean(req.yolo),
-      image: req.image || [],
-      gateway: setup.gateway,
-      secret,
-    },
-    prepared,
-  );
-
-  const gitBefore = setup.reportedSandbox === 'read-only' ? null : await captureGitSnapshot(cdStr);
-
-  const spec = buildBackendSpawnSpec(binInfo.bin, args, {
-    backend: setup.backend,
-    source: binInfo.source,
-    dataDir,
-    pluginRoot,
-    env: prepared.env,
-  });
-  const spawnCmd = spec.command;
-  const spawnArgs = spec.args;
-  const spawnEnv = { ...prepared.env, ...spec.env };
-  if (spec.env.ELECTRON_RUN_AS_NODE) {
-    spawnEnv.ELECTRON_RUN_AS_NODE = spec.env.ELECTRON_RUN_AS_NODE;
-  } else {
-    delete spawnEnv.ELECTRON_RUN_AS_NODE;
-  }
+  const { adapter, prepared, stdinText, spec } = launch;
 
   const execPromise = (async (): Promise<ExecutionResult> => {
+    const gitBefore = setup.reportedSandbox === 'read-only' ? null : await captureGitSnapshot(cdStr);
+    if (options.signal?.aborted || isRunCancelled(dataDir, recorder.runId)) return cancelledFailure();
     let timedOut = false;
     let cancelled = false;
     let spawnErr = '';
     let exitCode: number | null = null;
     let resolvedSessionId = cleanedSession;
+    let completedTurn = false;
     const allMessages: string[] = [];
     const errors: string[] = [];
     const stderrLines: string[] = [];
@@ -671,9 +686,9 @@ async function runProcessExecution(
     await new Promise<void>((resolveChild) => {
       let child;
       try {
-        child = spawn(spawnCmd, spawnArgs, {
+        child = spawn(spec.command, spec.args, {
           cwd: cdStr,
-          env: spawnEnv,
+          env: spec.env,
           windowsHide: true,
           detached: process.platform !== 'win32',
           stdio: ['pipe', 'pipe', 'pipe'],
@@ -685,14 +700,22 @@ async function runProcessExecution(
       }
 
       if (child.pid) {
-        registerActiveMarker(dataDir, recorder.runId, child.pid, recorder.startedAt);
+        try {
+          registerActiveMarker(dataDir, recorder.runId, child.pid, recorder.startedAt);
+        } catch (err) {
+          spawnErr = (err as Error).message;
+          killProcessTree(child.pid);
+        }
       }
-
-      const cancelWatcher = setInterval(() => {
-        if (!cancelled && isRunCancelled(dataDir, recorder.runId)) {
+      const cancelChild = () => {
+        if (!cancelled && !timedOut) {
           cancelled = true;
           killProcessTree(child.pid);
         }
+      };
+      options.signal?.addEventListener('abort', cancelChild, { once: true });
+      const cancelWatcher = setInterval(() => {
+        if (isRunCancelled(dataDir, recorder.runId)) cancelChild();
       }, 250);
       cancelWatcher.unref();
 
@@ -708,6 +731,7 @@ async function runProcessExecution(
       rlOut.on('line', (rawLine) => {
         const safeLine = redactSecrets(rawLine, dataDir, prepared.secrets);
         const parsed = adapter.parseStreamLine(safeLine, streamState);
+        if (parsed.completed) completedTurn = true;
         if (parsed.sessionId) resolvedSessionId = parsed.sessionId;
         if (parsed.usage) recorder.addUsage(parsed.usage);
         for (const msg of parsed.finalMessages) {
@@ -734,7 +758,10 @@ async function runProcessExecution(
 
       rlErr.on('line', (rawLine) => {
         const safeLine = redactSecrets(rawLine, dataDir, prepared.secrets).trim();
-        if (safeLine) stderrLines.push(safeLine);
+        if (safeLine) {
+          stderrLines.push(safeLine);
+          if (stderrLines.length > 8) stderrLines.shift();
+        }
       });
 
       child.stdin?.on('error', () => {
@@ -747,6 +774,7 @@ async function runProcessExecution(
       });
 
       child.once('close', (code) => {
+        options.signal?.removeEventListener('abort', cancelChild);
         clearInterval(cancelWatcher);
         clearTimeout(timeoutTimer);
         rlOut.close();
@@ -761,10 +789,10 @@ async function runProcessExecution(
     }
 
     const changedFiles = gitBefore
-      ? diffGitSnapshots(gitBefore, await captureGitSnapshot(cdStr))
+      ? diffGitSnapshots(gitBefore, await captureGitSnapshot(cdStr), cdStr)
       : [];
     const combinedMessages = allMessages.join('\n\n').trim();
-    const combinedErrors = [...errors, ...(stderrLines.length ? [stderrLines.slice(-8).join('\n')] : [])]
+    const combinedErrors = [...errors, ...stderrLines]
       .filter(Boolean)
       .join('\n');
 
@@ -784,18 +812,14 @@ async function runProcessExecution(
       status = 'timeout';
       success = false;
       errorMsg = `Execution timed out after ${setup.effectiveTimeout}s.`;
-    } else if (exitCode !== 0 && !combinedMessages) {
+    } else if (exitCode !== 0 || errors.length > 0) {
       status = 'error';
       success = false;
       errorMsg = combinedErrors || `${setup.backend} exited with code ${exitCode}`;
-    } else if (exitCode !== 0 && errors.length > 0) {
+    } else if (!combinedMessages && !completedTurn) {
       status = 'error';
       success = false;
-      errorMsg = errors.join('\n');
-    } else if (exitCode === 0 && !combinedMessages && combinedErrors) {
-      status = 'error';
-      success = false;
-      errorMsg = combinedErrors;
+      errorMsg = combinedErrors || `${setup.backend} exited without a response or a completed turn.`;
     }
 
     // Auto-engage Codex native quota guard if native-oauth hit usage limit
@@ -814,12 +838,8 @@ async function runProcessExecution(
         resets_at: resetsAt,
         paused_at: new Date().toISOString(),
         source: 'mcp',
-        policy_applied: true,
-      });
-      replaceAgentsManagedBlock(
-        pluginRoot,
-        `> **Codex 订阅额度暂已耗尽**（预计 ${new Date(resetsAt).toLocaleString()} 重置）：\`codex-native\` 网关已自动暂停，请改用 **DSH + 第三方网关**。`,
-      );
+        policy_applied: false,
+      }, pluginRoot);
     }
 
     const safeAgentMsg = redactSecrets(combinedMessages, dataDir, prepared.secrets);
@@ -835,16 +855,6 @@ async function runProcessExecution(
         })
       : null;
 
-    recorder.finish({
-      status,
-      sessionId: resolvedSessionId,
-      changedFiles,
-      summary: safeAgentMsg,
-      error: safeErrorMsg,
-    });
-    recorder.close();
-    cleanupRunMarkers(dataDir, recorder.runId);
-
     const extras: Record<string, unknown> = {};
     if (req.return_all_messages) {
       extras.all_messages = allMessages.map((m) => redactSecrets(m, dataDir, prepared.secrets));
@@ -859,6 +869,15 @@ async function runProcessExecution(
     if (Object.keys(extras).length > 0) {
       writeResultExtras(recorder, extras);
     }
+    recorder.finish({
+      status,
+      sessionId: resolvedSessionId,
+      changedFiles,
+      summary: safeAgentMsg,
+      error: safeErrorMsg,
+    });
+    recorder.close();
+    cleanupRunMarkers(dataDir, recorder.runId);
 
     const finalResult: ExecutionResult = {
       success,
@@ -871,7 +890,7 @@ async function runProcessExecution(
       SESSION_ID: resolvedSessionId,
       agent_messages: safeAgentMsg,
       changed_files: changedFiles,
-      duration_ms: Math.max(0, Math.round(performance.now() - recorder.startedMono)),
+      duration_ms: recorder.durationMs,
       error: safeErrorMsg,
       ...(hintInfo ? { retryable: hintInfo.retryable, recovery_hint: hintInfo.recovery_hint } : {}),
       events_file: recorder.eventsFile,
@@ -888,8 +907,10 @@ async function runProcessExecution(
       ...(timedOut ? { timed_out: true } : {}),
     };
 
-    return applyResponseMode(finalResult, responseMode);
-  })();
+    return finalResult;
+  })().catch((err: Error) => makeFailure(err.message)).finally(() => {
+    if (prepared.patchFilePath) removeRunFile(prepared.patchFilePath);
+  });
 
   if (options.background) {
     const state: AsyncRunState = {
@@ -897,13 +918,13 @@ async function runProcessExecution(
       result: null,
       recorder,
     };
-    activeAsyncRuns.set(recorder.runId, state);
+    activeAsyncRuns.set(recorder.eventsPath, state);
     execPromise.then((res) => {
       state.result = res;
-      trackFinishedAsyncRun(recorder.runId);
-    }).catch((err) => {
-      state.result = makeFailure((err as Error).message);
-      trackFinishedAsyncRun(recorder.runId);
+      trackFinishedAsyncRun(recorder.eventsPath);
+    }, () => {
+      // Persistence itself failed. Waiters on this promise receive that failure.
+      activeAsyncRuns.delete(recorder.eventsPath);
     });
 
     return {
@@ -927,12 +948,12 @@ async function runProcessExecution(
     };
   }
 
-  return execPromise;
+  return applyResponseMode(await execPromise, responseMode);
 }
 
 export async function executeRun(
   req: ExecuteRequest,
-  options: { dataDir?: string; pluginRoot?: string; env?: NodeJS.ProcessEnv } = {},
+  options: { dataDir?: string; pluginRoot?: string; env?: NodeJS.ProcessEnv; signal?: AbortSignal } = {},
 ): Promise<ExecutionResult> {
   return runProcessExecution(req, { ...options, background: false });
 }
@@ -970,23 +991,31 @@ function readLatestActivityLine(eventsPath: string): string {
 export async function waitForRun(
   runId: string,
   waitSeconds = 120,
-  options: { dataDir?: string; env?: NodeJS.ProcessEnv; responseMode?: ResponseMode; pollIntervalMs?: number } = {},
+  options: { dataDir?: string; env?: NodeJS.ProcessEnv; responseMode?: ResponseMode; pollIntervalMs?: number; signal?: AbortSignal } = {},
 ): Promise<ExecutionResult> {
+  options.signal?.throwIfAborted();
   const safeId = assertSafeRunId(runId);
   const dataDir = options.dataDir || resolveDataDir(options.env);
   const responseMode: ResponseMode = options.responseMode === 'full' ? 'full' : 'summary';
   const clampedWaitMs = Math.max(100, Math.min(1800, Number(waitSeconds) || 120) * 1000);
   const pollMs = Math.max(50, options.pollIntervalMs ?? 250);
 
-  const memState = activeAsyncRuns.get(safeId);
+  const eventsPath = getRunEventsFilePath(dataDir, safeId);
+  const memState = activeAsyncRuns.get(eventsPath);
   if (memState) {
     if (memState.result) {
       return applyResponseMode(memState.result, responseMode);
     }
+    const timer = new AbortController();
+    const stopWaiting = () => timer.abort();
+    options.signal?.addEventListener('abort', stopWaiting, { once: true });
     const raced = await Promise.race([
       memState.promise,
-      new Promise<'timeout'>((resolveTimeout) => setTimeout(() => resolveTimeout('timeout'), clampedWaitMs)),
-    ]);
+      delay(clampedWaitMs, 'timeout' as const, { signal: timer.signal }),
+    ]).finally(() => {
+      timer.abort();
+      options.signal?.removeEventListener('abort', stopWaiting);
+    });
     if (raced !== 'timeout') {
       return applyResponseMode(raced, responseMode);
     }
@@ -1002,17 +1031,25 @@ export async function waitForRun(
 
   const deadline = Date.now() + clampedWaitMs;
   const activePath = join(getActiveDirPath(dataDir), `${safeId}.json`);
-  const eventsPath = getRunEventsFilePath(dataDir, safeId);
+  let timeoutSeconds: number | undefined;
 
   while (true) {
+    // Read the staging record first so its removal cannot race publication to history.
+    const pending = readPendingRun(dataDir, safeId);
     const active = readJsonSafe<{ started_at?: string }>(activePath);
-    const record = readHistoryRuns(dataDir).find((r) => r.run_id === safeId);
+    let record = readHistoryRuns(dataDir).find((r) => r.run_id === safeId) || pending;
+    if (record?.status === 'running') {
+      timeoutSeconds ??= loadRuntimeConfig({ dataDir, env: options.env, includeToml: false }).timeout_seconds;
+      [record] = applyLiveness([record], dataDir, timeoutSeconds);
+    }
     if (record && (record.status === 'completed' || record.status === 'error' || record.status === 'cancelled' || record.status === 'timeout')) {
       const extras = readJsonSafe<{
         all_messages?: string[];
         overrides_applied?: string[];
         retryable?: boolean;
         recovery_hint?: string;
+        quota_exhausted?: boolean;
+        resets_at?: string;
       }>(
         eventsPath.replace(/\.jsonl$/, '.result.json'),
       );
@@ -1041,6 +1078,7 @@ export async function waitForRun(
         error: record.error,
         ...(resolvedRetryable !== undefined ? { retryable: resolvedRetryable } : {}),
         ...(resolvedHint ? { recovery_hint: resolvedHint } : {}),
+        ...(extras?.quota_exhausted ? { quota_exhausted: true, resets_at: extras.resets_at } : {}),
         events_file: record.events_file || `runs/${safeId}.jsonl`,
         model: record.model,
         reasoning_effort: record.reasoning_effort,
@@ -1078,7 +1116,7 @@ export async function waitForRun(
       };
     }
 
-    await new Promise((r) => setTimeout(r, pollMs));
+    await delay(Math.min(pollMs, Math.max(0, deadline - Date.now())), undefined, { signal: options.signal });
   }
 }
 

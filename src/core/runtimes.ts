@@ -557,13 +557,16 @@ export function buildBackendSpawnSpec(
     backend: BackendId;
     source: RuntimeSource;
     dataDir?: string;
+    runtimeDir?: string;
     pluginRoot?: string;
     env?: NodeJS.ProcessEnv;
   },
 ): { command: string; args: string[]; env: NodeJS.ProcessEnv } {
   const env = buildModernCliEnv(options.env || process.env, options.pluginRoot);
   const dataDir = options.dataDir || resolveDataDir(env);
-  const runtimeDir = options.source === 'managed' ? getBackendRuntimeDir(dataDir, options.backend) : '';
+  const runtimeDir = options.source === 'managed'
+    ? options.runtimeDir || getBackendRuntimeDir(dataDir, options.backend)
+    : '';
 
   // Bypass @openai/codex/bin/codex.js on Windows because its child spawn() lacks windowsHide: true
   if (process.platform === 'win32' && options.backend === 'codex') {
@@ -661,7 +664,7 @@ export function resolveBackendBinary(
   }
 
   const hostNames = process.platform === 'win32'
-    ? [manifest.bin_name, `${manifest.bin_name}.exe`, `${manifest.bin_name}.cmd`, `${manifest.bin_name}.bat`]
+    ? [`${manifest.bin_name}.exe`, `${manifest.bin_name}.cmd`, `${manifest.bin_name}.bat`]
     : [manifest.bin_name];
   const hostBin = findInPath(hostNames, env);
   if (hostBin) {
@@ -994,27 +997,15 @@ export async function installOrUpgradeBackend(
       return { ok: false, backend, installed_version: null, bin: '', packages: [], error: msg };
     }
 
-    const verExec = (() => {
-      if (options.runCommand) {
-        return { cmd: stagedBin || stagedScript, args: ['--version'], env: buildModernCliEnv(env, pluginRoot) };
-      }
-      if (stagedScript && /\.(mjs|cjs|js)$/i.test(stagedScript)) {
-        return { cmd: resolvedNode.nodeBin, args: [stagedScript, '--version'], env: childEnv };
-      }
-      const isBatch = process.platform === 'win32' && /\.(cmd|bat)$/i.test(stagedBin);
-      return {
-        cmd: isBatch ? (env.ComSpec || 'cmd.exe') : stagedBin,
-        args: isBatch ? ['/d', '/c', stagedBin, '--version'] : ['--version'],
-        env: buildModernCliEnv(env, pluginRoot),
-      };
-    })();
-
-    const verRes = await runFn(verExec.cmd, verExec.args, {
+    const verExec = buildBackendSpawnSpec(stagedBin || stagedScript, ['--version'], {
+      backend, source: 'managed', dataDir, pluginRoot, env, runtimeDir: stagingDir,
+    });
+    const verRes = await runFn(verExec.command, verExec.args, {
       cwd: stagingDir,
       env: verExec.env,
       timeoutMs: 5000,
     });
-    if (verRes.exitCode !== 0 && !stagedScript && !stagedBin) {
+    if (verRes.exitCode !== 0 || verRes.timedOut) {
       const msg = (verRes.stderr || verRes.stdout || `Verification failed for ${backend}`).trim().slice(0, 400);
       emit('error', msg, 0, msg);
       return { ok: false, backend, installed_version: null, bin: '', packages: [], error: msg };
@@ -1124,7 +1115,6 @@ export function startCodexLoginProcess(options: {
     child.stdin?.end();
   }
 
-  let cancelled = false;
   let settled = false;
   let foundUrl = '';
   let foundCode = '';
@@ -1182,7 +1172,6 @@ export function startCodexLoginProcess(options: {
     if (settled) return;
     settled = true;
     clearTimeout(timeoutTimer);
-    if (cancelled) return;
     emitState('error', err.message, err.message);
   });
 
@@ -1190,10 +1179,6 @@ export function startCodexLoginProcess(options: {
     if (settled) return;
     settled = true;
     clearTimeout(timeoutTimer);
-    if (cancelled) {
-      emitState('idle', '');
-      return;
-    }
     if (code === 0) {
       emitState('done', 'Signed in to Codex');
       options.onComplete?.();
@@ -1206,7 +1191,7 @@ export function startCodexLoginProcess(options: {
   return {
     cancel: () => {
       if (settled) return;
-      cancelled = true;
+      settled = true;
       clearTimeout(timeoutTimer);
       try { child.kill(); } catch { /* ignore */ }
       emitState('idle', '');

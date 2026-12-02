@@ -381,39 +381,43 @@ export async function resolveAntigravityConversations(
 
   if (typeof options.getMetadata === 'function') {
     const now = Date.now();
-    for (const cid of uniqueIds) {
+    const lookupDepth = new Map([...uniqueIds].map((cid) => [cid, 0]));
+    for (const [cid, depth] of lookupDepth) {
       const cur = merged.get(cid);
-      if (cur && cur.title) continue;
       const diskHit = preloadedCache.get(cid);
-      if (diskHit && diskHit.title) {
+      if (!cur?.title && diskHit?.title) {
         merged.set(cid, {
           title: diskHit.title,
           parent_conversation_id: cur?.parent_conversation_id || diskHit.parent_conversation_id,
           project_name: cur?.project_name || diskHit.project_name,
         });
-        continue;
-      }
-      const sdkKey = JSON.stringify([resolve(options.dataDir), cid]);
-      const cached = sdkMetaCache.get(sdkKey);
-      let fromSdk: RawConversationEntry | null = null;
-      const ttlMs = cached?.info ? SDK_META_HIT_TTL_MS : SDK_META_MISS_TTL_MS;
-      if (cached && now - cached.at < ttlMs) {
-        fromSdk = cached.info;
-      } else {
-        try {
-          const raw = await options.getMetadata(cid);
-          fromSdk = extractSdkMetadata(raw, cid);
-        } catch {
-          fromSdk = null;
+      } else if (!cur?.title) {
+        const sdkKey = JSON.stringify([resolve(options.dataDir), cid]);
+        const cached = sdkMetaCache.get(sdkKey);
+        let fromSdk: RawConversationEntry | null = null;
+        const ttlMs = cached?.info ? SDK_META_HIT_TTL_MS : SDK_META_MISS_TTL_MS;
+        if (cached && now - cached.at < ttlMs) {
+          fromSdk = cached.info;
+        } else {
+          try {
+            const raw = await options.getMetadata(cid);
+            fromSdk = extractSdkMetadata(raw, cid);
+          } catch {
+            fromSdk = null;
+          }
+          sdkMetaCache.set(sdkKey, { at: now, info: fromSdk });
         }
-        sdkMetaCache.set(sdkKey, { at: now, info: fromSdk });
+        if (fromSdk) {
+          merged.set(cid, {
+            title: cur?.title || fromSdk.title,
+            parent_conversation_id: cur?.parent_conversation_id || fromSdk.parent_conversation_id,
+            project_name: cur?.project_name || fromSdk.project_name,
+          });
+        }
       }
-      if (fromSdk) {
-        merged.set(cid, {
-          title: cur?.title || fromSdk.title,
-          parent_conversation_id: cur?.parent_conversation_id || fromSdk.parent_conversation_id,
-          project_name: cur?.project_name || fromSdk.project_name,
-        });
+      const parent = merged.get(cid)?.parent_conversation_id;
+      if (parent && depth < 10 && !lookupDepth.has(parent)) {
+        lookupDepth.set(parent, depth + 1);
       }
     }
   }
@@ -424,7 +428,7 @@ export async function resolveAntigravityConversations(
   const resolveRoot = (startId: string): string => {
     let cur = startId;
     const seen = new Set<string>([cur]);
-    for (let depth = 0; depth < 10; depth += 1) {
+    while (true) {
       const live = merged.get(cur);
       const saved = cache.get(cur);
       if (!live && saved) return saved.root_conversation_id;

@@ -6,11 +6,13 @@ import {
   ALLOWED_SANDBOXES,
   ALLOWED_WAIT_MODES,
 } from './config.js';
-import { atomicWriteJson, atomicWriteText, readJsonSafe } from './fs-atomic.js';
+import { atomicWriteJson, atomicWriteText, readJsonSafe, withFileLock } from './fs-atomic.js';
 import { assertSafeId, getResponsibilitiesFilePath, getRulesAgentsPath } from './paths.js';
+import { quotaGuardPath, quotaRoutingBlock, readQuotaGuard } from './quota-state.js';
 import type {
   BackendSelection,
   DelegationModel,
+  QuotaGuard,
   ReasoningEffort,
   ResponsibilityConfig,
   ResponsibilityOwner,
@@ -619,6 +621,23 @@ export function syncResponsibilitiesToPlugin(pluginRoot: string, config: Respons
   return replaceAgentsManagedBlock(pluginRoot, compileAgentsRoutingBlock(config));
 }
 
+export function applyQuotaRoutingPolicy(dataDir: string, pluginRoot: string, guard: QuotaGuard): QuotaGuard {
+  const applied = replaceAgentsManagedBlock(pluginRoot, quotaRoutingBlock(guard));
+  if (applied !== guard.policy_applied) {
+    guard = { ...guard, policy_applied: applied };
+    atomicWriteJson(quotaGuardPath(dataDir), guard);
+  }
+  return guard;
+}
+
+export function syncStoredRoutingPolicy(dataDir: string, pluginRoot: string): boolean {
+  return withFileLock(quotaGuardPath(dataDir), () => {
+    const guard = readQuotaGuard(dataDir);
+    return guard ? applyQuotaRoutingPolicy(dataDir, pluginRoot, guard).policy_applied
+      : syncResponsibilitiesToPlugin(pluginRoot, loadResponsibilities(dataDir));
+  });
+}
+
 export function saveResponsibilities(
   dataDir: string,
   pluginRoot: string,
@@ -627,7 +646,7 @@ export function saveResponsibilities(
   const validated = validateResponsibilityConfig(nextRaw, { strict: true });
   validated.updated_at = new Date().toISOString();
   atomicWriteJson(getResponsibilitiesFilePath(dataDir), validated);
-  syncResponsibilitiesToPlugin(pluginRoot, validated);
+  syncStoredRoutingPolicy(dataDir, pluginRoot);
   return validated;
 }
 
@@ -647,7 +666,7 @@ export function applyResponsibilityPreset(
     next.usage_priority = 'matrix';
   }
   atomicWriteJson(getResponsibilitiesFilePath(dataDir), next);
-  syncResponsibilitiesToPlugin(pluginRoot, next);
+  syncStoredRoutingPolicy(dataDir, pluginRoot);
   return next;
 }
 

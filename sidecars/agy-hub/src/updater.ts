@@ -928,11 +928,12 @@ interface RollbackOp {
   backupPath: string | null;
 }
 
-function rollbackUpdatedFiles(ops: RollbackOp[]): void {
+function rollbackUpdatedFiles(ops: RollbackOp[]): string[] {
+  const failed: string[] = [];
   for (let i = ops.length - 1; i >= 0; i -= 1) {
     const { dest, backupPath } = ops[i];
     try {
-      if (backupPath && existsSync(backupPath)) {
+      if (backupPath) {
         mkdirSync(dirname(dest), { recursive: true });
         copyFileSync(backupPath, dest);
       } else {
@@ -943,15 +944,16 @@ function rollbackUpdatedFiles(ops: RollbackOp[]): void {
         }
       }
     } catch {
-      // continue restoring remaining files
+      failed.push(dest);
     }
   }
+  return failed;
 }
 
 export async function installReleaseUpdate({
   rootDir = resolvePluginRoot(),
   dataDir = resolveDataDir(),
-  updateCachePath = getUpdateCacheFilePath(resolveDataDir()),
+  updateCachePath = getUpdateCacheFilePath(dataDir),
   currentVersion = readCurrentVersion(rootDir),
   targetVersion = null,
   fetchJson = null,
@@ -1140,6 +1142,7 @@ export async function installReleaseUpdate({
     rollbackOps.push({ dest, backupPath: bk });
   };
 
+  let keepBackup = false;
   try {
     for (const { rel, dest, data } of plan) {
       backupTarget(rel, dest);
@@ -1186,11 +1189,15 @@ export async function installReleaseUpdate({
       pct: 100,
     });
   } catch (err) {
-    rollbackUpdatedFiles(rollbackOps);
+    const failed = rollbackUpdatedFiles(rollbackOps);
+    if (failed.length) {
+      keepBackup = true;
+      throw new Error(`Update failed (${err instanceof Error ? err.message : String(err)}). Could not restore ${failed.join(', ')}. Backups retained at ${backupDir}.`, { cause: err });
+    }
     throw err;
   } finally {
     try {
-      rmSync(backupDir, { recursive: true, force: true });
+      if (!keepBackup) rmSync(backupDir, { recursive: true, force: true });
     } catch {
       // best-effort backup cleanup
     }

@@ -85,7 +85,7 @@ import {
   compileAgentsRoutingBlock,
   loadResponsibilities,
   saveResponsibilities,
-  syncResponsibilitiesToPlugin,
+  syncStoredRoutingPolicy,
 } from '../../../dist/core/responsibilities.js';
 import { checkAllRuntimesStatus } from '../../../dist/core/runtime-updater.js';
 import {
@@ -311,8 +311,8 @@ function mergePayload(data: Record<string, unknown>, ctx?: { body?: unknown }): 
   return data || {};
 }
 
-export async function startSidecarApp(launcher?: DirectLauncher) {
-  const { Response, SidecarApp } = await import('sidecar_sdk');
+export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof import('sidecar_sdk')) {
+  const { Response, SidecarApp } = sdk ?? await import('sidecar_sdk');
   const app = new SidecarApp();
 
   const jsonResponse = (payload: unknown, status = 200) =>
@@ -473,6 +473,9 @@ export async function startSidecarApp(launcher?: DirectLauncher) {
       const payload = mergePayload(data, ctx);
       const dataDir = resolveDataDir();
       const res = saveGatewayProfile(dataDir, payload);
+      if (payload.set_default === true) {
+        updateRuntimeConfig({ default_gateway_id: res.store.default_gateway_id }, { dataDir, pluginRoot: PLUGIN_ROOT });
+      }
       invalidateDoctorCache();
       return jsonResponse({ ok: true, ...listMaskedGateways(dataDir), saved: res.gateway });
     } catch (err) {
@@ -485,7 +488,10 @@ export async function startSidecarApp(launcher?: DirectLauncher) {
       const payload = mergePayload(data, ctx);
       const id = String(payload.id || '').trim();
       const dataDir = resolveDataDir();
-      deleteGatewayProfile(dataDir, id);
+      const store = deleteGatewayProfile(dataDir, id);
+      if (loadRuntimeConfig({ dataDir }).default_gateway_id === id) {
+        updateRuntimeConfig({ default_gateway_id: store.default_gateway_id }, { dataDir, pluginRoot: PLUGIN_ROOT });
+      }
       invalidateDoctorCache();
       return jsonResponse({ ok: true, ...listMaskedGateways(dataDir) });
     } catch (err) {
@@ -1344,9 +1350,7 @@ export async function startSidecarApp(launcher?: DirectLauncher) {
   }, 'POST');
 
   try {
-    if (!readQuotaGuard(quotaDataDir)) {
-      syncResponsibilitiesToPlugin(PLUGIN_ROOT, loadResponsibilities(quotaDataDir));
-    }
+    syncStoredRoutingPolicy(quotaDataDir, PLUGIN_ROOT);
   } catch (err) {
     console.error('Could not synchronize responsibilities to AGENTS.md on boot:', err);
   }

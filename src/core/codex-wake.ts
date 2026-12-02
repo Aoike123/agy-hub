@@ -3,7 +3,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { CodexQuota } from './codex-quota.js';
 import { atomicWriteJson, readJsonSafe } from './fs-atomic.js';
-import { buildModernCliEnv, resolveBackendBinary } from './runtimes.js';
+import { resolveCodexHome } from './paths.js';
+import { buildBackendSpawnSpec, resolveBackendBinary } from './runtimes.js';
 import { runSubprocess } from './subprocess.js';
 import type { ModelCatalogEntry } from './types.js';
 
@@ -68,9 +69,10 @@ export function setCodexAutoWake(dataDir: string, auto: boolean): CodexWakeState
   return state;
 }
 
-export function isCodexWeeklyPendingStart(quota: Quota, _nowMs = Date.now()): boolean {
+export function isCodexWeeklyPendingStart(quota: Quota, nowMs = Date.now()): boolean {
   if (!quota?.weekly || quota.weekly.used_percent !== 0
-    || quota.observed_at === null || !Number.isFinite(quota.observed_at)) return false;
+    || quota.weekly.resets_at <= nowMs || quota.observed_at === null
+    || !Number.isFinite(quota.observed_at) || quota.observed_at > nowMs) return false;
   const start = quota.weekly.resets_at - quota.weekly.window_minutes * 60_000;
   return Math.abs(start - quota.observed_at) <= 15 * 60_000;
 }
@@ -143,15 +145,16 @@ interface ProbeOptions {
 }
 
 async function runCliProbe({ dataDir, pluginRoot, model, effort, prompt }: ProbeOptions): Promise<void> {
-  const env = buildModernCliEnv(process.env, pluginRoot);
+  const env = { ...process.env, CODEX_HOME: resolveCodexHome(process.env, dataDir) };
   const binary = resolveBackendBinary('codex', { dataDir, pluginRoot, env });
   if (!binary.found) throw new Error('Codex CLI not found');
   const cwd = mkdtempSync(join(tmpdir(), 'agy-codex-wake-'));
   try {
-    const result = await runSubprocess(binary.bin, [
+    const spec = buildBackendSpawnSpec(binary.bin, [
       'exec', '--skip-git-repo-check', '--sandbox', 'read-only', '--model', model.id,
       '-c', `model_reasoning_effort="${effort}"`, prompt,
-    ], { cwd, env, timeoutMs: 25_000 });
+    ], { backend: 'codex', source: binary.source, dataDir, pluginRoot, env });
+    const result = await runSubprocess(spec.command, spec.args, { cwd, env: spec.env, timeoutMs: 25_000 });
     if (result.timedOut) throw new Error('Codex wake probe timed out');
     if (result.exitCode !== 0) throw new Error(result.stderr.trim().slice(-500) || result.errorCode || `Codex exited with code ${result.exitCode}`);
   } finally {

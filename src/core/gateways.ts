@@ -5,6 +5,7 @@ import {
   atomicWriteText,
   readJsonSafe,
   setOwnerOnlyPermissions,
+  withFileLock,
 } from './fs-atomic.js';
 import {
   assertSafeId,
@@ -243,6 +244,10 @@ export function saveGatewayProfile(
   dataDir: string,
   input: Record<string, unknown> & { api_key?: string; set_default?: boolean },
 ): { store: GatewaysStore; gateway: MaskedGatewayProfile } {
+  return withFileLock(getGatewaysFilePath(dataDir), () => saveProfile(dataDir, input));
+}
+
+function saveProfile(dataDir: string, input: Record<string, unknown>) {
   const store = loadGatewaysStore(dataDir);
   const normalized = normalizeGatewayProfile(input);
   const now = new Date().toISOString();
@@ -275,6 +280,10 @@ export function saveGatewayProfile(
 }
 
 export function deleteGatewayProfile(dataDir: string, gatewayId: string): GatewaysStore {
+  return withFileLock(getGatewaysFilePath(dataDir), () => deleteProfile(dataDir, gatewayId));
+}
+
+function deleteProfile(dataDir: string, gatewayId: string): GatewaysStore {
   const id = assertSafeId(gatewayId, 'gateway id');
   if (id === BUILTIN_CODEX_GATEWAY_ID) {
     throw new Error('Cannot delete built-in codex-native gateway');
@@ -291,7 +300,8 @@ export function deleteGatewayProfile(dataDir: string, gatewayId: string): Gatewa
   store.updated_at = new Date().toISOString();
   atomicWriteJson(getGatewaysFilePath(dataDir), store);
 
-  if (removed.auth_type === 'secret' && removed.secret_ref) {
+  if (removed.auth_type === 'secret' && removed.secret_ref
+    && !store.gateways.some(g => g.auth_type === 'secret' && g.secret_ref === removed.secret_ref)) {
     const secrets = readSecretsMap(dataDir);
     if (Object.hasOwn(secrets, removed.secret_ref)) {
       delete secrets[removed.secret_ref];
@@ -332,7 +342,7 @@ export function syncDshNativeProviders(
         : gw.protocol === 'openai-responses'
           ? 'openai-responses'
           : 'openai-completions';
-      const envKey = `AGY_DSH_KEY_${gw.id.replace(/[^A-Za-z0-9]/g, '_').toUpperCase()}`;
+      const envKey = `AGY_DSH_KEY_${Buffer.from(gw.id).toString('hex').toUpperCase()}`;
       const models = gw.models.length > 0
         ? gw.models
         : (gw.default_model ? [gw.default_model] : []);
@@ -370,14 +380,17 @@ export function syncDshNativeProviders(
 
 export function setDefaultGateway(dataDir: string, gatewayId: string): GatewaysStore {
   const id = assertSafeId(gatewayId, 'gateway id');
-  const store = loadGatewaysStore(dataDir);
-  if (!store.gateways.some((g) => g.id === id)) {
-    throw new Error(`Gateway not found: ${id}`);
-  }
-  store.default_gateway_id = id;
-  store.updated_at = new Date().toISOString();
-  atomicWriteJson(getGatewaysFilePath(dataDir), store);
-  return store;
+  const path = getGatewaysFilePath(dataDir);
+  return withFileLock(path, () => {
+    const store = loadGatewaysStore(dataDir);
+    if (!store.gateways.some((g) => g.id === id && g.enabled)) {
+      throw new Error(`Gateway not found or disabled: ${id}`);
+    }
+    store.default_gateway_id = id;
+    store.updated_at = new Date().toISOString();
+    atomicWriteJson(path, store);
+    return store;
+  });
 }
 
 export function isProtocolSupportedByBackend(protocol: GatewayProtocol, backend: BackendId): boolean {
@@ -459,8 +472,8 @@ export function resolveRoute(options: {
   }
 
   if (!gateway) {
-    const fallbackId = options.config.default_gateway_id || store.default_gateway_id || BUILTIN_CODEX_GATEWAY_ID;
-    gateway = store.gateways.find((g) => g.id === fallbackId && g.enabled)
+    gateway = store.gateways.find((g) => g.id === options.config.default_gateway_id && g.enabled)
+      || store.gateways.find((g) => g.id === store.default_gateway_id && g.enabled)
       || store.gateways.find((g) => g.enabled)
       || store.gateways[0];
   }

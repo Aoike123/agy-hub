@@ -884,7 +884,7 @@ export interface AppState {
   directGatewayId: string;
   directModel: string;
   directEffort: string;
-  directSandbox: SandboxMode;
+  directSandbox: SandboxMode | '';
   directSending: boolean;
   directNote: string;
   directNoteErr: boolean;

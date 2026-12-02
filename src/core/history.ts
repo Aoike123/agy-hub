@@ -15,6 +15,7 @@ import { appendJsonlRecord } from './fs-atomic.js';
 import {
   assertSafeRunId,
   getHistoryFilePath,
+  getPendingDirPath,
   getRunEventsFilePath,
   resolveDataDir,
 } from './paths.js';
@@ -140,7 +141,7 @@ export interface RunDetailResponse {
 }
 
 export function utcIsoNow(): string {
-  return new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+  return new Date().toISOString();
 }
 
 export function makeRunId(): string {
@@ -455,14 +456,31 @@ export function readHistoryRuns(dataDir: string = resolveDataDir()): HistoryReco
   return readHistorySnapshot(dataDir).runs;
 }
 
+export function readPendingRun(dataDir: string, id: string): HistoryRecord | undefined {
+  let safeId: string;
+  try {
+    safeId = assertSafeRunId(id);
+  } catch {
+    return undefined;
+  }
+  try {
+    const raw = JSON.parse(readFileSync(resolve(getPendingDirPath(dataDir), safeId + '.json'), 'utf8'));
+    return raw?.run_id === safeId && raw.event === 'pending' ? normalizeHistoryRecord(raw) : undefined;
+  } catch (err) {
+    if (!(err instanceof SyntaxError) && (err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+}
+
 function compareTimestampAsc(a: string, b: string): number {
   if (a === b) return 0;
   if (!a) return -1;
   if (!b) return 1;
+  const diff = Date.parse(a) - Date.parse(b);
+  if (Number.isFinite(diff)) return diff;
   return a < b ? -1 : 1;
 }
 
-export function readActivePid(dataDir: string, runId: string): number | null {
+export function readActivePid(dataDir: string, runId: string, preferOwner = false): number | null {
   const path = resolve(dataDir, 'active', `${assertSafeRunId(runId)}.json`);
   let raw: string;
   try {
@@ -471,7 +489,8 @@ export function readActivePid(dataDir: string, runId: string): number | null {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
     throw err;
   }
-  const pid = JSON.parse(raw)?.pid;
+  const marker = JSON.parse(raw);
+  const pid = (preferOwner && marker?.owner_pid) || marker?.pid;
   if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error('Invalid active process id.');
   return pid;
 }
@@ -483,7 +502,8 @@ export function applyLiveness(runs: HistoryRecord[], dataDir: string, timeoutSec
     const age = now - Date.parse(run.timestamp);
     let pid: number | null;
     try {
-      pid = readActivePid(dataDir, run.run_id);
+      // The backend may have closed while the worker is still collecting the diff.
+      pid = readActivePid(dataDir, run.run_id, true);
     } catch {
       return run;
     }
@@ -509,6 +529,7 @@ function summaryPreview(summary: string): string {
 
 export function buildSessionTree(runs: HistoryRecord[], limit: number = 100, lite = false): SessionTreeNode[] {
   const maxSessions = clampLimit(limit, 100, 500);
+  const runOrder = new Map(runs.map((run, index) => [run.run_id, index]));
   const parentMap = new Map<string, string>();
   for (const run of runs) {
     if (run.session_id && run.parent_session_id && run.parent_session_id !== run.session_id) {
@@ -551,11 +572,7 @@ export function buildSessionTree(runs: HistoryRecord[], limit: number = 100, lit
 
   const nodes: SessionTreeNode[] = [];
   for (const [sessionKey, grp] of groups.entries()) {
-    const sortedTurns = [...grp.runs].sort((a, b) => {
-      const cmp = compareTimestampAsc(a.timestamp, b.timestamp);
-      if (cmp !== 0) return cmp;
-      return a.run_id < b.run_id ? -1 : a.run_id > b.run_id ? 1 : 0;
-    });
+    const sortedTurns = [...grp.runs].sort((a, b) => compareTimestampAsc(a.timestamp, b.timestamp));
 
     const turns: SessionTurnNode[] = sortedTurns.map((r, idx) => ({
       run_id: r.run_id,
@@ -630,7 +647,7 @@ export function buildSessionTree(runs: HistoryRecord[], limit: number = 100, lit
   nodes.sort((a, b) => {
     const cmp = compareTimestampAsc(b.latest_timestamp, a.latest_timestamp);
     if (cmp !== 0) return cmp;
-    return b.latest_run_id < a.latest_run_id ? -1 : b.latest_run_id > a.latest_run_id ? 1 : 0;
+    return runOrder.get(b.latest_run_id)! - runOrder.get(a.latest_run_id)!;
   });
 
   return nodes.slice(0, maxSessions);
@@ -941,12 +958,10 @@ export function computeStats(
     && (!conversationId || run.conversation_id === conversationId)
     && (!Number.isFinite(since) || Date.parse(run.finished_at || run.timestamp) >= since)
     && (!workspaces.length || runMatchesWorkspaces(run.cd, workspaces)),
-  ).sort((a, b) => {
+  ).reverse().sort((a, b) => {
     const aTs = a.finished_at || a.timestamp;
     const bTs = b.finished_at || b.timestamp;
-    const cmp = compareTimestampAsc(bTs, aTs);
-    if (cmp !== 0) return cmp;
-    return b.run_id < a.run_id ? -1 : b.run_id > a.run_id ? 1 : 0;
+    return compareTimestampAsc(bTs, aTs);
   });
 
   const bySource = new Map<string, number>([['delegate', 0], ['codex', 0], ['dsh', 0], ['teamwork', 0]]);
@@ -1068,6 +1083,7 @@ export class RunStreamRecorder {
   phaseStartMono: number;
   started = false;
   finished = false;
+  durationMs = 0;
 
   source = 'delegate';
   backend: BackendId = 'codex';
@@ -1270,6 +1286,8 @@ export class RunStreamRecorder {
     const derivedTitle = this.titleSource === 'explicit'
       ? this.title
       : (firstSentenceSummary(effectiveSummary, 60) || this.title);
+    this.title = derivedTitle;
+    this.durationMs = durationMs;
 
     const finishedRecord: Record<string, unknown> = {
       schema_version: 2,

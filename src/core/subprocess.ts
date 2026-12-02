@@ -42,21 +42,22 @@ export function killProcessTree(pid: number | undefined): void {
   if (!pid || !Number.isFinite(pid) || pid <= 0) return;
   if (process.platform === 'win32') {
     try {
-      spawnSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
+      const result = spawnSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
         stdio: 'ignore',
         windowsHide: true,
         timeout: 5000,
       });
+      if (result.error || result.status !== 0) process.kill(pid, 'SIGKILL');
     } catch {
-      try { process.kill(pid, 'SIGKILL'); } catch { /* ignore */ }
+      // The process may already have exited.
     }
     return;
   }
   try {
-    process.kill(-pid, 'SIGTERM');
+    process.kill(-pid, 'SIGKILL');
   } catch {
     try {
-      process.kill(pid, 'SIGTERM');
+      process.kill(pid, 'SIGKILL');
     } catch {
       // already exited
     }

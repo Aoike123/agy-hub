@@ -18,7 +18,7 @@ import {
   resolveLegacyCodexDataDir,
   resolvePluginRoot,
 } from './paths.js';
-import { buildPresetConfig, syncResponsibilitiesToPlugin } from './responsibilities.js';
+import { buildPresetConfig, syncStoredRoutingPolicy } from './responsibilities.js';
 import type { ResponsibilityPreset } from './types.js';
 
 export interface MigrationReport {
@@ -59,12 +59,12 @@ export function migrateFromLegacyAgyCodex(options: {
   const customTargetOverride = Boolean(options.targetDataDir || env.AGY_HUB_DATA_DIR?.trim());
   const legacyDir = options.legacyDataDir
     || (env.AGY_HUB_LEGACY_DATA_DIR?.trim() || '')
-    || (customTargetOverride ? '' : resolveLegacyCodexDataDir(env));
+    || (customTargetOverride && !env.AGY_CODEX_DATA_DIR?.trim() ? '' : resolveLegacyCodexDataDir(env));
   const pluginRoot = options.pluginRoot || resolvePluginRoot(env);
   const markerPath = join(targetDir, MIGRATION_MARKER);
 
   const existingMarker = readJsonSafe<MigrationReport>(markerPath);
-  if (existingMarker && existingMarker.migrated_at) {
+  if (existingMarker?.migrated_at && existingMarker.legacy_found !== false) {
     return { ...existingMarker, already_migrated: true, migrated: false };
   }
 
@@ -88,7 +88,6 @@ export function migrateFromLegacyAgyCodex(options: {
 
   if (!report.legacy_found || !legacyDir || targetDir === legacyDir) {
     mkdirSync(targetDir, { recursive: true });
-    atomicWriteJson(markerPath, report);
     return report;
   }
 
@@ -178,7 +177,6 @@ export function migrateFromLegacyAgyCodex(options: {
       }
     }
     atomicWriteJson(targetRespPath, resp);
-    syncResponsibilitiesToPlugin(pluginRoot, resp);
     report.created_responsibilities = true;
   }
 
@@ -203,6 +201,10 @@ export function migrateFromLegacyAgyCodex(options: {
       copyFileSync(src, dst);
       report[field] = true;
     }
+  }
+
+  if (report.created_responsibilities || report.copied_quota_guard) {
+    syncStoredRoutingPolicy(targetDir, pluginRoot);
   }
 
   report.migrated = Boolean(

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteText } from '../core/fs-atomic.js';
@@ -96,7 +97,7 @@ export const dshAdapter: BackendAdapter = {
     'anthropic-messages',
   ]),
 
-  prepareIsolation({ dataDir, gateway, secret, model, sandbox, baseEnv }): PreparedIsolation {
+  prepareIsolation({ dataDir, gateway, secret, model, reasoningEffort, sandbox, baseEnv }): PreparedIsolation {
     const env: NodeJS.ProcessEnv = { ...baseEnv };
     const secrets: string[] = [];
 
@@ -137,6 +138,7 @@ export const dshAdapter: BackendAdapter = {
       '  config:',
       `    provider: ${yamlQuote(gateway.id)}`,
       `    model: ${yamlQuote(effectiveModel)}`,
+      ...(reasoningEffort ? [`    reasoningEffort: ${yamlQuote(reasoningEffort)}`] : []),
       '- id: tool-result-pruner',
       '  config:',
       '    thresholdChars: 6000',
@@ -148,7 +150,7 @@ export const dshAdapter: BackendAdapter = {
       ...HEADLESS_DISABLED_PLUGIN_IDS.flatMap((id) => [`- id: ${id}`, '  disabled: true']),
     ];
 
-    const patchFilePath = join(isolatedHomeDir, 'agy-hub-overlay.patch.yml');
+    const patchFilePath = join(isolatedHomeDir, `agy-hub-${randomUUID()}.patch.yml`);
     atomicWriteText(patchFilePath, patchLines.join('\n') + '\n', 0o600);
 
     env.DSH_HOME = isolatedHomeDir;
@@ -311,15 +313,15 @@ export const dshAdapter: BackendAdapter = {
     if (evType === 'error' || evType === 'failed') {
       const errMsg = String(
         (payload.error && typeof payload.error === 'object' ? (payload.error as Record<string, unknown>).message : payload.error)
-        ?? textVal
-        ?? 'DSH execution error',
-      ).trim();
+        ?? textVal,
+      ).trim() || 'DSH execution error';
       out.errors.push(errMsg);
       out.events.push({ kind: 'error', title: 'Error', text: errMsg, raw_type: evType });
       return out;
     }
 
     if (evType === 'final' || evType === 'assistant' || evType === 'message' || evType === 'result' || evType === 'turn.completed') {
+      out.completed = evType === 'final' || evType === 'result' || evType === 'turn.completed';
       if (payload.reason && typeof payload.reason === 'object') {
         const reasonObj = payload.reason as Record<string, unknown>;
         if (String(reasonObj.kind || '').toLowerCase() === 'error') {

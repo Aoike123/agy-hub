@@ -30,13 +30,13 @@ jobs:
         shell: bash
         run: npm run typecheck
 
-      - name: Build all targets
+      - name: Build all targets and run backend regressions
         shell: bash
-        run: npm run build
+        run: npm test
 
       - name: Build release ZIP and verify checksums
         shell: bash
-        run: npm run build:release
+        run: node bin/run-node.cjs scripts/dist/build-release.mjs
 
       - name: Validate plugin manifests and zero runtime dependencies
         shell: bash

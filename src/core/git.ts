@@ -1,5 +1,5 @@
 import { open, realpath, stat } from 'node:fs/promises';
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, lstatSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep, win32 } from 'node:path';
 import { runSubprocess } from './subprocess.js';
 import type { HistoryRecord } from './types.js';
@@ -39,29 +39,27 @@ function git(repo: Repo, args: string[], maxStdoutBytes?: number) {
 }
 
 export async function captureGitSnapshot(cd: string): Promise<GitSnapshot | null> {
-  const res = await runSubprocess(
-    'git',
-    ['-C', cd, '-c', 'core.quotepath=false', 'status', '--short', '--untracked-files=all'],
-    { timeoutMs: 5000 },
-  );
-  if (res.exitCode !== 0) return null;
+  const repo: Repo = { ok: true, cwd: cd };
+  const [prefix, res] = await Promise.all([
+    git(repo, ['rev-parse', '--show-prefix']),
+    git(repo, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--', '.']),
+  ]);
+  if (prefix.exitCode !== 0 || res.exitCode !== 0) return null;
 
+  const workspacePrefix = prefix.stdout.replace(/\r?\n$/, '');
   const snap: GitSnapshot = new Map();
-  for (const rawLine of res.stdout.split(/\r?\n/)) {
-    if (!rawLine.trim()) continue;
-    const match = /^(.{2})\s+(.+)$/.exec(rawLine);
-    if (!match) continue;
-    const status = match[1].trim() || 'M';
-    const rawPath = match[2].trim();
-    const targetPath = rawPath.includes(' -> ') ? rawPath.split(' -> ').at(-1)! : rawPath;
-    const cleanPath = targetPath.replace(/^"|"$/g, '');
+  const records = res.stdoutBuf.toString('utf8').split('\0');
+  for (let i = 0; i < records.length - 1; i += 1) {
+    const record = records[i];
+    const status = record.slice(0, 2).trim();
+    const repoPath = record.slice(3);
+    if (/[RC]/.test(status)) i += 1; // The source follows the destination in porcelain -z.
+    if (!repoPath.startsWith(workspacePrefix)) continue;
+    const cleanPath = repoPath.slice(workspacePrefix.length);
     let fileStamp: string | null = null;
     try {
-      const abs = join(cd, cleanPath);
-      if (existsSync(abs)) {
-        const st = statSync(abs);
-        fileStamp = `${st.size}:${st.mtimeMs}`;
-      }
+      const st = lstatSync(join(cd, cleanPath));
+      fileStamp = `${st.size}:${st.mtimeMs}`;
     } catch {
       fileStamp = null;
     }
@@ -70,7 +68,7 @@ export async function captureGitSnapshot(cd: string): Promise<GitSnapshot | null
   return snap;
 }
 
-export function diffGitSnapshots(before: GitSnapshot | null, after: GitSnapshot | null): string[] {
+export function diffGitSnapshots(before: GitSnapshot | null, after: GitSnapshot | null, cd?: string): string[] {
   if (!after) return [];
   const changed: string[] = [];
   if (!before) {
@@ -84,9 +82,10 @@ export function diffGitSnapshots(before: GitSnapshot | null, after: GitSnapshot 
         changed.push(`${afterInfo.status} ${path}`);
       }
     }
-    for (const [path] of before.entries()) {
+    for (const [path, previous] of before.entries()) {
       if (!after.has(path)) {
-        changed.push(`D ${path}`);
+        const status = cd && existsSync(join(cd, path)) ? (previous.stat === null ? 'A' : 'M') : 'D';
+        changed.push(`${status} ${path}`);
       }
     }
   }
@@ -178,7 +177,7 @@ export async function runFiles(run: HistoryRecord) {
   const files = [];
   for (const entry of changed) {
     let counts = stats.get(entry.path);
-    if (!counts) {
+    if (!counts && (entry.status === '??' || entry.status === 'A')) {
       const file = await readLocalFile(root, entry.path, 256 * 1024, false);
       const binary = file?.buf.includes(0) ?? false;
       counts = { added: null, deleted: null, binary };
@@ -188,6 +187,7 @@ export async function runFiles(run: HistoryRecord) {
         counts.deleted = 0;
       }
     }
+    counts ??= { added: 0, deleted: 0, binary: false };
     files.push({ ...entry, ...counts });
   }
   return { ok: true, cd: run.cd, files };

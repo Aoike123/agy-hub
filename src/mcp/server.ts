@@ -11,19 +11,19 @@ import {
   type ExecuteRequest,
 } from '../core/runner.js';
 import type { ReasoningEffort, ResponseMode, SandboxMode } from '../core/types.js';
-import { StdioMcpServer } from './protocol.js';
+import { StdioMcpServer, type McpToolHandler } from './protocol.js';
 
 const VALID_BACKENDS = new Set(['', 'auto', 'codex', 'dsh']);
 const VALID_SANDBOXES = new Set(['read-only', 'workspace-write', 'danger-full-access']);
 const VALID_EFFORTS = new Set(['', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
 const VALID_RESPONSE_MODES = new Set(['summary', 'full']);
 
-function readPackageVersion(): string {
+function readPackageVersion(): string | undefined {
   try {
     const pkg = JSON.parse(readFileSync(join(resolvePluginRoot(), 'plugin.json'), 'utf8')) as { version?: string };
-    return pkg.version || '1.0.0';
+    return pkg.version;
   } catch {
-    return '1.0.0';
+    return undefined;
   }
 }
 
@@ -137,6 +137,11 @@ function parseAndValidateDelegateArgs(
   }
 
   const rawSessionId = args.SESSION_ID !== undefined ? args.SESSION_ID : args.session_id;
+  for (const key of ['skip_git_repo_check', 'return_all_messages', 'yolo']) {
+    if (args[key] !== undefined && typeof args[key] !== 'boolean') {
+      return { ok: false, error: `Invalid arguments: "${key}" must be a boolean.` };
+    }
+  }
   return {
     ok: true,
     request: {
@@ -147,14 +152,14 @@ function parseAndValidateDelegateArgs(
       responsibility_id: typeof args.responsibility_id === 'string' ? args.responsibility_id : undefined,
       sandbox,
       session_id: typeof rawSessionId === 'string' ? rawSessionId : '',
-      skip_git_repo_check: args.skip_git_repo_check === undefined ? true : Boolean(args.skip_git_repo_check),
-      return_all_messages: Boolean(args.return_all_messages),
+      skip_git_repo_check: args.skip_git_repo_check !== false,
+      return_all_messages: args.return_all_messages === true,
       response_mode: responseMode,
       image,
       model: typeof args.model === 'string' ? args.model : '',
       reasoning_effort: reasoningEffort,
       timeout_seconds: timeoutSeconds,
-      yolo: Boolean(args.yolo),
+      yolo: args.yolo === true,
       source: typeof args.source === 'string' ? args.source : 'delegate',
       conversation_id: typeof args.conversation_id === 'string' ? args.conversation_id : '',
       title: typeof args.title === 'string' ? args.title : '',
@@ -167,7 +172,7 @@ export function createAgyHubMcpServer(options?: {
   stdout?: NodeJS.WritableStream;
   onIdleAfterCall?: () => void;
 }): StdioMcpServer {
-  const bootVersion = readPackageVersion();
+  const bootVersion = readPackageVersion() ?? '1.0.0';
   const server = new StdioMcpServer({
     name: 'agy-hub',
     version: bootVersion,
@@ -176,13 +181,8 @@ export function createAgyHubMcpServer(options?: {
     onIdleAfterCall: options?.onIdleAfterCall,
   });
 
-  server.registerTool(
-    {
-      name: 'delegate',
-      description: 'Run a synchronous subagent task on Codex or DSH. Required: PROMPT, cd. Optional: responsibility_id, backend, model, reasoning_effort, sandbox, SESSION_ID, timeout_seconds.',
-      inputSchema: DELEGATE_INPUT_SCHEMA,
-    },
-    async (args) => {
+  function delegateHandler(background: boolean): McpToolHandler {
+    return async (args, signal) => {
       const parsed = parseAndValidateDelegateArgs(args);
       if (!parsed.ok) {
         return {
@@ -194,8 +194,26 @@ export function createAgyHubMcpServer(options?: {
           recovery_hint: `Fix the tool arguments and retry: pass non-empty "PROMPT" and valid existing "cd" directory (see tool inputSchema).`,
         };
       }
-      return (await executeRun(parsed.request)) as unknown as Record<string, unknown>;
+      const diskVersion = readPackageVersion();
+      if (diskVersion && diskVersion !== bootVersion) {
+        return {
+          success: false, status: 'error', error_code: 'stale_mcp', retryable: false,
+          error: `Running MCP v${bootVersion} differs from installed v${diskVersion}.`,
+          recovery_hint: 'Wait for active runs to finish, then reload the Agy Hub MCP connection before starting new tasks.',
+        };
+      }
+      const result = background ? await startRunBackground(parsed.request) : await executeRun(parsed.request, { signal });
+      return result as unknown as Record<string, unknown>;
+    };
+  }
+
+  server.registerTool(
+    {
+      name: 'delegate',
+      description: 'Run a synchronous subagent task on Codex or DSH. Required: PROMPT, cd. Optional: responsibility_id, backend, model, reasoning_effort, sandbox, SESSION_ID, timeout_seconds.',
+      inputSchema: DELEGATE_INPUT_SCHEMA,
     },
+    delegateHandler(false),
   );
 
   server.registerTool(
@@ -204,20 +222,7 @@ export function createAgyHubMcpServer(options?: {
       description: 'Start a background subagent run immediately and return run_id. Required: PROMPT, cd. Wait via `cli.mjs wait <run_id>` (preferred) or `delegate_wait`.',
       inputSchema: DELEGATE_INPUT_SCHEMA,
     },
-    async (args) => {
-      const parsed = parseAndValidateDelegateArgs(args);
-      if (!parsed.ok) {
-        return {
-          success: false,
-          status: 'error',
-          error_code: 'invalid_arguments',
-          retryable: true,
-          error: parsed.error,
-          recovery_hint: `Fix the tool arguments and retry: pass non-empty "PROMPT" and valid existing "cd" directory (see tool inputSchema).`,
-        };
-      }
-      return (await startRunBackground(parsed.request)) as unknown as Record<string, unknown>;
-    },
+    delegateHandler(true),
   );
 
   server.registerTool(
@@ -234,7 +239,7 @@ export function createAgyHubMcpServer(options?: {
         required: ['run_id'],
       },
     },
-    async (args) => {
+    async (args, signal) => {
       const runId = typeof args.run_id === 'string' ? args.run_id.trim() : '';
       if (!runId) {
         return {
@@ -248,7 +253,7 @@ export function createAgyHubMcpServer(options?: {
       }
       const waitSeconds = typeof args.wait_seconds === 'number' ? args.wait_seconds : 120;
       const responseMode = args.response_mode === 'full' ? 'full' : 'summary';
-      return (await waitForRun(runId, waitSeconds, { responseMode })) as unknown as Record<string, unknown>;
+      return (await waitForRun(runId, waitSeconds, { responseMode, signal })) as unknown as Record<string, unknown>;
     },
   );
 
@@ -267,7 +272,7 @@ export function createAgyHubMcpServer(options?: {
       const report = await runDoctor({ forceRefresh: Boolean(args.refresh) });
       const diskVersion = readPackageVersion();
       const issues = [...(report.issues || [])];
-      if (diskVersion !== bootVersion) {
+      if (diskVersion && diskVersion !== bootVersion) {
         issues.push(`Running MCP server (v${bootVersion}) differs from installed plugin (v${diskVersion}); reload Antigravity or wait for idle MCP auto-restart.`);
       }
       return {
@@ -316,9 +321,12 @@ export async function main(): Promise<void> {
     if (restartScheduled || !server) return;
     if (server.inFlightCount > 0 || hasActiveAsyncRuns()) return;
     const diskVersion = readPackageVersion();
-    if (diskVersion !== bootVersion) {
+    if (diskVersion && diskVersion !== bootVersion) {
       restartScheduled = true;
-      setTimeout(() => process.exit(0), 150);
+      setTimeout(() => {
+        if (server?.inFlightCount === 0 && !hasActiveAsyncRuns()) process.exit(0);
+        restartScheduled = false;
+      }, 150);
     }
   };
 
