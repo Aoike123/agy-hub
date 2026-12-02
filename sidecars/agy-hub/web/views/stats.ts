@@ -503,6 +503,7 @@ function renderQuotaSection(
   t: Translator,
   lang: AppState['lang'],
   isFirst = true,
+  customTitle?: string,
 ): string {
   const plan = q.plan_type
     ? (Object.hasOwn(PLAN_NAMES, q.plan_type) ? PLAN_NAMES[q.plan_type] : q.plan_type)
@@ -566,7 +567,8 @@ function renderQuotaSection(
   const shownModels = models.slice(0, MODEL_VISIBLE);
   const hiddenModels = models.slice(MODEL_VISIBLE);
   const modelsHtml = models.length > 0
-    ? '<div class="quota-models">'
+    ? '<div class="stats-sub-block quota-models">'
+      + `<h3 class="stats-sub-title">${esc(t('modelCatalog'))}</h3>`
       + `<div class="tags">${shownModels.map(renderModelChip).join('')}</div>`
       + (hiddenModels.length > 0
         ? `<details class="more"><summary>${CHEV}<span>${esc(t('moreModels', hiddenModels.length))}</span></summary><div class="tags">${hiddenModels.map(renderModelChip).join('')}</div></details>`
@@ -574,10 +576,11 @@ function renderQuotaSection(
       + '</div>'
     : '';
 
+  const sectionTitle = customTitle || t('quotaTitle');
   return [
-    `<section class="${isFirst ? 'stats-sec stats-sec-first pool' : 'stats-sec pool'}">`,
+    `<section class="${isFirst ? 'stats-sec stats-sec-first pool' : 'stats-sec pool'}" aria-label="${esc(sectionTitle)}">`,
     '  <div class="stats-sec-head">',
-    `    <div class="pool-label ellipsis">${esc(t('quotaTitle'))}</div>`,
+    `    <div class="pool-label ellipsis">${esc(sectionTitle)}</div>`,
     headRight ? `    ${headRight}` : '',
     '  </div>',
     limitsHtml || `<p class="meta" style="margin-top:12px">${esc(t('noQuota'))}</p>`,
@@ -705,8 +708,10 @@ function renderCycleQuotaStrip(
 function renderCyclesSection(
   q: CodexQuota,
   state: AppState,
-  t: Translator
+  t: Translator,
+  customTitle?: string,
 ): string {
+  const sectionTitle = customTitle || t('cycleTitle');
   const range = state.cycleRange;
   const lang = state.lang;
   const now = new Date();
@@ -727,8 +732,8 @@ function renderCyclesSection(
     .join('');
 
   if (shown.length === 0) {
-    return `<section class="stats-sec wcycles" aria-label="${esc(t('cycleTitle'))}">`
-      + `<div class="stats-sec-head"><div class="pool-label">${esc(t('cycleTitle'))}</div><div class="period-bar">${buttons}</div></div>`
+    return `<section class="stats-sec wcycles" aria-label="${esc(sectionTitle)}">`
+      + `<div class="stats-sec-head"><div class="pool-label">${esc(sectionTitle)}</div><div class="period-bar">${buttons}</div></div>`
       + `<p class="meta" style="margin-top:12px">${esc(t('noCycles'))}</p>`
       + '</section>';
   }
@@ -900,11 +905,11 @@ function renderCyclesSection(
     + '</div>';
   const stageHtml = `<div class="cy-stage" data-ref-val="${refVal}"${oxStyle}>${overviewHtml}<div class="cy-drill" aria-hidden="${!isDrilled}">${drillBody}</div></div>`;
 
-  return `<section class="stats-sec wcycles" aria-label="${esc(t('cycleTitle'))}">`
-    + `<div class="stats-sec-head"><div class="pool-label">${esc(t('cycleTitle'))}</div><div class="period-bar">${buttons}</div></div>`
+  return `<section class="stats-sec wcycles" aria-label="${esc(sectionTitle)}">`
+    + `<div class="stats-sec-head"><div class="pool-label">${esc(sectionTitle)}</div><div class="period-bar">${buttons}</div></div>`
     + '<div class="wcycles-body">'
     + `<div class="wcy-pool${isDrilled ? ' is-drill' : ''}" data-pool="codex" style="--heat-c:var(--c-tool)">`
-    + `<div class="wcy-pool-head"><div class="wcy-pool-title"><span class="mark" style="background:var(--heat-c)"></span><span>Codex</span></div>${metaHtml}</div>`
+    + (metaHtml ? `<div class="wcy-pool-head">${metaHtml}</div>` : '')
     + stageHtml
     + '</div>'
     + '</div>'
@@ -1151,8 +1156,10 @@ function renderAccountUsageSection(
   q: CodexQuota,
   state: AppState,
   winBtns: string,
-  t: Translator
+  t: Translator,
+  customTitle?: string,
 ): string {
+  const sectionTitle = customTitle || t('accountUsage');
   const o = q.overview[state.statsWindow];
   const loc = localeFor(state.lang);
   const uncachedIn = Math.max(0, o.input_tokens - o.cached_input_tokens);
@@ -1166,9 +1173,9 @@ function renderAccountUsageSection(
   const activityHtml = renderActivityBody(q, state.statsWindow, t, state.lang);
 
   return [
-    `<section class="stats-sec usage-overview-sec" aria-label="${esc(t('accountUsage'))}">`,
+    `<section class="stats-sec usage-overview-sec" aria-label="${esc(sectionTitle)}">`,
     '  <div class="stats-sec-head">',
-    `    <div class="pool-label">${esc(t('accountUsage'))}</div>`,
+    `    <div class="pool-label">${esc(sectionTitle)}</div>`,
     `    <div class="period-bar" role="tablist">${winBtns}</div>`,
     '  </div>',
     '  <div class="hero">',
@@ -1318,9 +1325,9 @@ export function renderStatsPane(state: AppState, t: Translator): string {
     if (hasQuota && state.quota) {
       return [
         engSwitchHtml,
-        renderQuotaSection(state.quota, state, t, state.lang),
-        renderAccountUsageSection(state.quota, state, winBtns, t),
-        renderCyclesSection(state.quota, state, t),
+        renderQuotaSection(state.quota, state, t, state.lang, true, t('quotaTitleShort')),
+        renderAccountUsageSection(state.quota, state, winBtns, t, t('accountUsageShort')),
+        renderCyclesSection(state.quota, state, t, t('cycleTitleShort')),
       ].join('\n');
     }
     return [

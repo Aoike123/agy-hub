@@ -1108,6 +1108,9 @@ h2 .hint {
   color: var(--dim);
   margin: 0 0 10px;
 }
+.stats-sub-block .tags {
+  margin-top: 0;
+}
 
 .pool-label {
   font-size: 15px;

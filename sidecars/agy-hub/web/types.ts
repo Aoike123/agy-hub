@@ -11,6 +11,7 @@ export type ResponsibilityPreset =
   | 'flagship'
   | 'balanced'
   | 'budget'
+  | 'main-dsh'
   | 'ultra-dsh'
   | 'conservative'
   | 'max-offload'

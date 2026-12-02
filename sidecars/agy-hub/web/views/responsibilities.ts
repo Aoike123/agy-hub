@@ -10,14 +10,14 @@ import {
 } from '../types.js';
 
 const PRESETS: Array<{
-  id: 'flagship' | 'balanced' | 'budget' | 'ultra-dsh';
-  labelKey: 'rolesPresetFlagship' | 'rolesPresetBalanced' | 'rolesPresetBudget' | 'rolesPresetUltraDsh';
-  descKey: 'rolesPresetFlagshipDesc' | 'rolesPresetBalancedDesc' | 'rolesPresetBudgetDesc' | 'rolesPresetUltraDshDesc';
+  id: 'flagship' | 'balanced' | 'budget' | 'main-dsh';
+  labelKey: 'rolesPresetFlagship' | 'rolesPresetBalanced' | 'rolesPresetBudget' | 'rolesPresetMainDsh';
+  descKey: 'rolesPresetFlagshipDesc' | 'rolesPresetBalancedDesc' | 'rolesPresetBudgetDesc' | 'rolesPresetMainDshDesc';
 }> = [
   { id: 'flagship', labelKey: 'rolesPresetFlagship', descKey: 'rolesPresetFlagshipDesc' },
   { id: 'balanced', labelKey: 'rolesPresetBalanced', descKey: 'rolesPresetBalancedDesc' },
   { id: 'budget', labelKey: 'rolesPresetBudget', descKey: 'rolesPresetBudgetDesc' },
-  { id: 'ultra-dsh', labelKey: 'rolesPresetUltraDsh', descKey: 'rolesPresetUltraDshDesc' },
+  { id: 'main-dsh', labelKey: 'rolesPresetMainDsh', descKey: 'rolesPresetMainDshDesc' },
 ];
 
 export function ruleToLane(rule: ResponsibilityRule): SwimlaneId {

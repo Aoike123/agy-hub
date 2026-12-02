@@ -438,7 +438,7 @@ export async function startSidecarApp(launcher?: DirectLauncher) {
     try {
       const payload = mergePayload(data, ctx);
       const preset = String(payload.preset || '').trim().toLowerCase() as Exclude<ResponsibilityPreset, 'custom'>;
-      if (!['flagship', 'balanced', 'budget', 'ultra-dsh', 'max-offload', 'conservative', 'dual-engine'].includes(preset)) {
+      if (!['flagship', 'balanced', 'budget', 'main-dsh', 'ultra-dsh', 'max-offload', 'conservative', 'dual-engine'].includes(preset)) {
         return jsonResponse({ ok: false, error: 'invalid_preset', message: `Unsupported preset: ${preset}` }, 400);
       }
       const dataDir = resolveDataDir();
