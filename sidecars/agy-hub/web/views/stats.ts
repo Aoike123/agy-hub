@@ -1337,23 +1337,9 @@ export function renderStatsPane(state: AppState, t: Translator): string {
     ].join('\n');
   }
 
-  // 'all' — Prioritize active sections so empty local blocks never create giant voids at top
-  const localUsage = stats?.usage_totals;
-  const localHasRuns = Boolean(
-    stats
-    && ((stats.total_calls ?? 0) > 0 || ((localUsage?.input_tokens || 0) + (localUsage?.output_tokens || 0)) > 0),
-  );
+  // 'all' — Always place Agy Hub cross-engine dispatch stats on top (compact 1-line when 0 runs),
+  // followed by Codex account limits & cycle history (keeping Codex account usage in the Codex tab).
   const localOverviewHtml = renderLocalOverviewSection(t('localRuns'), stats, state, scopeBtns, winBtns, true, t);
-
-  if (hasQuota && state.quota && !localHasRuns) {
-    return [
-      engSwitchHtml,
-      renderQuotaSection(state.quota, state, t, state.lang),
-      renderAccountUsageSection(state.quota, state, winBtns, t),
-      renderCyclesSection(state.quota, state, t),
-      localOverviewHtml,
-    ].join('\n');
-  }
 
   return [
     engSwitchHtml,

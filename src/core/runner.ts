@@ -237,7 +237,14 @@ function prepareRunSetup(
     availableBackends,
   });
 
-  const effectiveSandbox: SandboxMode = req.sandbox ?? effectiveResponsibility?.sandbox ?? config.default_sandbox;
+  const globalSandbox: SandboxMode = config.default_sandbox || 'workspace-write';
+  const effectiveSandbox: SandboxMode = req.sandbox
+    ? req.sandbox
+    : globalSandbox === 'read-only'
+      ? 'read-only'
+      : effectiveResponsibility?.sandbox === 'read-only'
+        ? 'read-only'
+        : globalSandbox;
   const reportedSandbox = req.yolo ? 'danger-full-access' : effectiveSandbox;
   const effectiveTimeout = req.timeout_seconds && req.timeout_seconds > 0
     ? req.timeout_seconds
@@ -255,22 +262,14 @@ function prepareRunSetup(
 
   const modelKey = effectiveModel ? `${route.backend}:${effectiveModel}` : '';
   const modelParam = modelKey ? config.model_params?.[modelKey] : undefined;
-  const panelEffort: ReasoningEffort = (modelParam?.reasoning_effort && modelParam.override_caller !== false
-    ? modelParam.reasoning_effort
-    : '') || config.default_reasoning_effort || (modelParam?.reasoning_effort || '');
   const roleEffort: ReasoningEffort = effectiveResponsibility?.reasoning_effort || '';
   const callEffort: ReasoningEffort = requestedEffort ?? '';
 
-  const priority = config.param_priority || 'panel';
   let effectiveEffort: ReasoningEffort = '';
   if (config.lock_reasoning_effort && config.default_reasoning_effort) {
     effectiveEffort = config.default_reasoning_effort;
-  } else if (priority === 'panel') {
-    effectiveEffort = panelEffort || roleEffort || callEffort;
-  } else if (priority === 'role') {
-    effectiveEffort = roleEffort || panelEffort || callEffort;
   } else {
-    effectiveEffort = (requestedEffort !== undefined ? callEffort : '') || roleEffort || panelEffort;
+    effectiveEffort = (requestedEffort !== undefined ? callEffort : '') || roleEffort || (modelParam?.reasoning_effort || '') || config.default_reasoning_effort || '';
   }
 
   if (requestedEffort !== undefined && requestedEffort !== effectiveEffort) {

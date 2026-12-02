@@ -3,7 +3,6 @@ import {
   fmtAuthStatus,
   fmtClockTime,
   fmtDoctorIssue,
-  fmtEffort,
   fmtMode,
   fmtSandbox,
   fmtTimeout,
@@ -21,14 +20,9 @@ import {
   SCOPE_FILTERS,
   TIMEOUT_PRESETS,
   type AppState,
-  type ParamPriority,
 } from '../types.js';
 import { renderRolesPane } from './responsibilities.js';
-import {
-  collectEffortOptions,
-  renderIssueActionBtns,
-  renderModelOptionsHtml,
-} from './status-strip.js';
+import { renderIssueActionBtns } from './status-strip.js';
 
 export function renderTopBar(state: AppState, t: Translator): string {
   const isLive = state.activeTab === 'live';
@@ -92,32 +86,13 @@ export function renderConfigPane(state: AppState, t: Translator): string {
   const doc = state.doctor;
   const mode = doc?.mode || 'windows';
 
-  const currentModel = doc?.defaults?.model ?? '';
-  const currentEffort = doc?.defaults?.reasoning_effort ?? '';
   const currentSandbox = doc?.defaults?.sandbox || 'workspace-write';
   const currentTimeout = doc?.defaults?.timeout_seconds ?? 600;
-  const currentPriority: ParamPriority = doc?.defaults?.param_priority || 'panel';
   const autoUpdateEngines = doc?.defaults?.auto_update_engines !== false;
   const isTimeoutPreset = TIMEOUT_PRESETS.includes(currentTimeout);
   const timeoutCustomVal = state.settingsTimeoutDraft !== null ? state.settingsTimeoutDraft : String(currentTimeout);
 
   const disabledAttr = state.configSaving ? ' disabled' : '';
-
-  const priorityOptions: Array<{ id: ParamPriority; labelKey: 'paramPriorityPanel' | 'paramPriorityRole' | 'paramPriorityCall'; descKey: 'paramPriorityDescPanel' | 'paramPriorityDescRole' | 'paramPriorityDescCall' }> = [
-    { id: 'panel', labelKey: 'paramPriorityPanel', descKey: 'paramPriorityDescPanel' },
-    { id: 'role', labelKey: 'paramPriorityRole', descKey: 'paramPriorityDescRole' },
-    { id: 'call', labelKey: 'paramPriorityCall', descKey: 'paramPriorityDescCall' },
-  ];
-  const priorityBtns = priorityOptions.map((opt) => (
-    `<button type="button" class="seg-btn" data-control-priority="${opt.id}" data-testid="priority-${opt.id}" aria-selected="${currentPriority === opt.id}"${disabledAttr}>${esc(t(opt.labelKey))}</button>`
-  )).join('');
-  const activePriorityDesc = priorityOptions.find((opt) => opt.id === currentPriority)?.descKey || 'paramPriorityDescPanel';
-
-  const effortOptionsHtml = ['', ...collectEffortOptions(state, currentModel)].map((val) => {
-    const label = val ? fmtEffort(val, state.lang) : t('modelDefault');
-    const selected = currentEffort === val ? ' selected' : '';
-    return `<option value="${esc(val)}"${selected}>${esc(label)}</option>`;
-  }).join('');
 
   const noteText = state.configNoteKey ? t(state.configNoteKey) : state.configNoteRaw;
   const noteHtml = noteText
@@ -173,22 +148,9 @@ export function renderConfigPane(state: AppState, t: Translator): string {
     `    <h2>${esc(t('paramPriorityTitle'))}</h2>`,
     '    <div class="ctrl-list">',
     '      <div class="ctrl-stack">',
-    `        <div class="seg seg-3" role="group" aria-label="${esc(t('paramPriorityLbl'))}">${priorityBtns}</div>`,
-    `        <p class="priority-desc">${esc(t(activePriorityDesc))}</p>`,
-    '      </div>',
-    '      <div class="cfg-grid-2">',
-    '        <div class="ctrl-stack">',
-    `          <label class="ctrl-lbl" for="settings-model-select">${esc(t('diagModel'))}</label>`,
-    `          <select id="settings-model-select" class="ctrl-select" data-testid="settings-model-select"${disabledAttr}>${renderModelOptionsHtml(currentModel, state, t)}</select>`,
-    '        </div>',
-    '        <div class="ctrl-stack">',
-    `          <label class="ctrl-lbl" for="effort-select">${esc(t('diagEffort'))}</label>`,
-    `          <select id="effort-select" class="ctrl-select" data-testid="effort-select"${disabledAttr}>${effortOptionsHtml}</select>`,
-    '        </div>',
-    '      </div>',
-    '      <div class="ctrl-stack">',
     `        <span class="ctrl-lbl">${esc(t('diagSandbox'))}</span>`,
     `        <div class="seg seg-3" role="group">${sandboxBtns}</div>`,
+    `        <p class="priority-desc">${esc(t('unifiedSandboxDesc'))}</p>`,
     currentSandbox === 'danger-full-access'
       ? `<p class="warn-note">${WARN_SVG}<span>${esc(t('sandboxWarn'))}</span></p>`
       : '',

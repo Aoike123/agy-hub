@@ -1,9 +1,7 @@
 import { compareModelSlugs, esc } from '../api.js';
-import { fmtEffort, fmtSandbox, type Translator } from '../i18n.js';
-import { CHECK_SVG, CROSS_SVG } from '../icons.js';
+import { fmtEffort, type Translator } from '../i18n.js';
+import { CROSS_SVG, GRIP_SVG } from '../icons.js';
 import {
-  REASONING_EFFORT_VALUES,
-  SANDBOX_MODES,
   type AppState,
   type ResponsibilityConfig,
   type ResponsibilityRule,
@@ -12,13 +10,14 @@ import {
 } from '../types.js';
 
 const PRESETS: Array<{
-  id: 'flagship' | 'balanced' | 'budget';
-  labelKey: 'rolesPresetFlagship' | 'rolesPresetBalanced' | 'rolesPresetBudget';
-  descKey: 'rolesPresetFlagshipDesc' | 'rolesPresetBalancedDesc' | 'rolesPresetBudgetDesc';
+  id: 'flagship' | 'balanced' | 'budget' | 'ultra-dsh';
+  labelKey: 'rolesPresetFlagship' | 'rolesPresetBalanced' | 'rolesPresetBudget' | 'rolesPresetUltraDsh';
+  descKey: 'rolesPresetFlagshipDesc' | 'rolesPresetBalancedDesc' | 'rolesPresetBudgetDesc' | 'rolesPresetUltraDshDesc';
 }> = [
   { id: 'flagship', labelKey: 'rolesPresetFlagship', descKey: 'rolesPresetFlagshipDesc' },
   { id: 'balanced', labelKey: 'rolesPresetBalanced', descKey: 'rolesPresetBalancedDesc' },
   { id: 'budget', labelKey: 'rolesPresetBudget', descKey: 'rolesPresetBudgetDesc' },
+  { id: 'ultra-dsh', labelKey: 'rolesPresetUltraDsh', descKey: 'rolesPresetUltraDshDesc' },
 ];
 
 export function ruleToLane(rule: ResponsibilityRule): SwimlaneId {
@@ -120,35 +119,78 @@ function collectNestedTreeSlots(state: AppState, rules: ResponsibilityRule[]): {
   return { codexModels, dshModels };
 }
 
-function formatInlineModifier(rule: ResponsibilityRule, state: AppState): string {
-  if (rule.owner === 'antigravity') return '';
-  const bits: string[] = [];
-  if (rule.reasoning_effort) bits.push(fmtEffort(rule.reasoning_effort, state.lang));
-  if (rule.sandbox === 'read-only') bits.push(fmtSandbox('read-only', state.lang));
-  return bits.join(' · ');
+const CORE_EFFORT_CHOICES = ['', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+
+function formatEditorRouteLabel(rule: ResponsibilityRule, state: AppState, t: Translator): string {
+  if (rule.owner === 'antigravity') return t('laneAgyTitle');
+  if (rule.backend !== 'codex' && rule.backend !== 'dsh') return t('laneAutoTitle');
+  const engLabel = rule.backend === 'codex' ? 'Codex' : 'DSH';
+  const modelText = formatRouteModelLabel(rule, state, t);
+  return modelText ? `${engLabel} · ${modelText}` : engLabel;
 }
 
-function renderRuleEditor(rule: ResponsibilityRule, state: AppState, t: Translator): string {
-  const effortOptions = REASONING_EFFORT_VALUES.map((ef) => (
-    `<option value="${esc(ef)}"${rule.reasoning_effort === ef ? ' selected' : ''}>${esc(fmtEffort(ef, state.lang))}</option>`
-  )).join('');
-  const sandboxOptions = SANDBOX_MODES.map((sb) => (
-    `<option value="${esc(sb)}"${rule.sandbox === sb ? ' selected' : ''}>${esc(fmtSandbox(sb, state.lang))}</option>`
-  )).join('');
+function renderRuleEditor(
+  rule: ResponsibilityRule,
+  slots: { codexModels: TreeSlotOption[]; dshModels: TreeSlotOption[] },
+  state: AppState,
+  t: Translator,
+): string {
+  const effortChoices: string[] = [...CORE_EFFORT_CHOICES];
+  if (rule.reasoning_effort && !effortChoices.includes(rule.reasoning_effort)) {
+    effortChoices.push(rule.reasoning_effort);
+  }
+  const routeMenuOpen = state.openHubMenu === 'edit-route';
+  const routeLabel = formatEditorRouteLabel(rule, state, t);
+  const routeDotCls = rule.owner === 'antigravity'
+    ? 'is-agy'
+    : rule.backend === 'codex'
+      ? 'is-codex'
+      : rule.backend === 'dsh'
+        ? 'is-dsh'
+        : 'is-auto';
 
   return [
     `<form id="resp-rule-form" class="lane-editor" data-testid="resp-rule-form">`,
-    `  <input type="text" name="name" class="ctrl-input" required value="${esc(rule.name)}" placeholder="${esc(t('laneAddPh'))}" data-testid="resp-rule-name">`,
+    '  <div class="lane-editor-head">',
+    '    <div class="hub-popover-wrap">',
+    `      <button type="button" class="lane-editor-route-pill" data-action="toggle-hub-menu" data-menu="edit-route" aria-expanded="${routeMenuOpen}" aria-label="${esc(t('rolesRuleRoute'))}">`,
+    `        <span class="conc-dot ${routeDotCls}" aria-hidden="true"></span>`,
+    `        <span class="ellipsis">${esc(routeLabel)}</span>`,
+    '        <span aria-hidden="true">▾</span>',
+    '      </button>',
+    routeMenuOpen ? renderMovePopover(rule, slots, t, 'edit-rule-route', false) : '',
+    '    </div>',
+    `    <button type="button" class="quiet-btn lane-editor-close" data-action="resp-cancel-edit" aria-label="${esc(t('close'))}" data-testid="resp-rule-close">${CROSS_SVG}</button>`,
+    '  </div>',
+    '  <label class="lane-editor-field">',
+    `    <span class="lane-editor-lbl">${esc(t('rolesRuleName'))}</span>`,
+    `    <input type="text" name="name" class="ctrl-input" required value="${esc(rule.name)}" placeholder="${esc(t('laneAddPh'))}" data-testid="resp-rule-name">`,
+    '  </label>',
+    '  <label class="lane-editor-field">',
+    `    <span class="lane-editor-lbl">${esc(t('rolesRuleNotes'))}</span>`,
+    `    <input type="text" name="notes" class="ctrl-input" value="${esc(rule.notes || '')}" placeholder="${esc(t('rolesRuleNotesPh'))}" data-testid="resp-rule-notes">`,
+    '  </label>',
     rule.owner === 'subagent' ? [
-      '  <div class="lane-editor-row-2">',
-      `    <select name="reasoning_effort" class="ctrl-select" data-testid="resp-rule-effort">${effortOptions}</select>`,
-      `    <select name="sandbox" class="ctrl-select" data-testid="resp-rule-sandbox">${sandboxOptions}</select>`,
+      '  <div class="lane-editor-field">',
+      `    <span class="lane-editor-lbl">${esc(t('rolesRuleEffort'))}</span>`,
+      `    <input type="hidden" name="reasoning_effort" value="${esc(rule.reasoning_effort)}">`,
+      '    <div class="effort-pill-grid" role="group" data-testid="resp-rule-effort">',
+      ...effortChoices.map((ef) => (
+        `      <button type="button" class="effort-pill" data-action="edit-rule-effort" data-effort="${esc(ef)}" aria-selected="${rule.reasoning_effort === ef}">${esc(fmtEffort(ef, state.lang))}</button>`
+      )),
+      '    </div>',
       '  </div>',
+      '  <label class="lane-editor-check">',
+      `    <input type="checkbox" name="read_only" data-action="edit-rule-readonly" data-testid="resp-rule-readonly"${rule.sandbox === 'read-only' ? ' checked' : ''}>`,
+      `    <span>${esc(t('rolesRuleReadOnly'))}</span>`,
+      '  </label>',
     ].join('\n') : '',
-    `  <input type="text" name="notes" class="ctrl-input" value="${esc(rule.notes || '')}" placeholder="${esc(t('rolesRuleNotes'))}" data-testid="resp-rule-notes">`,
     '  <div class="lane-editor-acts">',
-    `    <button type="submit" class="btn-xs btn-primary" data-testid="resp-rule-save"${state.respSaving ? ' disabled' : ''}>${esc(t('rolesSaveRule'))}</button>`,
-    `    <button type="button" class="quiet-btn" data-action="resp-cancel-edit" data-testid="resp-rule-cancel">${esc(t('close'))}</button>`,
+    `    <button type="button" class="quiet-btn danger-text" data-action="resp-delete-rule" data-rule-id="${esc(rule.id)}" data-testid="resp-rule-delete"${state.respSaving ? ' disabled' : ''}>${esc(t('rolesDeleteRule'))}</button>`,
+    '    <div class="lane-editor-acts-r">',
+    `      <button type="button" class="quiet-btn" data-action="resp-cancel-edit" data-testid="resp-rule-cancel">${esc(t('close'))}</button>`,
+    `      <button type="submit" class="btn-xs btn-primary" data-testid="resp-rule-save"${state.respSaving ? ' disabled' : ''}>${esc(t('rolesSaveRule'))}</button>`,
+    '    </div>',
     '  </div>',
     '</form>',
   ].filter(Boolean).join('\n');
@@ -178,10 +220,12 @@ function renderMovePopover(
   rule: ResponsibilityRule,
   slots: { codexModels: TreeSlotOption[]; dshModels: TreeSlotOption[] },
   t: Translator,
+  pickAction = 'hub-move-target',
+  alignRight = true,
 ): string {
   const cur = encodeRouteTarget(rule);
   const item = (target: string, label: string, indent = false) => (
-    `<button type="button" class="hub-menu-item${indent ? ' is-indent' : ''}${cur === target ? ' is-selected' : ''}" data-action="hub-move-target" data-rule-id="${esc(rule.id)}" data-target="${esc(target)}">${esc(label)}</button>`
+    `<button type="button" class="hub-menu-item${indent ? ' is-indent' : ''}${cur === target ? ' is-selected' : ''}" data-action="${esc(pickAction)}" data-rule-id="${esc(rule.id)}" data-target="${esc(target)}">${esc(label)}</button>`
   );
 
   // Sub-group DSH slots by gateway so multi-provider pools stay organized
@@ -204,7 +248,7 @@ function renderMovePopover(
   }).join('\n');
 
   return [
-    `<div class="hub-popover-menu is-right" data-testid="move-menu-${esc(rule.id)}">`,
+    `<div class="hub-popover-menu${alignRight ? ' is-right' : ''}" data-testid="move-menu-${esc(rule.id)}">`,
     item('antigravity', t('laneAgyTitle')),
     item('subagent|auto||', t('laneAutoTitle')),
     `<div class="hub-menu-group">Codex</div>`,
@@ -221,8 +265,8 @@ function renderQuickForm(targetStr: string, t: Translator): string {
   return [
     `<form id="lane-quick-form" class="lane-quick-form" data-target="${esc(targetStr)}">`,
     `  <input id="lane-quick-input" type="text" class="ctrl-input lane-quick-input" required placeholder="${esc(t('laneAddPh'))}" data-testid="lane-quick-input">`,
-    `  <button type="submit" class="quiet-btn is-ok" title="${esc(t('rolesSaveRule'))}">${CHECK_SVG}</button>`,
-    `  <button type="button" class="quiet-btn" data-action="lane-quick-cancel" title="${esc(t('close'))}">${CROSS_SVG}</button>`,
+    `  <button type="submit" class="btn-xs btn-primary lane-quick-submit" data-testid="lane-quick-submit">${esc(t('laneQuickAddConfirm'))}</button>`,
+    `  <button type="button" class="quiet-btn lane-quick-cancel" data-action="lane-quick-cancel" aria-label="${esc(t('close'))}">${CROSS_SVG}</button>`,
     '</form>',
   ].join('\n');
 }
@@ -247,29 +291,35 @@ function renderLaneItem(
 ): string {
   const isEditing = state.respEditingRule && !state.respIsNewRule && state.respEditingRule.id === rule.id;
   if (isEditing && state.respEditingRule) {
-    return renderRuleEditor(state.respEditingRule, state, t);
+    return renderRuleEditor(state.respEditingRule, slots, state, t);
   }
 
-  const modText = formatInlineModifier(rule, state);
   const routeModelLabel = formatRouteModelLabel(rule, state, t);
   const menuOpen = state.openHubMenu === `move:${rule.id}`;
+  const effortChip = rule.owner === 'subagent' && rule.reasoning_effort
+    ? `<span class="lane-chip">${esc(fmtEffort(rule.reasoning_effort, state.lang))}</span>`
+    : '';
+  const roChip = rule.owner === 'subagent' && rule.sandbox === 'read-only'
+    ? `<span class="lane-chip is-ro">${esc(t('laneReadOnlyShort'))}</span>`
+    : '';
+  const chipsHtml = effortChip || roChip ? `<span class="lane-item-chips">${effortChip}${roChip}</span>` : '';
 
   return [
     `<div class="lane-item${rule.enabled ? '' : ' is-disabled'}" draggable="true" data-drag-rule-id="${esc(rule.id)}" data-testid="resp-rule-${esc(rule.id)}">`,
-    '  <span class="lane-grip" aria-hidden="true">⋮⋮</span>',
+    `  <span class="lane-grip" aria-hidden="true">${GRIP_SVG}</span>`,
     `  <input type="checkbox" class="hub-rule-toggle" data-action="resp-toggle-rule" data-rule-id="${esc(rule.id)}" ${rule.enabled ? 'checked' : ''} aria-label="${esc(t('rolesRuleEnabled'))}">`,
     `  <button type="button" class="lane-item-btn" data-action="resp-edit-rule" data-rule-id="${esc(rule.id)}">`,
     `    <span class="ellipsis lane-item-name">${esc(rule.name)}</span>`,
-    modText ? `    <span class="lane-item-mod ellipsis">${esc(modText)}</span>` : '',
+    chipsHtml,
     '  </button>',
     '  <div class="lane-item-acts">',
     '    <div class="hub-popover-wrap">',
     routeModelLabel
-      ? `<button type="button" class="lane-model-pill ellipsis" data-action="toggle-hub-menu" data-menu="move:${esc(rule.id)}" aria-expanded="${menuOpen}" title="${esc(t('laneMoveAria'))}"${state.respSaving ? ' disabled' : ''}><span>${esc(routeModelLabel)}</span><span aria-hidden="true">▾</span></button>`
-      : `<button type="button" class="quiet-btn lane-switch-btn" data-action="toggle-hub-menu" data-menu="move:${esc(rule.id)}" aria-expanded="${menuOpen}" title="${esc(t('laneMoveAria'))}"${state.respSaving ? ' disabled' : ''}>⇄</button>`,
+      ? `<button type="button" class="lane-model-pill ellipsis" data-action="toggle-hub-menu" data-menu="move:${esc(rule.id)}" aria-expanded="${menuOpen}" aria-label="${esc(t('laneMoveAria'))}"${state.respSaving ? ' disabled' : ''}><span class="ellipsis">${esc(routeModelLabel)}</span><span aria-hidden="true">▾</span></button>`
+      : `<button type="button" class="quiet-btn lane-switch-btn" data-action="toggle-hub-menu" data-menu="move:${esc(rule.id)}" aria-expanded="${menuOpen}" aria-label="${esc(t('laneMoveAria'))}"${state.respSaving ? ' disabled' : ''}>⇄</button>`,
     menuOpen ? renderMovePopover(rule, slots, t) : '',
     '    </div>',
-    `    <button type="button" class="quiet-btn danger-text lane-del-btn" data-action="resp-delete-rule" data-rule-id="${esc(rule.id)}" title="${esc(t('rolesDeleteRule'))}"${state.respSaving ? ' disabled' : ''}>${CROSS_SVG}</button>`,
+    `    <button type="button" class="quiet-btn danger-text lane-del-btn" data-action="resp-delete-rule" data-rule-id="${esc(rule.id)}" aria-label="${esc(t('rolesDeleteRule'))}"${state.respSaving ? ' disabled' : ''}>${CROSS_SVG}</button>`,
     '  </div>',
     '</div>',
   ].filter(Boolean).join('\n');

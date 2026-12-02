@@ -203,6 +203,77 @@ function makePresetRules(
     ];
   }
 
+  if (normalizedPreset === 'ultra-dsh') {
+    const dshMainRoute = pickModelFromPool('dsh', ['deepseek-v4.1-flash', 'step-5'], pool);
+    const researchRoute = pickModelFromPool('dsh', ['hy4flash-free', 'deepseek-v4.1-flash'], pool);
+    return [
+      {
+        id: 'main-ultra',
+        name: '全栈主力、核心架构、复杂攻坚与视觉验收',
+        enabled: true,
+        priority: 10,
+        match_description: '日常开发、核心架构、复杂疑难 Bug 攻坚、界面布局交互与最终实机验收',
+        path_globs: [],
+        owner: 'antigravity',
+        backend: '',
+        gateway_id: '',
+        model: '',
+        sandbox: 'workspace-write',
+        reasoning_effort: '',
+        strict_guard: false,
+        notes: 'Ultra 20x 主控原生打穿核心与视觉全栈；严守最小改动、几乎不写测试',
+      },
+      {
+        id: 'review-dsh',
+        name: '关键 Diff 异构交叉 Review',
+        enabled: true,
+        priority: 20,
+        match_description: '关键改动 / git diff 并发安全、边界缺陷与回归风险异构复核',
+        path_globs: [],
+        owner: 'subagent',
+        backend: 'dsh',
+        gateway_id: dshMainRoute.gateway_id,
+        model: dshMainRoute.model,
+        sandbox: 'read-only',
+        reasoning_effort: 'high',
+        strict_guard: false,
+        notes: '只读异构第二视角，仅报 P0/P1 阻断缺陷，禁 nitpick',
+      },
+      {
+        id: 'parallel-dsh',
+        name: '独立无冲突脚本与外围模块并行实现',
+        enabled: true,
+        priority: 25,
+        match_description: '契约清晰、与主线无文件冲突的独立脚本、工具函数与外围模块并行开发',
+        path_globs: [],
+        owner: 'subagent',
+        backend: 'dsh',
+        gateway_id: dshMainRoute.gateway_id,
+        model: dshMainRoute.model,
+        sandbox: 'workspace-write',
+        reasoning_effort: 'high',
+        strict_guard: false,
+        notes: '按契约与类型检查/构建闭环，不写冗余测试',
+      },
+      {
+        id: 'research-offload',
+        name: '大仓只读扫库、长日志盘点与摘要卸载',
+        enabled: true,
+        priority: 30,
+        match_description: '跨模块只读扫库、依赖链路追踪与长日志整理回传',
+        path_globs: [],
+        owner: 'subagent',
+        backend: 'dsh',
+        gateway_id: researchRoute.gateway_id,
+        model: researchRoute.model,
+        sandbox: 'read-only',
+        reasoning_effort: 'medium',
+        strict_guard: false,
+        notes: '零成本卸载大上下文检索，仅返回结构化结论保护主对话',
+      },
+    ];
+  }
+
   // 'balanced' — Multi-engine parallel pipeline
   const parallelRoute = pickModelFromPool('dsh', ['deepseek-v4.1-flash', 'step-5'], pool);
   const researchRoute = pickModelFromPool('dsh', ['hy4flash-free', 'deepseek-v4.1-flash'], pool);
@@ -361,7 +432,7 @@ export function validateResponsibilityConfig(raw: unknown): ResponsibilityConfig
   }
   const c = raw as Record<string, unknown>;
   const presetRaw = String(c.preset || 'custom').trim().toLowerCase();
-  const validPresets = new Set(['flagship', 'balanced', 'budget', 'max-offload', 'conservative', 'dual-engine', 'custom']);
+  const validPresets = new Set(['flagship', 'balanced', 'budget', 'ultra-dsh', 'max-offload', 'conservative', 'dual-engine', 'custom']);
   const preset: ResponsibilityPreset = validPresets.has(presetRaw)
     ? (presetRaw as ResponsibilityPreset)
     : 'custom';

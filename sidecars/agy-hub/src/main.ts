@@ -50,7 +50,7 @@ import {
   loadRuntimeConfig,
   updateRuntimeConfig,
 } from '../../../dist/core/config.js';
-import { compareModelSlugs, invalidateDoctorCache, readCodexModelsCatalog, runDoctor } from '../../../dist/core/doctor.js';
+import { compareModelSlugs, invalidateDoctorCache, patchCachedDoctor, readCodexModelsCatalog, runDoctor } from '../../../dist/core/doctor.js';
 import {
   deleteGatewayProfile,
   listAvailableEngineModels,
@@ -427,7 +427,7 @@ export async function startSidecarApp(launcher?: DirectLauncher) {
       const payload = mergePayload(data, ctx);
       const dataDir = resolveDataDir();
       const saved = saveResponsibilities(dataDir, PLUGIN_ROOT, payload.config ?? payload);
-      invalidateDoctorCache();
+      patchCachedDoctor(dataDir, PLUGIN_ROOT, { responsibilities: saved });
       return jsonResponse({ ok: true, config: saved, compiled_preview: compileAgentsRoutingBlock(saved) });
     } catch (err) {
       return jsonResponse({ ok: false, error: 'invalid_responsibilities', message: (err as Error).message }, 400);
@@ -438,7 +438,7 @@ export async function startSidecarApp(launcher?: DirectLauncher) {
     try {
       const payload = mergePayload(data, ctx);
       const preset = String(payload.preset || '').trim().toLowerCase() as Exclude<ResponsibilityPreset, 'custom'>;
-      if (!['flagship', 'balanced', 'budget', 'max-offload', 'conservative', 'dual-engine'].includes(preset)) {
+      if (!['flagship', 'balanced', 'budget', 'ultra-dsh', 'max-offload', 'conservative', 'dual-engine'].includes(preset)) {
         return jsonResponse({ ok: false, error: 'invalid_preset', message: `Unsupported preset: ${preset}` }, 400);
       }
       const dataDir = resolveDataDir();
@@ -454,7 +454,7 @@ export async function startSidecarApp(launcher?: DirectLauncher) {
             models: g.models || [],
           })),
       });
-      invalidateDoctorCache();
+      patchCachedDoctor(dataDir, PLUGIN_ROOT, { responsibilities: saved });
       return jsonResponse({ ok: true, config: saved, compiled_preview: compileAgentsRoutingBlock(saved) });
     } catch (err) {
       return jsonResponse({ ok: false, error: 'failed', message: (err as Error).message }, 400);
@@ -1204,9 +1204,8 @@ export async function startSidecarApp(launcher?: DirectLauncher) {
     }
 
     try {
-      invalidateDoctorCache();
-      const doctor = await runDoctor({ dataDir, pluginRoot: PLUGIN_ROOT });
-      return jsonResponse({ ok: true, config, doctor }, 200);
+      const doctor = patchCachedDoctor(dataDir, PLUGIN_ROOT, { config });
+      return jsonResponse({ ok: true, config, ...(doctor ? { doctor } : {}) }, 200);
     } catch (err) {
       return jsonResponse({ ok: false, error: 'failed', message: (err as Error).message }, 500);
     }

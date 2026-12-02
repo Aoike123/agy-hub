@@ -108,3 +108,10 @@ export const CHAT_SVG =
   '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
   + '<path d="M2.5 4.2A1.7 1.7 0 0 1 4.2 2.5h7.6a1.7 1.7 0 0 1 1.7 1.7v5.4a1.7 1.7 0 0 1-1.7 1.7H6.2l-2.7 2.2v-2.2h-.3a1.7 1.7 0 0 1-1.7-1.7V4.2z"/>'
   + '</svg>';
+
+export const GRIP_SVG =
+  '<svg width="10" height="12" viewBox="0 0 10 12" fill="currentColor" aria-hidden="true">'
+  + '<circle cx="3" cy="2.5" r="1"/><circle cx="7" cy="2.5" r="1"/>'
+  + '<circle cx="3" cy="6" r="1"/><circle cx="7" cy="6" r="1"/>'
+  + '<circle cx="3" cy="9.5" r="1"/><circle cx="7" cy="9.5" r="1"/>'
+  + '</svg>';

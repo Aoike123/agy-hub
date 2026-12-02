@@ -22,6 +22,8 @@ import type {
   BackendId,
   DoctorReport,
   ModelCatalogEntry,
+  ResponsibilityConfig,
+  RuntimeConfig,
 } from './types.js';
 
 const DOCTOR_CACHE_TTL_MS = 10_000;
@@ -29,6 +31,51 @@ let cachedDoctor: { key: string; at: number; report: DoctorReport } | null = nul
 
 export function invalidateDoctorCache(): void {
   cachedDoctor = null;
+}
+
+export function patchCachedDoctor(
+  dataDir: string,
+  pluginRoot: string,
+  patch: { config?: RuntimeConfig; responsibilities?: ResponsibilityConfig },
+): DoctorReport | null {
+  const key = `${dataDir}|${pluginRoot}`;
+  if (!cachedDoctor || cachedDoctor.key !== key) return null;
+  let report = cachedDoctor.report;
+  if (patch.config) {
+    report = {
+      ...report,
+      checked_at: new Date().toISOString(),
+      defaults: {
+        ...report.defaults,
+        backend: patch.config.default_backend,
+        gateway_id: patch.config.default_gateway_id || report.defaults.gateway_id,
+        model: patch.config.default_model,
+        reasoning_effort: patch.config.default_reasoning_effort,
+        sandbox: patch.config.default_sandbox,
+        timeout_seconds: patch.config.timeout_seconds,
+        lock_model: patch.config.lock_model,
+        lock_reasoning_effort: patch.config.lock_reasoning_effort,
+        param_priority: patch.config.param_priority,
+        auto_update_engines: patch.config.auto_update_engines,
+        engine_enabled: patch.config.engine_enabled,
+        model_params: patch.config.model_params,
+      },
+    };
+  }
+  if (patch.responsibilities) {
+    report = {
+      ...report,
+      checked_at: new Date().toISOString(),
+      responsibilities_count: patch.responsibilities.rules.filter((r) => r.enabled).length,
+      defaults: {
+        ...report.defaults,
+        delegation_model: patch.responsibilities.default_delegation_model || report.defaults.delegation_model,
+        wait_mode: patch.responsibilities.default_wait_mode || report.defaults.wait_mode,
+      },
+    };
+  }
+  cachedDoctor = { key, at: cachedDoctor.at, report };
+  return report;
 }
 
 const DEFAULT_MODEL_REASONING_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];

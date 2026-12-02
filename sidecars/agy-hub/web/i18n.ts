@@ -34,7 +34,7 @@ const DICT = {
     deltaTip: (prev: string) => `Change vs previous cycle (${prev})`,
     moreModels: (n: number) => `${n} more models`,
     accountUsage: 'Codex account usage',
-    localRuns: 'Usage Volume',
+    localRuns: 'Hub Dispatch Usage',
     weeklyLimit: 'Weekly limit',
     shortLimit: '5-hour limit',
     noLimit: 'No limit reported',
@@ -186,7 +186,7 @@ const DICT = {
     volCache: 'Cache read',
     noStats: 'No runs recorded in this window.',
     codexQuotaSectionTitle: 'Codex Account Quota',
-    paramPriorityTitle: 'Parameters & Priority',
+    paramPriorityTitle: 'Execution Settings',
     paramPriorityLbl: 'Parameter Priority',
     paramPriorityPanel: 'Config First',
     paramPriorityRole: 'Rule First',
@@ -194,6 +194,7 @@ const DICT = {
     paramPriorityDescPanel: 'Config settings below take effect directly even if rules or chat prompts specify another depth.',
     paramPriorityDescRole: 'Matched scheduling rule settings override general Config defaults unless overridden per chat.',
     paramPriorityDescCall: 'Choices made for an individual chat or prompt take priority over rules and Config defaults.',
+    unifiedSandboxDesc: 'Applies uniformly to all engines and rules; Read Only blocks edits globally while read-only review rules stay read-only.',
     guardTitle: 'Write Protection',
     guardDesc: 'Prevents the main assistant from directly editing listed folders so changes stay routed cleanly.',
     guardPh: 'Add folder name…',
@@ -205,7 +206,7 @@ const DICT = {
     diagAuth: 'Account',
     diagModel: 'Default model',
     diagEffort: 'Thinking depth',
-    diagSandbox: 'Code permission',
+    diagSandbox: 'Unified Code Permission (All Engines)',
     diagTimeout: 'Task timeout',
     autoUpdateEnginesLbl: 'Auto-update engines',
     sandboxWarn: 'Full access disables write restrictions. Use only when intended.',
@@ -374,6 +375,8 @@ const DICT = {
     rolesPresetBalancedDesc: 'Main plans + Codex core + DSH parallel modules & read-only research',
     rolesPresetBudget: 'Quota Offload',
     rolesPresetBudgetDesc: 'Main UI & decisions, DSH routine & research, Codex key reviews',
+    rolesPresetUltraDsh: 'Ultra + DSH (No Codex)',
+    rolesPresetUltraDshDesc: 'Main assistant owns core & UI; DSH handles cross-review, parallel scripts & free repo scan',
     rolesPresetConservative: 'Main-First',
     rolesPresetConservativeDesc: 'Main assistant handles almost everything; Codex only for hard cases',
     rolesPresetMaxOffload: 'Max Offload',
@@ -395,9 +398,12 @@ const DICT = {
     rolesRuleModel: 'Model',
     rolesRuleSandbox: 'Code permission',
     rolesRuleEffort: 'Thinking depth',
+    rolesRuleReadOnly: 'Read-only review (no code edits)',
+    rolesRuleRoute: 'Engine / Model',
     rolesRuleStrictGuard: 'Protect matched folders',
     rolesRuleStrictGuardHint: 'Block direct main-assistant edits inside these folders',
     rolesRuleNotes: 'Extra guidance',
+    rolesRuleNotesPh: 'Extra guidance, e.g. P0/P1 blocking issues only',
     rolesRuleEnabled: 'Enabled',
     rolesSaveRule: 'Save',
     rolesEditRule: 'Edit',
@@ -408,6 +414,8 @@ const DICT = {
     rolesGatewayDefault: 'Auto by model',
     rolesCompatWarn: 'Note: Codex supports Responses / native account; DSH handles OpenAI & Anthropic providers.',
     rolesSavedNote: 'Routing rules saved and applied.',
+    laneQuickAddConfirm: 'Add',
+    laneReadOnlyShort: 'Read-only',
     // Engines & Nested DSH Providers
     enginesTitle: 'Available Engines',
     enginesSubtitle: 'Enabled engines run concurrently. Manage providers inside DSH below.',
@@ -512,7 +520,7 @@ const DICT = {
     deltaTip: (prev: string) => `较上一周期（${prev}）变化`,
     moreModels: (n: number) => `其他 ${n} 个模型`,
     accountUsage: 'Codex 账号用量',
-    localRuns: '用量统计',
+    localRuns: 'Agy Hub 调度统计',
     weeklyLimit: '每周限额',
     shortLimit: '5 小时限额',
     noLimit: '暂无此限额记录',
@@ -664,7 +672,7 @@ const DICT = {
     volCache: '缓存读取',
     noStats: '当前范围与时段内暂无运行记录。',
     codexQuotaSectionTitle: 'Codex 独立账号额度',
-    paramPriorityTitle: '参数与生效优先级',
+    paramPriorityTitle: '全局执行设置',
     paramPriorityLbl: '生效优先级',
     paramPriorityPanel: '配置优先',
     paramPriorityRole: '规则优先',
@@ -672,6 +680,7 @@ const DICT = {
     paramPriorityDescPanel: '下方配置的思考深度与权限会直接生效，即使分工规则或对话请求写了别的值也会被此处覆盖。',
     paramPriorityDescRole: '命中某条分工规则时优先用该规则的参数，其次采用下方全局配置。',
     paramPriorityDescCall: '单次新建或追问对话中指定的参数最优先，未指定时再按规则或配置兜底。',
+    unifiedSandboxDesc: '统一作用于所有引擎与分工场景；「仅查看」会全局禁止改代码，只读审查规则仍保持只读。',
     guardTitle: '防误改保护',
     guardDesc: '开启后禁止主助手直接手改受保护目录，统一交由引擎按规则处理。',
     guardPh: '输入目录名，如 core…',
@@ -683,7 +692,7 @@ const DICT = {
     diagAuth: '账号状态',
     diagModel: '默认模型',
     diagEffort: '默认思考深度',
-    diagSandbox: '默认修改权限',
+    diagSandbox: '统一代码权限（全部引擎）',
     diagTimeout: '单次超时',
     autoUpdateEnginesLbl: '自动检查并更新引擎',
     sandboxWarn: '完全权限会关闭写入保护，请仅在可信隔离环境使用。',
@@ -852,6 +861,8 @@ const DICT = {
     rolesPresetBalancedDesc: '主控定契约 + Codex 核心 + DSH 并行实现与只读扫库',
     rolesPresetBudget: '保额度卸载',
     rolesPresetBudgetDesc: '主控守视觉与拍板，常规/调研走 DSH，Codex 仅低频关键审查',
+    rolesPresetUltraDsh: 'Ultra 主力（无 Codex）',
+    rolesPresetUltraDshDesc: '主控全包核心攻坚与视觉，DSH 补位异构审查、并行脚本与免费扫库',
     rolesPresetConservative: '轻度辅助',
     rolesPresetConservativeDesc: '主控几乎全包，仅极端疑难与关键 Review 找 Codex',
     rolesPresetMaxOffload: '优先交由引擎',
@@ -873,9 +884,12 @@ const DICT = {
     rolesRuleModel: '指定模型（可选）',
     rolesRuleSandbox: '代码权限',
     rolesRuleEffort: '思考深度',
+    rolesRuleReadOnly: '仅只读审查（不修改代码）',
+    rolesRuleRoute: '归属引擎 / 模型',
     rolesRuleStrictGuard: '同时启用防误改保护',
     rolesRuleStrictGuardHint: '禁止主助手直接编辑命中的目录',
     rolesRuleNotes: '补充要求（可选）',
+    rolesRuleNotesPh: '补充要求，如：仅报 P0/P1 阻断缺陷，禁 nitpick',
     rolesRuleEnabled: '启用',
     rolesSaveRule: '保存',
     rolesEditRule: '编辑',
@@ -886,6 +900,8 @@ const DICT = {
     rolesGatewayDefault: '按模型自动匹配',
     rolesCompatWarn: '提示：Codex 仅配对原生账号或 Responses 通道；OpenAI 兼容与 Anthropic 通道归 DSH 调度。',
     rolesSavedNote: '调度规则已保存并生效。',
+    laneQuickAddConfirm: '添加',
+    laneReadOnlyShort: '只读',
     // Engines & Nested DSH Providers
     enginesTitle: '可用引擎',
     enginesSubtitle: '已启用的引擎默认同时在线，按需在 DSH 下添加模型服务商即可并发调度。',
@@ -1029,27 +1045,15 @@ export function fmtSandbox(sandbox: string, lang: Lang): string {
 
 export function fmtEffort(effort: string, lang: Lang): string {
   const norm = String(effort ?? '').trim().toLowerCase();
-  if (lang === 'zh') {
-    if (norm === '' || norm === 'auto') return '跟随模型';
-    if (norm === 'none') return '关闭';
-    if (norm === 'minimal') return '极轻';
-    if (norm === 'low') return '轻';
-    if (norm === 'medium') return '中';
-    if (norm === 'high') return '深';
-    if (norm === 'xhigh') return '极深';
-    if (norm === 'max') return '最高';
-    if (norm === 'ultra') return '极限';
-  } else {
-    if (norm === '' || norm === 'auto') return 'Auto';
-    if (norm === 'none') return 'Off';
-    if (norm === 'minimal') return 'Minimal';
-    if (norm === 'low') return 'Low';
-    if (norm === 'medium') return 'Medium';
-    if (norm === 'high') return 'High';
-    if (norm === 'xhigh') return 'Deep';
-    if (norm === 'max') return 'Max';
-    if (norm === 'ultra') return 'Ultra';
-  }
+  if (norm === '' || norm === 'auto') return lang === 'zh' ? '跟随默认' : 'Default';
+  if (norm === 'none') return lang === 'zh' ? '关闭 (None)' : 'Off';
+  if (norm === 'minimal') return 'Minimal';
+  if (norm === 'low') return 'Low';
+  if (norm === 'medium') return 'Medium';
+  if (norm === 'high') return 'High';
+  if (norm === 'xhigh') return 'XHigh';
+  if (norm === 'max') return 'Max';
+  if (norm === 'ultra') return 'Ultra';
   return effort;
 }
 

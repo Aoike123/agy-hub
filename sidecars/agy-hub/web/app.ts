@@ -64,7 +64,6 @@ import {
   type GatewayProtocol,
   type HistoryRecord,
   type Lang,
-  type ParamPriority,
   type ProviderTemplateId,
   type QueuedFollowup,
   type ResponsibilityOwner,
@@ -1506,27 +1505,47 @@ async function boot(): Promise<void> {
     render(true);
   }
 
+  function syncEditingRuleDraftFromDom(): void {
+    if (!state.respEditingRule) return;
+    const form = getElById('resp-rule-form') as HTMLFormElement | null;
+    if (!form) return;
+    const nameInp = form.querySelector('input[name="name"]') as HTMLInputElement | null;
+    const notesInp = form.querySelector('input[name="notes"]') as HTMLInputElement | null;
+    if (nameInp) state.respEditingRule.name = nameInp.value;
+    if (notesInp) state.respEditingRule.notes = notesInp.value;
+  }
+
+  let respSaveSeq = 0;
+
   async function saveResponsibilitiesObject(nextCfg: NonNullable<AppState['responsibilities']>): Promise<void> {
-    state.respSaving = true;
-    state.respNote = t('saving');
+    const prevCfg = state.responsibilities;
+    const seq = ++respSaveSeq;
+    state.responsibilities = nextCfg;
+    state.respNote = '';
     state.respNoteErr = false;
+    state.respEditingRule = null;
+    state.respIsNewRule = false;
     render(true);
     try {
       const res = await saveResponsibilitiesApi(nextCfg);
       if (!res?.ok) throw new Error('Save failed');
-      state.responsibilities = res.config;
-      state.respPreview = res.compiled_preview || '';
-      state.respNote = t('rolesSavedNote');
-      state.respNoteErr = false;
-      state.respEditingRule = null;
-      state.respIsNewRule = false;
-      await loadDoctor(true);
+      if (seq === respSaveSeq) {
+        state.responsibilities = res.config;
+        state.respPreview = res.compiled_preview || '';
+        state.respNote = t('rolesSavedNote');
+        state.respNoteErr = false;
+      }
     } catch (err) {
-      state.respNote = err instanceof Error ? err.message : String(err);
-      state.respNoteErr = true;
+      if (seq === respSaveSeq) {
+        if (prevCfg) state.responsibilities = prevCfg;
+        state.respNote = err instanceof Error ? err.message : String(err);
+        state.respNoteErr = true;
+      }
     } finally {
-      state.respSaving = false;
-      render(true);
+      if (seq === respSaveSeq) {
+        state.respSaving = false;
+        render(true);
+      }
     }
   }
 
@@ -1995,15 +2014,37 @@ async function boot(): Promise<void> {
     patch: ConfigPatch,
     successNoteKey: 'saved' | 'switchedNextCall' = 'saved'
   ): Promise<void> {
-    if (state.configSaving) return;
-    state.configSaving = true;
-    state.configNoteKey = 'saving';
+    const prevDoctor = state.doctor;
+    const mergedEngineEnabled = patch.engine_enabled !== undefined
+      ? ({ codex: true, dsh: true, ...(state.doctor?.defaults?.engine_enabled || {}), ...patch.engine_enabled } as Record<BackendId, boolean>)
+      : undefined;
+    if (state.doctor?.defaults) {
+      state.doctor = {
+        ...state.doctor,
+        defaults: {
+          ...state.doctor.defaults,
+          ...(patch.default_backend !== undefined ? { backend: patch.default_backend } : {}),
+          ...(patch.default_gateway_id !== undefined ? { gateway_id: patch.default_gateway_id } : {}),
+          ...(patch.default_model !== undefined ? { model: patch.default_model } : {}),
+          ...(patch.default_reasoning_effort !== undefined ? { reasoning_effort: patch.default_reasoning_effort } : {}),
+          ...(patch.default_sandbox !== undefined ? { sandbox: patch.default_sandbox } : {}),
+          ...(patch.timeout_seconds !== undefined ? { timeout_seconds: patch.timeout_seconds } : {}),
+          ...(patch.lock_model !== undefined ? { lock_model: patch.lock_model } : {}),
+          ...(patch.lock_reasoning_effort !== undefined ? { lock_reasoning_effort: patch.lock_reasoning_effort } : {}),
+          ...(patch.param_priority !== undefined ? { param_priority: patch.param_priority } : {}),
+          ...(patch.auto_update_engines !== undefined ? { auto_update_engines: patch.auto_update_engines } : {}),
+          ...(mergedEngineEnabled !== undefined ? { engine_enabled: mergedEngineEnabled } : {}),
+        },
+      };
+    }
+    state.configNoteKey = '';
     state.configNoteRaw = '';
     state.configNoteErr = false;
     render(true);
     try {
       const res = await updateConfigApi(patch);
       if (!res || !res.ok) {
+        if (prevDoctor) state.doctor = prevDoctor;
         state.configNoteKey = '';
         state.configNoteRaw = res?.message || res?.error || 'Config update failed';
         state.configNoteErr = true;
@@ -2013,8 +2054,31 @@ async function boot(): Promise<void> {
           state.doctor = res.doctor;
           state.doctorError = '';
           state.doctorLoading = false;
-        } else {
-          await loadDoctor();
+        } else if (res.config && state.doctor?.defaults) {
+          const syncedEngineEnabled = res.config.engine_enabled
+            ? ({ codex: true, dsh: true, ...res.config.engine_enabled } as Record<BackendId, boolean>)
+            : state.doctor.defaults.engine_enabled;
+          state.doctor = {
+            ...state.doctor,
+            defaults: {
+              ...state.doctor.defaults,
+              backend: res.config.default_backend,
+              gateway_id: res.config.default_gateway_id || state.doctor.defaults.gateway_id,
+              model: res.config.default_model,
+              reasoning_effort: res.config.default_reasoning_effort,
+              sandbox: res.config.default_sandbox,
+              timeout_seconds: res.config.timeout_seconds,
+              lock_model: res.config.lock_model,
+              lock_reasoning_effort: res.config.lock_reasoning_effort,
+              param_priority: res.config.param_priority,
+              auto_update_engines: res.config.auto_update_engines,
+              engine_enabled: syncedEngineEnabled,
+            },
+          };
+        }
+        if (mergedEngineEnabled && state.enginesOverview) {
+          state.enginesOverview = { ...state.enginesOverview, engine_enabled: mergedEngineEnabled };
+          void loadEnginesOverview().then(() => render());
         }
         state.settingsTimeoutDraft = null;
         state.settingsTimeoutCustomOpen = false;
@@ -2036,6 +2100,7 @@ async function boot(): Promise<void> {
         }
       }
     } catch (err) {
+      if (prevDoctor) state.doctor = prevDoctor;
       state.configNoteKey = '';
       state.configNoteRaw = err instanceof Error ? err.message : String(err);
       state.configNoteErr = true;
@@ -2377,6 +2442,7 @@ async function boot(): Promise<void> {
       if (!target || typeof target.closest !== 'function') return;
 
       if (state.openHubMenu && !target.closest('.hub-popover-wrap')) {
+        syncEditingRuleDraftFromDom();
         state.openHubMenu = '';
         render(true);
       }
@@ -2735,15 +2801,6 @@ async function boot(): Promise<void> {
         return;
       }
 
-      const priBtn = target.closest('[data-control-priority]') as HTMLElement | null;
-      if (priBtn && priBtn.dataset.controlPriority) {
-        const pri = priBtn.dataset.controlPriority as ParamPriority;
-        if (pri === 'panel' || pri === 'role' || pri === 'call') {
-          void applyConfigPatch({ param_priority: pri });
-        }
-        return;
-      }
-
       if (target.closest('[data-testid="auto-update-engines-toggle"]')) {
         const cur = state.doctor?.defaults?.auto_update_engines !== false;
         void applyConfigPatch({ auto_update_engines: !cur });
@@ -2940,6 +2997,7 @@ async function boot(): Promise<void> {
       // --- Roles / Responsibilities Handlers (Nested Engine->Model Tree + Dark Popover) ---
       const hubMenuBtn = target.closest('[data-action="toggle-hub-menu"]') as HTMLElement | null;
       if (hubMenuBtn && hubMenuBtn.dataset.menu) {
+        syncEditingRuleDraftFromDom();
         const nextMenu = hubMenuBtn.dataset.menu;
         state.openHubMenu = state.openHubMenu === nextMenu ? '' : nextMenu;
         render(true);
@@ -2955,6 +3013,24 @@ async function boot(): Promise<void> {
           r.id === rid ? applyTargetToRule(r, targetStr) : r
         ));
         void saveResponsibilitiesObject({ ...state.responsibilities, preset: 'custom', rules: nextRules });
+        return;
+      }
+
+      const editRouteBtn = target.closest('[data-action="edit-rule-route"]') as HTMLElement | null;
+      if (editRouteBtn && state.respEditingRule) {
+        syncEditingRuleDraftFromDom();
+        const targetStr = editRouteBtn.dataset.target || 'antigravity';
+        state.respEditingRule = applyTargetToRule(state.respEditingRule, targetStr);
+        state.openHubMenu = '';
+        render(true);
+        return;
+      }
+
+      const editEffortBtn = target.closest('[data-action="edit-rule-effort"]') as HTMLElement | null;
+      if (editEffortBtn && state.respEditingRule) {
+        syncEditingRuleDraftFromDom();
+        state.respEditingRule.reasoning_effort = editEffortBtn.dataset.effort ?? '';
+        render(true);
         return;
       }
 
@@ -2977,14 +3053,13 @@ async function boot(): Promise<void> {
         state.respNoteErr = false;
         render(true);
         void applyResponsibilityPresetApi(preset)
-          .then(async (res) => {
+          .then((res) => {
             if (res?.ok && res.config) {
               state.responsibilities = res.config;
               state.respPreview = res.compiled_preview || '';
               state.respNote = t('rolesSavedNote');
               state.respNoteErr = false;
               state.respEditingRule = null;
-              await loadDoctor(true);
             }
           })
           .catch((err) => {
@@ -3053,8 +3128,14 @@ async function boot(): Promise<void> {
         if (found) {
           state.respIsNewRule = false;
           state.respQuickAddLane = null;
+          state.respQuickAddTarget = '';
+          state.openHubMenu = '';
           state.respEditingRule = { ...found, path_globs: [...found.path_globs] };
           render(true);
+          requestAnimationFrame(() => {
+            const inp = getElById('resp-rule-form')?.querySelector('input[name="name"]') as HTMLInputElement | null;
+            inp?.focus();
+          });
         }
         return;
       }
@@ -3062,6 +3143,7 @@ async function boot(): Promise<void> {
       if (target.closest('[data-action="resp-cancel-edit"]')) {
         state.respEditingRule = null;
         state.respIsNewRule = false;
+        state.openHubMenu = '';
         render(true);
         return;
       }
@@ -3474,15 +3556,10 @@ async function boot(): Promise<void> {
       const target = ev.target as HTMLElement | null;
       if (!target) return;
 
-      if (target.id === 'settings-model-select') {
-        const val = (target as HTMLSelectElement).value;
-        void applyConfigPatch({ default_model: val });
-        return;
-      }
-
-      if (target.id === 'effort-select') {
-        const sel = target as HTMLSelectElement;
-        void applyConfigPatch({ reasoning_effort: sel.value });
+      if (target.matches?.('[data-action="edit-rule-readonly"]') && state.respEditingRule) {
+        syncEditingRuleDraftFromDom();
+        state.respEditingRule.sandbox = (target as HTMLInputElement).checked ? 'read-only' : 'workspace-write';
+        render(true);
         return;
       }
 
@@ -3497,14 +3574,13 @@ async function boot(): Promise<void> {
         state.respQuickAddLane = null;
         render(true);
         void applyResponsibilityPresetApi(preset)
-          .then(async (res) => {
+          .then((res) => {
             if (res?.ok && res.config) {
               state.responsibilities = res.config;
               state.respPreview = res.compiled_preview || '';
               state.respNote = t('rolesSavedNote');
               state.respNoteErr = false;
               state.respEditingRule = null;
-              await loadDoctor(true);
             }
           })
           .catch((err) => {
@@ -3630,21 +3706,28 @@ async function boot(): Promise<void> {
         const nameVal = String(fd.get('name') || '').trim();
         const routeRaw = fd.has('route_target') ? String(fd.get('route_target') || 'antigravity') : '';
         const routed = routeRaw ? decodeRouteTarget(routeRaw) : null;
+        const roCheck = form.querySelector('input[name="read_only"]') as HTMLInputElement | null;
+        const resolvedSandbox: SandboxMode = state.respEditingRule.owner === 'antigravity'
+          ? state.respEditingRule.sandbox
+          : roCheck
+            ? (roCheck.checked ? 'read-only' : 'workspace-write')
+            : (fd.has('sandbox')
+                ? (String(fd.get('sandbox') || 'workspace-write') as SandboxMode)
+                : state.respEditingRule.sandbox);
         const updatedRule: ResponsibilityRule = {
           ...state.respEditingRule,
           name: nameVal,
           match_description: nameVal || state.respEditingRule.match_description,
           path_globs: state.respEditingRule.path_globs || [],
           ...(routed || {}),
-          sandbox: fd.has('sandbox')
-            ? (String(fd.get('sandbox') || 'workspace-write') as SandboxMode)
-            : state.respEditingRule.sandbox,
+          sandbox: resolvedSandbox,
           reasoning_effort: fd.has('reasoning_effort')
             ? String(fd.get('reasoning_effort') || '')
             : state.respEditingRule.reasoning_effort,
           strict_guard: false,
           notes: String(fd.get('notes') || '').trim(),
         };
+        state.openHubMenu = '';
         const existingIdx = state.responsibilities.rules.findIndex((r) => r.id === updatedRule.id);
         const nextRules = existingIdx >= 0
           ? state.responsibilities.rules.map((r, i) => (i === existingIdx ? updatedRule : r))
@@ -3716,7 +3799,12 @@ async function boot(): Promise<void> {
     // Drag-and-drop nested Engine -> Model tree transfers for Config rules
     let dragRuleId = '';
     root.addEventListener('dragstart', (ev: DragEvent) => {
-      const row = (ev.target as HTMLElement | null)?.closest('[data-drag-rule-id]') as HTMLElement | null;
+      const targetEl = ev.target as HTMLElement | null;
+      if (targetEl?.closest?.('input, button, select, textarea, .lane-editor, .hub-popover-menu')) {
+        ev.preventDefault();
+        return;
+      }
+      const row = targetEl?.closest('[data-drag-rule-id]') as HTMLElement | null;
       if (!row || !row.dataset.dragRuleId) return;
       dragRuleId = row.dataset.dragRuleId;
       state.openHubMenu = '';
@@ -3879,6 +3967,26 @@ async function boot(): Promise<void> {
     root.addEventListener('keydown', (ev: KeyboardEvent) => {
       const target = ev.target as HTMLElement | null;
       if (!target) return;
+      if (ev.key === 'Escape') {
+        if (target.id === 'lane-quick-input' || target.closest('#lane-quick-form')) {
+          ev.preventDefault();
+          state.respQuickAddTarget = '';
+          state.respQuickAddLane = null;
+          render(true);
+          return;
+        }
+        if (target.closest('#resp-rule-form')) {
+          ev.preventDefault();
+          if (state.openHubMenu) {
+            state.openHubMenu = '';
+          } else {
+            state.respEditingRule = null;
+            state.respIsNewRule = false;
+          }
+          render(true);
+          return;
+        }
+      }
       if (target.id === 'dsh-manual-model' && ev.key === 'Enter') {
         ev.preventDefault();
         const addBtn = queryEl('[data-action="dsh-add-manual-model"]');
