@@ -58,12 +58,13 @@ const requiredOutputs = [
   'dist/web/api.js',
   'dist/web/app.js',
   'dist/web/views/controls.js',
+  'dist/web/views/engines.js',
   'dist/web/views/responsibilities.js',
-  'dist/web/views/gateways.js',
-  'dist/web/views/runtimes.js',
   'dist/web/views/run-tree.js',
   'dist/web/views/run-detail.js',
   'dist/web/views/review-drawer.js',
+  'dist/web/views/stats.js',
+  'dist/web/views/status-strip.js',
 ];
 
 for (const rel of requiredOutputs) {

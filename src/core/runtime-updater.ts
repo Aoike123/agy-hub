@@ -159,10 +159,19 @@ export async function checkAllRuntimesStatus(options: {
         allPkgs.add(pkg);
       }
     }
+    const regEnv = (env.npm_config_registry || env.NPM_CONFIG_REGISTRY || '').trim();
+    const hasCustomRegistry = Boolean(regEnv) || registry !== 'https://registry.npmjs.org';
     const pkgResults: Record<string, { latest: string | null; error?: string }> = {};
     await Promise.all(
       [...allPkgs].map(async (pkgName) => {
-        const res = await fetchNpmDistTags(pkgName, { registry, fetchFn: options.fetchFn });
+        let res = await fetchNpmDistTags(pkgName, { registry, fetchFn: options.fetchFn });
+        if (!res.ok && !hasCustomRegistry) {
+          const mirrorRes = await fetchNpmDistTags(pkgName, {
+            registry: 'https://registry.npmmirror.com',
+            fetchFn: options.fetchFn,
+          });
+          if (mirrorRes.ok) res = mirrorRes;
+        }
         pkgResults[pkgName] = {
           latest: res.ok ? (res.distTags.latest || null) : null,
           ...(res.error ? { error: res.error } : {}),

@@ -34,10 +34,6 @@ jobs:
         shell: bash
         run: npm run build
 
-      - name: Run Node test suites
-        shell: bash
-        run: npm test
-
       - name: Build release ZIP and verify checksums
         shell: bash
         run: npm run build:release

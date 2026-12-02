@@ -65,7 +65,6 @@ if [ -z "$TARGET_DIR" ]; then
 else
   PLUGINS_ROOT="$(dirname "$TARGET_DIR")"
 fi
-LEGACY_TARGET_DIR="${PLUGINS_ROOT}/agy-codex"
 
 if [ "$SHOW_HELP" -eq 1 ]; then
   cat <<EOF
@@ -78,12 +77,68 @@ Options:
   --dry-run, -n         Preview planned actions and target paths without modifying files
   --local, -l           Build and install from the checked-out local repository
   --target-dir <dir>    Override target plugin installation directory
-  --skip-cli-setup      Skip upstream CLI pulls (Minimal DSH & Codex CLI)
+  --skip-cli-setup      Skip upstream CLI pulls (DSH & Codex CLI)
   --verify-checksum     Verify SHA256SUMS.txt in remote download mode
   --help, -h            Show this help message and exit
 EOF
   exit 0
 fi
+
+NODE_BIN=""
+NODE_IS_ELECTRON=0
+resolve_node_runtime() {
+  local candidates=()
+  if [ -n "${AGY_HUB_NODE_BIN:-}" ]; then
+    candidates+=("${AGY_HUB_NODE_BIN}")
+  fi
+  candidates+=(
+    "/Applications/Antigravity.app/Contents/MacOS/Antigravity"
+    "${HOME}/Applications/Antigravity.app/Contents/MacOS/Antigravity"
+    "/usr/share/antigravity/antigravity"
+    "/opt/antigravity/antigravity"
+    "${HOME}/.local/share/antigravity/antigravity"
+  )
+  if command -v antigravity >/dev/null 2>&1; then
+    candidates+=("$(command -v antigravity)")
+  fi
+  if command -v node >/dev/null 2>&1; then
+    candidates+=("$(command -v node)")
+  fi
+
+  local cand ver major is_elec
+  for cand in "${candidates[@]}"; do
+    [ -x "$cand" ] || continue
+    case "$(basename "$cand" | tr '[:upper:]' '[:lower:]')" in
+      *antigravity*|*electron*) is_elec=1 ;;
+      *) is_elec=0 ;;
+    esac
+    if [ "$is_elec" -eq 1 ]; then
+      ver="$(ELECTRON_RUN_AS_NODE=1 "$cand" -p 'process.versions.node' 2>/dev/null || true)"
+    else
+      ver="$(env -u ELECTRON_RUN_AS_NODE "$cand" -p 'process.versions.node' 2>/dev/null || true)"
+    fi
+    major="${ver%%.*}"
+    if [ -n "$major" ] && [ "$major" -ge 24 ] 2>/dev/null; then
+      NODE_BIN="$cand"
+      NODE_IS_ELECTRON="$is_elec"
+      return 0
+    fi
+    if [ "$is_elec" -eq 0 ] && [ -n "$major" ] && [ "$major" -ge 20 ] 2>/dev/null; then
+      NODE_BIN="$cand"
+      NODE_IS_ELECTRON=0
+      return 0
+    fi
+  done
+  return 1
+}
+
+run_node() {
+  if [ "$NODE_IS_ELECTRON" -eq 1 ]; then
+    ELECTRON_RUN_AS_NODE=1 "$NODE_BIN" "$@"
+  else
+    env -u ELECTRON_RUN_AS_NODE "$NODE_BIN" "$@"
+  fi
+}
 
 if [ -n "$VERSION" ]; then
   case "$VERSION" in
@@ -107,40 +162,40 @@ elif [ "$LOCAL_MODE" -eq 1 ]; then
 fi
 
 if [ "$DRY_RUN" -eq 1 ]; then
-  echo "[dry-run] Agy Hub installer (pure Node >= 20, zero Python)"
+  echo "[dry-run] Agy Hub installer (Antigravity Node 24 first, zero legacy baggage)"
+  if resolve_node_runtime; then
+    echo "[dry-run] Runtime:      ${NODE_BIN} (electron=${NODE_IS_ELECTRON})"
+  fi
   if [ "$LOCAL_MODE" -eq 1 ]; then
-    echo "[dry-run] Mode:         local"
-    echo "[dry-run] Local source: ${REPO_ROOT}"
+    echo "[dry-run] Mode:         local (${REPO_ROOT})"
   else
-    echo "[dry-run] Mode:         remote"
-    echo "[dry-run] Download URL: ${URL}"
+    echo "[dry-run] Mode:         remote (${URL})"
   fi
-  echo "[dry-run] Repository:   ${REPO}"
   echo "[dry-run] Target dir:   ${TARGET_DIR}"
-  if [ -e "$LEGACY_TARGET_DIR" ]; then
-    echo "[dry-run] Legacy plugin dir would be cleaned up: ${LEGACY_TARGET_DIR}"
-  fi
-  echo "[dry-run] Would run migration: node bin/run-node.cjs dist/cli.mjs migrate"
   if [ "$SKIP_CLI_SETUP" -eq 0 ]; then
-    echo "[dry-run] Would pull upstream CLIs (no backup): Minimal DSH (--omit=optional headless) and Codex CLI"
+    echo "[dry-run] Would pull upstream CLIs (atomic staging, no backup): DSH and Codex CLI"
   fi
   exit 0
 fi
 
+if ! resolve_node_runtime; then
+  echo "Error: unable to locate Antigravity built-in Node 24 or system Node >= 20." >&2
+  exit 1
+fi
+echo "Using runtime: ${NODE_BIN} (electron=${NODE_IS_ELECTRON})"
+
 if [ "$LOCAL_MODE" -eq 0 ]; then
-  for cmd in curl unzip node; do
+  for cmd in curl unzip; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
-      echo "Error: '$cmd' is required. Please install $cmd (Node >= 20) and re-run." >&2
+      echo "Error: '$cmd' is required." >&2
       exit 1
     fi
   done
 else
-  for cmd in node unzip; do
-    if ! command -v "$cmd" >/dev/null 2>&1; then
-      echo "Error: '$cmd' is required for --local install." >&2
-      exit 1
-    fi
-  done
+  if ! command -v unzip >/dev/null 2>&1; then
+    echo "Error: 'unzip' is required for --local install." >&2
+    exit 1
+  fi
 fi
 
 TMP_DIR="$(mktemp -d)"
@@ -164,8 +219,8 @@ if [ "$LOCAL_MODE" -eq 1 ]; then
   fi
   RUN_NODE="${REPO_ROOT}/bin/run-node.cjs"
   echo "Building local Agy Hub release package..."
-  node "$RUN_NODE" --build
-  node "$RUN_NODE" "${REPO_ROOT}/scripts/dist/build-release.mjs" --out-dir "$TMP_DIR"
+  (cd "$REPO_ROOT" && run_node "$RUN_NODE" --build)
+  (cd "$REPO_ROOT" && run_node "$RUN_NODE" "${REPO_ROOT}/scripts/dist/build-release.mjs" --out-dir "$TMP_DIR")
 else
   echo "Downloading Agy Hub (${URL})..."
   curl -fsSL "$URL" -o "$ZIP_PATH"
@@ -209,6 +264,17 @@ if [ -d "${SRC_DIR}/agents" ] && find "${SRC_DIR}/agents" -type f -name "*.md" |
   exit 1
 fi
 
+PREV_HOOK_ENABLED=0
+if [ -f "${TARGET_DIR}/hooks.json" ]; then
+  if run_node -e '
+    const fs = require("node:fs");
+    const h = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+    process.exit(h["agy-hub-path-guard"]?.enabled === true ? 0 : 1);
+  ' "${TARGET_DIR}/hooks.json" 2>/dev/null; then
+    PREV_HOOK_ENABLED=1
+  fi
+fi
+
 STAGE_DIR="$(mktemp -d "${PLUGINS_ROOT}/.agy-hub-stage.XXXXXX")"
 rm -rf "$STAGE_DIR"
 cp -R "$SRC_DIR" "$STAGE_DIR"
@@ -234,36 +300,44 @@ else
   exit 1
 fi
 
-if [ "$LEGACY_TARGET_DIR" != "$TARGET_DIR" ] && [ -e "$LEGACY_TARGET_DIR" ]; then
-  if [ -f "${LEGACY_TARGET_DIR}/hooks.json" ] && [ -f "${TARGET_DIR}/hooks.json" ]; then
-    node -e '
-      const fs = require("node:fs");
-      const [legacyPath, targetPath] = process.argv.slice(1);
+if [ "$NODE_IS_ELECTRON" -eq 1 ] || [ "$PREV_HOOK_ENABLED" -eq 1 ]; then
+  run_node -e '
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const [targetDir, nodeBin, isElec, prevHook] = process.argv.slice(1);
+    if (isElec === "1") {
       try {
-        const oldHooks = JSON.parse(fs.readFileSync(legacyPath, "utf8"));
-        if (oldHooks["codex-path-guard"] && oldHooks["codex-path-guard"].enabled === true) {
-          const nextHooks = JSON.parse(fs.readFileSync(targetPath, "utf8"));
-          if (nextHooks["agy-hub-path-guard"]) {
-            nextHooks["agy-hub-path-guard"].enabled = true;
-            fs.writeFileSync(targetPath, JSON.stringify(nextHooks, null, 2) + "\n", "utf8");
-          }
-        }
+        const mcpPath = path.join(targetDir, "mcp_config.json");
+        const mcp = JSON.parse(fs.readFileSync(mcpPath, "utf8"));
+        mcp.mcpServers["agy-hub"].command = nodeBin;
+        mcp.mcpServers["agy-hub"].args = ["${PLUGIN_ROOT}/dist/mcp/server.mjs"];
+        mcp.mcpServers["agy-hub"].env = Object.assign({}, mcp.mcpServers["agy-hub"].env, { ELECTRON_RUN_AS_NODE: "1" });
+        fs.writeFileSync(mcpPath, JSON.stringify(mcp, null, 2) + "\n", "utf8");
       } catch {}
-    ' "${LEGACY_TARGET_DIR}/hooks.json" "${TARGET_DIR}/hooks.json" || true
-  fi
-  echo "Removing legacy agy-codex plugin folder: ${LEGACY_TARGET_DIR}"
-  rm -rf "$LEGACY_TARGET_DIR" || true
+    }
+    try {
+      const hooksPath = path.join(targetDir, "hooks.json");
+      const hooks = JSON.parse(fs.readFileSync(hooksPath, "utf8"));
+      if (prevHook === "1" && hooks["agy-hub-path-guard"]) {
+        hooks["agy-hub-path-guard"].enabled = true;
+      }
+      if (isElec === "1" && Array.isArray(hooks["agy-hub-path-guard"]?.PreToolUse)) {
+        const cmd = `ELECTRON_RUN_AS_NODE=1 ${JSON.stringify(nodeBin)} ${JSON.stringify(path.join(targetDir, "dist/hooks/guard-paths.mjs"))}`;
+        for (const r of hooks["agy-hub-path-guard"].PreToolUse) {
+          for (const hk of (r.hooks || [])) hk.command = cmd;
+        }
+      }
+      fs.writeFileSync(hooksPath, JSON.stringify(hooks, null, 2) + "\n", "utf8");
+    } catch {}
+  ' "$TARGET_DIR" "$NODE_BIN" "$NODE_IS_ELECTRON" "$PREV_HOOK_ENABLED" || true
 fi
 
 chmod +x "${TARGET_DIR}/scripts/install.sh" || true
 
-echo "Running one-time data migration (if legacy agy-codex data exists)..."
-node "${TARGET_DIR}/bin/run-node.cjs" "${TARGET_DIR}/dist/cli.mjs" migrate >/dev/null 2>&1 || true
-
 if [ "$SKIP_CLI_SETUP" -eq 0 ]; then
-  echo "Pulling upstream CLI engines (Minimal DSH + Codex CLI, no backup)..."
-  node "${TARGET_DIR}/bin/run-node.cjs" "${TARGET_DIR}/dist/cli.mjs" runtime install dsh || echo "Warning: Minimal DSH pull skipped/failed"
-  node "${TARGET_DIR}/bin/run-node.cjs" "${TARGET_DIR}/dist/cli.mjs" runtime install codex || echo "Warning: Codex CLI pull skipped/failed"
+  echo "Pulling upstream CLI engines (DSH + Codex CLI, atomic staging, no backup)..."
+  run_node "${TARGET_DIR}/bin/run-node.cjs" "${TARGET_DIR}/dist/cli.mjs" runtime install dsh || echo "Warning: DSH pull skipped/failed"
+  run_node "${TARGET_DIR}/bin/run-node.cjs" "${TARGET_DIR}/dist/cli.mjs" runtime install codex || echo "Warning: Codex CLI pull skipped/failed"
 fi
 
 echo ""

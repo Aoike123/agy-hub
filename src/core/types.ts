@@ -99,6 +99,12 @@ export interface ResponsibilityConfig {
   updated_at: string;
 }
 
+export type ParamPriority = 'panel' | 'role' | 'call';
+export interface ModelParamConfig {
+  reasoning_effort?: ReasoningEffort;
+  override_caller?: boolean;
+}
+
 export interface RuntimeConfig {
   schema_version: 2;
   default_backend: BackendSelection;
@@ -113,6 +119,10 @@ export interface RuntimeConfig {
   delegation_model: DelegationModel;
   wait_mode: WaitMode;
   guard_dirs: string[];
+  param_priority: ParamPriority;
+  auto_update_engines: boolean;
+  engine_enabled: Record<BackendId, boolean>;
+  model_params: Record<string, ModelParamConfig>;
   updated_at: string;
 }
 
@@ -131,6 +141,10 @@ export interface ConfigPatch {
   wait_mode?: WaitMode;
   guard_dirs?: string[];
   hook_enabled?: boolean;
+  param_priority?: ParamPriority;
+  auto_update_engines?: boolean;
+  engine_enabled?: Partial<Record<BackendId, boolean>>;
+  model_params?: Record<string, ModelParamConfig | null>;
 }
 
 export interface UsageTotals {
@@ -329,6 +343,10 @@ export interface DoctorReport {
     lock_reasoning_effort: boolean;
     delegation_model: DelegationModel;
     wait_mode: WaitMode;
+    param_priority?: ParamPriority;
+    auto_update_engines?: boolean;
+    engine_enabled?: Record<BackendId, boolean>;
+    model_params?: Record<string, ModelParamConfig>;
   };
   hook: {
     name: string;

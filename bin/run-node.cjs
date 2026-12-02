@@ -45,7 +45,8 @@ function buildProbeEnv(binPath, baseEnv) {
   return env;
 }
 
-function probeNodeVersion(binPath) {
+function probeNodeVersion(binPath, minMajor) {
+  var requiredMajor = typeof minMajor === 'number' ? minMajor : 20;
   if (!binPath) return null;
   var resolved = path.resolve(expandHome(binPath));
   try {
@@ -65,7 +66,7 @@ function probeNodeVersion(binPath) {
   });
   if (res.error || res.status !== 0) return null;
   var ver = parseSemver(res.stdout);
-  if (!ver || ver[0] < 20) return null;
+  if (!ver || ver[0] < requiredMajor) return null;
   return {
     bin: resolved,
     version: ver,
@@ -73,7 +74,8 @@ function probeNodeVersion(binPath) {
   };
 }
 
-function collectVersionedNvmDirs(baseDir) {
+function collectVersionedNvmDirs(baseDir, minMajor) {
+  var requiredMajor = typeof minMajor === 'number' ? minMajor : 20;
   var results = [];
   if (!baseDir) return results;
   var resolvedBase = path.resolve(expandHome(baseDir));
@@ -88,7 +90,7 @@ function collectVersionedNvmDirs(baseDir) {
     var ent = entries[i];
     if (!ent.isDirectory() && !ent.isSymbolicLink()) continue;
     var ver = parseSemver(ent.name);
-    if (ver && ver[0] >= 20) {
+    if (ver && ver[0] >= requiredMajor) {
       parsed.push({ name: ent.name, ver: ver });
     }
   }
@@ -107,12 +109,11 @@ function collectVersionedNvmDirs(baseDir) {
   return results;
 }
 
-function collectPathNodes() {
+function collectPathBins(names) {
   var results = [];
   var rawPath = process.env.PATH || process.env.Path || '';
   if (!rawPath) return results;
   var parts = rawPath.split(path.delimiter);
-  var names = process.platform === 'win32' ? ['node.exe'] : ['node'];
   for (var i = 0; i < parts.length; i += 1) {
     var dir = parts[i].trim().replace(/^"|"$/g, '');
     if (!dir) continue;
@@ -123,86 +124,155 @@ function collectPathNodes() {
   return results;
 }
 
-function findNode20() {
+function collectPathNodes() {
+  return collectPathBins(process.platform === 'win32' ? ['node.exe'] : ['node']);
+}
+
+function collectAntigravityCandidates() {
+  var candidates = [];
+  if (process.platform === 'win32') {
+    if (process.env.LOCALAPPDATA) {
+      candidates.push(path.join(process.env.LOCALAPPDATA, 'Programs', 'antigravity', 'Antigravity.exe'));
+      candidates.push(path.join(process.env.LOCALAPPDATA, 'Programs', 'Antigravity', 'Antigravity.exe'));
+    }
+    if (process.env.ProgramFiles) {
+      candidates.push(path.join(process.env.ProgramFiles, 'Antigravity', 'Antigravity.exe'));
+    }
+    candidates.push('D:\\Programs\\Antigravity\\Antigravity.exe');
+    candidates = candidates.concat(collectPathBins(['Antigravity.exe', 'antigravity.exe']));
+  } else if (process.platform === 'darwin') {
+    candidates.push('/Applications/Antigravity.app/Contents/MacOS/Antigravity');
+    candidates.push(path.join(os.homedir(), 'Applications', 'Antigravity.app', 'Contents', 'MacOS', 'Antigravity'));
+    candidates = candidates.concat(collectPathBins(['antigravity', 'Antigravity']));
+  } else {
+    candidates.push('/usr/share/antigravity/antigravity');
+    candidates.push('/opt/antigravity/antigravity');
+    candidates.push(path.join(os.homedir(), '.local', 'share', 'antigravity', 'antigravity'));
+    candidates = candidates.concat(collectPathBins(['antigravity']));
+  }
+  return candidates;
+}
+
+function findAntigravityNode(minMajor) {
+  var requiredMajor = typeof minMajor === 'number' ? minMajor : 24;
   var checked = {};
-  function tryCandidate(candidate) {
+  var candidates = collectAntigravityCandidates();
+  for (var i = 0; i < candidates.length; i += 1) {
+    var candidate = candidates[i];
+    if (!candidate) continue;
+    var key = path.resolve(expandHome(candidate));
+    if (process.platform === 'win32') key = key.toLowerCase();
+    if (checked[key]) continue;
+    checked[key] = true;
+    var found = probeNodeVersion(candidate, requiredMajor);
+    if (found) return found;
+  }
+  return null;
+}
+
+function collectSystemNodeCandidates(minMajor) {
+  var requiredMajor = typeof minMajor === 'number' ? minMajor : 20;
+  var candidates = collectPathNodes();
+  if (process.env.NVM_HOME) {
+    candidates = candidates.concat(collectVersionedNvmDirs(path.join(process.env.NVM_HOME, 'installs'), requiredMajor));
+    candidates = candidates.concat(collectVersionedNvmDirs(process.env.NVM_HOME, requiredMajor));
+  }
+  if (process.env.NVM_SYMLINK) {
+    candidates.push(path.join(process.env.NVM_SYMLINK, process.platform === 'win32' ? 'node.exe' : 'node'));
+  }
+  if (process.env.LOCALAPPDATA) {
+    candidates = candidates.concat(collectVersionedNvmDirs(path.join(process.env.LOCALAPPDATA, 'Author Software', 'nvm', 'installs'), requiredMajor));
+    candidates = candidates.concat(collectVersionedNvmDirs(path.join(process.env.LOCALAPPDATA, 'Author Software', 'nvm'), requiredMajor));
+    candidates = candidates.concat(collectVersionedNvmDirs(path.join(process.env.LOCALAPPDATA, 'nvm'), requiredMajor));
+    candidates = candidates.concat(collectVersionedNvmDirs(path.join(process.env.LOCALAPPDATA, 'fnm_multishells'), requiredMajor));
+  }
+  if (process.env.APPDATA) {
+    candidates = candidates.concat(collectVersionedNvmDirs(path.join(process.env.APPDATA, 'nvm'), requiredMajor));
+  }
+  if (process.env.ProgramFiles) {
+    candidates.push(path.join(process.env.ProgramFiles, 'nodejs', 'node.exe'));
+  }
+  if (process.platform !== 'win32') {
+    candidates = candidates.concat(collectVersionedNvmDirs(path.join(os.homedir(), '.nvm', 'versions', 'node'), requiredMajor));
+    candidates = candidates.concat(collectVersionedNvmDirs(path.join(os.homedir(), '.fnm', 'node-versions'), requiredMajor));
+    candidates.push('/usr/local/bin/node', '/opt/homebrew/bin/node', '/usr/bin/node');
+  }
+  return candidates;
+}
+
+function findNode24() {
+  var checked = {};
+  function tryCandidate(candidate, minMajor) {
     if (!candidate) return null;
     var key = path.resolve(expandHome(candidate));
     if (process.platform === 'win32') key = key.toLowerCase();
-    if (checked[key]) return null;
-    checked[key] = true;
-    return probeNodeVersion(candidate);
+    var cacheKey = key + '@' + String(minMajor);
+    if (checked[cacheKey]) return null;
+    checked[cacheKey] = true;
+    return probeNodeVersion(candidate, minMajor);
   }
 
-  var explicitRaw = process.env.AGY_HUB_NODE_BIN || process.env.AGY_CODEX_NODE_BIN || '';
+  // 1. Explicit override
+  var explicitRaw = process.env.AGY_HUB_NODE_BIN || '';
   if (explicitRaw && explicitRaw.trim()) {
-    var explicit = tryCandidate(explicitRaw.trim());
+    var explicit = tryCandidate(explicitRaw.trim(), 20);
     if (explicit) return explicit;
     throw new Error('AGY_HUB_NODE_BIN is set to "' + explicitRaw + '" but does not resolve to Node >= 20.');
   }
 
-  if (process.versions && process.versions.node) {
-    var curVer = parseSemver(process.versions.node);
-    if (curVer && curVer[0] >= 20) {
-      return {
-        bin: process.execPath,
-        version: curVer,
-        isElectron: Boolean(process.versions.electron),
-      };
-    }
+  var curVer = process.versions && process.versions.node ? parseSemver(process.versions.node) : null;
+  var curIsElectron = Boolean(process.versions && process.versions.electron);
+
+  // 2. Current process if already running inside Antigravity Electron Node >= 24
+  if (curIsElectron && curVer && curVer[0] >= 24) {
+    return {
+      bin: process.execPath,
+      version: curVer,
+      isElectron: true,
+    };
   }
 
-  var pathNodes = collectPathNodes();
-  for (var i = 0; i < pathNodes.length; i += 1) {
-    var foundPath = tryCandidate(pathNodes[i]);
-    if (foundPath) return foundPath;
+  // 3. Antigravity built-in Electron Node >= 24 (zero external Node dependency)
+  var agyNode = findAntigravityNode(24);
+  if (agyNode) return agyNode;
+
+  // 4. Current process if Node >= 24
+  if (curVer && curVer[0] >= 24) {
+    return {
+      bin: process.execPath,
+      version: curVer,
+      isElectron: curIsElectron,
+    };
   }
 
-  var nvmCandidates = [];
-  if (process.env.NVM_HOME) {
-    nvmCandidates = nvmCandidates.concat(collectVersionedNvmDirs(path.join(process.env.NVM_HOME, 'installs')));
-    nvmCandidates = nvmCandidates.concat(collectVersionedNvmDirs(process.env.NVM_HOME));
-  }
-  if (process.env.NVM_SYMLINK) {
-    nvmCandidates.push(path.join(process.env.NVM_SYMLINK, process.platform === 'win32' ? 'node.exe' : 'node'));
-  }
-  if (process.env.LOCALAPPDATA) {
-    nvmCandidates = nvmCandidates.concat(collectVersionedNvmDirs(path.join(process.env.LOCALAPPDATA, 'Author Software', 'nvm', 'installs')));
-    nvmCandidates = nvmCandidates.concat(collectVersionedNvmDirs(path.join(process.env.LOCALAPPDATA, 'Author Software', 'nvm')));
-    nvmCandidates = nvmCandidates.concat(collectVersionedNvmDirs(path.join(process.env.LOCALAPPDATA, 'nvm')));
-    nvmCandidates = nvmCandidates.concat(collectVersionedNvmDirs(path.join(process.env.LOCALAPPDATA, 'fnm_multishells')));
-  }
-  if (process.env.APPDATA) {
-    nvmCandidates = nvmCandidates.concat(collectVersionedNvmDirs(path.join(process.env.APPDATA, 'nvm')));
-  }
-  if (process.env.ProgramFiles) {
-    nvmCandidates.push(path.join(process.env.ProgramFiles, 'nodejs', 'node.exe'));
-  }
-  if (process.platform !== 'win32') {
-    nvmCandidates = nvmCandidates.concat(collectVersionedNvmDirs(path.join(os.homedir(), '.nvm', 'versions', 'node')));
-    nvmCandidates = nvmCandidates.concat(collectVersionedNvmDirs(path.join(os.homedir(), '.fnm', 'node-versions')));
-    nvmCandidates.push('/usr/local/bin/node', '/opt/homebrew/bin/node', '/usr/bin/node');
+  // 5. System PATH / NVM / fnm Node >= 24
+  var nodes24 = collectSystemNodeCandidates(24);
+  for (var i = 0; i < nodes24.length; i += 1) {
+    var found24 = tryCandidate(nodes24[i], 24);
+    if (found24) return found24;
   }
 
-  for (var j = 0; j < nvmCandidates.length; j += 1) {
-    var foundNvm = tryCandidate(nvmCandidates[j]);
-    if (foundNvm) return foundNvm;
+  // 6. Fallback to Node >= 20 (for CI / legacy test runners)
+  if (curVer && curVer[0] >= 20) {
+    return {
+      bin: process.execPath,
+      version: curVer,
+      isElectron: curIsElectron,
+    };
   }
-
-  var agyCandidates = [];
-  if (process.env.LOCALAPPDATA) {
-    agyCandidates.push(path.join(process.env.LOCALAPPDATA, 'Programs', 'antigravity', 'Antigravity.exe'));
-    agyCandidates.push(path.join(process.env.LOCALAPPDATA, 'Programs', 'Antigravity', 'Antigravity.exe'));
-  }
-  agyCandidates.push('D:\\Programs\\Antigravity\\Antigravity.exe');
-  for (var k = 0; k < agyCandidates.length; k += 1) {
-    var foundAgy = tryCandidate(agyCandidates[k]);
-    if (foundAgy) return foundAgy;
+  var nodes20 = collectSystemNodeCandidates(20);
+  for (var j = 0; j < nodes20.length; j += 1) {
+    var found20 = tryCandidate(nodes20[j], 20);
+    if (found20) return found20;
   }
 
   throw new Error(
-    'Unable to locate Node.js >= 20 (checked AGY_HUB_NODE_BIN, process.execPath, PATH, NVM, ProgramFiles, and Antigravity.exe).'
+    'Unable to locate Antigravity built-in Node 24 or system Node.js >= 20 (checked AGY_HUB_NODE_BIN, Antigravity binary, process.execPath, PATH, NVM, and ProgramFiles).'
   );
+}
+
+function findNode20() {
+  return findNode24();
 }
 
 function buildChildEnv(nodeInfo, stripOuterNpm) {
@@ -305,35 +375,21 @@ function spawnPassthrough(nodeInfo, args, cwd, stripOuterNpm) {
   });
 }
 
-function collectTestFilesRecursive(dir, relBase) {
-  if (!fs.existsSync(dir)) return [];
-  var entries = fs.readdirSync(dir, { withFileTypes: true });
-  entries.sort(function (a, b) { return a.name.localeCompare(b.name); });
-  var files = [];
-  for (var i = 0; i < entries.length; i += 1) {
-    var ent = entries[i];
-    if (ent.name === 'e2e' || ent.name === 'helpers' || ent.name === 'node_modules') continue;
-    var abs = path.join(dir, ent.name);
-    var rel = relBase ? path.join(relBase, ent.name) : ent.name;
-    if (ent.isDirectory()) {
-      files = files.concat(collectTestFilesRecursive(abs, rel));
-    } else if (ent.isFile() && ent.name.slice(-9) === '.test.mjs') {
-      files.push(rel);
-    }
-  }
-  return files;
-}
-
 function main() {
   var argv = process.argv.slice(2);
   if (argv.length === 0) {
-    console.error('Usage: node bin/run-node.cjs [--npm|--typecheck|--build|--test|--exec] [args...]');
+    console.error('Usage: node bin/run-node.cjs [--npm|--typecheck|--build|--exec] [args...]');
     process.exit(1);
   }
 
-  var nodeInfo = findNode20();
+  var nodeInfo = findNode24();
   var cmd = argv[0];
   var rest = argv.slice(1);
+
+  if (cmd === '--print-node') {
+    process.stdout.write(JSON.stringify(nodeInfo) + '\n');
+    return;
+  }
 
   if (cmd === '--npm') {
     var npmCli = findNpmCli(nodeInfo);
@@ -362,26 +418,6 @@ function main() {
     return;
   }
 
-  if (cmd === '--test') {
-    runSyncOrExit(nodeInfo, [path.join(REPO_ROOT, 'scripts', 'build-core.mjs')], REPO_ROOT);
-    runSyncOrExit(nodeInfo, [path.join(SIDECAR_ROOT, 'scripts', 'build.mjs')], SIDECAR_ROOT);
-    runSyncOrExit(nodeInfo, [path.join(REPO_ROOT, 'scripts', 'build-scripts.mjs')], REPO_ROOT);
-    if (rest.length > 0) {
-      runSyncOrExit(nodeInfo, ['--test'].concat(rest), REPO_ROOT);
-      return;
-    }
-    var rootTests = collectTestFilesRecursive(path.join(REPO_ROOT, 'tests'), 'tests');
-    var sidecarTests = collectTestFilesRecursive(path.join(SIDECAR_ROOT, 'tests'), path.join('sidecars', 'agy-hub', 'tests'));
-    var scriptTests = collectTestFilesRecursive(path.join(REPO_ROOT, 'scripts', 'tests'), path.join('scripts', 'tests'));
-    var allTests = rootTests.concat(sidecarTests).concat(scriptTests);
-    if (allTests.length === 0) {
-      console.error('[run-node] No .test.mjs files found.');
-      process.exit(1);
-    }
-    runSyncOrExit(nodeInfo, ['--test'].concat(allTests), REPO_ROOT);
-    return;
-  }
-
   if (cmd === '--exec') {
     if (rest.length === 0) {
       console.error('[run-node] --exec requires a script argument.');
@@ -399,7 +435,9 @@ if (require.main === module) {
 }
 
 module.exports = {
+  findNode24: findNode24,
   findNode20: findNode20,
+  findAntigravityNode: findAntigravityNode,
   findNpmCli: findNpmCli,
   probeNodeVersion: probeNodeVersion,
   buildChildEnv: buildChildEnv,

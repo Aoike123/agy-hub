@@ -11,15 +11,6 @@ export function fmtUpdateBytes(bytes: unknown): string {
   return `${Math.round(bytes)} B`;
 }
 
-export function updateInstallCommand(): string {
-  const plat = typeof navigator !== 'undefined'
-    ? `${navigator.platform || ''} ${navigator.userAgent || ''}`
-    : '';
-  return /\bwin(?:dows|32|64|nt)\b/i.test(plat)
-    ? 'irm https://raw.githubusercontent.com/Aoike123/agy-hub/main/scripts/install.ps1 | iex'
-    : 'curl -fsSL https://raw.githubusercontent.com/Aoike123/agy-hub/main/scripts/install.sh | bash';
-}
-
 export function formatUpdateProgressText(
   updateState: AppState['updateState'],
   ver: string,
@@ -125,7 +116,7 @@ export function buildUpdateBannerState(state: AppState, t: Translator): UpdateBa
       isProgress: false,
       html: `<span class="update-msg num" title="${esc(state.updateError || msgText)}"><span class="update-dot is-err" aria-hidden="true"></span><span class="ellipsis">${esc(msgText)}</span></span>`
         + `<span class="update-acts"><button type="button" class="update-install-btn" data-install-update data-testid="update-retry-btn">${esc(t('updateRetry'))}</button>`
-        + `<button type="button" class="update-cmd-btn" data-copy-update data-testid="update-copy-cmd-btn">${esc(t('copyUpdateCmd'))}</button>${linkHtml}${dismissBtn}</span>`,
+        + `${linkHtml}${dismissBtn}</span>`,
     };
   }
 
@@ -144,8 +135,8 @@ export function buildUpdateBannerState(state: AppState, t: Translator): UpdateBa
         visible: true,
         isErr: false,
         isProgress: false,
-        html: `<span class="update-msg num"><span class="update-dot" aria-hidden="true"></span><span class="ellipsis">${esc(t('runtimesBackendUpdateBanner', summary))}</span></span>`
-          + `<span class="update-acts"><button type="button" class="update-install-btn" data-action="rt-upgrade-all" data-testid="rt-banner-upgrade-btn">${esc(t('runtimesUpgradeAllBtn'))}</button><button type="button" class="update-dismiss" data-dismiss-runtime-update aria-label="${esc(t('dismissUpdate'))}" title="${esc(t('dismissUpdate'))}">&times;</button></span>`,
+        html: `<span class="update-msg num"><span class="update-dot" aria-hidden="true"></span><span class="ellipsis">${esc(t('engineUpdateBanner', summary))}</span></span>`
+          + `<span class="update-acts"><button type="button" class="update-install-btn" data-action="rt-upgrade-all" data-testid="rt-banner-upgrade-btn">${esc(t('engineUpdateAllBtn'))}</button><button type="button" class="update-dismiss" data-dismiss-runtime-update aria-label="${esc(t('dismissUpdate'))}" title="${esc(t('dismissUpdate'))}">&times;</button></span>`,
       };
     }
     return { visible: false, isErr: false, isProgress: false, html: '' };
@@ -153,7 +144,7 @@ export function buildUpdateBannerState(state: AppState, t: Translator): UpdateBa
 
   const primaryBtn = info.can_self_update !== false
     ? `<button type="button" class="update-install-btn" data-install-update data-testid="update-install-btn">${esc(t('updateNow'))}</button>`
-    : `<button type="button" class="update-cmd-btn" data-copy-update data-testid="update-copy-cmd-btn">${esc(t('copyUpdateCmd'))}</button>`;
+    : '';
   return {
     visible: true,
     isErr: false,

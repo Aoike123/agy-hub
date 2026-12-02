@@ -386,7 +386,7 @@ export function loadResponsibilities(dataDir: string): ResponsibilityConfig {
   }
 }
 
-export function compileAgentsRoutingBlock(config: ResponsibilityConfig): string {
+export function compileAgentsRoutingBlock(config: ResponsibilityConfig, dataDir?: string): string {
   const activeRules = [...config.rules]
     .filter((r) => r.enabled)
     .sort((a, b) => a.priority - b.priority);

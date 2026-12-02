@@ -165,7 +165,7 @@ export function resolveAntigravityDir(
   dataDir: string,
   env: NodeJS.ProcessEnv = process.env
 ): string | null {
-  const explicit = env.AGY_CODEX_ANTIGRAVITY_DIR?.trim();
+  const explicit = (env.AGY_HUB_ANTIGRAVITY_DIR || env.AGY_CODEX_ANTIGRAVITY_DIR)?.trim();
   if (explicit) {
     if (/^(none|off|0|false)$/i.test(explicit)) return null;
     return resolve(expandHome(explicit));
@@ -175,7 +175,7 @@ export function resolveAntigravityDir(
     return resolve(expandHome(appDataDir));
   }
   // Keep sandboxed tests & previews strictly isolated from host ~/.gemini/antigravity.
-  if (env.AGY_CODEX_DATA_DIR?.trim()) {
+  if (env.AGY_HUB_DATA_DIR?.trim() || env.AGY_CODEX_DATA_DIR?.trim()) {
     return resolve(dataDir);
   }
   const geminiDir = env.ANTIGRAVITY_GEMINI_DIR?.trim();

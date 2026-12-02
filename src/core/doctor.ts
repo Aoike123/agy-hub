@@ -153,7 +153,7 @@ export async function runDoctor(options: {
   let codexAuthText = codexAuthed ? 'OPENAI_API_KEY set' : 'Not checked';
 
   if (!codexAuthed) {
-    const authJsonExists = existsSync(join(resolveCodexHome(env), 'auth.json'));
+    const authJsonExists = existsSync(join(resolveCodexHome(env, dataDir), 'auth.json'));
     if (!codexInfo.found) {
       codexAuthed = false;
       codexAuthText = 'Codex CLI missing';
@@ -161,9 +161,10 @@ export async function runDoctor(options: {
       codexAuthed = authJsonExists;
       codexAuthText = authJsonExists ? 'Logged in (auth.json)' : 'Not logged in';
     } else {
+      const probeEnv = buildModernCliEnv({ ...env, CODEX_HOME: resolveCodexHome(env, dataDir) }, pluginRoot);
       const authRes = await runSubprocess(codexInfo.bin, ['login', 'status'], {
         timeoutMs: 1400,
-        env: buildModernCliEnv(env, pluginRoot),
+        env: probeEnv,
       });
       codexAuthed = authRes.exitCode === 0;
       codexAuthText = cleanAuthText(authRes.stdout, authRes.stderr, authRes.exitCode);
@@ -212,7 +213,7 @@ export async function runDoctor(options: {
   };
 
   // Merge Codex models_cache.json + custom gateway cached/configured models
-  const codexCatalog = readCodexModelsCatalog(getCodexModelsCachePath(env));
+  const codexCatalog = readCodexModelsCatalog(getCodexModelsCachePath(env, dataDir));
   const gwModelCache = readGatewayModelsCache(dataDir);
   const seenSlugs = new Set(codexCatalog.map((m) => m.slug));
   const combinedCatalog: ModelCatalogEntry[] = [...codexCatalog];
@@ -288,6 +289,10 @@ export async function runDoctor(options: {
       lock_reasoning_effort: config.lock_reasoning_effort,
       delegation_model: respConfig.default_delegation_model || config.delegation_model,
       wait_mode: respConfig.default_wait_mode || config.wait_mode,
+      param_priority: config.param_priority,
+      auto_update_engines: config.auto_update_engines,
+      engine_enabled: config.engine_enabled,
+      model_params: config.model_params,
     },
     hook: {
       ...hookState,

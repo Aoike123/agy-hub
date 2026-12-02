@@ -315,7 +315,7 @@ type LiveQueryOptions = Pick<ReadCodexQuotaOptions, 'forceRefresh' | 'dataDir' |
 
 export async function readLiveCodexRateLimits(options: LiveQueryOptions = {}): Promise<LiveCodexRateLimits | null> {
   const time = Date.now();
-  const home = options.codexHome ? resolve(options.codexHome) : resolveCodexHome();
+  const home = options.codexHome ? resolve(options.codexHome) : resolveCodexHome(process.env, options.dataDir);
   if (!existsSync(join(home, 'auth.json')) || process.env.AGY_HUB_NO_LIVE_QUOTA === '1') return null;
   try {
     const resolved = resolveBackendBinary('codex', { dataDir: options.dataDir, pluginRoot: options.pluginRoot });
@@ -1075,7 +1075,7 @@ export async function readCodexQuota(now = Date.now(), options: ReadCodexQuotaOp
   const liveQuery = options.liveSnapshot !== undefined
     ? options.liveSnapshot
     : (options.skipLive ? null : readLiveCodexRateLimits(options));
-  const home = resolveCodexHome();
+  const home = resolveCodexHome(process.env, options.dataDir);
   const dir = join(home, 'sessions');
   const rollouts = options.dataDir ? readUsageLedger(options.dataDir, dir, now) : readSessionFiles(dir);
   const [found, live] = await Promise.all([rollouts, liveQuery]);

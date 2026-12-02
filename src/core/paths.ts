@@ -106,28 +106,32 @@ export function resolvePluginRoot(
   return resolve(here, '..', '..');
 }
 
-export function resolveCodexHome(env: NodeJS.ProcessEnv = process.env): string {
+export function resolveHostCodexHome(): string {
+  return join(homedir(), '.codex');
+}
+
+export function resolveCodexHome(env: NodeJS.ProcessEnv = process.env, dataDir?: string): string {
   const raw = env.CODEX_HOME?.trim();
   if (raw) {
     return resolve(expandEnvAndHome(raw, env));
   }
-  return join(homedir(), '.codex');
+  return getBackendHomeDir(dataDir || resolveDataDir(env), 'codex');
 }
 
-export function resolveDshHome(env: NodeJS.ProcessEnv = process.env): string {
+export function resolveDshHome(env: NodeJS.ProcessEnv = process.env, dataDir?: string): string {
   const raw = env.DSH_HOME?.trim();
   if (raw) {
     return resolve(expandEnvAndHome(raw, env));
   }
-  return join(homedir(), '.dsh');
+  return getBackendHomeDir(dataDir || resolveDataDir(env), 'dsh');
 }
 
-export function getCodexTomlPath(env: NodeJS.ProcessEnv = process.env): string {
-  return join(resolveCodexHome(env), 'config.toml');
+export function getCodexTomlPath(env: NodeJS.ProcessEnv = process.env, dataDir?: string): string {
+  return join(resolveCodexHome(env, dataDir), 'config.toml');
 }
 
-export function getCodexModelsCachePath(env: NodeJS.ProcessEnv = process.env): string {
-  return join(resolveCodexHome(env), 'models_cache.json');
+export function getCodexModelsCachePath(env: NodeJS.ProcessEnv = process.env, dataDir?: string): string {
+  return join(resolveCodexHome(env, dataDir), 'models_cache.json');
 }
 
 export function getHistoryFilePath(dataDir: string): string {
@@ -168,6 +172,14 @@ export function getRuntimesDir(dataDir: string): string {
 
 export function getBackendRuntimeDir(dataDir: string, backend: BackendId): string {
   return join(getRuntimesDir(dataDir), backend);
+}
+
+export function getHomesDir(dataDir: string): string {
+  return join(resolve(dataDir), 'homes');
+}
+
+export function getBackendHomeDir(dataDir: string, backend: BackendId): string {
+  return join(getHomesDir(dataDir), backend);
 }
 
 export function getIsolatedHomeDir(dataDir: string, backend: BackendId, gatewayId: string): string {

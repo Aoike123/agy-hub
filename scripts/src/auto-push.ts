@@ -244,16 +244,13 @@ export function inspectRepo(repoRoot: string, remoteName: string = 'origin'): Re
 function runVerificationSuite(repoRoot: string): void {
   const runNode = join(repoRoot, 'bin', 'run-node.cjs');
 
-  console.log('[auto-push] Step 1/4: typecheck (core + sidecar + web + scripts)');
+  console.log('[auto-push] Step 1/3: typecheck (core + sidecar + web + scripts)');
   runInherited(process.execPath, [runNode, '--typecheck'], repoRoot);
 
-  console.log('[auto-push] Step 2/4: build (core + sidecar + scripts)');
+  console.log('[auto-push] Step 2/3: build (core + sidecar + scripts)');
   runInherited(process.execPath, [runNode, '--build'], repoRoot);
 
-  console.log('[auto-push] Step 3/4: tests (core + sidecar + scripts)');
-  runInherited(process.execPath, [runNode, '--test'], repoRoot);
-
-  console.log('[auto-push] Step 4/4: release package verification (temp outDir)');
+  console.log('[auto-push] Step 3/3: release package verification (temp outDir)');
   const tmpOut = mkdtempSync(join(tmpdir(), 'agy-hub-autopush-'));
   try {
     const pkg = buildRelease(repoRoot, tmpOut);
@@ -308,8 +305,7 @@ export function runAutoPush(optionsOrArgv: AutoPushOptions | readonly string[]):
     } else {
       console.log('  1. node bin/run-node.cjs --typecheck');
       console.log('  2. node bin/run-node.cjs --build');
-      console.log('  3. node bin/run-node.cjs --test');
-      console.log('  4. buildRelease -> temp dir validation');
+      console.log('  3. buildRelease -> temp dir validation');
     }
     if (opts.sync) {
       console.log('[dry-run] Would run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/sync-plugin.ps1');

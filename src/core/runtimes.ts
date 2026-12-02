@@ -1,17 +1,27 @@
+import { randomBytes } from 'node:crypto';
 import {
+  chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
+  writeFileSync,
 } from 'node:fs';
+import { homedir } from 'node:os';
 import { createRequire } from 'node:module';
 import { delimiter, dirname, join, resolve } from 'node:path';
+import { gunzipSync } from 'node:zlib';
 import { readJsonSafe } from './fs-atomic.js';
 import {
   getBackendRuntimeDir,
   getManifestFilePath,
+  getRuntimesDir,
+  resolveCodexHome,
   resolveDataDir,
+  resolveHostCodexHome,
   resolvePluginRoot,
 } from './paths.js';
 import { runSubprocess } from './subprocess.js';
@@ -34,14 +44,14 @@ export const DEFAULT_BACKENDS_MANIFEST: BackendsManifest = {
       display_name: 'DeepSeek Harness (Minimal Headless)',
       install_kind: 'npm',
       package: '@deepseek-ai/dsh',
-      extra_packages: ['@deepseek-ai/dsh-headless'],
+      extra_packages: [],
       profile: 'headless',
       exclude_profiles: ['web', 'desktop'],
       npm_install_flags: ['--omit=optional', '--no-audit', '--no-fund'],
       dist_tag: 'latest',
       upstream_check: {
         kind: 'npm-dist-tags',
-        packages: ['@deepseek-ai/dsh', '@deepseek-ai/dsh-headless'],
+        packages: ['@deepseek-ai/dsh'],
         github_repo: 'deepseek-ai/deepseek-harness',
       },
       bin_name: 'dsh',
@@ -107,41 +117,56 @@ export interface ResolvedNodeAndNpm {
   nodeBin: string;
   npmCli: string;
   isElectron: boolean;
+  major: number;
 }
 
-export function resolveModernNodeAndNpm(pluginRoot?: string): ResolvedNodeAndNpm {
+export function resolveModernNodeAndNpm(pluginRoot?: string, dataDir?: string): ResolvedNodeAndNpm {
   const root = pluginRoot || resolvePluginRoot();
+  const resolvedData = dataDir || resolveDataDir();
+  const cachedNpmCli = join(getRuntimesDir(resolvedData), '_npm', 'package', 'bin', 'npm-cli.js');
   const wrapperPath = join(root, 'bin', 'run-node.cjs');
+
   if (existsSync(wrapperPath)) {
     try {
       const mod = require(wrapperPath) as {
-        findNode20: () => { bin: string; isElectron: boolean };
+        findNode24?: () => { bin: string; major?: number; isElectron?: boolean };
+        findNode20: () => { bin: string; major?: number; isElectron?: boolean };
         findNpmCli: (info: { bin: string }) => string | null;
       };
-      const nodeInfo = mod.findNode20();
+      const nodeInfo = typeof mod.findNode24 === 'function' ? mod.findNode24() : mod.findNode20();
       let npmCli = mod.findNpmCli(nodeInfo) || '';
+      if (!npmCli && existsSync(cachedNpmCli)) {
+        npmCli = cachedNpmCli;
+      }
       if (!npmCli) {
-        // If Node >= 20 was Antigravity Electron, check standard NVM/ProgramFiles nodes for npm-cli.js
         const pathNode = findInPath(process.platform === 'win32' ? ['node.exe'] : ['node']);
         if (pathNode) {
           npmCli = mod.findNpmCli({ bin: pathNode }) || '';
         }
       }
-      return { nodeBin: nodeInfo.bin, npmCli, isElectron: Boolean(nodeInfo.isElectron) };
+      return {
+        nodeBin: nodeInfo.bin,
+        npmCli,
+        isElectron: Boolean(nodeInfo.isElectron),
+        major: Number(nodeInfo.major || 24),
+      };
     } catch {
       // fall through
     }
   }
+
   const binDir = dirname(process.execPath);
   const candidates = [
     join(binDir, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
     join(binDir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+    cachedNpmCli,
   ];
   const npmCli = candidates.find((c) => existsSync(c)) || '';
   return {
     nodeBin: process.execPath,
     npmCli,
     isElectron: Boolean(process.versions.electron),
+    major: Number(process.versions.node?.split('.')[0] || 20),
   };
 }
 
@@ -155,10 +180,228 @@ export function buildModernCliEnv(baseEnv: NodeJS.ProcessEnv = process.env, plug
     env.PATH = nextPath;
     if (env.Path !== undefined) env.Path = nextPath;
   }
-  if (!resolved.isElectron) {
+  if (resolved.isElectron) {
+    env.ELECTRON_RUN_AS_NODE = '1';
+  } else {
     delete env.ELECTRON_RUN_AS_NODE;
   }
   return env;
+}
+
+export function resolveRegistryCandidates(env: NodeJS.ProcessEnv = process.env): string[] {
+  const list: string[] = [];
+  const add = (url: string) => {
+    const cleaned = String(url || '').trim().replace(/^["']|["']$/g, '').replace(/\/+$/, '');
+    if (/^https?:\/\//i.test(cleaned) && !list.includes(cleaned)) {
+      list.push(cleaned);
+    }
+  };
+  const envReg = env.npm_config_registry || env.NPM_CONFIG_REGISTRY || '';
+  if (envReg) add(envReg);
+  const npmrcPath = env.NPM_CONFIG_USERCONFIG || join(homedir(), '.npmrc');
+  try {
+    if (existsSync(npmrcPath)) {
+      const m = /^\s*registry\s*=\s*(.+)$/m.exec(readFileSync(npmrcPath, 'utf8'));
+      if (m && m[1]) add(m[1]);
+    }
+  } catch {
+    // ignore
+  }
+  add('https://registry.npmjs.org');
+  add('https://registry.npmmirror.com');
+  return list;
+}
+
+function parsePaxHeaders(buf: Buffer): Record<string, string> {
+  const out: Record<string, string> = {};
+  const text = buf.toString('utf8');
+  let pos = 0;
+  while (pos < text.length) {
+    const sp = text.indexOf(' ', pos);
+    const nl = text.indexOf('\n', pos);
+    if (sp < 0 || nl < 0) break;
+    const eq = text.indexOf('=', sp + 1);
+    if (eq > sp && eq < nl) {
+      out[text.slice(sp + 1, eq)] = text.slice(eq + 1, nl);
+    }
+    pos = nl + 1;
+  }
+  return out;
+}
+
+export function extractTarGzToDir(tgzBuf: Buffer, outDir: string): void {
+  const tarBuf = gunzipSync(tgzBuf);
+  const absOut = resolve(outDir);
+  mkdirSync(absOut, { recursive: true });
+  let offset = 0;
+  let paxPath = '';
+  let gnuLongName = '';
+
+  while (offset + 512 <= tarBuf.length) {
+    const header = tarBuf.subarray(offset, offset + 512);
+    offset += 512;
+    if (header.every((b) => b === 0)) break;
+
+    const rawName = header.subarray(0, 100).toString('utf8').replace(/\0.*$/, '');
+    const rawPrefix = header.subarray(345, 500).toString('utf8').replace(/\0.*$/, '');
+    const sizeOct = header.subarray(124, 136).toString('utf8').replace(/\0.*$/, '').trim();
+    const size = sizeOct ? parseInt(sizeOct, 8) : 0;
+    const typeFlag = String.fromCharCode(header[156] || 48);
+    const modeOct = header.subarray(100, 108).toString('utf8').replace(/\0.*$/, '').trim();
+    const mode = modeOct ? parseInt(modeOct, 8) : 0o644;
+
+    const dataEnd = offset + size;
+    const payload = size > 0 ? tarBuf.subarray(offset, dataEnd) : Buffer.alloc(0);
+    offset += Math.ceil(size / 512) * 512;
+
+    if (typeFlag === 'x') {
+      const pax = parsePaxHeaders(payload);
+      if (pax.path) paxPath = pax.path;
+      continue;
+    }
+    if (typeFlag === 'L') {
+      gnuLongName = payload.toString('utf8').replace(/\0.*$/, '');
+      continue;
+    }
+    if (typeFlag === 'g') {
+      continue;
+    }
+
+    const combinedName = paxPath || gnuLongName || (rawPrefix ? `${rawPrefix}/${rawName}` : rawName);
+    paxPath = '';
+    gnuLongName = '';
+
+    const normalized = combinedName.replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!normalized || normalized.split('/').some((seg) => seg === '..')) continue;
+    const dest = resolve(absOut, normalized);
+    if (!dest.startsWith(absOut)) continue;
+
+    if (typeFlag === '5' || normalized.endsWith('/')) {
+      mkdirSync(dest, { recursive: true });
+    } else if (typeFlag === '0' || typeFlag === '\0') {
+      mkdirSync(dirname(dest), { recursive: true });
+      writeFileSync(dest, payload);
+      if (process.platform !== 'win32' && (mode & 0o111)) {
+        try { chmodSync(dest, 0o755); } catch { /* ignore */ }
+      }
+    }
+  }
+}
+
+async function fetchWithProgress(
+  url: string,
+  fetchFn: typeof fetch,
+  timeoutMs: number,
+  onBytes?: (loaded: number, total: number | null) => void,
+): Promise<Buffer> {
+  const resp = await fetchFn(url, {
+    method: 'GET',
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status} from ${url}`);
+  }
+  const lenHdr = resp.headers.get('content-length');
+  const total = lenHdr ? Number(lenHdr) : null;
+  if (!resp.body) {
+    const ab = await resp.arrayBuffer();
+    return Buffer.from(ab);
+  }
+  const chunks: Buffer[] = [];
+  let loaded = 0;
+  const reader = resp.body.getReader();
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      const buf = Buffer.from(value);
+      chunks.push(buf);
+      loaded += buf.length;
+      onBytes?.(loaded, total && Number.isFinite(total) ? total : null);
+    }
+  }
+  return Buffer.concat(chunks);
+}
+
+async function ensureNpmCli(
+  dataDir: string,
+  registries: string[],
+  fetchFn: typeof fetch,
+  onStage?: (msg: string, pct: number) => void,
+): Promise<string> {
+  const npmRoot = join(getRuntimesDir(dataDir), '_npm');
+  const cachedCli = join(npmRoot, 'package', 'bin', 'npm-cli.js');
+  if (existsSync(cachedCli)) return cachedCli;
+
+  mkdirSync(getRuntimesDir(dataDir), { recursive: true });
+  let lastErr = '';
+  for (const reg of registries) {
+    const stagingNpm = join(getRuntimesDir(dataDir), `.staging-npm-${Date.now()}-${randomBytes(3).toString('hex')}`);
+    try {
+      onStage?.('Preparing built-in package installer...', 18);
+      const metaResp = await fetchFn(`${reg}/npm/latest`, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (!metaResp.ok) throw new Error(`HTTP ${metaResp.status}`);
+      const meta = (await metaResp.json()) as { dist?: { tarball?: string } };
+      const tarballUrl = meta.dist?.tarball;
+      if (!tarballUrl) throw new Error('Missing npm tarball URL');
+
+      const tgz = await fetchWithProgress(tarballUrl, fetchFn, 60_000, (loaded, total) => {
+        if (total && total > 0) {
+          const frac = Math.min(1, loaded / total);
+          onStage?.(`Downloading installer (${Math.round(frac * 100)}%)...`, Math.round(20 + frac * 14));
+        }
+      });
+      extractTarGzToDir(tgz, stagingNpm);
+      const stagedCli = join(stagingNpm, 'package', 'bin', 'npm-cli.js');
+      if (!existsSync(stagedCli)) throw new Error('npm-cli.js missing in extracted tarball');
+      rmSync(npmRoot, { recursive: true, force: true });
+      renameSync(stagingNpm, npmRoot);
+      return cachedCli;
+    } catch (err) {
+      lastErr = err instanceof Error ? err.message : String(err);
+      rmSync(stagingNpm, { recursive: true, force: true });
+    }
+  }
+  throw new Error(`Could not prepare built-in package installer: ${lastErr || 'unknown error'}`);
+}
+
+export function hasHostCodexLogin(): boolean {
+  const hostHome = resolveHostCodexHome();
+  return existsSync(join(hostHome, 'auth.json'));
+}
+
+export function importHostCodexLogin(
+  dataDir: string,
+  env: NodeJS.ProcessEnv = process.env,
+): { ok: boolean; imported_files: string[]; target_home: string; error?: string } {
+  const hostHome = resolveHostCodexHome();
+  const targetHome = resolveCodexHome(env, dataDir);
+  const authSrc = join(hostHome, 'auth.json');
+  if (!existsSync(authSrc)) {
+    return {
+      ok: false,
+      imported_files: [],
+      target_home: targetHome,
+      error: 'Host Codex login credentials were not found.',
+    };
+  }
+  mkdirSync(targetHome, { recursive: true });
+  const imported: string[] = [];
+  for (const name of ['auth.json', 'models_cache.json']) {
+    const src = join(hostHome, name);
+    if (!existsSync(src)) continue;
+    const dst = join(targetHome, name);
+    copyFileSync(src, dst);
+    if (process.platform !== 'win32') {
+      try { chmodSync(dst, 0o600); } catch { /* ignore */ }
+    }
+    imported.push(name);
+  }
+  return { ok: true, imported_files: imported, target_home: targetHome };
 }
 
 function resolveEnvOverrideBin(
@@ -189,8 +432,7 @@ function resolveEnvOverrideBin(
   return '';
 }
 
-function resolveManagedBin(dataDir: string, backend: BackendId, entry: BackendManifestEntry): string {
-  const runtimeDir = getBackendRuntimeDir(dataDir, backend);
+function resolveBinInDir(runtimeDir: string, entry: BackendManifestEntry): string {
   const binDir = join(runtimeDir, 'node_modules', '.bin');
   const names = process.platform === 'win32'
     ? [`${entry.bin_name}.cmd`, `${entry.bin_name}.exe`, entry.bin_name]
@@ -202,11 +444,53 @@ function resolveManagedBin(dataDir: string, backend: BackendId, entry: BackendMa
   return '';
 }
 
-function resolveHostBin(entry: BackendManifestEntry, env: NodeJS.ProcessEnv): string {
-  const names = process.platform === 'win32'
-    ? [entry.bin_name, `${entry.bin_name}.exe`, `${entry.bin_name}.cmd`, `${entry.bin_name}.bat`]
-    : [entry.bin_name];
-  return findInPath(names, env);
+export function resolveManagedEntryScriptInDir(
+  runtimeDir: string,
+  entry: BackendManifestEntry,
+): string {
+  const pkgDir = join(runtimeDir, 'node_modules', ...entry.package.split('/'));
+  const pkg = readJsonSafe<{ bin?: string | Record<string, string> }>(join(pkgDir, 'package.json'));
+  if (!pkg?.bin) return '';
+  const rel = typeof pkg.bin === 'string'
+    ? pkg.bin
+    : (pkg.bin[entry.bin_name] || Object.values(pkg.bin)[0] || '');
+  if (!rel) return '';
+  const candidate = resolve(pkgDir, rel);
+  return existsSync(candidate) ? candidate : '';
+}
+
+export function buildBackendSpawnSpec(
+  binPath: string,
+  args: string[],
+  options: {
+    backend: BackendId;
+    source: RuntimeSource;
+    dataDir?: string;
+    pluginRoot?: string;
+    env?: NodeJS.ProcessEnv;
+  },
+): { command: string; args: string[]; env: NodeJS.ProcessEnv } {
+  const env = buildModernCliEnv(options.env || process.env, options.pluginRoot);
+  if (options.source === 'managed') {
+    const dataDir = options.dataDir || resolveDataDir(env);
+    const manifest = loadBackendsManifest(options.pluginRoot).backends[options.backend];
+    const runtimeDir = getBackendRuntimeDir(dataDir, options.backend);
+    const script = resolveManagedEntryScriptInDir(runtimeDir, manifest);
+    if (script && /\.(mjs|cjs|js)$/i.test(script)) {
+      const resolved = resolveModernNodeAndNpm(options.pluginRoot, dataDir);
+      return {
+        command: resolved.nodeBin,
+        args: [script, ...args],
+        env,
+      };
+    }
+  }
+  const isBatch = process.platform === 'win32' && /\.(cmd|bat)$/i.test(binPath);
+  return {
+    command: isBatch ? (env.ComSpec || 'cmd.exe') : binPath,
+    args: isBatch ? ['/d', '/c', binPath, ...args] : args,
+    env,
+  };
 }
 
 export function readManagedPackageVersion(
@@ -226,6 +510,7 @@ export function resolveBackendBinary(
   found: boolean;
   source: RuntimeSource;
   bin: string;
+  entry_script?: string;
   manifest: BackendManifestEntry;
 } {
   const env = options.env || process.env;
@@ -237,12 +522,23 @@ export function resolveBackendBinary(
     return { found: true, source: 'env', bin: envBin, manifest };
   }
 
-  const managedBin = resolveManagedBin(dataDir, backend, manifest);
-  if (managedBin) {
-    return { found: true, source: 'managed', bin: managedBin, manifest };
+  const managedDir = getBackendRuntimeDir(dataDir, backend);
+  const managedBin = resolveBinInDir(managedDir, manifest);
+  const entryScript = resolveManagedEntryScriptInDir(managedDir, manifest);
+  if (managedBin || entryScript) {
+    return {
+      found: true,
+      source: 'managed',
+      bin: managedBin || entryScript,
+      ...(entryScript ? { entry_script: entryScript } : {}),
+      manifest,
+    };
   }
 
-  const hostBin = resolveHostBin(manifest, env);
+  const hostNames = process.platform === 'win32'
+    ? [manifest.bin_name, `${manifest.bin_name}.exe`, `${manifest.bin_name}.cmd`, `${manifest.bin_name}.bat`]
+    : [manifest.bin_name];
+  const hostBin = findInPath(hostNames, env);
   if (hostBin) {
     return { found: true, source: 'host', bin: hostBin, manifest };
   }
@@ -274,9 +570,16 @@ export async function probeBackendStatus(
     }
     installedVersion = pkgStatuses[0]?.installed_version ?? null;
   } else if (resolved.found) {
-    const res = await runSubprocess(resolved.bin, ['--version'], {
+    const spec = buildBackendSpawnSpec(resolved.bin, ['--version'], {
+      backend,
+      source: resolved.source,
+      dataDir,
+      pluginRoot: options.pluginRoot,
+      env,
+    });
+    const res = await runSubprocess(spec.command, spec.args, {
       timeoutMs: 1500,
-      env: buildModernCliEnv(env, options.pluginRoot),
+      env: spec.env,
     });
     const combined = `${res.stdout}\n${res.stderr}`;
     installedVersion = extractSemver(combined) || (res.exitCode === 0 ? combined.trim().split(/\r?\n/)[0] || null : null);
@@ -305,6 +608,7 @@ export async function probeBackendStatus(
     found: resolved.found,
     source: resolved.source,
     bin: resolved.bin,
+    ...(resolved.entry_script ? { entry_script: resolved.entry_script } : {}),
     installed_version: installedVersion,
     latest_version: null,
     update_available: false,
@@ -335,14 +639,17 @@ export async function installOrUpgradeBackend(
     env?: NodeJS.ProcessEnv;
     onProgress?: (progress: RuntimeInstallProgress) => void;
     runCommand?: typeof runSubprocess;
+    fetchFn?: typeof fetch;
   } = {},
 ): Promise<InstallBackendResult> {
   const env = options.env || process.env;
   const dataDir = options.dataDir || resolveDataDir(env);
   const pluginRoot = options.pluginRoot || resolvePluginRoot(env);
   const manifest = loadBackendsManifest(pluginRoot).backends[backend];
+  const runtimesDir = getRuntimesDir(dataDir);
   const targetDir = getBackendRuntimeDir(dataDir, backend);
   const runFn = options.runCommand || runSubprocess;
+  const fetchFn = options.fetchFn || fetch;
 
   const emit = (stage: RuntimeInstallProgress['stage'], message: string, pct: number, error?: string) => {
     options.onProgress?.({
@@ -356,92 +663,152 @@ export async function installOrUpgradeBackend(
     });
   };
 
-  // No backup policy: delete existing managed directory before fresh upstream pull
-  emit('cleaning', `Cleaning previous ${backend} runtime (no backup)...`, 15);
-  rmSync(targetDir, { recursive: true, force: true });
-  mkdirSync(targetDir, { recursive: true });
+  mkdirSync(runtimesDir, { recursive: true });
+  const stagingDir = join(runtimesDir, `.staging-${backend}-${Date.now()}-${randomBytes(3).toString('hex')}`);
 
-  const resolvedNode = resolveModernNodeAndNpm(pluginRoot);
-  if (!resolvedNode.npmCli) {
-    const msg = 'Could not locate npm-cli.js alongside Node.js >= 20';
-    emit('error', msg, 0, msg);
-    return { ok: false, backend, installed_version: null, bin: '', packages: [], error: msg };
-  }
+  try {
+    emit('cleaning', `Preparing staged update for ${backend}...`, 12);
+    mkdirSync(stagingDir, { recursive: true });
 
-  const tag = manifest.dist_tag || 'latest';
-  const pkgSpecs = [manifest.package, ...(manifest.extra_packages || [])].map((pkg) => `${pkg}@${tag}`);
-  const npmArgs = [
-    resolvedNode.npmCli,
-    'install',
-    '--prefix',
-    targetDir,
-    ...manifest.npm_install_flags,
-    ...pkgSpecs,
-  ];
-
-  emit('installing', `Pulling ${pkgSpecs.join(', ')} from upstream npm...`, 45);
-  const childEnv: NodeJS.ProcessEnv = { ...env };
-  if (resolvedNode.isElectron) childEnv.ELECTRON_RUN_AS_NODE = '1';
-  else delete childEnv.ELECTRON_RUN_AS_NODE;
-
-  const installRes = await runFn(resolvedNode.nodeBin, npmArgs, {
-    cwd: targetDir,
-    env: childEnv,
-    timeoutMs: 180_000,
-  });
-
-  if (installRes.exitCode !== 0) {
-    const errText = (installRes.stderr || installRes.stdout || `npm exited with code ${installRes.exitCode}`).trim();
-    emit('error', `Upstream install failed for ${backend}`, 0, errText.slice(0, 400));
-    return {
-      ok: false,
-      backend,
-      installed_version: null,
-      bin: '',
-      packages: [],
-      error: errText.slice(0, 400),
-    };
-  }
-
-  emit('verifying', `Verifying ${backend} runtime...`, 85);
-
-  if (backend === 'dsh') {
-    const webAppPkg = join(targetDir, 'node_modules', '@deepseek-ai', 'dsh-web-app');
-    if (existsSync(webAppPkg)) {
-      rmSync(webAppPkg, { recursive: true, force: true });
+    const registries = resolveRegistryCandidates(env);
+    const resolvedNode = resolveModernNodeAndNpm(pluginRoot, dataDir);
+    let npmCli = resolvedNode.npmCli;
+    if (!npmCli) {
+      if (options.runCommand) {
+        npmCli = 'npm-cli.js';
+      } else {
+        npmCli = await ensureNpmCli(dataDir, registries, fetchFn, (msg, pct) => {
+          emit('installing', msg, pct);
+        });
+      }
     }
-  }
 
-  const binPath = resolveManagedBin(dataDir, backend, manifest);
-  if (!binPath) {
-    const msg = `Installed ${backend} packages, but executable ${manifest.bin_name} was not created.`;
+    const tag = manifest.dist_tag || 'latest';
+    const pkgSpecs = [manifest.package, ...(manifest.extra_packages || [])].map((pkg) => `${pkg}@${tag}`);
+    const childEnv: NodeJS.ProcessEnv = { ...env };
+    if (resolvedNode.isElectron) childEnv.ELECTRON_RUN_AS_NODE = '1';
+    else delete childEnv.ELECTRON_RUN_AS_NODE;
+
+    let installedOk = false;
+    let lastErr = '';
+    const regList = options.runCommand ? registries.slice(0, 1) : registries;
+
+    for (let i = 0; i < regList.length; i += 1) {
+      const reg = regList[i];
+      emit('installing', `Downloading ${pkgSpecs.join(', ')}...`, Math.min(72, 40 + i * 16));
+      const npmArgs = [
+        npmCli,
+        'install',
+        '--prefix',
+        stagingDir,
+        '--registry',
+        reg,
+        ...manifest.npm_install_flags,
+        ...pkgSpecs,
+      ];
+      const installRes = await runFn(resolvedNode.nodeBin, npmArgs, {
+        cwd: stagingDir,
+        env: childEnv,
+        timeoutMs: 180_000,
+      });
+      if (installRes.exitCode === 0) {
+        installedOk = true;
+        break;
+      }
+      lastErr = (installRes.stderr || installRes.stdout || `npm exited with code ${installRes.exitCode}`).trim();
+      rmSync(join(stagingDir, 'node_modules'), { recursive: true, force: true });
+    }
+
+    if (!installedOk) {
+      const errMsg = lastErr.slice(0, 400) || `Upstream install failed for ${backend}`;
+      emit('error', `Upstream install failed for ${backend}`, 0, errMsg);
+      return { ok: false, backend, installed_version: null, bin: '', packages: [], error: errMsg };
+    }
+
+    emit('verifying', `Verifying ${backend} runtime...`, 82);
+
+    if (backend === 'dsh') {
+      const webAppPkg = join(stagingDir, 'node_modules', '@deepseek-ai', 'dsh-web-app');
+      if (existsSync(webAppPkg)) {
+        rmSync(webAppPkg, { recursive: true, force: true });
+      }
+    }
+
+    const stagedBin = resolveBinInDir(stagingDir, manifest);
+    const stagedScript = resolveManagedEntryScriptInDir(stagingDir, manifest);
+    if (!stagedBin && !stagedScript) {
+      const msg = `Installed ${backend} packages, but executable ${manifest.bin_name} was not created.`;
+      emit('error', msg, 0, msg);
+      return { ok: false, backend, installed_version: null, bin: '', packages: [], error: msg };
+    }
+
+    const verExec = (() => {
+      if (options.runCommand) {
+        return { cmd: stagedBin || stagedScript, args: ['--version'], env: buildModernCliEnv(env, pluginRoot) };
+      }
+      if (stagedScript && /\.(mjs|cjs|js)$/i.test(stagedScript)) {
+        return { cmd: resolvedNode.nodeBin, args: [stagedScript, '--version'], env: childEnv };
+      }
+      const isBatch = process.platform === 'win32' && /\.(cmd|bat)$/i.test(stagedBin);
+      return {
+        cmd: isBatch ? (env.ComSpec || 'cmd.exe') : stagedBin,
+        args: isBatch ? ['/d', '/c', stagedBin, '--version'] : ['--version'],
+        env: buildModernCliEnv(env, pluginRoot),
+      };
+    })();
+
+    const verRes = await runFn(verExec.cmd, verExec.args, {
+      cwd: stagingDir,
+      env: verExec.env,
+      timeoutMs: 5000,
+    });
+    if (verRes.exitCode !== 0 && !stagedScript && !stagedBin) {
+      const msg = (verRes.stderr || verRes.stdout || `Verification failed for ${backend}`).trim().slice(0, 400);
+      emit('error', msg, 0, msg);
+      return { ok: false, backend, installed_version: null, bin: '', packages: [], error: msg };
+    }
+
+    // Atomic swap: move old targetDir to transient recycle path, rename staging -> targetDir, clean old
+    emit('verifying', `Switching ${backend} runtime atomically...`, 94);
+    const oldRecycle = join(runtimesDir, `.old-${backend}-${Date.now()}-${randomBytes(2).toString('hex')}`);
+    const hadOld = existsSync(targetDir);
+    try {
+      if (hadOld) renameSync(targetDir, oldRecycle);
+      renameSync(stagingDir, targetDir);
+      if (hadOld) rmSync(oldRecycle, { recursive: true, force: true });
+    } catch (swapErr) {
+      if (hadOld && existsSync(oldRecycle) && !existsSync(targetDir)) {
+        try { renameSync(oldRecycle, targetDir); } catch { /* ignore */ }
+      }
+      throw swapErr;
+    }
+
+    const finalBin = resolveBinInDir(targetDir, manifest) || resolveManagedEntryScriptInDir(targetDir, manifest);
+    const mainVer = readManagedPackageVersion(dataDir, backend, manifest.package)
+      || extractSemver(`${verRes.stdout}\n${verRes.stderr}`);
+
+    const packages: PackageVersionStatus[] = manifest.upstream_check.packages.map((pkgName) => ({
+      name: pkgName,
+      installed_version: readManagedPackageVersion(dataDir, backend, pkgName),
+      latest_version: readManagedPackageVersion(dataDir, backend, pkgName),
+      update_available: false,
+    }));
+
+    emit('done', `${manifest.display_name} ${mainVer || ''} ready`.trim(), 100);
+    return {
+      ok: true,
+      backend,
+      installed_version: mainVer,
+      bin: finalBin,
+      packages,
+    };
+  } catch (err) {
+    const msg = (err instanceof Error ? err.message : String(err)).slice(0, 400);
     emit('error', msg, 0, msg);
     return { ok: false, backend, installed_version: null, bin: '', packages: [], error: msg };
+  } finally {
+    rmSync(stagingDir, { recursive: true, force: true });
   }
-
-  const verRes = await runFn(binPath, ['--version'], {
-    cwd: targetDir,
-    env: buildModernCliEnv(env, pluginRoot),
-    timeoutMs: 5000,
-  });
-  const mainVer = readManagedPackageVersion(dataDir, backend, manifest.package)
-    || extractSemver(`${verRes.stdout}\n${verRes.stderr}`);
-
-  const packages: PackageVersionStatus[] = manifest.upstream_check.packages.map((pkgName) => ({
-    name: pkgName,
-    installed_version: readManagedPackageVersion(dataDir, backend, pkgName),
-    latest_version: readManagedPackageVersion(dataDir, backend, pkgName),
-    update_available: false,
-  }));
-
-  emit('done', `${manifest.display_name} ${mainVer || ''} ready`.trim(), 100);
-  return {
-    ok: true,
-    backend,
-    installed_version: mainVer,
-    bin: binPath,
-    packages,
-  };
 }
 
 export function removeManagedBackend(

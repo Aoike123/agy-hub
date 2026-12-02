@@ -602,7 +602,9 @@ export async function checkForUpdate({
   fetchJson = null,
   disabled = false,
 }: CheckForUpdateOptions = {}): Promise<UpdateMeta> {
-  const envDisabled = TRUTHY_ENV_RE.test(String(process.env.AGY_CODEX_NO_UPDATE_CHECK || '').trim());
+  const envDisabled = TRUTHY_ENV_RE.test(
+    String(process.env.AGY_HUB_NO_UPDATE_CHECK || process.env.AGY_CODEX_NO_UPDATE_CHECK || '').trim(),
+  );
   const cached = readUpdateMeta(updateCachePath, currentVersion, now);
   if (disabled || envDisabled) {
     return { ...cached, disabled: true };

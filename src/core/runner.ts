@@ -22,7 +22,7 @@ import {
 } from './paths.js';
 import { readQuotaGuard, writeQuotaGuard } from './quota-guard.js';
 import { findResponsibilityRule, loadResponsibilities, replaceAgentsManagedBlock } from './responsibilities.js';
-import { buildModernCliEnv, resolveBackendBinary } from './runtimes.js';
+import { buildBackendSpawnSpec, buildModernCliEnv, installOrUpgradeBackend, resolveBackendBinary } from './runtimes.js';
 import { killProcessTree } from './subprocess.js';
 import type {
   BackendId,
@@ -205,6 +205,7 @@ function prepareRunSetup(
     dataDir,
     requestedBackend: req.backend,
     requestedGatewayId: req.gateway,
+    requestedModel: req.model,
     responsibility,
     config,
     availableBackends,
@@ -219,20 +220,35 @@ function prepareRunSetup(
   const requestedModel = String(req.model || '').trim();
   const requestedEffort = req.reasoning_effort ?? undefined;
   let effectiveModel = requestedModel || responsibility?.model || route.gateway.default_model || config.default_model;
-  let effectiveEffort: ReasoningEffort = requestedEffort !== undefined
-    ? requestedEffort
-    : (responsibility?.reasoning_effort || config.default_reasoning_effort);
 
   const overridesApplied: string[] = [];
   if (config.lock_model && config.default_model) {
     effectiveModel = config.default_model;
     if (requestedModel && requestedModel !== effectiveModel) overridesApplied.push('model');
   }
+
+  const modelKey = effectiveModel ? `${route.backend}:${effectiveModel}` : '';
+  const modelParam = modelKey ? config.model_params?.[modelKey] : undefined;
+  const panelEffort: ReasoningEffort = (modelParam?.reasoning_effort && modelParam.override_caller !== false
+    ? modelParam.reasoning_effort
+    : '') || config.default_reasoning_effort || (modelParam?.reasoning_effort || '');
+  const roleEffort: ReasoningEffort = responsibility?.reasoning_effort || '';
+  const callEffort: ReasoningEffort = requestedEffort ?? '';
+
+  const priority = config.param_priority || 'panel';
+  let effectiveEffort: ReasoningEffort = '';
   if (config.lock_reasoning_effort && config.default_reasoning_effort) {
     effectiveEffort = config.default_reasoning_effort;
-    if (requestedEffort !== undefined && requestedEffort !== effectiveEffort) {
-      overridesApplied.push('reasoning_effort');
-    }
+  } else if (priority === 'panel') {
+    effectiveEffort = panelEffort || roleEffort || callEffort;
+  } else if (priority === 'role') {
+    effectiveEffort = roleEffort || panelEffort || callEffort;
+  } else {
+    effectiveEffort = (requestedEffort !== undefined ? callEffort : '') || roleEffort || panelEffort;
+  }
+
+  if (requestedEffort !== undefined && requestedEffort !== effectiveEffort) {
+    overridesApplied.push('reasoning_effort');
   }
 
   return {
@@ -387,10 +403,20 @@ async function runProcessExecution(
     }
   }
 
-  const binInfo = resolveBackendBinary(setup.backend, { dataDir, pluginRoot, env });
+  if (setup.config.engine_enabled && setup.config.engine_enabled[setup.backend] === false) {
+    return makeFailure(`Engine "${setup.backend}" is currently disabled in Agy Hub settings.`);
+  }
+
+  let binInfo = resolveBackendBinary(setup.backend, { dataDir, pluginRoot, env });
+  const disableAutoPull = env.AGY_HUB_DISABLE_AUTO_PULL === '1'
+    || /^(1|true|yes)$/i.test(String(env.AGY_HUB_DISABLE_UPSTREAM_CHECK || ''));
+  if ((!binInfo.found || !binInfo.bin) && setup.config.auto_update_engines !== false && !disableAutoPull) {
+    await installOrUpgradeBackend(setup.backend, { dataDir, pluginRoot, env });
+    binInfo = resolveBackendBinary(setup.backend, { dataDir, pluginRoot, env });
+  }
   if (!binInfo.found || !binInfo.bin) {
     return makeFailure(
-      `Executable for backend "${setup.backend}" not found. Open Agy Hub -> Settings -> Runtimes or run "node bin/run-node.cjs dist/cli.mjs runtime install ${setup.backend}".`,
+      `Executable for backend "${setup.backend}" not found. Open Agy Hub -> Engines to install or enable auto-pull.`,
     );
   }
 
@@ -434,9 +460,21 @@ async function runProcessExecution(
 
   const gitBefore = await captureGitSnapshot(cdStr);
 
-  const isBatch = process.platform === 'win32' && /\.(cmd|bat)$/i.test(binInfo.bin);
-  const spawnCmd = isBatch ? (prepared.env.ComSpec || 'cmd.exe') : binInfo.bin;
-  const spawnArgs = isBatch ? ['/d', '/c', binInfo.bin, ...args] : args;
+  const spec = buildBackendSpawnSpec(binInfo.bin, args, {
+    backend: setup.backend,
+    source: binInfo.source,
+    dataDir,
+    pluginRoot,
+    env: prepared.env,
+  });
+  const spawnCmd = spec.command;
+  const spawnArgs = spec.args;
+  const spawnEnv = { ...spec.env, ...prepared.env };
+  if (spec.env.ELECTRON_RUN_AS_NODE) {
+    spawnEnv.ELECTRON_RUN_AS_NODE = spec.env.ELECTRON_RUN_AS_NODE;
+  } else {
+    delete spawnEnv.ELECTRON_RUN_AS_NODE;
+  }
 
   const execPromise = (async (): Promise<ExecutionResult> => {
     let timedOut = false;
@@ -454,7 +492,7 @@ async function runProcessExecution(
       try {
         child = spawn(spawnCmd, spawnArgs, {
           cwd: cdStr,
-          env: prepared.env,
+          env: spawnEnv,
           windowsHide: true,
           detached: process.platform !== 'win32',
           stdio: ['pipe', 'pipe', 'pipe'],

@@ -7,7 +7,7 @@ import {
   shortSessionId,
   type Translator,
 } from '../i18n.js';
-import { CHEV_SVG, COPY_SVG, FOLDER_SVG } from '../icons.js';
+import { CHECK_SVG, CHEV_SVG, CROSS_SVG, FOLDER_SVG, STOP_SVG } from '../icons.js';
 import {
   normalizeWorkspacePath,
   resolveRootConversationId,
@@ -300,18 +300,16 @@ function renderSessionItemHtml(
     || runs.some((r) => r.run_id === state.selectedRunId);
 
   const latestTurn = runs[runs.length - 1];
-  const src = (sess.source || 'delegate').toLowerCase();
-  const srcLabel = src === 'teamwork'
-    ? '/teamwork'
-    : src === 'direct'
-      ? 'direct'
-      : src === 'dsh'
-        ? '/dsh'
-        : src === 'delegate'
-          ? 'delegate'
-          : '/codex';
-  const backendBadge = sess.backend ? sess.backend : (latestTurn?.backend || '');
-  const gwBadge = sess.gateway_id || latestTurn?.gateway_id || '';
+  const backendId = sess.backend || latestTurn?.backend || '';
+  const engineName = backendId === 'dsh' ? 'DSH' : backendId === 'codex' ? 'Codex' : '';
+  const latestModel = latestTurn?.model || '';
+  const engineModelTag = engineName && latestModel
+    ? `${engineName} · ${latestModel}`
+    : (engineName || latestModel);
+  const gwId = sess.gateway_id || latestTurn?.gateway_id || '';
+  const gwDisplay = gwId && gwId !== 'codex-native'
+    ? (state.gateways.find((g) => g.id === gwId)?.name || gwId)
+    : '';
   const convMeta = resolveConversationDisplay(primarySessionConversationId(sess), state, t);
   const runningTurn = runs.find((r) => r.status === 'running');
   const finishedSumMs = runs.reduce(
@@ -326,26 +324,25 @@ function renderSessionItemHtml(
         state.lang
       );
   const agoLabel = fmtRelativeTime(sess.latest_timestamp, t);
-  const latestModel = latestTurn?.model || '';
   const latestEffort = latestTurn?.reasoning_effort
     ? fmtEffortMeta(latestTurn.reasoning_effort, state.lang)
     : '';
   const filesLabel = sess.changed_files_count > 0 ? t('filesChanged', sess.changed_files_count) : '';
   const sid = sess.session_id || '';
   const shortSid = shortSessionId(sid);
-  const copyKey = `tree:${sid}`;
-  const isCopied = state.copiedKey === copyKey;
 
-  const copyBtnHtml = sid
-    ? `<button type="button" class="mini-copy-btn" data-copy-sid="${esc(sid)}" data-copy-key="${esc(copyKey)}" data-copied="${isCopied}" title="${esc(t('copySid'))}: ${esc(sid)}" aria-label="${esc(t('copySid'))}">${COPY_SVG}</button>`
+  const confirmingCancel = Boolean(runningTurn && state.cancelConfirmRunId === runningTurn.run_id);
+  const cancelling = Boolean(runningTurn && state.cancellingRunId === runningTurn.run_id);
+  const stopBtnHtml = runningTurn
+    ? confirmingCancel
+      ? `<span class="inline-confirm"><button type="button" class="icon-btn stop-confirm-btn" data-action="confirm-cancel-run" data-run-id="${esc(runningTurn.run_id)}" data-testid="list-confirm-stop-${esc(runningTurn.run_id)}" title="${esc(cancelling ? t('stopping') : t('confirmStop'))}" aria-label="${esc(t('confirmStop'))}"${cancelling ? ' disabled' : ''}>${CHECK_SVG}</button><button type="button" class="icon-btn stop-abort-btn" data-action="abort-cancel-run" title="${esc(t('cancelStop'))}" aria-label="${esc(t('cancelStop'))}">${CROSS_SVG}</button></span>`
+      : `<button type="button" class="icon-btn stop-icon-btn" data-action="request-cancel-run" data-run-id="${esc(runningTurn.run_id)}" data-testid="list-stop-${esc(runningTurn.run_id)}" title="${esc(t('stopRun'))}" aria-label="${esc(t('stopRun'))}">${STOP_SVG}</button>`
     : '';
 
   const subBits = [
-    srcLabel,
-    backendBadge,
-    gwBadge,
+    engineModelTag,
+    gwDisplay,
     convMeta.isSubagent ? t('agySubagentBadge') : '',
-    latestModel,
     latestEffort,
     multiTurn ? t('turnsCount', runs.length) : '',
     filesLabel,
@@ -368,10 +365,10 @@ function renderSessionItemHtml(
     `      ${renderStatusDot(sess.status, state.lang)}`,
     `      <span class="row-title ellipsis">${esc(sess.title || shortSid || targetRunId)}</span>`,
     `      <span class="row-dur">${durHtml}</span>`,
+    stopBtnHtml,
     '    </div>',
     '    <div class="session-sub">',
     `      <span class="ellipsis">${subInnerHtml}</span>`,
-    copyBtnHtml ? `      <span class="session-sub-acts">${copyBtnHtml}</span>` : '',
     '    </div>',
     '  </div>',
     '</li>',
@@ -430,8 +427,6 @@ export function renderSessionTree(state: AppState, t: Translator): string {
   if (count === 0) {
     const hasAnySessions = state.sessions.length > 0;
     const isScopedNonAll = hasAnySessions && state.scopeFilter !== 'all';
-    const ex1 = '/codex 对当前 git diff 做只读深度 Code Review';
-    const ex2 = '/codex doctor';
     const emptyTitle = state.scopeFilter === 'conversation' && state.conversationId
       ? t('agyConvEmptyTitle', resolveConversationDisplay(state.conversationId, state, t).title)
       : (hasAnySessions ? t('sessionsFilteredEmpty') : t('sessionsEmpty'));
@@ -444,15 +439,7 @@ export function renderSessionTree(state: AppState, t: Translator): string {
       !hasAnySessions ? `    <p class="empty-sub">${esc(t('sessionsEmptyHint'))}</p>` : '',
       isScopedNonAll
         ? `    <button type="button" class="btn-xs empty-action-btn" data-scope="all" data-testid="empty-view-all-btn">${esc(t('viewAllScope'))}</button>`
-        : '',
-      !hasAnySessions
-        ? [
-            '    <div class="empty-examples">',
-            `      <button type="button" class="example-cmd" data-copy-text="${esc(ex1)}" data-copy-key="ex:1"><code class="mono ellipsis">${esc(ex1)}</code><span>${esc(state.copiedKey === 'ex:1' ? t('copied') : t('tryCommand'))}</span></button>`,
-            `      <button type="button" class="example-cmd" data-copy-text="${esc(ex2)}" data-copy-key="ex:2"><code class="mono ellipsis">${esc(ex2)}</code><span>${esc(state.copiedKey === 'ex:2' ? t('copied') : t('tryCommand'))}</span></button>`,
-            '    </div>',
-          ].join('\n')
-        : '',
+        : `    <button type="button" class="btn-xs btn-primary empty-action-btn" data-action="open-direct-composer">${esc(t('directBtn'))}</button>`,
       '  </div>',
       '</section>',
     ].filter(Boolean).join('\n');

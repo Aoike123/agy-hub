@@ -20,10 +20,13 @@ import {
 import { invalidateDoctorCache, readCodexModelsCatalog, runDoctor } from '../../../dist/core/doctor.js';
 import {
   deleteGatewayProfile,
+  listAvailableEngineModels,
   listMaskedGateways,
+  probeGatewayEndpoint,
   saveGatewayProfile,
   setDefaultGateway,
   testGateway,
+  type GatewayProbeInput,
 } from '../../../dist/core/gateways.js';
 import { runDiff, runFiles } from '../../../dist/core/git.js';
 import {
@@ -35,9 +38,9 @@ import {
   readHistoryRuns,
   readRunEvents,
 } from '../../../dist/core/history.js';
-import { migrateFromLegacyAgyCodex } from '../../../dist/core/migration.js';
 import {
   assertSafeRunId,
+  getCodexModelsCachePath,
   getUpdateCacheFilePath,
   resolveDataDir,
   resolvePluginRoot,
@@ -50,7 +53,13 @@ import {
   saveResponsibilities,
 } from '../../../dist/core/responsibilities.js';
 import { checkAllRuntimesStatus } from '../../../dist/core/runtime-updater.js';
-import { installOrUpgradeBackend, removeManagedBackend } from '../../../dist/core/runtimes.js';
+import {
+  hasHostCodexLogin,
+  importHostCodexLogin,
+  installOrUpgradeBackend,
+  removeManagedBackend,
+  resolveModernNodeAndNpm,
+} from '../../../dist/core/runtimes.js';
 import { decodeProcessOutput } from '../../../dist/core/subprocess.js';
 import {
   BACKEND_IDS,
@@ -265,12 +274,6 @@ function mergePayload(data: Record<string, unknown>, ctx?: { body?: unknown }): 
 }
 
 export async function startSidecarApp(launcher?: DirectLauncher) {
-  try {
-    migrateFromLegacyAgyCodex({ pluginRoot: PLUGIN_ROOT });
-  } catch (err) {
-    console.error('Migration check failed:', err);
-  }
-
   const { Response, SidecarApp } = await import('sidecar_sdk');
   const app = new SidecarApp();
 
@@ -352,6 +355,10 @@ export async function startSidecarApp(launcher?: DirectLauncher) {
             wait_mode: DEFAULT_RUNTIME_CONFIG.wait_mode,
             lock_model: DEFAULT_RUNTIME_CONFIG.lock_model,
             lock_reasoning_effort: DEFAULT_RUNTIME_CONFIG.lock_reasoning_effort,
+            param_priority: DEFAULT_RUNTIME_CONFIG.param_priority,
+            auto_update_engines: DEFAULT_RUNTIME_CONFIG.auto_update_engines,
+            engine_enabled: DEFAULT_RUNTIME_CONFIG.engine_enabled,
+            model_params: DEFAULT_RUNTIME_CONFIG.model_params,
           },
           hook: { name: 'agy-hub-path-guard', enabled: false, config_path: '', guard_dirs: DEFAULT_RUNTIME_CONFIG.guard_dirs },
           data_dir: resolveDataDir(),
@@ -455,8 +462,106 @@ export async function startSidecarApp(launcher?: DirectLauncher) {
     const payload = mergePayload(data, ctx);
     const id = String(payload.id || '').trim();
     const res = await testGateway(resolveDataDir(), id);
-    return jsonResponse(res, res.ok ? 200 : 200);
+    return jsonResponse(res, 200);
   }, 'POST');
+
+  app.api('/api/gateways/probe', async (data, ctx) => {
+    const payload = mergePayload(data, ctx);
+    const res = await probeGatewayEndpoint(resolveDataDir(), payload as unknown as GatewayProbeInput);
+    return jsonResponse(res, 200);
+  }, 'POST');
+
+  app.api('/api/engines/codex/import-login', async () => {
+    const dataDir = resolveDataDir();
+    const res = importHostCodexLogin(dataDir);
+    invalidateDoctorCache();
+    return jsonResponse(res, res.ok ? 200 : 400);
+  }, 'POST');
+
+  app.api('/api/engines/model-params', async (data, ctx) => {
+    try {
+      const payload = mergePayload(data, ctx);
+      const dataDir = resolveDataDir();
+      const patch: ConfigPatch = {};
+      if (payload.model_params && typeof payload.model_params === 'object') {
+        patch.model_params = payload.model_params as ConfigPatch['model_params'];
+      }
+      if (typeof payload.key === 'string' && payload.key.trim()) {
+        patch.model_params = {
+          [payload.key.trim()]: {
+            reasoning_effort: typeof payload.reasoning_effort === 'string'
+              ? (payload.reasoning_effort.trim().toLowerCase() as ConfigPatch['reasoning_effort'])
+              : '',
+            override_caller: payload.override_caller === undefined ? true : Boolean(payload.override_caller),
+          },
+        };
+      }
+      if (payload.engine_enabled && typeof payload.engine_enabled === 'object') {
+        patch.engine_enabled = payload.engine_enabled as ConfigPatch['engine_enabled'];
+      }
+      if (typeof payload.auto_update_engines === 'boolean') {
+        patch.auto_update_engines = payload.auto_update_engines;
+      }
+      const config = updateRuntimeConfig(patch, { dataDir, pluginRoot: PLUGIN_ROOT });
+      invalidateDoctorCache();
+      return jsonResponse({ ok: true, config });
+    } catch (err) {
+      return jsonResponse({ ok: false, error: 'invalid_config', message: (err as Error).message }, 400);
+    }
+  }, 'POST');
+
+  app.api('/api/engines/overview', async (data) => {
+    const dataDir = resolveDataDir();
+    const config = loadRuntimeConfig({ dataDir });
+    const rt = await checkAllRuntimesStatus({
+      dataDir,
+      pluginRoot: PLUGIN_ROOT,
+      force: truthy(data?.refresh),
+    });
+    const gw = listMaskedGateways(dataDir);
+    const codexCatalog = readCodexModelsCatalog(getCodexModelsCachePath(process.env, dataDir));
+    const engineModels = listAvailableEngineModels(dataDir, config, {
+      codexCatalogModels: codexCatalog.map((m) => m.slug),
+    });
+    const runs = applyLiveness(readRunsWithPending(dataDir), dataDir, config.timeout_seconds);
+    const runningByEngine: Record<BackendId, number> = { dsh: 0, codex: 0 };
+    const runningByGateway: Record<string, number> = {};
+    const runningByModel: Record<string, number> = {};
+    for (const r of runs) {
+      if (r.status !== 'running') continue;
+      if (r.backend === 'dsh' || r.backend === 'codex') {
+        runningByEngine[r.backend] += 1;
+      }
+      if (r.gateway_id) {
+        runningByGateway[r.gateway_id] = (runningByGateway[r.gateway_id] || 0) + 1;
+      }
+      if (r.backend && r.model) {
+        const mk = `${r.backend}:${r.model}`;
+        runningByModel[mk] = (runningByModel[mk] || 0) + 1;
+      }
+    }
+    const nodeInfo = resolveModernNodeAndNpm(PLUGIN_ROOT, dataDir);
+    return jsonResponse({
+      ok: true,
+      ...rt,
+      progress: runtimeProgress,
+      gateways: gw.gateways,
+      engine_models: engineModels,
+      running_counts: {
+        total: runningByEngine.dsh + runningByEngine.codex,
+        by_engine: runningByEngine,
+        by_gateway: runningByGateway,
+        by_model: runningByModel,
+      },
+      host_codex_login_available: hasHostCodexLogin(),
+      auto_update_engines: config.auto_update_engines,
+      engine_enabled: config.engine_enabled,
+      node_runtime: {
+        major: nodeInfo.major,
+        is_builtin: nodeInfo.isElectron,
+      },
+    });
+  }, 'GET');
 
   // --- Runtimes & Upstream Watcher API ---
   let runtimeProgress: RuntimeInstallProgress = {
@@ -985,16 +1090,55 @@ export async function startSidecarApp(launcher?: DirectLauncher) {
   };
   void reconcileQuota();
   const timer = setInterval(reconcileQuota, 60_000).unref();
+
+  const reconcileRuntimes = async () => {
+    try {
+      if (
+        truthy(process.env.AGY_HUB_DISABLE_UPSTREAM_CHECK)
+        || truthy(process.env.AGY_HUB_DISABLE_AUTO_PULL)
+        || runtimeOpInFlight
+      ) {
+        return;
+      }
+      const cfg = configFor(quotaDataDir);
+      if (!cfg.auto_update_engines) return;
+      const status = await checkAllRuntimesStatus({ dataDir: quotaDataDir, pluginRoot: PLUGIN_ROOT, force: false });
+      const activeRuns = liveRuns(quotaDataDir).filter((r) => r.status === 'running');
+      const toUpgrade = BACKEND_IDS.filter((id) => {
+        const info = status.backends[id];
+        if (!info || info.source !== 'managed' || !info.update_available) return false;
+        return !activeRuns.some((r) => r.backend === id);
+      });
+      if (toUpgrade.length > 0) {
+        await runRuntimeInstall(toUpgrade);
+      }
+    } catch (err) {
+      console.error('Could not reconcile engine updates:', err);
+    }
+  };
+  const runtimeBootTimer = setTimeout(() => { void reconcileRuntimes(); }, 8000).unref();
+  const runtimeTimer = setInterval(() => { void reconcileRuntimes(); }, 6 * 60 * 60_000).unref();
+
   const close = app.close.bind(app);
   app.close = async () => {
     clearInterval(timer);
+    clearTimeout(runtimeBootTimer);
+    clearInterval(runtimeTimer);
     await close();
   };
   try {
     const server = await app.run();
-    if (server instanceof EventEmitter) server.once('close', () => clearInterval(timer));
+    if (server instanceof EventEmitter) {
+      server.once('close', () => {
+        clearInterval(timer);
+        clearTimeout(runtimeBootTimer);
+        clearInterval(runtimeTimer);
+      });
+    }
   } catch (err) {
     clearInterval(timer);
+    clearTimeout(runtimeBootTimer);
+    clearInterval(runtimeTimer);
     throw err;
   }
 }

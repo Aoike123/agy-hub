@@ -115,6 +115,10 @@ export interface StatsSummary {
   by_responsibility: Record<string, number>;
   by_model: Record<string, number>;
   by_effort: Record<string, number>;
+  tokens_by_backend: Record<string, number>;
+  tokens_by_model: Record<string, number>;
+  daily_tokens: Array<{ date: string; tokens: number; calls: number }>;
+  hourly_tokens_today: Array<{ hour: number; tokens: number; calls: number }>;
   cancelled_count: number;
   usage_totals: UsageTotals;
   cache_hit_rate: number;
@@ -951,6 +955,12 @@ export function computeStats(
   const byResponsibility = new Map<string, number>();
   const byModel = new Map<string, number>();
   const byEffort = new Map<string, number>();
+  const tokensByBackend = new Map<string, number>([['codex', 0], ['dsh', 0]]);
+  const tokensByModel = new Map<string, number>();
+  const dailyMap = new Map<string, { tokens: number; calls: number }>();
+  const hourlyToday = Array.from({ length: 24 }, (_, hour) => ({ hour, tokens: 0, calls: 0 }));
+  const nowLocal = new Date();
+  const todayLocalKey = `${nowLocal.getFullYear()}-${String(nowLocal.getMonth() + 1).padStart(2, '0')}-${String(nowLocal.getDate()).padStart(2, '0')}`;
   const usage = sumUsage(filtered) ?? emptyUsage();
   let cancelledCount = 0;
   let successCount = 0;
@@ -971,6 +981,29 @@ export function computeStats(
     byModel.set(model, (byModel.get(model) ?? 0) + 1);
     byEffort.set(effort, (byEffort.get(effort) ?? 0) + 1);
 
+    const runTok = run.usage ? Math.max(0, (run.usage.input_tokens || 0) + (run.usage.output_tokens || 0)) : 0;
+    tokensByBackend.set(run.backend, (tokensByBackend.get(run.backend) ?? 0) + runTok);
+    if (model || runTok > 0) {
+      const mKey = model || 'auto';
+      tokensByModel.set(mKey, (tokensByModel.get(mKey) ?? 0) + runTok);
+    }
+    const tsMs = Date.parse(run.finished_at || run.timestamp || '');
+    if (Number.isFinite(tsMs)) {
+      const d = new Date(tsMs);
+      const dk = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+      const prevD = dailyMap.get(dk) || { tokens: 0, calls: 0 };
+      prevD.tokens += runTok;
+      prevD.calls += 1;
+      dailyMap.set(dk, prevD);
+      if (dk === todayLocalKey) {
+        const h = d.getHours();
+        if (hourlyToday[h]) {
+          hourlyToday[h].tokens += runTok;
+          hourlyToday[h].calls += 1;
+        }
+      }
+    }
+
     if (run.status === 'completed') successCount += 1;
     else if (run.status === 'error' || run.status === 'timeout') errorCount += 1;
     else if (run.status === 'cancelled') cancelledCount += 1;
@@ -980,6 +1013,10 @@ export function computeStats(
       durationCount += 1;
     }
   }
+
+  const dailyTokens = [...dailyMap.entries()]
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([date, v]) => ({ date, tokens: v.tokens, calls: v.calls }));
 
   const recentRuns: StatsRecentRun[] = filtered.slice(0, limit).map((r) => ({
     run_id: r.run_id,
@@ -1003,6 +1040,10 @@ export function computeStats(
     by_responsibility: Object.fromEntries(byResponsibility),
     by_model: Object.fromEntries(byModel),
     by_effort: Object.fromEntries(byEffort),
+    tokens_by_backend: Object.fromEntries(tokensByBackend),
+    tokens_by_model: Object.fromEntries(tokensByModel),
+    daily_tokens: dailyTokens,
+    hourly_tokens_today: hourlyToday,
     cancelled_count: cancelledCount,
     usage_totals: usage,
     cache_hit_rate: usage.input_tokens > 0 ? Math.min(1, usage.cached_input_tokens / usage.input_tokens) : 0,

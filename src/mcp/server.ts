@@ -2,7 +2,6 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { runDoctor } from '../core/doctor.js';
 import { computeStats } from '../core/history.js';
-import { migrateFromLegacyAgyCodex } from '../core/migration.js';
 import { resolveDataDir, resolvePluginRoot } from '../core/paths.js';
 import {
   executeRun,
@@ -169,11 +168,6 @@ export function createAgyHubMcpServer(options?: { stdin?: NodeJS.ReadableStream;
 }
 
 export async function main(): Promise<void> {
-  try {
-    migrateFromLegacyAgyCodex();
-  } catch (err) {
-    process.stderr.write(`[agy-hub] migration warning: ${(err as Error).message}\n`);
-  }
   const server = createAgyHubMcpServer();
   await server.listen();
 }

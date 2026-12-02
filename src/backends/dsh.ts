@@ -63,6 +63,7 @@ export const dshAdapter: BackendAdapter = {
       `    baseUrl: ${yamlQuote(gateway.base_url)}`,
       '    apiKey: ${AGY_HUB_API_KEY}',
       `    model: ${yamlQuote(effectiveModel)}`,
+      ...(reasoningEffort ? [`    reasoningEffort: ${yamlQuote(reasoningEffort)}`] : []),
       '- id: sandbox-policy',
       '  config:',
       `    mode: ${yamlQuote(sandbox)}`,
@@ -74,6 +75,11 @@ export const dshAdapter: BackendAdapter = {
 
     env.DSH_HOME = isolatedHomeDir;
     env.DSH_PROFILE = 'headless';
+    if (reasoningEffort) {
+      env.DSH_REASONING_EFFORT = reasoningEffort;
+    } else {
+      delete env.DSH_REASONING_EFFORT;
+    }
     if (secret) {
       env.AGY_HUB_API_KEY = secret;
       secrets.push(secret);

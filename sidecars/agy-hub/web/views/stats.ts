@@ -1,9 +1,6 @@
 import { esc } from '../api.js';
 import {
   fmtCompactTokens,
-  fmtDuration,
-  fmtEffortBreakdown,
-  fmtSourceName,
   localeFor,
   type Translator,
 } from '../i18n.js';
@@ -13,10 +10,12 @@ import {
   type AppState,
   type CodexQuota,
   type DailyActivity,
+  type HourlyActivity,
   type ModelCatalogEntry,
   type QuotaCycle,
   type QuotaLimit,
   type QuotaSegment,
+  type StatsEngineFilter,
   type StatsSummary,
   type StatsWindow,
 } from '../types.js';
@@ -402,30 +401,39 @@ function formatEffortHint(levels: string[] | undefined): string {
   return `${names[0]} – ${names[names.length - 1]}`;
 }
 
-function renderRankRows(
-  entries: Array<{ label: string; count: number }>,
-  total: number,
-  emptyLabel: string
+function renderVolumeDotRows(
+  entries: Array<{ backend: 'codex' | 'dsh'; label: string; tokens: number }>,
+  totalTokens: number,
+  emptyLabel: string,
+  lang: AppState['lang'],
+  switchHint: string,
 ): string {
-  if (entries.length === 0 || total <= 0) {
+  const valid = entries.filter((e) => e.tokens > 0);
+  if (valid.length === 0 || totalTokens <= 0) {
     return `<p class="meta">${esc(emptyLabel)}</p>`;
   }
+  const loc = localeFor(lang);
   return [
-    '<ul class="rank dist-list">',
-    ...entries.map((e) => {
-      const pct = Math.round((e.count / total) * 100);
-      const widthPct = Math.min(100, Math.max(2, pct));
+    '<div class="vol-list">',
+    ...valid.map((e) => {
+      const f = Math.min(1, Math.max(0, e.tokens / totalTokens));
+      const lit = Math.max(1, Math.round(f * 20));
+      const pct = Math.round(f * 100);
+      let dots = '';
+      for (let i = 0; i < 20; i += 1) {
+        dots += i < lit ? '<i class="on"></i>' : '<i></i>';
+      }
       return [
-        '<li class="rank-row">',
-        '  <div class="rh">',
-        `    <span class="ellipsis">${esc(e.label)}</span>`,
-        `    <span class="rv num"><b>${esc(e.count)}</b> · ${esc(pct)}%</span>`,
+        `<button type="button" class="vol-item is-clickable" data-stats-engine="${esc(e.backend)}" title="${esc(switchHint)}">`,
+        '  <div class="vol-head">',
+        `    <span class="ellipsis vol-name">${esc(e.label)}</span>`,
+        `    <span class="num" title="${esc(e.tokens.toLocaleString(loc))} tokens"><b>${esc(fmtCompactTokens(e.tokens))}</b><span class="dim"> · ${esc(pct)}%</span></span>`,
         '  </div>',
-        `  <div class="hbar"><span class="dist-fill" style="width:${widthPct}%"></span></div>`,
-        '</li>',
+        `  <div class="meter dot-row vol-dots" style="--mc:var(--accent)" aria-hidden="true">${dots}</div>`,
+        '</button>',
       ].join('\n');
     }),
-    '</ul>',
+    '</div>',
   ].join('\n');
 }
 
@@ -489,7 +497,13 @@ function renderModelChip(m: ModelCatalogEntry): string {
   return `<span class="tag" title="${esc(m.slug)}">${esc(m.display_name || m.slug)}${hint ? `<span class="dim">${esc(hint)}</span>` : ''}</span>`;
 }
 
-function renderQuotaSection(q: CodexQuota, state: AppState, t: Translator, lang: AppState['lang']): string {
+function renderQuotaSection(
+  q: CodexQuota,
+  state: AppState,
+  t: Translator,
+  lang: AppState['lang'],
+  isFirst = true,
+): string {
   const plan = q.plan_type
     ? (Object.hasOwn(PLAN_NAMES, q.plan_type) ? PLAN_NAMES[q.plan_type] : q.plan_type)
     : '';
@@ -559,7 +573,7 @@ function renderQuotaSection(q: CodexQuota, state: AppState, t: Translator, lang:
     : '';
 
   return [
-    '<section class="stats-sec stats-sec-first pool">',
+    `<section class="${isFirst ? 'stats-sec stats-sec-first pool' : 'stats-sec pool'}">`,
     '  <div class="stats-sec-head">',
     `    <div class="pool-label ellipsis">${esc(t('quotaTitle'))}</div>`,
     headRight ? `    ${headRight}` : '',
@@ -914,14 +928,14 @@ function renderHeatFooter(summary: string, t: Translator): string {
   return `<div class="heat-foot"><span class="num">${esc(summary)}</span>${scaleHtml}</div>`;
 }
 
-function renderHeatmapToday(q: CodexQuota, daily: DailyActivity[], t: Translator, lang: AppState['lang']): string {
+function renderHeatmapToday(hoursInput: HourlyActivity[] | null, daily: DailyActivity[], t: Translator, lang: AppState['lang']): string {
   const loc = localeFor(lang);
-  const hours = Array.isArray(q.hourly_today) && q.hourly_today.length > 0 ? q.hourly_today : null;
+  const hours = Array.isArray(hoursInput) && hoursInput.length > 0 ? hoursInput : null;
   if (!hours) {
     const last = daily[daily.length - 1];
     if (!last) return '';
-    const active = num(last.tokens) > 0 || num(last.calls) > 0;
-    const tip = t('dayTip', last.date, num(last.tokens).toLocaleString(loc), num(last.calls).toLocaleString(loc));
+    const active = num(last.tokens) > 0;
+    const tip = t('dayVolTip', last.date, fmtCompactTokens(num(last.tokens)));
     return `<div class="heat-d7 activity-grid" data-activity-mode="today" style="grid-template-columns:1fr"><div class="d7-item today"><span class="cell l${active ? 4 : 0}" data-date="${esc(last.date)}" style="height:28px;aspect-ratio:auto" title="${esc(tip)}" aria-label="${esc(tip)}"></span></div></div>`
       + renderHeatFooter(t('activeToday', active), t);
   }
@@ -937,12 +951,12 @@ function renderHeatmapToday(q: CodexQuota, daily: DailyActivity[], t: Translator
   let active = 0;
   for (let h = 0; h < 24; h += 1) {
     const e = byH.get(h) || { hour: h, tokens: 0, calls: 0 };
-    if (num(e.tokens) > 0 || num(e.calls) > 0) active += 1;
+    if (num(e.tokens) > 0) active += 1;
     const r = h < 12 ? 2 : 3;
     const c = (h % 12) + 2;
     const h1 = pad2(h);
     const h2 = pad2(h + 1);
-    const tip = t('hourTip', h1, h2, num(e.tokens).toLocaleString(loc), num(e.calls).toLocaleString(loc));
+    const tip = t('hourVolTip', h1, h2, num(e.tokens).toLocaleString(loc));
     html += `<span class="cell l${level(num(e.tokens))}" data-hour="${h}" style="grid-row:${r};grid-column:${c}" title="${esc(tip)}" aria-label="${esc(tip)}"></span>`;
   }
   html += '<span class="ax" style="grid-row:4;grid-column:2 / span 2">12</span>'
@@ -962,10 +976,10 @@ function renderHeatmapD7(daily: DailyActivity[], t: Translator, lang: AppState['
   const tiles = slice.map((e, i) => {
     const dt = parseDay(e.date);
     const isToday = i === slice.length - 1;
-    if (num(e.tokens) > 0 || num(e.calls) > 0) active += 1;
+    if (num(e.tokens) > 0) active += 1;
     const w = Number.isNaN(dt.getTime()) ? '' : (wd[dt.getDay()] ?? '');
     const dayNum = Number.isNaN(dt.getTime()) ? '' : String(dt.getDate());
-    const tip = t('dayTip', `${e.date} ${w}`.trim(), num(e.tokens).toLocaleString(loc), num(e.calls).toLocaleString(loc));
+    const tip = t('dayVolTip', `${e.date} ${w}`.trim(), num(e.tokens).toLocaleString(loc));
     return `<div class="d7-item${isToday ? ' today' : ''}" title="${esc(tip)}">`
       + `<span class="cell l${level(num(e.tokens))}" data-date="${esc(e.date)}" aria-label="${esc(tip)}"></span>`
       + `<span class="d7-lbl">${esc(w)}<b>${esc(dayNum)}</b></span>`
@@ -975,10 +989,10 @@ function renderHeatmapD7(daily: DailyActivity[], t: Translator, lang: AppState['
     + renderHeatFooter(t('activeDaysOf', active, slice.length), t);
 }
 
-function renderHeatmapD30(q: CodexQuota, daily: DailyActivity[], t: Translator, lang: AppState['lang']): string {
+function renderHeatmapD30(q: CodexQuota | null, daily: DailyActivity[], t: Translator, lang: AppState['lang']): string {
   const loc = localeFor(lang);
   const wd = t('weekdaysShort').split(' ');
-  if (daily.length === 0 && q.heatmap.weeks.length > 0) {
+  if (daily.length === 0 && q && q.heatmap.weeks.length > 0) {
     const heatHeaders = wd
       .map((d, c) => `<span class="ax wd" style="grid-row:1;grid-column:${c + 2}">${esc(d)}</span>`)
       .join('');
@@ -988,7 +1002,7 @@ function renderHeatmapD30(q: CodexQuota, daily: DailyActivity[], t: Translator, 
       const cells = week.map((day, cIdx) => {
         const style = `grid-row:${wIdx + 2};grid-column:${cIdx + 2}`;
         if (!day) return `<span class="cell future heat-blank" style="${style}"></span>`;
-        const tip = t('dayTip', day.date, day.tokens.toLocaleString(loc), day.calls.toLocaleString(loc));
+        const tip = t('dayVolTip', day.date, day.tokens.toLocaleString(loc));
         return `<span class="cell l${day.level}" style="${style}" data-date="${esc(day.date)}" title="${esc(tip)}" aria-label="${esc(tip)}"></span>`;
       }).join('');
       return `<span class="ax wk" style="grid-row:${wIdx + 2};grid-column:1">${esc(wkLbl)}</span>${cells}`;
@@ -1031,8 +1045,8 @@ function renderHeatmapD30(q: CodexQuota, daily: DailyActivity[], t: Translator, 
       }
       const dk = dayKey(d);
       const e = byDay.get(dk) || { date: dk, tokens: 0, calls: 0 };
-      if (num(e.tokens) > 0 || num(e.calls) > 0) active += 1;
-      const tip = t('dayTip', `${dk} ${wd[d.getDay()] ?? ''}`.trim(), num(e.tokens).toLocaleString(loc), num(e.calls).toLocaleString(loc));
+      if (num(e.tokens) > 0) active += 1;
+      const tip = t('dayVolTip', `${dk} ${wd[d.getDay()] ?? ''}`.trim(), num(e.tokens).toLocaleString(loc));
       html += `<span class="cell l${level(num(e.tokens))}" data-date="${esc(dk)}" style="${style}" title="${esc(tip)}" aria-label="${esc(tip)}"></span>`;
     }
   }
@@ -1046,7 +1060,7 @@ function renderHeatmapAll(daily: DailyActivity[], t: Translator, lang: AppState[
   const byDay = new Map(daily.map((d) => [d.date, d]));
   const end = parseDay(daily[daily.length - 1].date);
   if (Number.isNaN(end.getTime())) return '';
-  const firstActive = daily.find((d) => num(d.tokens) > 0 || num(d.calls) > 0);
+  const firstActive = daily.find((d) => num(d.tokens) > 0);
   let need = 0;
   if (firstActive) {
     const fa = parseDay(firstActive.date);
@@ -1086,8 +1100,8 @@ function renderHeatmapAll(daily: DailyActivity[], t: Translator, lang: AppState[
     }
     const dk = dayKey(d);
     const e = byDay.get(dk) || { date: dk, tokens: 0, calls: 0 };
-    if (num(e.tokens) > 0 || num(e.calls) > 0) active += 1;
-    const tip = t('dayTip', `${dk} ${wd[d.getDay()] ?? ''}`.trim(), num(e.tokens).toLocaleString(loc), num(e.calls).toLocaleString(loc));
+    if (num(e.tokens) > 0) active += 1;
+    const tip = t('dayVolTip', `${dk} ${wd[d.getDay()] ?? ''}`.trim(), num(e.tokens).toLocaleString(loc));
     html += `<span class="cell l${level(num(e.tokens))}" data-date="${esc(dk)}" style="${style}" title="${esc(tip)}" aria-label="${esc(tip)}"></span>`;
   });
   const cls = weeks > 32 ? 'heat heat-all dense activity-grid' : 'heat heat-all activity-grid';
@@ -1095,11 +1109,39 @@ function renderHeatmapAll(daily: DailyActivity[], t: Translator, lang: AppState[
     + renderHeatFooter(t('activeDaysInWeeks', active, weeks), t);
 }
 
+function buildWindowDailySeries(rawDaily: Array<{ date: string; tokens: number; calls: number }> | undefined): DailyActivity[] {
+  const map = new Map((rawDaily || []).map((d) => [d.date, d]));
+  const now = new Date();
+  const out: DailyActivity[] = [];
+  for (let i = 29; i >= 0; i -= 1) {
+    const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
+    const dk = dayKey(d);
+    const found = map.get(dk);
+    out.push({ date: dk, tokens: found?.tokens || 0, calls: found?.calls || 0 });
+  }
+  for (const [dk, v] of map.entries()) {
+    if (!out.some((x) => x.date === dk)) {
+      out.push({ date: dk, tokens: v.tokens, calls: v.calls });
+    }
+  }
+  out.sort((a, b) => a.date.localeCompare(b.date));
+  return out;
+}
+
 function renderActivityBody(q: CodexQuota, win: StatsWindow, t: Translator, lang: AppState['lang']): string {
   const daily = resolveDailySeries(q);
-  if (win === 'today') return renderHeatmapToday(q, daily, t, lang);
+  if (win === 'today') return renderHeatmapToday(q.hourly_today ?? null, daily, t, lang);
   if (win === '7d') return renderHeatmapD7(daily, t, lang);
   if (win === '30d') return renderHeatmapD30(q, daily, t, lang);
+  return renderHeatmapAll(daily, t, lang);
+}
+
+function renderStatsActivityBody(stats: StatsSummary | null, win: StatsWindow, t: Translator, lang: AppState['lang']): string {
+  if (!stats || (stats.total_calls === 0 && (!stats.daily_tokens || stats.daily_tokens.length === 0))) return '';
+  const daily = buildWindowDailySeries(stats.daily_tokens);
+  if (win === 'today') return renderHeatmapToday(stats.hourly_tokens_today ?? null, daily, t, lang);
+  if (win === '7d') return renderHeatmapD7(daily, t, lang);
+  if (win === '30d') return renderHeatmapD30(null, daily, t, lang);
   return renderHeatmapAll(daily, t, lang);
 }
 
@@ -1129,13 +1171,12 @@ function renderAccountUsageSection(
     '  </div>',
     '  <div class="hero">',
     `    <div class="fig num" title="${esc(o.total_tokens.toLocaleString(loc))}"><span data-testid="account-tokens">${esc(fmtCompactTokens(o.total_tokens))}</span><span class="unit">tokens</span></div>`,
-    `    <div class="sub num">${esc(t('exclCache'))} · ${esc(t('convsCount', o.sessions.toLocaleString(loc)))}</div>`,
+    `    <div class="sub num">${esc(t('exclCache'))}</div>`,
     '  </div>',
     '  <div class="hero-stats account-kpis">',
     `    <div><div class="lbl">${esc(t('inputUsage'))}</div><div class="v num" title="${esc(uncachedIn.toLocaleString(loc))}">${esc(fmtCompactTokens(uncachedIn))}</div></div>`,
     `    <div><div class="lbl">${esc(t('outputUsage'))}</div><div class="v num" title="${esc(o.output_tokens.toLocaleString(loc))}">${esc(fmtCompactTokens(o.output_tokens))}</div></div>`,
     `    <div><div class="lbl">${esc(t('cacheReads'))}</div><div class="v num" title="${esc(o.cached_input_tokens.toLocaleString(loc))}">${esc(fmtCompactTokens(o.cached_input_tokens))}</div></div>`,
-    `    <div><div class="lbl">${esc(t('callsLabel'))}</div><div class="v num">${esc(o.calls.toLocaleString(loc))}</div></div>`,
     `    <div title="${esc(costTip)}"><div class="lbl">${esc(t('spend'))}</div><div class="v num">${esc(costVal)}</div></div>`,
     `    <div title="${esc(t('weekShareTip'))}"><div class="lbl">${esc(t('weekShare'))}</div><div class="v num"><span class="quota-share-val">${esc(weekPctStr)}</span></div>${weekSub}</div>`,
     '  </div>',
@@ -1149,8 +1190,88 @@ function renderAccountUsageSection(
   ].filter(Boolean).join('\n');
 }
 
+function renderLocalOverviewSection(
+  title: string,
+  stats: StatsSummary | null,
+  state: AppState,
+  scopeBtns: string,
+  winBtns: string,
+  showEngineBreakdown: boolean,
+  t: Translator,
+): string {
+  const usage = stats?.usage_totals;
+  const totalTokens = usage
+    ? (usage.input_tokens || 0) + (usage.output_tokens || 0)
+    : 0;
+  const uncachedIn = usage ? Math.max(0, (usage.input_tokens || 0) - (usage.cached_input_tokens || 0)) : 0;
+  const outputTok = usage?.output_tokens || 0;
+  const cachedTok = usage?.cached_input_tokens || 0;
+  const cacheRateRaw = typeof stats?.cache_hit_rate === 'number'
+    ? stats.cache_hit_rate
+    : (usage && usage.input_tokens > 0 ? usage.cached_input_tokens / usage.input_tokens : 0);
+  const cacheHitStr = usage && usage.input_tokens > 0
+    ? `${(cacheRateRaw * 100).toFixed(1)}%`
+    : '—';
+
+  const backendTokenMap = stats?.tokens_by_backend || {};
+  const backendVolEntries = showEngineBreakdown
+    ? (['codex', 'dsh'] as const)
+        .map((k) => ({ backend: k, label: k === 'dsh' ? 'DSH' : 'Codex', tokens: backendTokenMap[k] || 0 }))
+        .filter((e) => e.tokens > 0)
+        .sort((a, b) => b.tokens - a.tokens)
+    : [];
+
+  const loc = localeFor(state.lang);
+  const localActivityHtml = renderStatsActivityBody(stats, state.statsWindow, t, state.lang);
+
+  return [
+    `<section class="stats-sec stats-sec-first stats-local-sec" aria-label="${esc(title)}">`,
+    '  <div class="stats-sec-head">',
+    `    <div class="pool-label">${esc(title)}</div>`,
+    `    <div class="period-bar" role="group" aria-label="${esc(t('activeScopeLabel'))}">${scopeBtns}</div>`,
+    '  </div>',
+    `  <div class="period-bar stats-local-win" role="tablist">${winBtns}</div>`,
+    totalTokens === 0 && (stats?.total_calls ?? 0) === 0
+      ? `<p class="empty">${esc(t('noStats'))}</p>`
+      : [
+          '  <div class="hero">',
+          `    <div class="fig num" title="${esc(totalTokens.toLocaleString(loc))}"><span data-testid="stats-tokens">${esc(fmtCompactTokens(totalTokens))}</span><span class="unit">tokens</span></div>`,
+          `    <div class="sub num">${esc(t('exclCache'))}</div>`,
+          '  </div>',
+          '  <div class="hero-stats local-kpis">',
+          `    <div><div class="lbl">${esc(t('volInput'))}</div><div class="v num">${esc(uncachedIn > 0 ? fmtCompactTokens(uncachedIn) : '—')}</div></div>`,
+          `    <div><div class="lbl">${esc(t('volOutput'))}</div><div class="v num">${esc(outputTok > 0 ? fmtCompactTokens(outputTok) : '—')}</div></div>`,
+          `    <div><div class="lbl">${esc(t('volCache'))}</div><div class="v num">${esc(cachedTok > 0 ? fmtCompactTokens(cachedTok) : '—')}</div></div>`,
+          `    <div><div class="lbl">${esc(t('statCacheHit'))}</div><div class="v num" data-testid="stats-cache-hit">${esc(cacheHitStr)}</div></div>`,
+          '  </div>',
+          backendVolEntries.length > 0
+            ? `  <div class="stats-sub-block"><h3 class="stats-sub-title">${esc(t('volByEngine'))}</h3>${renderVolumeDotRows(backendVolEntries, totalTokens, t('noStats'), state.lang, t('statsSwitchEngineHint'))}</div>`
+            : '',
+          localActivityHtml
+            ? `  <div class="stats-sub-block"><h3 class="stats-sub-title">${esc(t('heatTitle'))}</h3>${localActivityHtml}</div>`
+            : '',
+        ].filter(Boolean).join('\n'),
+    '</section>',
+  ].filter(Boolean).join('\n');
+}
+
 export function renderStatsPane(state: AppState, t: Translator): string {
   const stats: StatsSummary | null = state.tabStats ?? state.stats;
+  const engCats: Array<{ id: StatsEngineFilter; label: string }> = [
+    { id: 'all', label: t('statsEngineAll') },
+    { id: 'codex', label: t('statsEngineCodex') },
+    { id: 'dsh', label: t('statsEngineDsh') },
+  ];
+  const engSwitchHtml = [
+    '<div class="stats-eng-bar">',
+    '  <div class="seg seg-3" role="tablist">',
+    ...engCats.map((c) => (
+      `<button type="button" class="seg-btn" role="tab" data-stats-engine="${c.id}" data-testid="stats-engine-${c.id}" aria-selected="${state.statsEngine === c.id}">${esc(c.label)}</button>`
+    )),
+    '  </div>',
+    '</div>',
+  ].join('\n');
+
   const winLabels: Record<StatsWindow, string> = {
     today: t('windowToday'),
     '7d': t('window7d'),
@@ -1170,103 +1291,39 @@ export function renderStatsPane(state: AppState, t: Translator): string {
     `<button type="button" class="pill" data-scope="${esc(sc)}" data-testid="stats-scope-${esc(sc)}" aria-selected="${state.scopeFilter === sc}">${esc(scopeLabels[sc] || sc)}</button>`
   )).join('');
 
-  const totalCalls = stats?.total_calls ?? 0;
-  const okCount = stats?.success_count ?? 0;
-  const errCount = stats?.error_count ?? 0;
-  const cancelledCount = stats?.cancelled_count ?? 0;
-  const finishedDenom = okCount + errCount;
-  const successRate = finishedDenom > 0 ? `${((okCount / finishedDenom) * 100).toFixed(1)}%` : '—';
-  const okRatio = finishedDenom > 0 ? Math.round((okCount / finishedDenom) * 100) : 0;
-  const avgDur = fmtDuration(stats?.avg_duration_ms ?? 0, state.lang);
+  const hasQuota = Boolean(state.quota && (state.quota.five_hour || state.quota.weekly || state.quota.cycles?.length));
 
-  const usage = stats?.usage_totals;
-  const totalTokens = usage
-    ? (usage.input_tokens || 0) + (usage.output_tokens || 0)
-    : 0;
-  const cacheRateRaw = typeof stats?.cache_hit_rate === 'number'
-    ? stats.cache_hit_rate
-    : (usage && usage.input_tokens > 0 ? usage.cached_input_tokens / usage.input_tokens : 0);
-  const cacheHitStr = usage && usage.input_tokens > 0
-    ? `${(cacheRateRaw * 100).toFixed(1)}%`
-    : '—';
+  if (state.statsEngine === 'codex') {
+    if (hasQuota && state.quota) {
+      return [
+        engSwitchHtml,
+        renderQuotaSection(state.quota, state, t, state.lang),
+        renderAccountUsageSection(state.quota, state, winBtns, t),
+        renderCyclesSection(state.quota, state, t),
+      ].join('\n');
+    }
+    return [
+      engSwitchHtml,
+      renderLocalOverviewSection(t('statsCodexTitle'), stats, state, scopeBtns, winBtns, false, t),
+      state.quotaFailed ? `<p class="meta" style="padding:8px 14px;">${esc(t('quotaFailed'))}</p>` : '',
+    ].filter(Boolean).join('\n');
+  }
 
-  const sourceEntries = Object.entries(stats?.by_source || {})
-    .filter(([, count]) => count > 0)
-    .sort((a, b) => b[1] - a[1])
-    .map(([src, count]) => ({ label: fmtSourceName(src, state.lang), count }));
+  if (state.statsEngine === 'dsh') {
+    return [
+      engSwitchHtml,
+      renderLocalOverviewSection(t('statsDshTitle'), stats, state, scopeBtns, winBtns, false, t),
+    ].join('\n');
+  }
 
-  const backendEntries = Object.entries(stats?.by_backend || {})
-    .filter(([, v]) => v > 0)
-    .sort((a, b) => b[1] - a[1])
-    .map(([k, v]) => ({ label: k === 'dsh' ? 'Minimal DSH' : k === 'codex' ? 'Codex CLI' : k, count: v }));
-
-  const gatewayEntries = Object.entries(stats?.by_gateway || {})
-    .filter(([, v]) => v > 0)
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 6)
-    .map(([k, v]) => ({ label: k, count: v }));
-
-  const effortMap = stats?.by_effort || {};
-  const effortEntries = Object.entries(effortMap)
-    .filter(([, v]) => v > 0)
-    .sort((a, b) => b[1] - a[1])
-    .map(([k, v]) => ({ label: fmtEffortBreakdown(k === 'auto' ? '' : k, state.lang), count: v }));
-
-  const modelMap = stats?.by_model || {};
-  const modelEntries = Object.entries(modelMap)
-    .filter(([, v]) => v > 0)
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 6)
-    .map(([k, v]) => ({ label: k || t('modelDefault'), count: v }));
-
-  const hasQuota = Boolean(state.quota);
-
+  // 'all' — Engine comparison overview + Codex account limits & weekly cycles
   return [
-    state.quotaFailed ? `<p class="meta">${esc(t('quotaFailed'))}</p>` : '',
-    state.quota ? [
-      renderQuotaSection(state.quota, state, t, state.lang),
-      renderAccountUsageSection(state.quota, state, winBtns, t),
+    engSwitchHtml,
+    renderLocalOverviewSection(t('localRuns'), stats, state, scopeBtns, winBtns, true, t),
+    state.quotaFailed ? `<p class="meta" style="padding:8px 14px;">${esc(t('quotaFailed'))}</p>` : '',
+    hasQuota && state.quota ? [
+      renderQuotaSection(state.quota, state, t, state.lang, false),
       renderCyclesSection(state.quota, state, t),
-    ].join('\n') : (!state.quotaFailed ? `<p class="meta">${esc(t('quotaLoading'))}</p>` : ''),
-    `<section class="stats-sec${hasQuota ? '' : ' stats-sec-first'} stats-local-sec" aria-label="${esc(t('localRuns'))}">`,
-    '  <div class="stats-sec-head">',
-    `    <div class="pool-label">${esc(t('localRuns'))}</div>`,
-    `    <div class="period-bar" role="group" aria-label="${esc(t('activeScopeLabel'))}">${scopeBtns}</div>`,
-    '  </div>',
-    hasQuota
-      ? `  <div class="stats-sec-sub num">${esc(t('windowTag', winLabels[state.statsWindow]))}</div>`
-      : `  <div class="period-bar stats-local-win" role="tablist">${winBtns}</div>`,
-    totalCalls === 0
-      ? `<p class="empty">${esc(t('noStats'))}</p>`
-      : [
-          '  <div class="hero-stats local-kpis">',
-          `    <div><div class="lbl">${esc(t('statTotal'))}</div><div class="v num" data-testid="stats-total">${esc(totalCalls)}</div></div>`,
-          `    <div><div class="lbl">${esc(t('statSuccessRate'))}</div><div class="v num" data-testid="stats-success-rate">${esc(successRate)}</div></div>`,
-          `    <div><div class="lbl">${esc(t('statAvg'))}</div><div class="v num">${esc(avgDur)}</div></div>`,
-          `    <div><div class="lbl">${esc(t('statTotalTokens'))}</div><div class="v num" data-testid="stats-tokens">${esc(totalTokens > 0 ? fmtCompactTokens(totalTokens) : '—')}</div></div>`,
-          `    <div><div class="lbl">${esc(t('statCacheHit'))}</div><div class="v num" data-testid="stats-cache-hit">${esc(cacheHitStr)}</div></div>`,
-          `    <div><div class="lbl">${esc(t('statOkErr'))}</div><div class="v num">${esc(`${errCount} / ${cancelledCount}`)}</div></div>`,
-          '  </div>',
-          finishedDenom > 0
-            ? `  <div class="rate-track" title="${esc(successRate)}"><div class="rate-fill-ok" style="width:${okRatio}%"></div></div>`
-            : '',
-          '  <div class="stats-sub-block">',
-          `    <h3 class="stats-sub-title">${esc(t('distSource'))}</h3>`,
-          renderRankRows(sourceEntries, totalCalls, t('noStats')),
-          '  </div>',
-          backendEntries.length > 0
-            ? `  <div class="stats-sub-block"><h3 class="stats-sub-title">${esc(t('distBackend'))}</h3>${renderRankRows(backendEntries, totalCalls, t('noStats'))}</div>`
-            : '',
-          gatewayEntries.length > 0
-            ? `  <div class="stats-sub-block"><h3 class="stats-sub-title">${esc(t('distGateway'))}</h3>${renderRankRows(gatewayEntries, totalCalls, t('noStats'))}</div>`
-            : '',
-          effortEntries.length > 0
-            ? `  <div class="stats-sub-block"><h3 class="stats-sub-title">${esc(t('distEffort'))}</h3>${renderRankRows(effortEntries, totalCalls, t('noStats'))}</div>`
-            : '',
-          modelEntries.length > 0
-            ? `  <div class="stats-sub-block"><h3 class="stats-sub-title">${esc(t('distModel'))}</h3>${renderRankRows(modelEntries, totalCalls, t('noStats'))}</div>`
-            : '',
-        ].filter(Boolean).join('\n'),
-    '</section>',
+    ].join('\n') : '',
   ].filter(Boolean).join('\n');
 }

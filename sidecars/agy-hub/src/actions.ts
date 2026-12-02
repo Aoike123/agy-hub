@@ -7,6 +7,7 @@ import { atomicWriteText } from '../../../dist/core/fs-atomic.js';
 import { readHistoryRuns, readHistorySnapshot, readRunEvents } from '../../../dist/core/history.js';
 import { assertSafeRunId } from '../../../dist/core/paths.js';
 import { cancelRun } from '../../../dist/core/runner.js';
+import { resolveModernNodeAndNpm } from '../../../dist/core/runtimes.js';
 import type { BackendId, DirectRequest, HistoryRecord } from '../../../dist/core/types.js';
 
 export { cancelRun };
@@ -50,18 +51,24 @@ export function readRunsSnapshot(dataDir: string) {
 export type DirectLauncher = (request: DirectRequest, pluginRoot: string, dataDir: string) => Promise<void>;
 
 const launchDirect: DirectLauncher = async (request, pluginRoot, dataDir) => {
-  const runnerPath = join(pluginRoot, 'bin', 'run-node.cjs');
   const cliPath = join(pluginRoot, 'dist', 'cli.mjs');
-  const child = spawn('node', [runnerPath, cliPath, 'worker'], {
+  const resolvedNode = resolveModernNodeAndNpm(pluginRoot);
+  const childEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    AGY_HUB_DATA_DIR: dataDir,
+    AGY_HUB_PLUGIN_ROOT: pluginRoot,
+  };
+  if (resolvedNode.isElectron) {
+    childEnv.ELECTRON_RUN_AS_NODE = '1';
+  } else {
+    delete childEnv.ELECTRON_RUN_AS_NODE;
+  }
+  const child = spawn(resolvedNode.nodeBin, [cliPath, 'worker'], {
     cwd: pluginRoot,
     detached: true,
     windowsHide: true,
     stdio: ['pipe', 'ignore', 'ignore'],
-    env: {
-      ...process.env,
-      AGY_HUB_DATA_DIR: dataDir,
-      AGY_HUB_PLUGIN_ROOT: pluginRoot,
-    },
+    env: childEnv,
   });
 
   await new Promise<void>((resolvePromise, rejectPromise) => {

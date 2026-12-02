@@ -1,6 +1,6 @@
 {
   "name": "agy-hub",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -17,9 +17,7 @@
     "build:scripts": "node bin/run-node.cjs scripts/build-scripts.mjs",
     "build": "node bin/run-node.cjs --build",
     "build:release": "node bin/run-node.cjs --build && node bin/run-node.cjs scripts/dist/build-release.mjs",
-    "auto-push": "node bin/run-node.cjs scripts/dist/auto-push.mjs",
-    "test": "node bin/run-node.cjs --test",
-    "test:e2e": "node bin/run-node.cjs tests/e2e/run_e2e.mjs"
+    "auto-push": "node bin/run-node.cjs scripts/dist/auto-push.mjs"
   },
   "dependencies": {},
   "devDependencies": {

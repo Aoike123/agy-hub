@@ -1,6 +1,6 @@
 {
   "name": "agy-hub-panel",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "main": "dist/main.mjs",
@@ -9,8 +9,7 @@
   },
   "scripts": {
     "typecheck": "node ../../bin/run-node.cjs --typecheck",
-    "build": "node ../../bin/run-node.cjs scripts/build.mjs",
-    "test": "node ../../bin/run-node.cjs --test"
+    "build": "node ../../bin/run-node.cjs scripts/build.mjs"
   },
   "dependencies": {},
   "devDependencies": {

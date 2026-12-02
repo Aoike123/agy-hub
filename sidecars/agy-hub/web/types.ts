@@ -14,13 +14,18 @@ export type Lang = 'en' | 'zh';
 export type SourceFilter = '' | 'delegate' | 'codex' | 'dsh' | 'teamwork' | 'direct';
 export type ScopeFilter = 'conversation' | 'workspace' | 'all';
 export type StatsWindow = 'today' | '7d' | '30d' | 'all';
+export type StatsEngineFilter = 'all' | 'codex' | 'dsh';
+export type SwimlaneId = 'antigravity' | 'codex' | 'dsh' | 'auto';
 export type MobilePane = 'master' | 'detail';
-export type ActiveTab = 'live' | 'roles' | 'stats' | 'settings';
+export type ActiveTab = 'live' | 'engines' | 'config' | 'stats';
+export type DetailMode = 'run' | 'new-session' | 'dsh-provider';
+export type ParamPriority = 'panel' | 'role' | 'call';
+export type ProviderTemplateId = 'deepseek' | 'anthropic' | 'openai-compat' | 'custom';
 export type FollowupAction = 'resume' | 'review' | 'retry';
 export type DelegationPreference = 'conservative' | 'balanced' | 'aggressive';
 
 export const LANGS: readonly Lang[] = ['en', 'zh'] as const;
-export const ACTIVE_TABS: readonly ActiveTab[] = ['live', 'roles', 'stats', 'settings'] as const;
+export const ACTIVE_TABS: readonly ActiveTab[] = ['live', 'engines', 'config', 'stats'] as const;
 export const SCOPE_FILTERS: readonly ScopeFilter[] = ['conversation', 'workspace', 'all'] as const;
 export const STATS_WINDOWS: readonly StatsWindow[] = ['today', '7d', '30d', 'all'] as const;
 export const BACKEND_IDS: readonly BackendId[] = ['dsh', 'codex'] as const;
@@ -191,6 +196,9 @@ export interface DoctorDefaultsInfo {
   wait_mode?: WaitMode;
   lock_model?: boolean;
   lock_reasoning_effort?: boolean;
+  param_priority?: ParamPriority;
+  auto_update_engines?: boolean;
+  engine_enabled?: Record<BackendId, boolean>;
 }
 
 export interface DoctorHookInfo {
@@ -346,6 +354,9 @@ export interface RuntimeConfig {
   lock_model?: boolean;
   lock_reasoning_effort?: boolean;
   guard_dirs?: string[];
+  param_priority?: ParamPriority;
+  auto_update_engines?: boolean;
+  engine_enabled?: Partial<Record<BackendId, boolean>>;
 }
 
 export interface ConfigPatch {
@@ -363,6 +374,60 @@ export interface ConfigPatch {
   lock_model?: boolean;
   lock_reasoning_effort?: boolean;
   guard_dirs?: string[];
+  param_priority?: ParamPriority;
+  auto_update_engines?: boolean;
+  engine_enabled?: Partial<Record<BackendId, boolean>>;
+}
+
+export interface EngineModelSlot {
+  key: string;
+  backend: BackendId;
+  gateway_id: string;
+  gateway_name: string;
+  protocol: GatewayProtocol;
+  model: string;
+  reasoning_effort: string;
+  override_caller: boolean;
+  enabled: boolean;
+}
+
+export interface EnginesOverviewPayload {
+  ok: boolean;
+  checked_at: string;
+  registry: string;
+  backends: Record<BackendId, RuntimeBackendInfo>;
+  progress?: RuntimeInstallProgress;
+  gateways: MaskedGatewayProfile[];
+  engine_models: EngineModelSlot[];
+  running_counts: {
+    total: number;
+    by_engine: Record<BackendId, number>;
+    by_gateway: Record<string, number>;
+    by_model: Record<string, number>;
+  };
+  host_codex_login_available: boolean;
+  auto_update_engines: boolean;
+  engine_enabled: Record<BackendId, boolean>;
+}
+
+export interface DshProviderDraft {
+  isNew: boolean;
+  id?: string;
+  template: ProviderTemplateId;
+  name: string;
+  protocol: GatewayProtocol;
+  base_url: string;
+  api_key: string;
+  secret_masked?: string;
+  has_secret?: boolean;
+  discovered_models: string[];
+  selected_models: string[];
+  manual_model_input: string;
+  enabled: boolean;
+  probe_busy: boolean;
+  probe_ok: boolean | null;
+  probe_latency_ms: number | null;
+  probe_error: string;
 }
 
 export interface HistoryRecord {
@@ -507,6 +572,10 @@ export interface StatsSummary {
   cache_hit_rate?: number;
   by_effort?: Record<string, number>;
   by_model?: Record<string, number>;
+  tokens_by_backend?: Record<string, number>;
+  tokens_by_model?: Record<string, number>;
+  daily_tokens?: Array<{ date: string; tokens: number; calls: number }>;
+  hourly_tokens_today?: Array<{ hour: number; tokens: number; calls: number }>;
   recent_runs: StatsRecentRun[];
 }
 
@@ -691,6 +760,7 @@ export interface AppState {
   cycleDrill: CycleDrillState | null;
   tabStatsLoading: boolean;
   statsWindow: StatsWindow;
+  statsEngine: StatsEngineFilter;
   dataDir: string;
   runsVersion: string;
   activeCount: number;
@@ -708,6 +778,7 @@ export interface AppState {
   hasNewBelow: boolean;
   fullView: boolean;
   mobilePane: MobilePane;
+  detailMode: DetailMode;
   reviewDrawerOpen: boolean;
   reviewFilter: string;
   collapsedSessions: Set<string>;
@@ -756,6 +827,7 @@ export interface AppState {
   respNoteErr: boolean;
   respEditingRule: ResponsibilityRule | null;
   respIsNewRule: boolean;
+  respQuickAddLane: SwimlaneId | null;
   gateways: MaskedGatewayProfile[];
   defaultGatewayId: string;
   gatewayEditing: (Partial<MaskedGatewayProfile> & { api_key?: string; isNew?: boolean }) | null;
@@ -769,6 +841,12 @@ export interface AppState {
   runtimesChecking: boolean;
   runtimesNote: string;
   runtimesNoteErr: boolean;
+  enginesOverview: EnginesOverviewPayload | null;
+  enginesLoading: boolean;
+  enginesNote: string;
+  enginesNoteErr: boolean;
+  codexImporting: boolean;
+  dshProviderDraft: DshProviderDraft | null;
   directComposerOpen: boolean;
   directPrompt: string;
   directCd: string;

@@ -9,11 +9,15 @@ import {
   resolvePluginRoot,
 } from './paths.js';
 import {
+  BACKEND_IDS,
   REASONING_EFFORT_VALUES,
   SANDBOX_MODES,
+  type BackendId,
   type BackendSelection,
   type ConfigPatch,
   type DelegationModel,
+  type ModelParamConfig,
+  type ParamPriority,
   type ReasoningEffort,
   type ReasoningSummary,
   type RuntimeConfig,
@@ -27,6 +31,7 @@ export const ALLOWED_BACKENDS = new Set<string>(['', 'auto', 'codex', 'dsh']);
 export const ALLOWED_REASONING_SUMMARIES = new Set<string>(['auto', 'concise', 'detailed', 'none']);
 export const ALLOWED_DELEGATION_MODELS = new Set<string>(['flash_lite', 'flash', 'inherit']);
 export const ALLOWED_WAIT_MODES = new Set<string>(['native_wait', 'mcp_wait']);
+export const ALLOWED_PARAM_PRIORITIES = new Set<string>(['panel', 'role', 'call']);
 
 export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = {
   schema_version: 2,
@@ -42,6 +47,10 @@ export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = {
   delegation_model: 'flash_lite',
   wait_mode: 'native_wait',
   guard_dirs: ['backend', 'server', 'api', 'migrations'],
+  param_priority: 'panel',
+  auto_update_engines: true,
+  engine_enabled: { dsh: true, codex: true },
+  model_params: {},
   updated_at: '',
 };
 
@@ -149,14 +158,49 @@ export function parseCodexTomlTopLevel(raw: string): { model?: string; model_rea
   return out;
 }
 
-export function readCodexTomlTopLevel(codexTomlPath?: string): { model?: string; model_reasoning_effort?: string } {
-  const target = codexTomlPath || getCodexTomlPath();
+export function readCodexTomlTopLevel(
+  codexTomlPath?: string,
+  env: NodeJS.ProcessEnv = process.env,
+  dataDir?: string,
+): { model?: string; model_reasoning_effort?: string } {
+  const target = codexTomlPath || getCodexTomlPath(env, dataDir);
   try {
     if (!existsSync(target)) return {};
     return parseCodexTomlTopLevel(readFileSync(target, 'utf8'));
   } catch {
     return {};
   }
+}
+
+function normalizeEngineEnabled(raw: unknown): Record<BackendId, boolean> {
+  const out: Record<BackendId, boolean> = { dsh: true, codex: true };
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const rec = raw as Record<string, unknown>;
+    for (const id of BACKEND_IDS) {
+      if (rec[id] !== undefined) out[id] = parseBool(rec[id], true);
+    }
+  }
+  return out;
+}
+
+function normalizeModelParams(raw: unknown): Record<string, ModelParamConfig> {
+  const out: Record<string, ModelParamConfig> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const key = String(k || '').trim();
+    if (!key || !v || typeof v !== 'object' || Array.isArray(v)) continue;
+    const rec = v as Record<string, unknown>;
+    const effortRaw = typeof rec.reasoning_effort === 'string' ? rec.reasoning_effort.trim().toLowerCase() : '';
+    const effort = ALLOWED_REASONING_EFFORTS.has(effortRaw) ? (effortRaw as ReasoningEffort) : '';
+    const overrideCaller = rec.override_caller === undefined ? true : parseBool(rec.override_caller, true);
+    if (effort || rec.override_caller !== undefined) {
+      out[key] = {
+        ...(effort ? { reasoning_effort: effort } : {}),
+        override_caller: overrideCaller,
+      };
+    }
+  }
+  return out;
 }
 
 export interface LoadConfigOptions {
@@ -171,7 +215,7 @@ export function loadRuntimeConfig(options: LoadConfigOptions = {}): RuntimeConfi
   const dataDir = options.dataDir || resolveDataDir(env);
   const cfgPath = getConfigFilePath(dataDir);
   const stored = readJsonSafe<Record<string, unknown>>(cfgPath) || {};
-  const toml = options.includeToml === false ? {} : readCodexTomlTopLevel(options.codexTomlPath);
+  const toml = options.includeToml === false ? {} : readCodexTomlTopLevel(options.codexTomlPath, env, dataDir);
 
   const envBackend = (env.AGY_HUB_DEFAULT_BACKEND || '').trim().toLowerCase();
   const rawBackend = typeof stored.default_backend === 'string'
@@ -247,6 +291,13 @@ export function loadRuntimeConfig(options: LoadConfigOptions = {}): RuntimeConfi
       .filter(Boolean);
   }
 
+  const rawPriority = typeof stored.param_priority === 'string'
+    ? stored.param_priority.trim().toLowerCase()
+    : ((env.AGY_HUB_PARAM_PRIORITY || '').trim().toLowerCase());
+  const param_priority: ParamPriority = ALLOWED_PARAM_PRIORITIES.has(rawPriority)
+    ? (rawPriority as ParamPriority)
+    : DEFAULT_RUNTIME_CONFIG.param_priority;
+
   return {
     schema_version: 2,
     default_backend,
@@ -261,6 +312,10 @@ export function loadRuntimeConfig(options: LoadConfigOptions = {}): RuntimeConfi
     delegation_model,
     wait_mode,
     guard_dirs,
+    param_priority,
+    auto_update_engines: parseBool(stored.auto_update_engines, parseBool(env.AGY_HUB_AUTO_UPDATE_ENGINES, true)),
+    engine_enabled: normalizeEngineEnabled(stored.engine_enabled),
+    model_params: normalizeModelParams(stored.model_params),
     updated_at: typeof stored.updated_at === 'string' ? stored.updated_at : '',
   };
 }
@@ -398,6 +453,51 @@ export function updateRuntimeConfig(
   }
   if (patch.guard_dirs !== undefined) {
     next.guard_dirs = normalizeGuardDirs(patch.guard_dirs);
+  }
+  if (patch.param_priority !== undefined) {
+    const val = String(patch.param_priority).trim().toLowerCase();
+    if (!ALLOWED_PARAM_PRIORITIES.has(val)) {
+      throw new Error(`Unsupported param_priority: ${patch.param_priority}`);
+    }
+    next.param_priority = val as ParamPriority;
+  }
+  if (patch.auto_update_engines !== undefined) {
+    next.auto_update_engines = Boolean(patch.auto_update_engines);
+  }
+  if (patch.engine_enabled && typeof patch.engine_enabled === 'object') {
+    const merged: Record<BackendId, boolean> = { ...next.engine_enabled };
+    for (const id of BACKEND_IDS) {
+      if (patch.engine_enabled[id] !== undefined) {
+        merged[id] = Boolean(patch.engine_enabled[id]);
+      }
+    }
+    next.engine_enabled = merged;
+  }
+  if (patch.model_params && typeof patch.model_params === 'object') {
+    const merged: Record<string, ModelParamConfig> = { ...next.model_params };
+    for (const [key, val] of Object.entries(patch.model_params)) {
+      const cleanedKey = String(key || '').trim();
+      if (!cleanedKey) continue;
+      if (val === null) {
+        delete merged[cleanedKey];
+      } else if (val && typeof val === 'object') {
+        const effRaw = typeof val.reasoning_effort === 'string' ? val.reasoning_effort.trim().toLowerCase() : '';
+        if (effRaw && !ALLOWED_REASONING_EFFORTS.has(effRaw)) {
+          throw new Error(`Unsupported reasoning_effort: ${val.reasoning_effort}`);
+        }
+        const eff = effRaw as ReasoningEffort;
+        const overrideCaller = val.override_caller === undefined ? true : Boolean(val.override_caller);
+        if (!eff && val.override_caller === undefined) {
+          delete merged[cleanedKey];
+        } else {
+          merged[cleanedKey] = {
+            ...(eff ? { reasoning_effort: eff } : {}),
+            override_caller: overrideCaller,
+          };
+        }
+      }
+    }
+    next.model_params = merged;
   }
 
   next.updated_at = new Date().toISOString();

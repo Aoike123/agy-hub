@@ -7,6 +7,7 @@ import type {
   ConfigApiResponse,
   ConfigPatch,
   DoctorReport,
+  EnginesOverviewPayload,
   FollowupAction,
   FollowupResponse,
   Lang,
@@ -164,6 +165,7 @@ export function fetchQuota(refresh = false): Promise<CodexQuota> {
 
 export function fetchStats(params: {
   source?: string;
+  backend?: string;
   since?: string;
   conversation_id?: string;
   workspaces?: string[];
@@ -172,6 +174,7 @@ export function fetchStats(params: {
   return getJson<StatsSummary>('/api/stats', {
     limit: params.limit ?? 50,
     source: params.source || undefined,
+    backend: params.backend || undefined,
     since: params.since || undefined,
     conversation_id: params.conversation_id || undefined,
     workspaces: params.workspaces && params.workspaces.length > 0 ? JSON.stringify(params.workspaces) : undefined,
@@ -300,6 +303,32 @@ export function setDefaultGatewayApi(id: string): Promise<GatewaysApiResponse> {
 
 export function testGatewayApi(id: string): Promise<GatewayTestApiResponse> {
   return postJson<GatewayTestApiResponse>('/api/gateways/test', { id });
+}
+
+export function probeGatewayApi(payload: {
+  id?: string;
+  protocol: string;
+  base_url: string;
+  auth_type?: string;
+  secret_ref?: string;
+  api_key?: string;
+}): Promise<GatewayTestApiResponse> {
+  return postJson<GatewayTestApiResponse>('/api/gateways/probe', payload);
+}
+
+export function fetchEnginesOverviewApi(refresh = false): Promise<EnginesOverviewPayload> {
+  return getJson<EnginesOverviewPayload>('/api/engines/overview', refresh ? { refresh: 'true' } : undefined);
+}
+
+export function importHostCodexLoginApi(): Promise<{ ok: boolean; imported_files?: string[]; error?: string }> {
+  return postJson<{ ok: boolean; imported_files?: string[]; error?: string }>('/api/engines/codex/import-login', {});
+}
+
+export function saveEngineSettingsApi(payload: {
+  engine_enabled?: Partial<Record<BackendId, boolean>>;
+  auto_update_engines?: boolean;
+}): Promise<{ ok: boolean; message?: string }> {
+  return postJson<{ ok: boolean; message?: string }>('/api/engines/model-params', payload);
 }
 
 // --- Runtimes API ---

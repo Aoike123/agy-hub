@@ -1,12 +1,13 @@
 import { esc } from '../api.js';
-import { type Translator } from '../i18n.js';
-import { CHECK_SVG, CROSS_SVG, WARN_SVG } from '../icons.js';
+import { fmtEffort, fmtSandbox, type Translator } from '../i18n.js';
+import { CHECK_SVG, CROSS_SVG } from '../icons.js';
 import {
   REASONING_EFFORT_VALUES,
   SANDBOX_MODES,
   type AppState,
   type ResponsibilityConfig,
   type ResponsibilityRule,
+  type SwimlaneId,
 } from '../types.js';
 
 const PRESETS: Array<{ id: 'balanced' | 'max-offload' | 'conservative' | 'dual-engine'; labelKey: 'rolesPresetBalanced' | 'rolesPresetMaxOffload' | 'rolesPresetConservative' | 'rolesPresetDualEngine' }> = [
@@ -16,144 +17,147 @@ const PRESETS: Array<{ id: 'balanced' | 'max-offload' | 'conservative' | 'dual-e
   { id: 'dual-engine', labelKey: 'rolesPresetDualEngine' },
 ];
 
-function isCodexProtocolMismatch(rule: ResponsibilityRule, state: AppState): boolean {
-  if (rule.owner !== 'subagent' || rule.backend !== 'codex') return false;
-  const gwId = rule.gateway_id || state.defaultGatewayId;
-  const gw = state.gateways.find((g) => g.id === gwId);
-  if (!gw) return false;
-  return gw.protocol === 'openai-completions' || gw.protocol === 'anthropic-messages';
+const LANES: Array<{ id: SwimlaneId; labelKey: 'laneAgyTitle' | 'laneCodexTitle' | 'laneDshTitle' | 'laneAutoTitle'; dotCls: string }> = [
+  { id: 'antigravity', labelKey: 'laneAgyTitle', dotCls: 'is-agy' },
+  { id: 'codex', labelKey: 'laneCodexTitle', dotCls: 'is-codex' },
+  { id: 'dsh', labelKey: 'laneDshTitle', dotCls: 'is-dsh' },
+  { id: 'auto', labelKey: 'laneAutoTitle', dotCls: 'is-auto' },
+];
+
+export function ruleToLane(rule: ResponsibilityRule): SwimlaneId {
+  if (rule.owner === 'antigravity') return 'antigravity';
+  if (rule.backend === 'codex') return 'codex';
+  if (rule.backend === 'dsh') return 'dsh';
+  return 'auto';
 }
 
-function renderRuleEditor(rule: ResponsibilityRule, isNew: boolean, state: AppState, t: Translator): string {
-  const gwOptions = [
-    `<option value="">${esc(t('rolesGatewayDefault'))}</option>`,
-    ...state.gateways.map((gw) => (
-      `<option value="${esc(gw.id)}"${rule.gateway_id === gw.id ? ' selected' : ''}>${esc(gw.name)} (${esc(gw.protocol)})</option>`
-    )),
-  ].join('');
-  const backendOptions = [
-    `<option value="auto"${rule.backend === 'auto' ? ' selected' : ''}>${esc(t('rolesBackendAuto'))}</option>`,
-    `<option value="codex"${rule.backend === 'codex' ? ' selected' : ''}>Codex CLI</option>`,
-    `<option value="dsh"${rule.backend === 'dsh' ? ' selected' : ''}>Minimal DSH CLI</option>`,
-  ].join('');
-  const sandboxOptions = SANDBOX_MODES.map((sb) => (
-    `<option value="${esc(sb)}"${rule.sandbox === sb ? ' selected' : ''}>${esc(sb)}</option>`
+export function applyLaneToRule(rule: ResponsibilityRule, lane: SwimlaneId): ResponsibilityRule {
+  if (lane === 'antigravity') {
+    return { ...rule, owner: 'antigravity', backend: '', gateway_id: '', model: '' };
+  }
+  if (lane === 'codex') {
+    return {
+      ...rule,
+      owner: 'subagent',
+      backend: 'codex',
+      gateway_id: rule.backend === 'codex' ? rule.gateway_id : '',
+      model: rule.backend === 'codex' ? rule.model : '',
+    };
+  }
+  if (lane === 'dsh') {
+    return {
+      ...rule,
+      owner: 'subagent',
+      backend: 'dsh',
+      gateway_id: rule.backend === 'dsh' ? rule.gateway_id : '',
+      model: rule.backend === 'dsh' ? rule.model : '',
+    };
+  }
+  return { ...rule, owner: 'subagent', backend: 'auto', gateway_id: '', model: '' };
+}
+
+function encodeRouteTarget(rule: ResponsibilityRule): string {
+  if (rule.owner === 'antigravity') return 'antigravity';
+  const backend = rule.backend || 'auto';
+  const gwId = rule.gateway_id || '';
+  const model = rule.model || '';
+  return `subagent|${backend}|${gwId}|${model}`;
+}
+
+export function decodeRouteTarget(raw: string): Pick<ResponsibilityRule, 'owner' | 'backend' | 'gateway_id' | 'model'> {
+  if (!raw || raw === 'antigravity') {
+    return { owner: 'antigravity', backend: 'auto', gateway_id: '', model: '' };
+  }
+  const parts = raw.split('|');
+  const backend = (parts[1] === 'codex' || parts[1] === 'dsh') ? parts[1] : 'auto';
+  const gateway_id = (parts[2] || '').trim();
+  const model = (parts[3] || '').trim();
+  return { owner: 'subagent', backend, gateway_id, model };
+}
+
+function formatInlineModifier(rule: ResponsibilityRule, state: AppState): string {
+  if (rule.owner === 'antigravity') return '';
+  const bits: string[] = [];
+  if (rule.model) bits.push(rule.model);
+  if (rule.reasoning_effort) bits.push(fmtEffort(rule.reasoning_effort, state.lang));
+  if (rule.sandbox === 'read-only') bits.push(fmtSandbox('read-only', state.lang));
+  return bits.join(' · ');
+}
+
+function renderRuleEditor(rule: ResponsibilityRule, state: AppState, t: Translator): string {
+  const curTarget = encodeRouteTarget(rule);
+  const targetOpts: Array<{ value: string; label: string }> = [
+    { value: 'antigravity', label: t('laneAgyTitle') },
+    { value: 'subagent|auto||', label: t('laneAutoTitle') },
+    { value: 'subagent|codex||', label: `Codex (${t('modelDefault')})` },
+    { value: 'subagent|dsh||', label: `DSH (${t('modelDefault')})` },
+  ];
+  const seen = new Set(targetOpts.map((o) => o.value));
+  for (const slot of state.enginesOverview?.engine_models || []) {
+    const val = `subagent|${slot.backend}|${slot.backend === 'dsh' ? slot.gateway_id : ''}|${slot.model}`;
+    if (seen.has(val)) continue;
+    seen.add(val);
+    targetOpts.push({
+      value: val,
+      label: slot.backend === 'dsh'
+        ? `DSH · ${slot.model}${slot.gateway_name ? ` (${slot.gateway_name})` : ''}`
+        : `Codex · ${slot.model}`,
+    });
+  }
+  if (!seen.has(curTarget)) {
+    targetOpts.push({ value: curTarget, label: rule.model || rule.backend || curTarget });
+  }
+
+  const targetOptionsHtml = targetOpts.map((o) => (
+    `<option value="${esc(o.value)}"${curTarget === o.value ? ' selected' : ''}>${esc(o.label)}</option>`
   )).join('');
   const effortOptions = REASONING_EFFORT_VALUES.map((ef) => (
-    `<option value="${esc(ef)}"${rule.reasoning_effort === ef ? ' selected' : ''}>${esc(ef || 'auto')}</option>`
+    `<option value="${esc(ef)}"${rule.reasoning_effort === ef ? ' selected' : ''}>${esc(fmtEffort(ef, state.lang))}</option>`
   )).join('');
-  const mismatch = isCodexProtocolMismatch(rule, state);
+  const sandboxOptions = SANDBOX_MODES.map((sb) => (
+    `<option value="${esc(sb)}"${rule.sandbox === sb ? ' selected' : ''}>${esc(fmtSandbox(sb, state.lang))}</option>`
+  )).join('');
 
   return [
-    `<form id="resp-rule-form" class="hub-editor-card" data-testid="resp-rule-form" data-is-new="${isNew ? '1' : '0'}">`,
-    '  <div class="hub-editor-grid">',
-    '    <label class="hub-field">',
-    `      <span>${esc(t('rolesRuleName'))}</span>`,
-    `      <input type="text" name="name" class="ctrl-input" required value="${esc(rule.name)}" data-testid="resp-rule-name">`,
-    '    </label>',
-    '    <label class="hub-field">',
-    `      <span>${esc(t('rolesRuleOwner'))}</span>`,
-    '      <select name="owner" class="ctrl-select" data-testid="resp-rule-owner">',
-    `        <option value="antigravity"${rule.owner === 'antigravity' ? ' selected' : ''}>${esc(t('rolesOwnerAgy'))}</option>`,
-    `        <option value="subagent"${rule.owner === 'subagent' ? ' selected' : ''}>${esc(t('rolesOwnerSubagent'))}</option>`,
-    '      </select>',
-    '    </label>',
-    '    <label class="hub-field hub-field-span">',
-    `      <span>${esc(t('rolesRuleDesc'))}</span>`,
-    `      <input type="text" name="match_description" class="ctrl-input" required value="${esc(rule.match_description)}" data-testid="resp-rule-desc">`,
-    '    </label>',
-    '    <label class="hub-field hub-field-span">',
-    `      <span>${esc(t('rolesRuleGlobs'))}</span>`,
-    `      <input type="text" name="path_globs" class="ctrl-input mono" value="${esc(rule.path_globs.join(', '))}" placeholder="src/**, sidecars/**" data-testid="resp-rule-globs">`,
-    '    </label>',
-    '    <label class="hub-field">',
-    `      <span>${esc(t('rolesRuleBackend'))}</span>`,
-    `      <select name="backend" class="ctrl-select" data-testid="resp-rule-backend">${backendOptions}</select>`,
-    '    </label>',
-    '    <label class="hub-field">',
-    `      <span>${esc(t('rolesRuleGateway'))}</span>`,
-    `      <select name="gateway_id" class="ctrl-select" data-testid="resp-rule-gateway">${gwOptions}</select>`,
-    '    </label>',
-    '    <label class="hub-field">',
-    `      <span>${esc(t('rolesRuleModel'))}</span>`,
-    `      <input type="text" name="model" class="ctrl-input mono" value="${esc(rule.model || '')}" placeholder="auto" data-testid="resp-rule-model">`,
-    '    </label>',
-    '    <label class="hub-field">',
-    `      <span>${esc(t('rolesRuleSandbox'))}</span>`,
-    `      <select name="sandbox" class="ctrl-select" data-testid="resp-rule-sandbox">${sandboxOptions}</select>`,
-    '    </label>',
-    '    <label class="hub-field">',
-    `      <span>${esc(t('rolesRuleEffort'))}</span>`,
-    `      <select name="reasoning_effort" class="ctrl-select" data-testid="resp-rule-effort">${effortOptions}</select>`,
-    '    </label>',
-    '    <label class="hub-field hub-check-field">',
-    `      <input type="checkbox" name="strict_guard" ${rule.strict_guard ? 'checked' : ''} data-testid="resp-rule-strict">`,
-    `      <span>${esc(t('rolesRuleStrictGuard'))}</span>`,
-    '    </label>',
-    '    <label class="hub-field hub-field-span">',
-    `      <span>${esc(t('rolesRuleNotes'))}</span>`,
-    `      <input type="text" name="notes" class="ctrl-input" value="${esc(rule.notes || '')}" data-testid="resp-rule-notes">`,
-    '    </label>',
+    `<form id="resp-rule-form" class="lane-editor" data-testid="resp-rule-form">`,
+    `  <input type="text" name="name" class="ctrl-input" required value="${esc(rule.name)}" placeholder="${esc(t('laneAddPh'))}" data-testid="resp-rule-name">`,
+    '  <div class="lane-editor-row">',
+    `    <select name="route_target" class="ctrl-select" data-testid="resp-rule-target">${targetOptionsHtml}</select>`,
+    `    <select name="reasoning_effort" class="ctrl-select" data-testid="resp-rule-effort">${effortOptions}</select>`,
+    `    <select name="sandbox" class="ctrl-select" data-testid="resp-rule-sandbox">${sandboxOptions}</select>`,
     '  </div>',
-    mismatch ? `<p class="warn-note">${WARN_SVG}<span>${esc(t('rolesCompatWarn'))}</span></p>` : '',
-    '  <div class="hub-editor-actions">',
+    `  <input type="text" name="notes" class="ctrl-input" value="${esc(rule.notes || '')}" placeholder="${esc(t('rolesRuleNotes'))}" data-testid="resp-rule-notes">`,
+    '  <div class="lane-editor-acts">',
     `    <button type="submit" class="btn-xs btn-primary" data-testid="resp-rule-save"${state.respSaving ? ' disabled' : ''}>${esc(t('rolesSaveRule'))}</button>`,
     `    <button type="button" class="quiet-btn" data-action="resp-cancel-edit" data-testid="resp-rule-cancel">${esc(t('close'))}</button>`,
     '  </div>',
     '</form>',
-  ].filter(Boolean).join('\n');
+  ].join('\n');
 }
 
-function renderRuleRow(rule: ResponsibilityRule, idx: number, total: number, state: AppState, t: Translator): string {
+function renderLaneItem(rule: ResponsibilityRule, lane: SwimlaneId, state: AppState, t: Translator): string {
   const isEditing = state.respEditingRule && !state.respIsNewRule && state.respEditingRule.id === rule.id;
   if (isEditing && state.respEditingRule) {
-    return renderRuleEditor(state.respEditingRule, false, state, t);
+    return renderRuleEditor(state.respEditingRule, state, t);
   }
-  const gw = rule.gateway_id
-    ? state.gateways.find((g) => g.id === rule.gateway_id)?.name || rule.gateway_id
-    : t('rolesGatewayDefault');
-  const ownerBadge = rule.owner === 'antigravity'
-    ? `<span class="hub-badge hub-badge-agy">${esc(t('rolesOwnerAgy'))}</span>`
-    : `<span class="hub-badge hub-badge-subagent">${esc(t('rolesOwnerSubagent'))}</span>`;
-  const backendBadge = rule.owner === 'subagent'
-    ? `<span class="hub-badge mono">${esc(rule.backend === 'auto' ? 'auto' : rule.backend)}</span>`
-    : '';
-  const strictBadge = rule.strict_guard
-    ? `<span class="hub-badge hub-badge-guard">${CHECK_SVG}<span>Guard</span></span>`
-    : '';
-  const globs = rule.path_globs.length
-    ? `<div class="hub-rule-globs mono">${rule.path_globs.map((g) => `<code>${esc(g)}</code>`).join(' ')}</div>`
-    : '';
-  const mismatchWarn = isCodexProtocolMismatch(rule, state)
-    ? `<p class="warn-note">${WARN_SVG}<span>${esc(t('rolesCompatWarn'))}</span></p>`
-    : '';
+
+  const modText = formatInlineModifier(rule, state);
+  const moveOpts = LANES.map((l) => (
+    `<option value="${l.id}"${l.id === lane ? ' selected' : ''}>${esc(t(l.labelKey))}</option>`
+  )).join('');
 
   return [
-    `<article class="hub-rule-card${rule.enabled ? '' : ' is-disabled'}" data-testid="resp-rule-${esc(rule.id)}">`,
-    '  <div class="hub-rule-head">',
-    '    <div class="hub-rule-title-wrap">',
-    `      <input type="checkbox" class="hub-rule-toggle" data-action="resp-toggle-rule" data-rule-id="${esc(rule.id)}" ${rule.enabled ? 'checked' : ''} aria-label="${esc(t('rolesRuleEnabled'))}">`,
-    `      <strong class="hub-rule-name">${esc(rule.name)}</strong>`,
-    `      ${ownerBadge}`,
-    `      ${backendBadge}`,
-    `      ${strictBadge}`,
-    '    </div>',
-    '    <div class="hub-rule-actions">',
-    `      <button type="button" class="quiet-btn" data-action="resp-move-rule" data-dir="up" data-rule-id="${esc(rule.id)}"${idx === 0 || state.respSaving ? ' disabled' : ''}>${esc(t('rolesMoveUp'))}</button>`,
-    `      <button type="button" class="quiet-btn" data-action="resp-move-rule" data-dir="down" data-rule-id="${esc(rule.id)}"${idx === total - 1 || state.respSaving ? ' disabled' : ''}>${esc(t('rolesMoveDown'))}</button>`,
-    `      <button type="button" class="quiet-btn" data-action="resp-edit-rule" data-rule-id="${esc(rule.id)}"${state.respSaving ? ' disabled' : ''}>${esc(t('rolesEditRule'))}</button>`,
-    `      <button type="button" class="quiet-btn danger-text" data-action="resp-delete-rule" data-rule-id="${esc(rule.id)}" title="${esc(t('rolesDeleteRule'))}"${state.respSaving ? ' disabled' : ''}>${CROSS_SVG}</button>`,
-    '    </div>',
+    `<div class="lane-item${rule.enabled ? '' : ' is-disabled'}" draggable="true" data-drag-rule-id="${esc(rule.id)}" data-testid="resp-rule-${esc(rule.id)}">`,
+    `  <input type="checkbox" class="hub-rule-toggle" data-action="resp-toggle-rule" data-rule-id="${esc(rule.id)}" ${rule.enabled ? 'checked' : ''} aria-label="${esc(t('rolesRuleEnabled'))}">`,
+    `  <button type="button" class="lane-item-btn" data-action="resp-edit-rule" data-rule-id="${esc(rule.id)}">`,
+    `    <span class="ellipsis lane-item-name">${esc(rule.name)}</span>`,
+    modText ? `    <span class="lane-item-mod ellipsis">${esc(modText)}</span>` : '',
+    '  </button>',
+    '  <div class="lane-item-acts">',
+    `    <select class="lane-move-sel" data-action="lane-move" data-rule-id="${esc(rule.id)}" aria-label="${esc(t('laneMoveAria'))}"${state.respSaving ? ' disabled' : ''}>${moveOpts}</select>`,
+    `    <button type="button" class="quiet-btn danger-text lane-del-btn" data-action="resp-delete-rule" data-rule-id="${esc(rule.id)}" title="${esc(t('rolesDeleteRule'))}"${state.respSaving ? ' disabled' : ''}>${CROSS_SVG}</button>`,
     '  </div>',
-    `  <p class="hub-rule-desc">${esc(rule.match_description)}</p>`,
-    globs,
-    '  <div class="hub-rule-meta">',
-    rule.owner === 'subagent'
-      ? `<span>${esc(t('rolesRuleGateway'))}: <b>${esc(gw)}</b></span><span>${esc(t('rolesRuleModel'))}: <b class="mono">${esc(rule.model || 'auto')}</b></span><span>${esc(t('rolesRuleSandbox'))}: <b class="mono">${esc(rule.sandbox)}</b></span><span>${esc(t('rolesRuleEffort'))}: <b class="mono">${esc(rule.reasoning_effort)}</b></span>`
-      : `<span>${esc(rule.notes || t('rolesOwnerAgy'))}</span>`,
-    '  </div>',
-    mismatchWarn,
-    '</article>',
+    '</div>',
   ].filter(Boolean).join('\n');
 }
 
@@ -163,65 +167,69 @@ export function renderRolesPane(state: AppState, t: Translator): string {
     return `<section class="settings-sec" data-testid="roles-pane"><p class="meta">${esc(t('doctorLoading'))}</p></section>`;
   }
 
-  const presetBtns = PRESETS.map((p) => (
-    `<button type="button" class="seg-btn" data-action="resp-preset" data-preset="${p.id}" data-testid="resp-preset-${p.id}" aria-selected="${cfg.preset === p.id}"${state.respSaving ? ' disabled' : ''}>${esc(t(p.labelKey))}</button>`
-  )).join('');
-
   const rules = [...cfg.rules].sort((a, b) => a.priority - b.priority);
-  const rulesHtml = rules.map((r, i) => renderRuleRow(r, i, rules.length, state, t)).join('\n');
-  const newEditor = state.respIsNewRule && state.respEditingRule
-    ? renderRuleEditor(state.respEditingRule, true, state, t)
-    : '';
+  const byLane = new Map<SwimlaneId, ResponsibilityRule[]>([
+    ['antigravity', []],
+    ['codex', []],
+    ['dsh', []],
+    ['auto', []],
+  ]);
+  for (const r of rules) {
+    byLane.get(ruleToLane(r))?.push(r);
+  }
+
+  const presetOpts = [
+    `<option value="" selected>${esc(t('lanePresetSelect'))}</option>`,
+    ...PRESETS.map((p) => (
+      `<option value="${p.id}">${esc(t(p.labelKey))}</option>`
+    )),
+  ].join('');
+
   const noteHtml = state.respNote
-    ? `<p class="${state.respNoteErr ? 'error' : 'ctrl-note'}" data-testid="resp-note">${esc(state.respNote)}</p>`
+    ? `<p class="${state.respNoteErr ? 'error' : 'ctrl-note'}" style="margin:0 0 6px;" data-testid="resp-note">${esc(state.respNote)}</p>`
     : '';
-  const previewHtml = state.respPreviewOpen && state.respPreview
-    ? `<pre class="hub-preview-pre mono" data-testid="resp-preview-code">${esc(state.respPreview)}</pre>`
-    : '';
+
+  const lanesHtml = LANES.map((lane) => {
+    const items = byLane.get(lane.id) || [];
+    const addingHere = state.respQuickAddLane === lane.id;
+    const quickForm = addingHere
+      ? [
+          `<form id="lane-quick-form" class="lane-quick-form" data-lane="${lane.id}">`,
+          `  <input id="lane-quick-input" type="text" class="ctrl-input lane-quick-input" required placeholder="${esc(t('laneAddPh'))}" data-testid="lane-quick-input">`,
+          `  <button type="submit" class="quiet-btn is-ok" title="${esc(t('rolesSaveRule'))}">${CHECK_SVG}</button>`,
+          `  <button type="button" class="quiet-btn" data-action="lane-quick-cancel" title="${esc(t('close'))}">${CROSS_SVG}</button>`,
+          '</form>',
+        ].join('\n')
+      : '';
+
+    const listBody = items.length > 0
+      ? items.map((r) => renderLaneItem(r, lane.id, state, t)).join('\n')
+      : (!addingHere ? `<div class="lane-empty">${esc(t('laneEmptyHint'))}</div>` : '');
+
+    return [
+      `<section class="lane-sec" data-drop-lane="${lane.id}" data-testid="lane-${lane.id}">`,
+      '  <header class="lane-head">',
+      '    <div class="lane-title-wrap">',
+      `      <span class="conc-dot ${lane.dotCls}" aria-hidden="true"></span>`,
+      `      <span class="lane-title">${esc(t(lane.labelKey))}</span>`,
+      `      <span class="lane-count num">${items.length}</span>`,
+      '    </div>',
+      `    <button type="button" class="quiet-btn lane-add-btn" data-action="lane-add" data-lane="${lane.id}" data-testid="lane-add-${lane.id}"${state.respSaving ? ' disabled' : ''}>${esc(t('laneAddBtn'))}</button>`,
+      '  </header>',
+      quickForm,
+      `  <div class="lane-items">${listBody}</div>`,
+      '</section>',
+    ].filter(Boolean).join('\n');
+  }).join('\n');
 
   return [
-    '<div class="hub-pane-wrap" data-testid="roles-pane">',
-    '  <section class="settings-sec">',
-    '    <div class="sec-head-row">',
-    '      <div>',
-    `        <h2>${esc(t('rolesTitle'))}</h2>`,
-    `        <p class="meta">${esc(t('rolesSubtitle'))}</p>`,
-    '      </div>',
-    '      <div class="hub-head-actions">',
-    `        <button type="button" class="quiet-btn" data-action="resp-toggle-preview" data-testid="resp-preview-toggle">${esc(state.respPreviewOpen ? t('rolesPreviewHide') : t('rolesPreviewToggle'))}</button>`,
-    `        <button type="button" class="btn-xs" data-action="resp-new-rule" data-testid="resp-new-rule"${state.respSaving ? ' disabled' : ''}>${esc(t('rolesAddRule'))}</button>`,
-    '      </div>',
-    '    </div>',
-    `    <div class="seg seg-4 hub-preset-seg" role="group" aria-label="${esc(t('rolesTitle'))}">${presetBtns}</div>`,
-    '    <div class="hub-global-row">',
-    '      <label class="hub-inline-ctrl">',
-    `        <span>${esc(t('rolesGlobalDelegationModel'))}</span>`,
-    '        <select id="resp-delegation-model" class="ctrl-select" data-testid="resp-delegation-model">',
-    `          <option value="flash_lite"${cfg.default_delegation_model === 'flash_lite' ? ' selected' : ''}>flash_lite (Zero-waste)</option>`,
-    `          <option value="flash"${cfg.default_delegation_model === 'flash' ? ' selected' : ''}>flash</option>`,
-    `          <option value="inherit"${cfg.default_delegation_model === 'inherit' ? ' selected' : ''}>inherit</option>`,
-    '        </select>',
-    '      </label>',
-    '      <label class="hub-inline-ctrl">',
-    `        <span>${esc(t('rolesGlobalWaitMode'))}</span>`,
-    '        <select id="resp-wait-mode" class="ctrl-select" data-testid="resp-wait-mode">',
-    `          <option value="native_wait"${cfg.default_wait_mode === 'native_wait' ? ' selected' : ''}>${esc(t('rolesWaitCliExit'))}</option>`,
-    `          <option value="mcp_wait"${cfg.default_wait_mode === 'mcp_wait' ? ' selected' : ''}>${esc(t('rolesWaitMcpBlocking'))}</option>`,
-    '        </select>',
-    '      </label>',
-    '      <label class="hub-inline-ctrl">',
-    `        <span>${esc(t('rolesFallbackOwner'))}</span>`,
-    '        <select id="resp-fallback-owner" class="ctrl-select" data-testid="resp-fallback-owner">',
-    `          <option value="antigravity"${cfg.fallback_owner === 'antigravity' ? ' selected' : ''}>${esc(t('rolesOwnerAgy'))}</option>`,
-    `          <option value="subagent"${cfg.fallback_owner === 'subagent' ? ' selected' : ''}>${esc(t('rolesOwnerSubagent'))}</option>`,
-    '        </select>',
-    '      </label>',
-    '    </div>',
+    '<section class="pane-sec" data-testid="roles-pane">',
+    '  <div class="sec-head-row">',
+    `    <h2>${esc(t('laneRoleTitle'))}</h2>`,
+    `    <select class="lane-preset-sel" data-action="resp-preset-select" data-testid="resp-preset-select"${state.respSaving ? ' disabled' : ''}>${presetOpts}</select>`,
+    '  </div>',
     noteHtml,
-    previewHtml,
-    '  </section>',
-    `  ${newEditor}`,
-    `  <section class="hub-rules-list" data-testid="resp-rules-list">${rulesHtml}</section>`,
-    '</div>',
+    `  <div class="lane-board" data-testid="resp-rules-list">${lanesHtml}</div>`,
+    '</section>',
   ].filter(Boolean).join('\n');
 }

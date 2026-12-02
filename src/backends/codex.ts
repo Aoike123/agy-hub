@@ -1,7 +1,7 @@
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteText } from '../core/fs-atomic.js';
-import { getIsolatedHomeDir } from '../core/paths.js';
+import { getIsolatedHomeDir, resolveCodexHome } from '../core/paths.js';
 import type { GatewayProtocol } from '../core/types.js';
 import type {
   AdapterExecutionInput,
@@ -57,9 +57,12 @@ export const codexAdapter: BackendAdapter = {
     const secrets: string[] = [];
 
     if (gateway.protocol === 'native-oauth') {
+      const managedHome = resolveCodexHome(baseEnv, dataDir);
+      mkdirSync(managedHome, { recursive: true });
+      env.CODEX_HOME = managedHome;
       return {
         env,
-        isolatedHomeDir: '',
+        isolatedHomeDir: managedHome,
         secrets,
       };
     }

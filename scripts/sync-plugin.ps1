@@ -23,29 +23,51 @@ if (-not $TargetDir) {
 }
 
 $RunNodeScript = Join-Path $RepoRoot "bin\run-node.cjs"
-$LegacyPluginDir = Join-Path (Split-Path -Parent $TargetDir) "agy-codex"
+
+function Get-SyncNodeBin {
+    foreach ($ap in @(
+        (Join-Path $env:LOCALAPPDATA "Programs\antigravity\Antigravity.exe"),
+        (Join-Path $env:LOCALAPPDATA "Programs\Antigravity\Antigravity.exe"),
+        (Join-Path $env:ProgramFiles "Antigravity\Antigravity.exe"),
+        "D:\Programs\Antigravity\Antigravity.exe"
+    )) {
+        if ($ap -and (Test-Path -LiteralPath $ap)) {
+            return @{ Bin = $ap; IsElectron = $true }
+        }
+    }
+    $cmd = Get-Command node -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source) {
+        return @{ Bin = $cmd.Source; IsElectron = $false }
+    }
+    throw "Unable to locate Antigravity binary or system node."
+}
 
 if ($DryRun) {
-    Write-Output "[dry-run] Agy Hub plugin sync (pure Node >= 20)"
+    Write-Output "[dry-run] Agy Hub plugin sync (Antigravity Node 24 first)"
     Write-Output "[dry-run] Source repo: $RepoRoot"
     Write-Output "[dry-run] Target dir:  $TargetDir"
-    if (Test-Path -LiteralPath $LegacyPluginDir) {
-        Write-Output "[dry-run] Would remove legacy agy-codex folder: $LegacyPluginDir"
-    }
     if (-not $SkipBuild) {
-        Write-Output "[dry-run] Would run: node bin/run-node.cjs --build"
+        Write-Output "[dry-run] Would run: run-node.cjs --build"
     }
     Write-Output "[dry-run] Would sync: plugin.json, mcp_config.json, hooks.json, backends.manifest.json, package.json, LICENSE, README.md, docs/README_EN.md, bin/run-node.cjs, assets, rules, skills, dist, scripts/dist, sidecars/agy-hub"
     return
 }
 
+$SyncRuntime = Get-SyncNodeBin
+
 if (-not $SkipBuild) {
     if (-not (Test-Path -LiteralPath $RunNodeScript)) {
         throw "Missing Node runner: $RunNodeScript"
     }
-    & node $RunNodeScript --build
-    if ($LASTEXITCODE -ne 0) {
-        throw "Workspace build failed with exit code $LASTEXITCODE"
+    $prevElec = $env:ELECTRON_RUN_AS_NODE
+    try {
+        if ($SyncRuntime.IsElectron) { $env:ELECTRON_RUN_AS_NODE = "1" } else { Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue }
+        & $SyncRuntime.Bin $RunNodeScript --build
+        if ($LASTEXITCODE -ne 0) {
+            throw "Workspace build failed with exit code $LASTEXITCODE"
+        }
+    } finally {
+        if ($null -ne $prevElec) { $env:ELECTRON_RUN_AS_NODE = $prevElec } else { Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue }
     }
 }
 
@@ -154,9 +176,4 @@ foreach ($sub in @("dist", "web")) {
     }
 }
 
-if (($LegacyPluginDir -ne $TargetDir) -and (Test-Path -LiteralPath $LegacyPluginDir)) {
-    Remove-Item -LiteralPath $LegacyPluginDir -Recurse -Force -ErrorAction SilentlyContinue
-}
-
-& node (Join-Path $TargetDir "bin\run-node.cjs") (Join-Path $TargetDir "dist\cli.mjs") migrate | Out-Null
 Write-Output "Synced agy-hub plugin -> $TargetDir"

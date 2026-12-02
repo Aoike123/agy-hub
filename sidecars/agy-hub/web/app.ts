@@ -6,6 +6,7 @@ import {
   deleteGatewayApi,
   esc,
   fetchDoctor,
+  fetchEnginesOverviewApi,
   fetchGateways,
   fetchResponsibilities,
   fetchRunDetail,
@@ -19,16 +20,17 @@ import {
   fetchUpdateProgress,
   fetchUpdateStatus,
   fetchCodexWakeStatus,
+  importHostCodexLoginApi,
   installRuntimeApi,
   installUpdateApi,
-  removeRuntimeApi,
+  probeGatewayApi,
   resumeQuotaGuardApi,
+  saveEngineSettingsApi,
   saveGatewayApi,
   saveResponsibilitiesApi,
   sendDirectRunApi,
   sendFollowupApi,
   setCodexAutoWakeApi,
-  setDefaultGatewayApi,
   testGatewayApi,
   updateConfigApi,
   upgradeAllRuntimesApi,
@@ -54,11 +56,13 @@ import {
   type BackendSelection,
   type ConfigPatch,
   type DelegationModel,
+  type DshProviderDraft,
   type FollowupAction,
-  type GatewayAuthType,
   type GatewayProtocol,
   type HistoryRecord,
   type Lang,
+  type ParamPriority,
+  type ProviderTemplateId,
   type QueuedFollowup,
   type ResponsibilityOwner,
   type ResponsibilityPreset,
@@ -67,18 +71,24 @@ import {
   type ScopeFilter,
   type SessionTreeNode,
   type SourceFilter,
+  type StatsEngineFilter,
   type StatsWindow,
+  type SwimlaneId,
   type WaitMode,
   type WorkedBlock,
 } from './types.js';
 import { CHEV_DOWN_SVG } from './icons.js';
 import {
+  renderConfigPane,
   renderLiveFooter,
   renderLiveFilters,
-  renderSettingsPane,
   renderTopBar,
 } from './views/controls.js';
-import { renderRolesPane } from './views/responsibilities.js';
+import {
+  PROVIDER_TEMPLATES,
+  renderDshProviderDrilldown,
+  renderEnginesPane,
+} from './views/engines.js';
 import { renderReviewDrawerList, renderReviewDrawerShell } from './views/review-drawer.js';
 import {
   buildDetailStreamItems,
@@ -89,6 +99,7 @@ import {
   renderDetailHeader,
 } from './views/run-detail.js';
 import { getFilteredSessions, renderSessionTree } from './views/run-tree.js';
+import { applyLaneToRule, decodeRouteTarget } from './views/responsibilities.js';
 import {
   computeSinceIso,
   findCycleByKey,
@@ -97,7 +108,7 @@ import {
   renderStatsPane,
 } from './views/stats.js';
 import { collectEffortOptions, renderStatusStrip } from './views/status-strip.js';
-import { buildUpdateBannerState, updateInstallCommand } from './views/update-banner.js';
+import { buildUpdateBannerState } from './views/update-banner.js';
 import { computeWorkedBlocks } from './worked-blocks.js';
 
 const TREE_POLL_MS = 3000;
@@ -196,6 +207,7 @@ function readSidecarConversationId(): string {
 
 function normalizeTabStorage(raw: string): ActiveTab {
   if (raw === 'overview') return 'live';
+  if (raw === 'roles' || raw === 'settings') return 'config';
   return (ACTIVE_TABS as readonly string[]).includes(raw) ? (raw as ActiveTab) : 'live';
 }
 
@@ -218,6 +230,9 @@ async function boot(): Promise<void> {
   const initialWindow: StatsWindow = (STATS_WINDOWS as readonly string[]).includes(storedWindow)
     ? (storedWindow as StatsWindow)
     : '7d';
+  const storedEngine = readPrefStorage('agyHub.statsEngine', '', 'all');
+  const initialStatsEngine: StatsEngineFilter =
+    storedEngine === 'codex' || storedEngine === 'dsh' ? storedEngine : 'all';
 
   const state: AppState = {
     lang: initialLang,
@@ -235,6 +250,7 @@ async function boot(): Promise<void> {
     cycleDrill: null,
     tabStatsLoading: false,
     statsWindow: initialWindow,
+    statsEngine: initialStatsEngine,
     dataDir: '',
     runsVersion: '',
     activeCount: 0,
@@ -252,6 +268,7 @@ async function boot(): Promise<void> {
     hasNewBelow: false,
     fullView: !initialConversationId && readPrefStorage('agyHub.fullView', 'agyCodex.fullView', '') === '1',
     mobilePane: 'master',
+    detailMode: 'run',
     reviewDrawerOpen: false,
     reviewFilter: '',
     collapsedSessions: new Set<string>(),
@@ -300,6 +317,7 @@ async function boot(): Promise<void> {
     respNoteErr: false,
     respEditingRule: null,
     respIsNewRule: false,
+    respQuickAddLane: null,
     gateways: [],
     defaultGatewayId: 'codex-native',
     gatewayEditing: null,
@@ -313,6 +331,12 @@ async function boot(): Promise<void> {
     runtimesChecking: false,
     runtimesNote: '',
     runtimesNoteErr: false,
+    enginesOverview: null,
+    enginesLoading: false,
+    enginesNote: '',
+    enginesNoteErr: false,
+    codexImporting: false,
+    dshProviderDraft: null,
     directComposerOpen: false,
     directPrompt: '',
     directCd: '',
@@ -336,18 +360,19 @@ async function boot(): Promise<void> {
   let liveTickTimer: ReturnType<typeof setInterval> | null = null;
   let updateProgressTimer: ReturnType<typeof setInterval> | null = null;
   let runtimeProgressTimer: ReturnType<typeof setInterval> | null = null;
+  let dshAutoProbeTimer: ReturnType<typeof setTimeout> | null = null;
   let updateProgressInFlight = false;
   let runtimeProgressInFlight = false;
   let lastUpdateCheckAt = 0;
   let lastManualUpdateForceAt = 0;
-  let deferredRolesPatch = false;
+  let deferredEnginesPatch = false;
   const detailInFlight = new Set<string>();
   const queueDispatching = new Set<string>();
   let runsInFlight = false;
   let runsSeq = 0;
   let doctorSeq = 0;
   let statsSeq = 0;
-  let deferredSettingsPatch = false;
+  let deferredConfigPatch = false;
   let deferredStripPatch = false;
   let streamRenderedKey = '';
   let streamRenderedRunIds = new Set<string>();
@@ -424,34 +449,37 @@ async function boot(): Promise<void> {
       state.mobilePane === 'detail' ? 'mobile-detail' : '',
     ].filter(Boolean).join(' ');
 
-    const detailRes = buildDetailStreamItems(state, t);
-    const streamHtml = detailRes.mode === 'items'
-      ? detailRes.items.map((it) => it.html).join('\n')
-      : (detailRes.emptyHtml || '');
+    const isDshDrill = state.mobilePane === 'detail' && state.detailMode === 'dsh-provider' && Boolean(state.dshProviderDraft);
+    const detailRes = isDshDrill ? null : buildDetailStreamItems(state, t);
+    const streamHtml = isDshDrill
+      ? renderDshProviderDrilldown(state.dshProviderDraft!, state, t)
+      : (detailRes!.mode === 'items'
+        ? detailRes!.items.map((it) => it.html).join('\n')
+        : (detailRes!.emptyHtml || ''));
 
     return [
       `<div id="shell-root" class="${shellClasses}">`,
       '  <aside class="master-pane">',
       `    <div id="region-bar">${renderTopBar(state, t)}</div>`,
       '    <div id="region-update-banner" class="update-banner" role="status" data-testid="update-banner" hidden></div>',
-      `    <div id="region-strip">${renderStatusStrip(state, t)}</div>`,
+      `    <div id="region-strip"${state.activeTab === 'engines' ? '' : ' hidden'}>${renderStatusStrip(state, t)}</div>`,
       `    <div class="pane" id="pane-live" role="tabpanel" aria-labelledby="tab-live"${state.activeTab === 'live' ? '' : ' hidden'}>`,
       '      <div id="region-quota-banner" class="update-banner is-err" role="status" data-testid="quota-guard-banner" hidden></div>',
       `      <div id="region-filters">${renderLiveFilters(state, t)}</div>`,
       `      <div id="region-session-list">${renderSessionTree(state, t)}</div>`,
       '    </div>',
-      `    <div class="pane" id="pane-roles" role="tabpanel" aria-labelledby="tab-roles" data-testid="roles-pane"${state.activeTab === 'roles' ? '' : ' hidden'}>${renderRolesPane(state, t)}</div>`,
+      `    <div class="pane" id="pane-engines" role="tabpanel" aria-labelledby="tab-engines" data-testid="engines-pane"${state.activeTab === 'engines' ? '' : ' hidden'}>${renderEnginesPane(state, t)}</div>`,
+      `    <div class="pane" id="pane-config" role="tabpanel" aria-labelledby="tab-config" data-testid="config-pane"${state.activeTab === 'config' ? '' : ' hidden'}>${renderConfigPane(state, t)}</div>`,
       `    <div class="pane" id="pane-stats" role="tabpanel" aria-labelledby="tab-stats" data-testid="stats-pane"${state.activeTab === 'stats' ? '' : ' hidden'}>${renderStatsPane(state, t)}</div>`,
-      `    <div class="pane" id="pane-settings" role="tabpanel" aria-labelledby="tab-settings" data-testid="settings-pane"${state.activeTab === 'settings' ? '' : ' hidden'}>${renderSettingsPane(state, t)}</div>`,
       `    <div id="region-live-footer">${renderLiveFooter(state, t)}</div>`,
       '  </aside>',
       '  <section class="detail-pane" data-testid="run-detail">',
-      `    <header class="detail-bar" id="region-detail-bar">${renderDetailHeader(state, t)}</header>`,
-      `    <div class="detail-stream" id="region-detail-stream" data-testid="detail-stream">${streamHtml}</div>`,
-      `    <button type="button" id="jump-latest-btn" class="jump-latest-btn" data-action="jump-latest" data-testid="jump-latest-btn"${state.hasNewBelow && selectedRun?.status === 'running' && !state.stickToBottom ? '' : ' hidden'}>${CHEV_DOWN_SVG}<span>${esc(t('jumpToLatest'))}</span></button>`,
-      `    <footer class="detail-foot" id="region-detail-foot">${renderDetailFooter(state, t)}</footer>`,
-      `    <aside class="review-drawer" id="region-review-drawer" data-testid="review-drawer" role="dialog" aria-modal="false"${state.reviewDrawerOpen && selectedRun ? '' : ' hidden'}>`,
-      renderReviewDrawerShell(selectedRun, state, t),
+      `    <header class="detail-bar" id="region-detail-bar"${isDshDrill ? ' hidden' : ''}>${isDshDrill ? '' : renderDetailHeader(state, t)}</header>`,
+      `    <div class="detail-stream${isDshDrill ? ' is-drilldown' : ''}" id="region-detail-stream" data-testid="detail-stream">${streamHtml}</div>`,
+      `    <button type="button" id="jump-latest-btn" class="jump-latest-btn" data-action="jump-latest" data-testid="jump-latest-btn"${!isDshDrill && state.hasNewBelow && selectedRun?.status === 'running' && !state.stickToBottom ? '' : ' hidden'}>${CHEV_DOWN_SVG}<span>${esc(t('jumpToLatest'))}</span></button>`,
+      `    <footer class="detail-foot" id="region-detail-foot"${isDshDrill ? ' hidden' : ''}>${isDshDrill ? '' : renderDetailFooter(state, t)}</footer>`,
+      `    <aside class="review-drawer" id="region-review-drawer" data-testid="review-drawer" role="dialog" aria-modal="false"${!isDshDrill && state.reviewDrawerOpen && selectedRun ? '' : ' hidden'}>`,
+      !isDshDrill ? renderReviewDrawerShell(selectedRun, state, t) : '',
       '    </aside>',
       '  </section>',
       '</div>',
@@ -690,18 +718,6 @@ async function boot(): Promise<void> {
     }
   }
 
-  async function copyUpdateCommand(btn: HTMLElement | null): Promise<void> {
-    const cmd = updateInstallCommand();
-    const ok = await copyText(cmd);
-    if (ok && btn) {
-      btn.textContent = t('copied');
-      setTimeout(() => {
-        const curBtn = getElById('region-update-banner')?.querySelector('[data-copy-update]');
-        if (curBtn) curBtn.textContent = t('copyUpdateCmd');
-      }, 1500);
-    }
-  }
-
   function cancelScheduledRender(): void {
     if (renderRafId === null) return;
     if (renderUseRaf && typeof cancelAnimationFrame === 'function') {
@@ -758,8 +774,9 @@ async function boot(): Promise<void> {
     ].filter(Boolean).join(' ');
 
     const barHtml = renderTopBar(state, t);
-    patchRegion(getElById('region-bar'), barHtml, `${state.activeTab}:${state.doctorLoading}:${state.lang}`);
+    patchRegion(getElById('region-bar'), barHtml, `${state.activeTab}:${state.doctorLoading}:${state.activeCount}:${state.lang}`);
 
+    stripEl.hidden = state.activeTab !== 'engines';
     if (!forceInteractive && isFocusedWithin(stripEl)) {
       deferredStripPatch = true;
     } else {
@@ -769,13 +786,13 @@ async function boot(): Promise<void> {
     }
 
     const paneLive = getElById('pane-live');
-    const paneRoles = getElById('pane-roles');
+    const paneEngines = getElById('pane-engines');
+    const paneConfig = getElById('pane-config');
     const paneStats = getElById('pane-stats');
-    const paneSettings = getElById('pane-settings');
     if (paneLive) paneLive.hidden = state.activeTab !== 'live';
-    if (paneRoles) paneRoles.hidden = state.activeTab !== 'roles';
+    if (paneEngines) paneEngines.hidden = state.activeTab !== 'engines';
+    if (paneConfig) paneConfig.hidden = state.activeTab !== 'config';
     if (paneStats) paneStats.hidden = state.activeTab !== 'stats';
-    if (paneSettings) paneSettings.hidden = state.activeTab !== 'settings';
 
     if (state.activeTab === 'live') {
       const filtersEl = getElById('region-filters');
@@ -794,13 +811,23 @@ async function boot(): Promise<void> {
     const liveFootHtml = renderLiveFooter(state, t);
     patchRegion(getElById('region-live-footer'), liveFootHtml, liveFootHtml);
 
-    if (state.activeTab === 'roles' && paneRoles) {
-      if (!forceInteractive && isFocusedWithin(paneRoles)) {
-        deferredRolesPatch = true;
+    if (state.activeTab === 'engines' && paneEngines) {
+      if (!forceInteractive && isFocusedWithin(paneEngines)) {
+        deferredEnginesPatch = true;
       } else {
-        deferredRolesPatch = false;
-        const rolesHtml = renderRolesPane(state, t);
-        patchRegion(paneRoles, rolesHtml, rolesHtml);
+        deferredEnginesPatch = false;
+        const enginesHtml = renderEnginesPane(state, t);
+        patchRegion(paneEngines, enginesHtml, enginesHtml);
+      }
+    }
+
+    if (state.activeTab === 'config' && paneConfig) {
+      if (!forceInteractive && isFocusedWithin(paneConfig)) {
+        deferredConfigPatch = true;
+      } else {
+        deferredConfigPatch = false;
+        const configHtml = renderConfigPane(state, t);
+        patchRegion(paneConfig, configHtml, configHtml);
       }
     }
 
@@ -809,20 +836,68 @@ async function boot(): Promise<void> {
       patchRegion(paneStats, statsHtml, statsHtml);
     }
 
-    if (state.activeTab === 'settings' && paneSettings) {
-      if (!forceInteractive && isFocusedWithin(paneSettings)) {
-        deferredSettingsPatch = true;
-      } else {
-        deferredSettingsPatch = false;
-        const settingsHtml = renderSettingsPane(state, t);
-        patchRegion(paneSettings, settingsHtml, settingsHtml);
+    const isDshDrill = state.mobilePane === 'detail' && state.detailMode === 'dsh-provider' && Boolean(state.dshProviderDraft);
+    const detailBarEl = getElById('region-detail-bar');
+    const streamEl = getElById('region-detail-stream');
+    const jumpBtn = getElById('jump-latest-btn');
+    const detailFootEl = getElById('region-detail-foot');
+    const drawerEl = getElById('region-review-drawer');
+
+    if (isDshDrill && state.dshProviderDraft) {
+      if (detailBarEl) detailBarEl.hidden = true;
+      if (detailFootEl) detailFootEl.hidden = true;
+      if (jumpBtn) jumpBtn.hidden = true;
+      if (drawerEl) {
+        drawerEl.hidden = true;
+        drawerEl.dataset.shellSig = '';
       }
+      if (streamEl) {
+        streamEl.classList.toggle('is-drilldown', true);
+        streamEl.classList.toggle('is-following', false);
+        const drillHtml = renderDshProviderDrilldown(state.dshProviderDraft, state, t);
+        if (forceInteractive || streamRenderedKey !== 'dsh-provider' || !isFocusedWithin(streamEl)) {
+          const activeEl = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+          const activeInsideDrill = Boolean(activeEl && streamEl.contains(activeEl) && activeEl.id);
+          const activeId = activeInsideDrill ? activeEl!.id : '';
+          const selStart = activeInsideDrill && activeEl && 'selectionStart' in activeEl
+            ? (activeEl as HTMLInputElement).selectionStart
+            : null;
+          const selEnd = activeInsideDrill && activeEl && 'selectionEnd' in activeEl
+            ? (activeEl as HTMLInputElement).selectionEnd
+            : null;
+          streamRenderedKey = 'dsh-provider';
+          streamRenderedRunIds = new Set();
+          const patched = patchRegion(streamEl, drillHtml, `dsh:${drillHtml}`);
+          if (patched && activeId) {
+            const nextFocused = getElById(activeId) as HTMLInputElement | null;
+            if (nextFocused) {
+              nextFocused.focus();
+              if (selStart !== null && selEnd !== null && typeof nextFocused.setSelectionRange === 'function') {
+                const maxLen = nextFocused.value.length;
+                try {
+                  nextFocused.setSelectionRange(Math.min(selStart, maxLen), Math.min(selEnd, maxLen));
+                } catch {
+                  // ignore inputs that disallow selectionRange (e.g. select)
+                }
+              }
+            }
+          }
+        }
+      }
+      renderUpdateBanner();
+      renderQuotaBanner();
+      updateLiveDurations();
+      updateRelativeTimes();
+      return;
     }
 
-    const detailBarHtml = renderDetailHeader(state, t);
-    patchRegion(getElById('region-detail-bar'), detailBarHtml, detailBarHtml);
+    if (detailBarEl) detailBarEl.hidden = false;
+    if (detailFootEl) detailFootEl.hidden = false;
+    if (streamEl) streamEl.classList.toggle('is-drilldown', false);
 
-    const streamEl = getElById('region-detail-stream');
+    const detailBarHtml = renderDetailHeader(state, t);
+    patchRegion(detailBarEl, detailBarHtml, detailBarHtml);
+
     const selectedSess = findSelectedSession(state);
     const activeStreamId = selectedSess?.session_key || state.selectedRunId;
     if (streamEl) {
@@ -874,7 +949,6 @@ async function boot(): Promise<void> {
       }
     }
 
-    const jumpBtn = getElById('jump-latest-btn');
     if (jumpBtn) {
       const showJump = Boolean(state.hasNewBelow && selectedRun?.status === 'running' && !state.stickToBottom);
       jumpBtn.hidden = !showJump;
@@ -882,7 +956,6 @@ async function boot(): Promise<void> {
       patchRegion(jumpBtn, jumpHtml, `${state.lang}`);
     }
 
-    const detailFootEl = getElById('region-detail-foot');
     const footContext = selectedRun ? selectedRun.run_id + ':' + selectedRun.status : '';
     if (detailFootEl && (detailFootEl.dataset.context !== footContext || forceInteractive || !isFocusedWithin(detailFootEl))) {
       const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
@@ -904,7 +977,6 @@ async function boot(): Promise<void> {
       }
     }
 
-    const drawerEl = getElById('region-review-drawer');
     if (drawerEl) {
       const reviewRun = getReviewRunRecord(state);
       const shouldShow = Boolean(state.reviewDrawerOpen && reviewRun);
@@ -1159,6 +1231,89 @@ async function boot(): Promise<void> {
     }
   }
 
+  async function loadEnginesOverview(): Promise<void> {
+    state.enginesLoading = true;
+    try {
+      const res = await fetchEnginesOverviewApi();
+      if (res?.ok) {
+        state.enginesOverview = res;
+        if (res.backends) {
+          state.runtimes = res.backends;
+        }
+        renderUpdateBanner();
+      }
+    } catch {
+      // Ignore transient error
+    } finally {
+      state.enginesLoading = false;
+    }
+  }
+
+  async function runDshProbe(draft: DshProviderDraft): Promise<void> {
+    if (draft.probe_busy) return;
+    const baseUrl = draft.base_url.trim();
+    if (!baseUrl) {
+      draft.probe_ok = false;
+      draft.probe_error = 'Base URL required';
+      render(true);
+      return;
+    }
+    draft.probe_busy = true;
+    draft.probe_ok = null;
+    draft.probe_error = '';
+    render(true);
+    try {
+      const res = await probeGatewayApi({
+        id: draft.isNew ? undefined : draft.id,
+        protocol: draft.protocol,
+        base_url: baseUrl,
+        api_key: draft.api_key.trim() || undefined,
+      });
+      if (state.dshProviderDraft !== draft) return;
+      draft.probe_ok = Boolean(res?.ok);
+      draft.probe_latency_ms = res?.latency_ms ?? 0;
+      draft.probe_error = res?.ok ? '' : (res?.error || 'Connection failed');
+      if (Array.isArray(res?.models) && res.models.length > 0) {
+        draft.discovered_models = [...new Set([...res.models, ...draft.selected_models])];
+        if (draft.selected_models.length === 0) {
+          draft.selected_models = res.models.slice(0, Math.min(6, res.models.length));
+        }
+      }
+    } catch (err) {
+      if (state.dshProviderDraft !== draft) return;
+      draft.probe_ok = false;
+      draft.probe_error = err instanceof Error ? err.message : String(err);
+    } finally {
+      if (state.dshProviderDraft === draft) {
+        draft.probe_busy = false;
+        render(true);
+      }
+    }
+  }
+
+  function scheduleDshAutoProbe(immediate = false): void {
+    if (dshAutoProbeTimer !== null && typeof clearTimeout === 'function') {
+      clearTimeout(dshAutoProbeTimer);
+      dshAutoProbeTimer = null;
+    }
+    const draft = state.dshProviderDraft;
+    if (!draft || state.detailMode !== 'dsh-provider') return;
+    const url = draft.base_url.trim();
+    const hasUrl = /^https?:\/\/[^/\s]+/i.test(url);
+    const hasKey = draft.api_key.trim().length >= 4 || (!draft.isNew && Boolean(draft.has_secret));
+    if (!hasUrl || !hasKey) return;
+    if (immediate || typeof setTimeout !== 'function') {
+      void runDshProbe(draft);
+      return;
+    }
+    dshAutoProbeTimer = setTimeout(() => {
+      dshAutoProbeTimer = null;
+      if (state.detailMode === 'dsh-provider' && state.dshProviderDraft === draft) {
+        void runDshProbe(draft);
+      }
+    }, 600);
+  }
+
   async function runRuntimeAction(fn: () => ReturnType<typeof installRuntimeApi>): Promise<void> {
     state.runtimesNote = '';
     state.runtimesNoteErr = false;
@@ -1190,7 +1345,7 @@ async function boot(): Promise<void> {
       state.runtimesNote = res.ok ? t('saved') : (res.results?.find((r) => !r.ok)?.error || t('doctorErr'));
       state.runtimesNoteErr = !res.ok;
       renderUpdateBanner();
-      await loadDoctor(true);
+      await Promise.all([loadDoctor(true), loadEnginesOverview()]);
     } catch (err) {
       stopRuntimeProgressPoll();
       state.runtimesProgress = null;
@@ -1345,6 +1500,9 @@ async function boot(): Promise<void> {
     state.onlyErrors = false;
     state.searchQuery = '';
     state.mobilePane = 'master';
+    state.detailMode = 'run';
+    state.dshProviderDraft = null;
+    state.directComposerOpen = false;
     state.fullView = false;
     state.reviewDrawerOpen = false;
     state.reviewFilter = '';
@@ -1486,6 +1644,7 @@ async function boot(): Promise<void> {
       const res = await fetchStats({
         limit: 50,
         source: state.sourceFilter || undefined,
+        backend: state.statsEngine === 'all' ? undefined : state.statsEngine,
         since: since || undefined,
         conversation_id: state.scopeFilter === 'conversation' ? (state.conversationId || '__none__') : undefined,
         workspaces: state.scopeFilter === 'workspace' ? state.workspaceUris : undefined,
@@ -1767,6 +1926,8 @@ async function boot(): Promise<void> {
   function selectRun(runId: string, stickToBottom = false): void {
     if (!runId) return;
     state.directComposerOpen = false;
+    state.detailMode = 'run';
+    state.dshProviderDraft = null;
     const sess = state.sessions.find((s) =>
       s.latest_run_id === runId || (s.runs || []).some((r) => r.run_id === runId)
     );
@@ -2070,24 +2231,32 @@ async function boot(): Promise<void> {
         if ((ACTIVE_TABS as readonly string[]).includes(nextTab)) {
           state.activeTab = nextTab;
           state.mobilePane = 'master';
+          state.detailMode = 'run';
+          state.dshProviderDraft = null;
+          state.directComposerOpen = false;
           writeStorage('agyHub.tab', nextTab);
           render(true);
           if (nextTab === 'stats') {
             void loadTabStats().then(() => render());
-          } else if (nextTab === 'roles' && !state.responsibilities) {
+          } else if (nextTab === 'engines') {
+            void Promise.all([loadEnginesOverview(), loadGateways()]).then(() => render());
+          } else if (nextTab === 'config' && !state.responsibilities) {
             void loadResponsibilities().then(() => render(true));
-          } else if (nextTab === 'settings' && !state.runtimes) {
-            void loadRuntimes(false).then(() => render());
           }
         }
         return;
       }
 
-      if (target.closest('[data-action="goto-settings"]')) {
-        state.activeTab = 'settings';
+      if (target.closest('[data-action="goto-config"]')) {
+        state.activeTab = 'config';
         state.mobilePane = 'master';
-        writeStorage('agyHub.tab', 'settings');
+        state.detailMode = 'run';
+        state.dshProviderDraft = null;
+        writeStorage('agyHub.tab', 'config');
         render(true);
+        if (!state.responsibilities) {
+          void loadResponsibilities().then(() => render(true));
+        }
         return;
       }
 
@@ -2151,12 +2320,6 @@ async function boot(): Promise<void> {
 
       if (target.closest('[data-reload-panel]')) {
         reloadPanel();
-        return;
-      }
-
-      const copyUpdBtn = target.closest('[data-copy-update]') as HTMLElement | null;
-      if (copyUpdBtn) {
-        void copyUpdateCommand(copyUpdBtn);
         return;
       }
 
@@ -2299,6 +2462,18 @@ async function boot(): Promise<void> {
         return;
       }
 
+      const statsEngBtn = target.closest('[data-stats-engine]') as HTMLElement | null;
+      if (statsEngBtn && statsEngBtn.dataset.statsEngine) {
+        const nextEng = statsEngBtn.dataset.statsEngine as StatsEngineFilter;
+        if (nextEng === 'all' || nextEng === 'codex' || nextEng === 'dsh') {
+          state.statsEngine = nextEng;
+          writeStorage('agyHub.statsEngine', nextEng);
+          render();
+          void loadTabStats(!state.quota).then(() => render());
+        }
+        return;
+      }
+
       const statsWinBtn = target.closest('[data-stats-window]') as HTMLElement | null;
       if (statsWinBtn && statsWinBtn.dataset.statsWindow) {
         const nextWin = statsWinBtn.dataset.statsWindow as StatsWindow;
@@ -2328,6 +2503,7 @@ async function boot(): Promise<void> {
             loadResponsibilities(),
             loadGateways(),
             loadRuntimes(true),
+            loadEnginesOverview(),
             loadRuns(),
             state.activeTab === 'stats' ? loadTabStats(true, true) : Promise.resolve(),
           ]);
@@ -2382,48 +2558,18 @@ async function boot(): Promise<void> {
         return;
       }
 
-      const quickModelBtn = target.closest('[data-quick-model]') as HTMLElement | null;
-      if (quickModelBtn && quickModelBtn.dataset.quickModel !== undefined) {
-        const val = quickModelBtn.dataset.quickModel;
-        state.quickMenu = '';
-        void applyConfigPatch({ default_model: val }, 'switchedNextCall');
+      const priBtn = target.closest('[data-control-priority]') as HTMLElement | null;
+      if (priBtn && priBtn.dataset.controlPriority) {
+        const pri = priBtn.dataset.controlPriority as ParamPriority;
+        if (pri === 'panel' || pri === 'role' || pri === 'call') {
+          void applyConfigPatch({ param_priority: pri });
+        }
         return;
       }
 
-      const quickEffortBtn = target.closest('[data-quick-effort]') as HTMLElement | null;
-      if (quickEffortBtn && quickEffortBtn.dataset.quickEffort !== undefined) {
-        const val = quickEffortBtn.dataset.quickEffort;
-        state.quickMenu = '';
-        void applyConfigPatch({ reasoning_effort: val }, 'switchedNextCall');
-        return;
-      }
-
-      if (target.closest('[data-action="toggle-quick-lock"]')) {
-        state.quickMenu = '';
-        const doc = state.doctor;
-        const curLocked = Boolean(doc?.defaults?.lock_model || doc?.defaults?.lock_reasoning_effort);
-        const next = !curLocked;
-        const hasModel = Boolean(doc?.defaults?.model);
-        const hasEffort = Boolean(doc?.defaults?.reasoning_effort);
-        void applyConfigPatch(
-          {
-            lock_model: next ? hasModel : false,
-            lock_reasoning_effort: next ? hasEffort : false,
-          },
-          'switchedNextCall'
-        );
-        return;
-      }
-
-      if (target.closest('[data-testid="lock-model-toggle"]')) {
-        const next = !Boolean(state.doctor?.defaults?.lock_model);
-        void applyConfigPatch({ lock_model: next });
-        return;
-      }
-
-      if (target.closest('[data-testid="lock-effort-toggle"]')) {
-        const next = !Boolean(state.doctor?.defaults?.lock_reasoning_effort);
-        void applyConfigPatch({ lock_reasoning_effort: next });
+      if (target.closest('[data-testid="auto-update-engines-toggle"]')) {
+        const cur = state.doctor?.defaults?.auto_update_engines !== false;
+        void applyConfigPatch({ auto_update_engines: !cur });
         return;
       }
 
@@ -2567,6 +2713,9 @@ async function boot(): Promise<void> {
 
       if (target.closest('[data-action="back-master"]')) {
         state.mobilePane = 'master';
+        state.detailMode = 'run';
+        state.dshProviderDraft = null;
+        state.directComposerOpen = false;
         render();
         return;
       }
@@ -2641,16 +2790,32 @@ async function boot(): Promise<void> {
         return;
       }
 
-      if (target.closest('[data-action="resp-toggle-preview"]')) {
-        state.respPreviewOpen = !state.respPreviewOpen;
+      if (target.closest('[data-action="lane-add"]')) {
+        const laneBtn = target.closest('[data-action="lane-add"]') as HTMLElement | null;
+        const lane = laneBtn?.dataset.lane as SwimlaneId | undefined;
+        if (lane) {
+          state.respQuickAddLane = state.respQuickAddLane === lane ? null : lane;
+          state.respEditingRule = null;
+          state.respIsNewRule = false;
+          render(true);
+          if (state.respQuickAddLane) {
+            requestAnimationFrame(() => getElById('lane-quick-input')?.focus());
+          }
+        }
+        return;
+      }
+
+      if (target.closest('[data-action="lane-quick-cancel"]')) {
+        state.respQuickAddLane = null;
         render(true);
         return;
       }
 
-      if (target.closest('[data-action="resp-new-rule"]')) {
+      if (target.closest('[data-action="resp-add-rule"]') || target.closest('[data-action="resp-new-rule"]')) {
         const rules = state.responsibilities?.rules || [];
         const maxPri = rules.reduce((m, r) => Math.max(m, r.priority || 0), 0);
         state.respIsNewRule = true;
+        state.respQuickAddLane = null;
         state.respEditingRule = {
           id: `rule-${Date.now()}`,
           name: '',
@@ -2676,6 +2841,7 @@ async function boot(): Promise<void> {
         const found = state.responsibilities.rules.find((r) => r.id === editRuleBtn.dataset.ruleId);
         if (found) {
           state.respIsNewRule = false;
+          state.respQuickAddLane = null;
           state.respEditingRule = { ...found, path_globs: [...found.path_globs] };
           render(true);
         }
@@ -2722,38 +2888,186 @@ async function boot(): Promise<void> {
         return;
       }
 
-      // --- Gateways Handlers ---
-      if (target.closest('[data-action="gw-new"]')) {
-        state.gatewayEditing = {
+      // --- Engines & Nested DSH Providers Handlers ---
+      const toggleEngBtn = target.closest('[data-action="toggle-engine"]') as HTMLElement | null;
+      if (toggleEngBtn && toggleEngBtn.dataset.backend) {
+        const backend = toggleEngBtn.dataset.backend as BackendId;
+        const curMap = state.enginesOverview?.engine_enabled ?? state.doctor?.defaults?.engine_enabled ?? { codex: true, dsh: true };
+        const curEnabled = curMap[backend] !== false;
+        const nextMap = { ...curMap, [backend]: !curEnabled };
+        state.enginesNote = '';
+        state.enginesNoteErr = false;
+        void saveEngineSettingsApi({ engine_enabled: nextMap })
+          .then(async (res) => {
+            if (!res?.ok) throw new Error(res?.message || 'Update failed');
+            await Promise.all([loadEnginesOverview(), loadDoctor(true)]);
+          })
+          .catch((err) => {
+            state.enginesNote = err instanceof Error ? err.message : String(err);
+            state.enginesNoteErr = true;
+          })
+          .finally(() => render(true));
+        return;
+      }
+
+      if (target.closest('[data-action="import-codex-login"]')) {
+        if (state.codexImporting) return;
+        state.codexImporting = true;
+        state.enginesNote = '';
+        state.enginesNoteErr = false;
+        render(true);
+        void importHostCodexLoginApi()
+          .then(async (res) => {
+            if (!res?.ok) throw new Error(res?.error || 'Import failed');
+            state.enginesNote = t('codexImportedOk');
+            state.enginesNoteErr = false;
+            await Promise.all([loadEnginesOverview(), loadDoctor(true)]);
+          })
+          .catch((err) => {
+            state.enginesNote = err instanceof Error ? err.message : String(err);
+            state.enginesNoteErr = true;
+          })
+          .finally(() => {
+            state.codexImporting = false;
+            render(true);
+          });
+        return;
+      }
+
+      if (target.closest('[data-action="dsh-add-provider"]')) {
+        const tpl = PROVIDER_TEMPLATES.deepseek;
+        state.gatewayNote = '';
+        state.gatewayNoteErr = false;
+        state.dshProviderDraft = {
           isNew: true,
           id: '',
-          name: '',
-          protocol: 'openai-completions',
-          base_url: '',
-          auth_type: 'secret',
-          secret_ref: '',
-          default_model: '',
-          models: [],
-          preferred_backend: 'dsh',
+          template: 'deepseek',
+          name: tpl.default_name,
+          protocol: tpl.protocol,
+          base_url: tpl.base_url,
+          api_key: '',
+          discovered_models: [],
+          selected_models: [],
+          manual_model_input: '',
           enabled: true,
+          probe_busy: false,
+          probe_ok: null,
+          probe_latency_ms: null,
+          probe_error: '',
         };
+        state.detailMode = 'dsh-provider';
+        state.directComposerOpen = false;
+        state.mobilePane = 'detail';
         render(true);
         return;
       }
 
-      const gwEditBtn = target.closest('[data-action="gw-edit"]') as HTMLElement | null;
-      if (gwEditBtn && gwEditBtn.dataset.gwId) {
-        const gw = state.gateways.find((g) => g.id === gwEditBtn.dataset.gwId);
+      const dshEditBtn = target.closest('[data-action="dsh-edit-provider"]') as HTMLElement | null;
+      if (dshEditBtn && dshEditBtn.dataset.gwId) {
+        const gw = state.gateways.find((g) => g.id === dshEditBtn.dataset.gwId);
         if (gw) {
-          state.gatewayEditing = { ...gw, models: [...(gw.models || [])], isNew: false };
+          let template: ProviderTemplateId = 'custom';
+          if (gw.protocol === 'anthropic-messages' || /anthropic\.com/i.test(gw.base_url)) {
+            template = 'anthropic';
+          } else if (/deepseek\.com/i.test(gw.base_url)) {
+            template = 'deepseek';
+          } else if (/openai\.com/i.test(gw.base_url)) {
+            template = 'openai-compat';
+          }
+          const initialModels = [...new Set([...(gw.models || []), ...(gw.default_model ? [gw.default_model] : [])])];
+          state.gatewayNote = '';
+          state.gatewayNoteErr = false;
+          state.dshProviderDraft = {
+            isNew: false,
+            id: gw.id,
+            template,
+            name: gw.name,
+            protocol: gw.protocol === 'anthropic-messages' ? 'anthropic-messages' : 'openai-completions',
+            base_url: gw.base_url,
+            api_key: '',
+            secret_masked: gw.secret_masked,
+            has_secret: gw.has_secret,
+            discovered_models: [...initialModels],
+            selected_models: [...initialModels],
+            manual_model_input: '',
+            enabled: gw.enabled,
+            probe_busy: false,
+            probe_ok: null,
+            probe_latency_ms: null,
+            probe_error: '',
+          };
+          state.detailMode = 'dsh-provider';
+          state.directComposerOpen = false;
+          state.mobilePane = 'detail';
           render(true);
         }
         return;
       }
 
-      if (target.closest('[data-action="gw-cancel-edit"]')) {
-        state.gatewayEditing = null;
+      if (target.closest('[data-action="dsh-provider-back"]')) {
+        state.dshProviderDraft = null;
+        state.detailMode = 'run';
+        state.mobilePane = 'master';
+        state.gatewayNote = '';
+        state.gatewayNoteErr = false;
         render(true);
+        return;
+      }
+
+      const tplBtn = target.closest('[data-action="dsh-tpl"]') as HTMLElement | null;
+      if (tplBtn && tplBtn.dataset.tpl && state.dshProviderDraft) {
+        const tplId = tplBtn.dataset.tpl as ProviderTemplateId;
+        const tpl = PROVIDER_TEMPLATES[tplId];
+        if (tpl) {
+          const prevTpl = PROVIDER_TEMPLATES[state.dshProviderDraft.template];
+          const shouldReplaceName = state.dshProviderDraft.isNew
+            && (!state.dshProviderDraft.name.trim() || state.dshProviderDraft.name === prevTpl?.default_name);
+          state.dshProviderDraft.template = tplId;
+          state.dshProviderDraft.protocol = tpl.protocol;
+          state.dshProviderDraft.base_url = tpl.base_url;
+          if (shouldReplaceName) {
+            state.dshProviderDraft.name = tpl.default_name;
+          }
+          state.dshProviderDraft.probe_ok = null;
+          state.dshProviderDraft.probe_error = '';
+          render(true);
+          scheduleDshAutoProbe(true);
+        }
+        return;
+      }
+
+      if (target.closest('[data-action="dsh-probe-provider"]') && state.dshProviderDraft) {
+        void runDshProbe(state.dshProviderDraft);
+        return;
+      }
+
+      if (target.closest('[data-action="dsh-select-all-models"]') && state.dshProviderDraft) {
+        const draft = state.dshProviderDraft;
+        draft.selected_models = [...new Set([...draft.discovered_models, ...draft.selected_models])];
+        render(true);
+        return;
+      }
+
+      if (target.closest('[data-action="dsh-clear-models"]') && state.dshProviderDraft) {
+        state.dshProviderDraft.selected_models = [];
+        render(true);
+        return;
+      }
+
+      if (target.closest('[data-action="dsh-add-manual-model"]') && state.dshProviderDraft) {
+        const draft = state.dshProviderDraft;
+        const inp = getElById('dsh-manual-model') as HTMLInputElement | null;
+        const rawModel = (inp ? inp.value : draft.manual_model_input).trim();
+        if (rawModel) {
+          if (!draft.discovered_models.includes(rawModel)) {
+            draft.discovered_models = [...draft.discovered_models, rawModel];
+          }
+          if (!draft.selected_models.includes(rawModel)) {
+            draft.selected_models = [...draft.selected_models, rawModel];
+          }
+          draft.manual_model_input = '';
+          render(true);
+        }
         return;
       }
 
@@ -2765,35 +3079,14 @@ async function boot(): Promise<void> {
             if (res?.ok) {
               state.gateways = res.gateways;
               state.defaultGatewayId = res.default_gateway_id;
-              state.gatewayNote = t('saved');
-              state.gatewayNoteErr = false;
-              await loadDoctor(true);
+              state.enginesNote = t('saved');
+              state.enginesNoteErr = false;
+              await Promise.all([loadEnginesOverview(), loadDoctor(true)]);
             }
           })
           .catch((err) => {
-            state.gatewayNote = err instanceof Error ? err.message : String(err);
-            state.gatewayNoteErr = true;
-          })
-          .finally(() => render(true));
-        return;
-      }
-
-      const gwDefBtn = target.closest('[data-action="gw-set-default"]') as HTMLElement | null;
-      if (gwDefBtn && gwDefBtn.dataset.gwId) {
-        const id = gwDefBtn.dataset.gwId;
-        void setDefaultGatewayApi(id)
-          .then(async (res) => {
-            if (res?.ok) {
-              state.gateways = res.gateways;
-              state.defaultGatewayId = res.default_gateway_id;
-              state.gatewayNote = t('saved');
-              state.gatewayNoteErr = false;
-              await loadDoctor(true);
-            }
-          })
-          .catch((err) => {
-            state.gatewayNote = err instanceof Error ? err.message : String(err);
-            state.gatewayNoteErr = true;
+            state.enginesNote = err instanceof Error ? err.message : String(err);
+            state.enginesNoteErr = true;
           })
           .finally(() => render(true));
         return;
@@ -2824,7 +3117,7 @@ async function boot(): Promise<void> {
         return;
       }
 
-      // --- Runtimes / Upstream Sync Handlers ---
+      // --- Engine Version Sync Handlers ---
       if (target.closest('[data-action="rt-check"]')) {
         state.runtimesChecking = true;
         render(true);
@@ -2835,11 +3128,11 @@ async function boot(): Promise<void> {
               state.runtimesRegistry = res.registry || state.runtimesRegistry;
             }
             renderUpdateBanner();
-            await loadDoctor(true);
+            await Promise.all([loadEnginesOverview(), loadDoctor(true)]);
           })
           .catch((err) => {
-            state.runtimesNote = err instanceof Error ? err.message : String(err);
-            state.runtimesNoteErr = true;
+            state.enginesNote = err instanceof Error ? err.message : String(err);
+            state.enginesNoteErr = true;
           })
           .finally(() => {
             state.runtimesChecking = false;
@@ -2867,28 +3160,11 @@ async function boot(): Promise<void> {
         return;
       }
 
-      const rtRemoveBtn = target.closest('[data-action="rt-remove"]') as HTMLElement | null;
-      if (rtRemoveBtn && rtRemoveBtn.dataset.backend) {
-        const backend = rtRemoveBtn.dataset.backend as BackendId;
-        void removeRuntimeApi(backend)
-          .then(async (res) => {
-            if (res?.backends) state.runtimes = res.backends;
-            state.runtimesNote = t('saved');
-            state.runtimesNoteErr = false;
-            renderUpdateBanner();
-            await loadDoctor(true);
-          })
-          .catch((err) => {
-            state.runtimesNote = err instanceof Error ? err.message : String(err);
-            state.runtimesNoteErr = true;
-          })
-          .finally(() => render(true));
-        return;
-      }
-
-      // --- Direct Composer Handlers ---
+      // --- New Session Composer Handlers ---
       if (target.closest('[data-action="open-direct-composer"]')) {
         state.directComposerOpen = true;
+        state.detailMode = 'new-session';
+        state.dshProviderDraft = null;
         state.selectedRunId = '';
         state.directCd = state.directCd || state.workspaceUris[0] || '';
         state.directNote = '';
@@ -2900,6 +3176,8 @@ async function boot(): Promise<void> {
 
       if (target.closest('[data-action="close-direct-composer"]')) {
         state.directComposerOpen = false;
+        state.detailMode = 'run';
+        state.mobilePane = 'master';
         ensureSelection(false);
         render(true);
         return;
@@ -2914,20 +3192,6 @@ async function boot(): Promise<void> {
       const target = ev.target as HTMLElement | null;
       if (!target) return;
 
-      if (target.id === 'settings-backend-select') {
-        const val = (target as HTMLSelectElement).value as BackendSelection;
-        void applyConfigPatch({ default_backend: val });
-        return;
-      }
-
-      if (target.id === 'settings-gateway-select') {
-        const val = (target as HTMLSelectElement).value;
-        void applyConfigPatch({ default_gateway_id: val }).then(() => {
-          state.defaultGatewayId = val;
-        });
-        return;
-      }
-
       if (target.id === 'settings-model-select') {
         const val = (target as HTMLSelectElement).value;
         void applyConfigPatch({ default_model: val });
@@ -2940,21 +3204,58 @@ async function boot(): Promise<void> {
         return;
       }
 
-      if (target.id === 'resp-delegation-model' && state.responsibilities) {
-        const val = (target as HTMLSelectElement).value as DelegationModel;
-        void saveResponsibilitiesObject({ ...state.responsibilities, default_delegation_model: val });
+      if (target.matches?.('[data-action="resp-preset-select"]') && state.responsibilities) {
+        const sel = target as HTMLSelectElement;
+        const preset = sel.value as Exclude<ResponsibilityPreset, 'custom'> | '';
+        if (!preset) return;
+        sel.value = '';
+        state.respSaving = true;
+        state.respNote = t('saving');
+        state.respNoteErr = false;
+        state.respQuickAddLane = null;
+        render(true);
+        void applyResponsibilityPresetApi(preset)
+          .then(async (res) => {
+            if (res?.ok && res.config) {
+              state.responsibilities = res.config;
+              state.respPreview = res.compiled_preview || '';
+              state.respNote = t('rolesSavedNote');
+              state.respNoteErr = false;
+              state.respEditingRule = null;
+              await loadDoctor(true);
+            }
+          })
+          .catch((err) => {
+            state.respNote = err instanceof Error ? err.message : String(err);
+            state.respNoteErr = true;
+          })
+          .finally(() => {
+            state.respSaving = false;
+            render(true);
+          });
         return;
       }
 
-      if (target.id === 'resp-wait-mode' && state.responsibilities) {
-        const val = (target as HTMLSelectElement).value as WaitMode;
-        void saveResponsibilitiesObject({ ...state.responsibilities, default_wait_mode: val });
+      if (target.matches?.('[data-action="lane-move"]') && state.responsibilities) {
+        const rid = target.getAttribute('data-rule-id') || '';
+        const nextLane = (target as HTMLSelectElement).value as SwimlaneId;
+        const nextRules = state.responsibilities.rules.map((r) => (
+          r.id === rid ? applyLaneToRule(r, nextLane) : r
+        ));
+        void saveResponsibilitiesObject({ ...state.responsibilities, preset: 'custom', rules: nextRules });
         return;
       }
 
-      if (target.id === 'resp-fallback-owner' && state.responsibilities) {
-        const val = (target as HTMLSelectElement).value as ResponsibilityOwner;
-        void saveResponsibilitiesObject({ ...state.responsibilities, fallback_owner: val });
+      if (target.matches?.('[data-action="resp-global"]') && state.responsibilities) {
+        const field = target.getAttribute('data-field');
+        const val = (target as HTMLSelectElement).value;
+        if (field === 'default_delegation_model') {
+          void saveResponsibilitiesObject({ ...state.responsibilities, default_delegation_model: val as DelegationModel });
+        } else if (field === 'default_wait_mode') {
+          void saveResponsibilitiesObject({ ...state.responsibilities, default_wait_mode: val as WaitMode });
+        } else if (field === 'fallback_owner') {
+          void saveResponsibilitiesObject({ ...state.responsibilities, fallback_owner: val as ResponsibilityOwner });
+        }
         return;
       }
 
@@ -2965,6 +3266,26 @@ async function boot(): Promise<void> {
           r.id === rid ? { ...r, enabled: checked } : r
         ));
         void saveResponsibilitiesObject({ ...state.responsibilities, preset: 'custom', rules: nextRules });
+        return;
+      }
+
+      const dshModelAttr = target.getAttribute?.('data-dsh-model-check');
+      if (dshModelAttr && state.dshProviderDraft) {
+        const checked = (target as HTMLInputElement).checked;
+        const cur = state.dshProviderDraft.selected_models;
+        state.dshProviderDraft.selected_models = checked
+          ? (cur.includes(dshModelAttr) ? cur : [...cur, dshModelAttr])
+          : cur.filter((m) => m !== dshModelAttr);
+        render(true);
+        return;
+      }
+
+      if (target.getAttribute?.('data-action') === 'dsh-protocol' && state.dshProviderDraft) {
+        state.dshProviderDraft.protocol = (target as HTMLSelectElement).value as GatewayProtocol;
+        state.dshProviderDraft.probe_ok = null;
+        state.dshProviderDraft.probe_error = '';
+        render(true);
+        scheduleDshAutoProbe(true);
         return;
       }
 
@@ -2988,22 +3309,55 @@ async function boot(): Promise<void> {
     root.addEventListener('submit', (ev: Event) => {
       const form = (ev.target as HTMLElement | null)?.closest('form') as HTMLFormElement | null;
       if (!form) return;
+      if (form.id === 'lane-quick-form' && state.responsibilities) {
+        ev.preventDefault();
+        const lane = (form.dataset.lane as SwimlaneId) || 'auto';
+        const inp = form.querySelector('#lane-quick-input') as HTMLInputElement | null;
+        const label = (inp?.value || '').trim();
+        if (!label) return;
+        const rules = state.responsibilities.rules || [];
+        const maxPri = rules.reduce((m, r) => Math.max(m, r.priority || 0), 0);
+        const baseRule: ResponsibilityRule = applyLaneToRule({
+          id: `rule-${Date.now()}`,
+          name: label,
+          enabled: true,
+          priority: maxPri + 10,
+          match_description: label,
+          path_globs: [],
+          owner: 'subagent',
+          backend: 'auto',
+          gateway_id: '',
+          model: '',
+          sandbox: 'workspace-write',
+          reasoning_effort: '',
+          strict_guard: false,
+          notes: '',
+        }, lane);
+        state.respQuickAddLane = null;
+        void saveResponsibilitiesObject({
+          ...state.responsibilities,
+          preset: 'custom',
+          rules: [...rules, baseRule],
+        });
+        return;
+      }
       if (form.id === 'resp-rule-form' && state.responsibilities && state.respEditingRule) {
         ev.preventDefault();
         const fd = new FormData(form);
-        const globsRaw = String(fd.get('path_globs') || '');
+        const nameVal = String(fd.get('name') || '').trim();
+        const routed = decodeRouteTarget(String(fd.get('route_target') || 'antigravity'));
         const updatedRule: ResponsibilityRule = {
           ...state.respEditingRule,
-          name: String(fd.get('name') || '').trim(),
-          owner: (String(fd.get('owner') || 'subagent') as ResponsibilityOwner),
-          match_description: String(fd.get('match_description') || '').trim(),
-          path_globs: globsRaw.split(',').map((s) => s.trim()).filter(Boolean),
-          backend: (String(fd.get('backend') || 'auto') as BackendSelection),
-          gateway_id: String(fd.get('gateway_id') || '').trim(),
-          model: String(fd.get('model') || '').trim(),
+          name: nameVal,
+          match_description: nameVal || state.respEditingRule.match_description,
+          path_globs: state.respEditingRule.path_globs || [],
+          owner: routed.owner,
+          backend: routed.backend,
+          gateway_id: routed.gateway_id,
+          model: routed.model,
           sandbox: (String(fd.get('sandbox') || 'workspace-write') as SandboxMode),
           reasoning_effort: String(fd.get('reasoning_effort') || ''),
-          strict_guard: fd.has('strict_guard'),
+          strict_guard: false,
           notes: String(fd.get('notes') || '').trim(),
         };
         const existingIdx = state.responsibilities.rules.findIndex((r) => r.id === updatedRule.id);
@@ -3017,36 +3371,54 @@ async function boot(): Promise<void> {
         });
         return;
       }
-      if (form.id === 'gateway-editor-form') {
+      if (form.id === 'dsh-provider-form' && state.dshProviderDraft) {
         ev.preventDefault();
-        const fd = new FormData(form);
-        const id = String(fd.get('id') || '').trim();
-        const authType = String(fd.get('auth_type') || 'secret') as GatewayAuthType;
-        const apiKey = String(fd.get('api_key') || '').trim();
-        const modelsRaw = String(fd.get('models') || '');
+        const draft = state.dshProviderDraft;
+        const name = draft.name.trim() || PROVIDER_TEMPLATES[draft.template]?.default_name || 'DSH Provider';
+        const baseUrl = draft.base_url.trim();
+        if (!baseUrl) {
+          state.gatewayNote = 'Base URL required';
+          state.gatewayNoteErr = true;
+          render(true);
+          return;
+        }
+        const rawSlug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'dsh-provider';
+        const id = draft.isNew
+          ? `${rawSlug}-${Date.now().toString(36).slice(-4)}`
+          : (draft.id || rawSlug);
+        const pendingManual = draft.manual_model_input.trim();
+        const models = draft.selected_models.length > 0
+          ? draft.selected_models
+          : (pendingManual ? [pendingManual] : (draft.discovered_models.length > 0 ? [draft.discovered_models[0]] : []));
         const payload = {
           id,
-          name: String(fd.get('name') || '').trim() || id,
-          protocol: String(fd.get('protocol') || 'openai-completions') as GatewayProtocol,
-          base_url: String(fd.get('base_url') || '').trim(),
-          auth_type: authType,
-          secret_ref: state.gatewayEditing?.secret_ref || (authType === 'secret' ? id : ''),
-          default_model: String(fd.get('default_model') || '').trim(),
-          models: modelsRaw.split(',').map((s) => s.trim()).filter(Boolean),
-          preferred_backend: String(fd.get('preferred_backend') || 'auto') as BackendSelection,
+          name,
+          protocol: draft.protocol,
+          base_url: baseUrl,
+          auth_type: 'secret' as const,
+          secret_ref: id,
+          default_model: models[0] || '',
+          models,
+          preferred_backend: 'dsh' as const,
           enabled: true,
-          ...(apiKey ? { api_key: apiKey } : {}),
+          ...(draft.api_key.trim() ? { api_key: draft.api_key.trim() } : {}),
         };
+        state.gatewayNote = t('dshSavingBtn');
+        state.gatewayNoteErr = false;
+        render(true);
         void saveGatewayApi(payload)
           .then(async (res) => {
-            if (res?.ok) {
-              state.gateways = res.gateways;
-              state.defaultGatewayId = res.default_gateway_id;
-              state.gatewayEditing = null;
-              state.gatewayNote = t('saved');
-              state.gatewayNoteErr = false;
-              await loadDoctor(true);
-            }
+            if (!res?.ok) throw new Error('Save failed');
+            state.gateways = res.gateways;
+            state.defaultGatewayId = res.default_gateway_id;
+            state.dshProviderDraft = null;
+            state.detailMode = 'run';
+            state.mobilePane = 'master';
+            state.gatewayNote = '';
+            state.gatewayNoteErr = false;
+            state.enginesNote = t('saved');
+            state.enginesNoteErr = false;
+            await Promise.all([loadEnginesOverview(), loadDoctor(true)]);
           })
           .catch((err) => {
             state.gatewayNote = err instanceof Error ? err.message : String(err);
@@ -3054,6 +3426,48 @@ async function boot(): Promise<void> {
           })
           .finally(() => render(true));
       }
+    });
+
+    // Drag-and-drop swimlane transfers for Config rules
+    let dragRuleId = '';
+    root.addEventListener('dragstart', (ev: DragEvent) => {
+      const row = (ev.target as HTMLElement | null)?.closest('[data-drag-rule-id]') as HTMLElement | null;
+      if (!row || !row.dataset.dragRuleId) return;
+      dragRuleId = row.dataset.dragRuleId;
+      if (ev.dataTransfer) {
+        ev.dataTransfer.effectAllowed = 'move';
+        ev.dataTransfer.setData('text/plain', dragRuleId);
+      }
+    });
+    root.addEventListener('dragover', (ev: DragEvent) => {
+      const lane = (ev.target as HTMLElement | null)?.closest('[data-drop-lane]') as HTMLElement | null;
+      if (!lane || !dragRuleId) return;
+      ev.preventDefault();
+      if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
+      lane.classList.add('is-drag-over');
+    });
+    root.addEventListener('dragleave', (ev: DragEvent) => {
+      const lane = (ev.target as HTMLElement | null)?.closest('[data-drop-lane]') as HTMLElement | null;
+      if (lane && !lane.contains(ev.relatedTarget as Node | null)) {
+        lane.classList.remove('is-drag-over');
+      }
+    });
+    root.addEventListener('drop', (ev: DragEvent) => {
+      const laneEl = (ev.target as HTMLElement | null)?.closest('[data-drop-lane]') as HTMLElement | null;
+      root.querySelectorAll('.lane-sec.is-drag-over').forEach((el) => el.classList.remove('is-drag-over'));
+      if (!laneEl || !dragRuleId || !state.responsibilities) {
+        dragRuleId = '';
+        return;
+      }
+      ev.preventDefault();
+      const targetLane = laneEl.dataset.dropLane as SwimlaneId | undefined;
+      const rid = dragRuleId;
+      dragRuleId = '';
+      if (!targetLane) return;
+      const nextRules = state.responsibilities.rules.map((r) => (
+        r.id === rid ? applyLaneToRule(r, targetLane) : r
+      ));
+      void saveResponsibilitiesObject({ ...state.responsibilities, preset: 'custom', rules: nextRules });
     });
 
     root.addEventListener('scroll', (ev: Event) => {
@@ -3098,6 +3512,19 @@ async function boot(): Promise<void> {
     root.addEventListener('input', (ev: Event) => {
       const target = ev.target as HTMLElement | null;
       if (!target) return;
+      const dshField = target.getAttribute?.('data-dsh-field');
+      if (dshField && state.dshProviderDraft) {
+        const val = (target as HTMLInputElement).value;
+        if (dshField === 'name') state.dshProviderDraft.name = val;
+        else if (dshField === 'base_url') {
+          state.dshProviderDraft.base_url = val;
+          scheduleDshAutoProbe(false);
+        } else if (dshField === 'api_key') {
+          state.dshProviderDraft.api_key = val;
+          scheduleDshAutoProbe(false);
+        } else if (dshField === 'manual_model_input') state.dshProviderDraft.manual_model_input = val;
+        return;
+      }
       if (target.id === 'settings-timeout-input') {
         state.settingsTimeoutDraft = (target as HTMLInputElement).value;
         return;
@@ -3144,9 +3571,9 @@ async function boot(): Promise<void> {
     });
 
     root.addEventListener('focusout', () => {
-      if (deferredSettingsPatch || deferredStripPatch || deferredRolesPatch) {
+      if (deferredConfigPatch || deferredStripPatch || deferredEnginesPatch) {
         setTimeout(() => {
-          if (deferredSettingsPatch || deferredStripPatch || deferredRolesPatch) {
+          if (deferredConfigPatch || deferredStripPatch || deferredEnginesPatch) {
             render();
           }
         }, 0);
@@ -3156,6 +3583,12 @@ async function boot(): Promise<void> {
     root.addEventListener('keydown', (ev: KeyboardEvent) => {
       const target = ev.target as HTMLElement | null;
       if (!target) return;
+      if (target.id === 'dsh-manual-model' && ev.key === 'Enter') {
+        ev.preventDefault();
+        const addBtn = queryEl('[data-action="dsh-add-manual-model"]');
+        addBtn?.click();
+        return;
+      }
       if (target.id === 'guard-dir-input' && ev.key === 'Enter') {
         ev.preventDefault();
         const addBtn = queryEl('[data-action="add-guard-dir"]');
@@ -3261,6 +3694,9 @@ async function boot(): Promise<void> {
         }
         if (state.mobilePane === 'detail') {
           state.mobilePane = 'master';
+          state.detailMode = 'run';
+          state.dshProviderDraft = null;
+          state.directComposerOpen = false;
           render();
         }
         return;
@@ -3371,6 +3807,7 @@ async function boot(): Promise<void> {
       loadResponsibilities(),
       loadGateways(),
       loadRuntimes(false),
+      loadEnginesOverview(),
     ]);
     render();
   })();

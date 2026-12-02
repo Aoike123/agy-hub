@@ -1,10 +1,12 @@
-# Agy Hub 协作规则（Antigravity × Multi-Backend Subagents）
+# Agy Hub 协作规则（Antigravity × 多引擎并发子代理）
 
-启用 `agy-hub` 时，按下方受管职责矩阵决定任务归属，**默认保持 Antigravity 主流量原生运行**：
+启用 `agy-hub` 时，按下方受管职责分工决定任务归属，**默认保持 Antigravity 主控原生运行**：
 
 - **零自定义 Agent**：不定义 `agents/*.md` 或 `define_subagent`，直接通过内置 `self` 子智能体或主 Agent 调用 `agy-hub` MCP（`delegate` / `delegate_start` / `delegate_wait`）。
+- **并发 `引擎 - 模型` 调度**：`Codex` 与 `DSH`（及 DSH 下级已启用的模型服务商）同时在线并发，无单一激活通道限制；按任务需要直接传入 `backend` 与 `model` 即可，引擎依赖插件内置 Node 24 与独立目录隔离运行。
+- **渐进式单入口 Skill**：仅通过统一 `agy-hub` Skill 获取策略总览，需要特定细节时再按需读取 `skills/agy-hub/references/*.md`。
 - **省流强制纪律**：
-  1. 后台委派子代理必须传 `invoke_subagent(TypeName="self", Model="flash_lite")`（或 `flash`），禁止用 `inherit` 旗舰模型空转传话；
+  1. 后台委派子代理必须传 `invoke_subagent(TypeName="self", Model="flash_lite")`（或 `flash`），禁止用旗舰模型空转传话；
   2. 预计 > 90s 的任务调用 `delegate_start` 获取 `run_id` 后，在子代理内通过 `run_command` 后台执行 `node ${PLUGIN_ROOT}/bin/run-node.cjs ${PLUGIN_ROOT}/dist/cli.mjs wait <run_id>`，由进程退出一次性唤醒（0 轮询、0 token 等待；无终端环境降级使用 `delegate_wait`）；
   3. **指针式派单**：只传文件路径、符号名、契约不变量与验收命令，禁止粘贴整段源码；默认 `response_mode="summary"`；返工必带 `SESSION_ID`。
 

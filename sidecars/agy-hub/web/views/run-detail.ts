@@ -611,8 +611,8 @@ export function renderDirectComposerHtml(state: AppState, t: Translator): string
   const models = collectModelOptions(state);
   const backendOpts = [
     `<option value="auto"${(state.directBackend || 'auto') === 'auto' ? ' selected' : ''}>${esc(t('rolesBackendAuto'))}</option>`,
-    `<option value="codex"${state.directBackend === 'codex' ? ' selected' : ''}>Codex CLI</option>`,
-    `<option value="dsh"${state.directBackend === 'dsh' ? ' selected' : ''}>Minimal DSH CLI</option>`,
+    `<option value="codex"${state.directBackend === 'codex' ? ' selected' : ''}>Codex</option>`,
+    `<option value="dsh"${state.directBackend === 'dsh' ? ' selected' : ''}>DSH</option>`,
   ].join('');
   const gwOpts = [
     `<option value="">${esc(t('rolesGatewayDefault'))}</option>`,
@@ -731,8 +731,8 @@ export function buildDetailStreamItems(state: AppState, t: Translator): {
   const durMetaSig = isRunning ? 'running' : fmtDuration(finishedSumMs, state.lang);
 
   const metaItems = [
-    latestRun.backend ? latestRun.backend.toUpperCase() : '',
-    latestRun.gateway_id || '',
+    latestRun.backend === 'dsh' ? 'DSH' : latestRun.backend === 'codex' ? 'Codex' : '',
+    latestRun.gateway_id ? (state.gateways.find((g) => g.id === latestRun.gateway_id)?.name || latestRun.gateway_id) : '',
     turns.length > 1 ? t('turnsCount', turns.length) : '',
   ].filter(Boolean);
 
@@ -820,6 +820,12 @@ export function buildDetailStreamItems(state: AppState, t: Translator): {
 }
 
 export function renderDetailHeader(state: AppState, t: Translator): string {
+  if (state.directComposerOpen) {
+    return [
+      `  <button type="button" class="icon-btn back-btn" data-action="close-direct-composer" data-testid="back-sessions-btn" aria-label="${esc(t('backSessionsLabel'))}" title="${esc(t('backSessionsLabel'))}">${CHEV_LEFT_SVG}</button>`,
+      `  <span class="detail-bar-title ellipsis">${esc(t('directTitle'))}</span>`,
+    ].join('\n');
+  }
   const run = getSelectedRunRecord(state);
   if (!state.selectedRunId || !run) {
     return '<div class="detail-bar-empty"></div>';
@@ -836,17 +842,12 @@ export function renderDetailHeader(state: AppState, t: Translator): string {
           ? 'live running'
           : 'live on';
 
-  const actionBtnHtml = `<button type="button" class="full-view-btn" data-action="toggle-full-view" data-testid="full-view-btn" aria-pressed="${state.fullView}">${esc(state.fullView ? t('exitFullView') : t('fullView'))}</button>`;
-
   const runTitle = sess?.title || run.title || run.prompt_preview || run.run_id;
 
   return [
     `  <button type="button" class="icon-btn back-btn" data-action="back-master" data-testid="back-sessions-btn" aria-label="${esc(t('backSessionsLabel'))}" title="${esc(t('backSessionsLabel'))}">${CHEV_LEFT_SVG}</button>`,
     `  <span class="detail-bar-title ellipsis">${esc(runTitle)}</span>`,
     `  <span class="detail-bar-status"><span class="${statusLiveCls}" aria-hidden="true"></span><span>${esc(fmtRunStatus(status, state.lang))}</span></span>`,
-    '  <div class="detail-actions">',
-    `    ${actionBtnHtml}`,
-    '  </div>',
   ].join('\n');
 }
 
@@ -892,12 +893,11 @@ export function renderDetailFooter(state: AppState, t: Translator): string {
     : '';
 
   const doc = state.doctor?.defaults;
-  const lockModel = Boolean(doc?.lock_model && doc?.model);
-  const lockEffort = Boolean(doc?.lock_reasoning_effort && doc?.reasoning_effort);
-  const effectiveModel = lockModel ? doc!.model : (state.followupModel || run.model || doc?.model || '');
-  const effectiveEffort = lockEffort
-    ? doc!.reasoning_effort
-    : (state.followupEffort || run.reasoning_effort || doc?.reasoning_effort || '');
+  const panelWins = (doc?.param_priority || 'panel') === 'panel';
+  const effectiveModel = state.followupModel || run.model || doc?.model || '';
+  const effectiveEffort = state.followupEffort || (panelWins && doc?.reasoning_effort
+    ? doc.reasoning_effort
+    : (run.reasoning_effort || doc?.reasoning_effort || ''));
   const effectiveSandbox = action === 'review'
     ? 'read-only'
     : (state.followupSandbox || run.sandbox || doc?.sandbox || 'workspace-write');
@@ -950,7 +950,7 @@ export function renderDetailFooter(state: AppState, t: Translator): string {
       ].join('')
     : '';
 
-  const lockActive = Boolean(doc?.lock_model || doc?.lock_reasoning_effort);
+  const lockActive = Boolean(panelWins && doc?.reasoning_effort && state.followupEffort && state.followupEffort !== doc.reasoning_effort);
   const composerPlaceholder = isRunning ? t('composerBusy')
     : action === 'retry' ? t('composerPhRetry') : t('composerPhResume');
   const confirmingCancel = state.cancelConfirmRunId === run.run_id;

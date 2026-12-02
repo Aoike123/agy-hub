@@ -5,14 +5,14 @@
       "display_name": "DeepSeek Harness (Minimal Headless)",
       "install_kind": "npm",
       "package": "@deepseek-ai/dsh",
-      "extra_packages": ["@deepseek-ai/dsh-headless"],
+      "extra_packages": [],
       "profile": "headless",
       "exclude_profiles": ["web", "desktop"],
       "npm_install_flags": ["--omit=optional", "--no-audit", "--no-fund"],
       "dist_tag": "latest",
       "upstream_check": {
         "kind": "npm-dist-tags",
-        "packages": ["@deepseek-ai/dsh", "@deepseek-ai/dsh-headless"],
+        "packages": ["@deepseek-ai/dsh"],
         "github_repo": "deepseek-ai/deepseek-harness"
       },
       "bin_name": "dsh",
