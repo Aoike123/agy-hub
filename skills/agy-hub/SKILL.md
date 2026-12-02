@@ -25,5 +25,5 @@ description: >-
 2. **后台零轮询委派**：
    - 使用 `invoke_subagent(TypeName="self", Model="flash_lite")` 拉起轻量后台子代理执行派单与等待，并附带看板入口 `[Agy Hub](sidecar://agy-hub/agy-hub/)`。
    - 长任务先调 `delegate_start` 获取 `run_id`，再在后台运行 `node <PLUGIN_ROOT>/bin/run-node.cjs <PLUGIN_ROOT>/dist/cli.mjs wait <run_id>`，等待退出一次性唤醒。
-3. **指针式输入与续改**：仅写目标、契约不变量、允许/禁止路径与验收命令；返工或续改必传上次返回的 `SESSION_ID`。
+3. **指针式输入与局部验收**：仅写目标、契约不变量、允许/禁止路径与**局部验收命令**（单文件/受影响用例 + 类型检查，禁止子代理私跑全量或 E2E）；返工或续改必传上次返回的 `SESSION_ID`。
 4. **尊重动态分工与参数覆写**：若用户已在侧栏为某个 `引擎 - 模型` 设置了思考深度，底座会自动按面板设置生效。

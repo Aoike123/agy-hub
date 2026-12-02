@@ -6,6 +6,6 @@
    - 若用户已在侧栏为该模型设置了思考深度，底座会自动传入 DSH 生效。
 3. **权限与续改**：
    - 源码调研 / 风险排查 / 只读 Code Review 传 `sandbox="read-only"`；
-   - 编码 / 修复 / 单测闭环传 `sandbox="workspace-write"`；
+   - 编码 / 修复 / 局部验收闭环传 `sandbox="workspace-write"`；
    - 追问与返工传入 `SESSION_ID`。
 4. **零轮询等待**：长任务通过 `delegate_start` + `node <PLUGIN_ROOT>/bin/run-node.cjs <PLUGIN_ROOT>/dist/cli.mjs wait <run_id>` 等待完成。

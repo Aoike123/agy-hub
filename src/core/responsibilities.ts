@@ -93,7 +93,7 @@ function makePresetRules(
     sandbox: 'workspace-write',
     reasoning_effort: '',
     strict_guard: false,
-    notes: '遵循主控原生编排，按任务性质自主判断；严守最小改动、几乎不写测试',
+    notes: '遵循主控原生编排，按任务性质自主判断；严守最小改动，按风险精准测试并负责最终收口验收',
   };
 
   if (normalizedPreset === 'flagship') {
@@ -113,7 +113,7 @@ function makePresetRules(
         sandbox: 'workspace-write',
         reasoning_effort: 'high',
         strict_guard: false,
-        notes: '写清契约边界与验收命令，禁止过度工程与冗余测试',
+        notes: '写清契约边界与局部验收命令，修 Bug / 改核心逻辑补最小 Red→Green 行为用例，禁 Test Slop 与私跑全量',
       },
       {
         id: 'code-review',
@@ -129,7 +129,7 @@ function makePresetRules(
         sandbox: 'read-only',
         reasoning_effort: 'high',
         strict_guard: false,
-        notes: '只读审查，仅报 P0/P1 阻断与并发安全缺陷，禁 nitpick',
+        notes: '只读审查，仅报 P0/P1 阻断、并发安全及缺失的关键回归验证/假测试，禁 nitpick',
       },
     ];
   }
@@ -152,7 +152,7 @@ function makePresetRules(
         sandbox: 'workspace-write',
         reasoning_effort: '',
         strict_guard: false,
-        notes: '严禁委派外部子代理',
+        notes: '严禁委派外部子代理；负责视觉实机与合流收口验收',
       },
       {
         id: 'backend-dsh',
@@ -168,7 +168,7 @@ function makePresetRules(
         sandbox: 'workspace-write',
         reasoning_effort: 'high',
         strict_guard: false,
-        notes: '按契约与构建编译验收，不写测试',
+        notes: '按契约与局部验收命令闭环，仅复杂分支/修 Bug 补精简行为用例，禁私跑全量',
       },
       {
         id: 'research-offload',
@@ -200,7 +200,7 @@ function makePresetRules(
         sandbox: 'read-only',
         reasoning_effort: 'high',
         strict_guard: false,
-        notes: '仅报 P0/P1 缺陷，保护周额度',
+        notes: '仅报 P0/P1 缺陷与关键漏测/假测试风险，保护周额度',
       },
     ];
   }
@@ -223,7 +223,7 @@ function makePresetRules(
         sandbox: 'workspace-write',
         reasoning_effort: '',
         strict_guard: false,
-        notes: '主控原生打穿核心与视觉全栈；严守最小改动、几乎不写测试',
+        notes: '主控原生打穿核心与视觉全栈；严守最小改动，按风险精准测试并负责最终收口验收',
       },
       {
         id: 'review-dsh',
@@ -239,7 +239,7 @@ function makePresetRules(
         sandbox: 'read-only',
         reasoning_effort: 'high',
         strict_guard: false,
-        notes: '只读异构第二视角，仅报 P0/P1 阻断缺陷，禁 nitpick',
+        notes: '只读异构第二视角，仅报 P0/P1 阻断与关键漏测/假测试风险，禁 nitpick',
       },
       {
         id: 'parallel-dsh',
@@ -255,7 +255,7 @@ function makePresetRules(
         sandbox: 'workspace-write',
         reasoning_effort: 'high',
         strict_guard: false,
-        notes: '按契约与类型检查/构建闭环，不写冗余测试',
+        notes: '按契约与指定局部验收命令闭环，仅复杂分支补精简行为用例，禁私跑全量',
       },
       {
         id: 'research-offload',
@@ -282,7 +282,7 @@ function makePresetRules(
   return [
     {
       ...mainDailyRule,
-      notes: '主控先定清目标边界与验收命令，再按任务性质并发下发',
+      notes: '主控先定清目标边界与局部验收命令，再按任务性质并发下发并统一执行合流收口验收',
     },
     {
       id: 'core-codex',
@@ -298,7 +298,7 @@ function makePresetRules(
       sandbox: 'workspace-write',
       reasoning_effort: 'high',
       strict_guard: false,
-      notes: '写清边界，不写冗余测试，用编译/实机验收',
+      notes: '写清边界与局部验收命令，核心改动/修 Bug 补最小 Red→Green 行为用例，禁 Test Slop 与私跑全量',
     },
     {
       id: 'parallel-dsh',
@@ -314,7 +314,7 @@ function makePresetRules(
       sandbox: 'workspace-write',
       reasoning_effort: 'high',
       strict_guard: false,
-      notes: '按契约与类型检查/构建闭环，不写测试',
+      notes: '按契约与指定局部验收命令闭环，仅复杂分支补精简行为用例，禁私跑全量',
     },
     {
       id: 'research-offload',
@@ -509,7 +509,7 @@ export function compileAgentsRoutingBlock(config: ResponsibilityConfig, _dataDir
     ? config.usage_priority
     : 'matrix';
   const modeLabel = `preset=\`${config.preset}\` · 优先级=\`${usagePriority}\` · 委派子代理=\`${config.default_delegation_model}\` · 等待=\`${config.default_wait_mode}\` · 兜底=\`${config.fallback_owner}\``;
-  const baselineCallout = '> **推进底线**：按任务性质自主判断职责（不死卡路径）· 最小必要改动 · **几乎不写测试**（除非用户显式要求）· 阻塞/返工超过 2 轮立即止损汇报。';
+  const baselineCallout = '> **推进底线**：按任务性质自主判断职责（不死卡路径）· 最小必要改动 · **按风险精准测试（拒 Test Slop，先局部后收口，并行子代理仅跑局部验收）** · 阻塞/返工超过 2 轮立即止损汇报。';
   const priorityCallout = usagePriority === 'antigravity'
     ? '> **临时算力优先级：优先消耗 Antigravity 主控**（临近刷新/余量充裕时生效：常规开发、改造与排查优先由 Antigravity 主控直接完成，仅极端疑难或用户明确要求时再委派外部引擎）。'
     : usagePriority === 'codex'
