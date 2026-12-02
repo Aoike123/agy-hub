@@ -49,7 +49,7 @@ export const DEFAULT_BACKENDS_MANIFEST: BackendsManifest = {
       extra_packages: [],
       profile: 'headless',
       exclude_profiles: ['web', 'desktop'],
-      npm_install_flags: ['--omit=optional', '--no-audit', '--no-fund'],
+      npm_install_flags: ['--no-audit', '--no-fund'],
       dist_tag: 'latest',
       upstream_check: {
         kind: 'npm-dist-tags',
@@ -120,6 +120,27 @@ export interface ResolvedNodeAndNpm {
   npmCli: string;
   isElectron: boolean;
   major: number;
+}
+
+export function resolveStandardNodeBin(pluginRoot?: string): string | null {
+  const root = pluginRoot || resolvePluginRoot();
+  const wrapperPath = join(root, 'bin', 'run-node.cjs');
+  if (existsSync(wrapperPath)) {
+    try {
+      const mod = require(wrapperPath) as {
+        findStandardNode?: (minMajor?: number) => { bin: string } | null;
+      };
+      const found = mod.findStandardNode?.(20);
+      if (found?.bin) return found.bin;
+    } catch {
+      // fall through
+    }
+  }
+  const major = Number(process.versions.node?.split('.')[0] || 0);
+  if (!process.versions.electron && major >= 20) {
+    return process.execPath;
+  }
+  return findInPath(process.platform === 'win32' ? ['node.exe'] : ['node']) || null;
 }
 
 export function resolveModernNodeAndNpm(pluginRoot?: string, dataDir?: string): ResolvedNodeAndNpm {
@@ -539,6 +560,23 @@ export function buildBackendSpawnSpec(
     const manifest = loadBackendsManifest(options.pluginRoot).backends[options.backend];
     const script = resolveManagedEntryScriptInDir(runtimeDir, manifest);
     if (script && /\.(mjs|cjs|js)$/i.test(script)) {
+      if (options.backend === 'dsh') {
+        const standardNode = resolveStandardNodeBin(options.pluginRoot);
+        if (standardNode) {
+          const dshEnv: NodeJS.ProcessEnv = { ...env };
+          delete dshEnv.ELECTRON_RUN_AS_NODE;
+          const nodeDir = dirname(standardNode);
+          const curPath = dshEnv.PATH || dshEnv.Path || '';
+          const nextPath = curPath ? `${nodeDir}${delimiter}${curPath}` : nodeDir;
+          dshEnv.PATH = nextPath;
+          if (dshEnv.Path !== undefined) dshEnv.Path = nextPath;
+          return {
+            command: standardNode,
+            args: [script, ...args],
+            env: dshEnv,
+          };
+        }
+      }
       const resolved = resolveModernNodeAndNpm(options.pluginRoot, dataDir);
       return {
         command: resolved.nodeBin,

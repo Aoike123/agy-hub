@@ -275,6 +275,51 @@ function findNode20() {
   return findNode24();
 }
 
+function findStandardNode(minMajor) {
+  var requiredMajor = typeof minMajor === 'number' ? minMajor : 20;
+  var checked = {};
+  function tryStd(candidate, minM) {
+    if (!candidate) return null;
+    var key = path.resolve(expandHome(candidate));
+    if (process.platform === 'win32') key = key.toLowerCase();
+    var cacheKey = key + '@' + String(minM);
+    if (checked[cacheKey]) return null;
+    checked[cacheKey] = true;
+    var found = probeNodeVersion(candidate, minM);
+    return found && !found.isElectron ? found : null;
+  }
+
+  var explicitRaw = process.env.AGY_HUB_NODE_BIN || '';
+  if (explicitRaw && explicitRaw.trim()) {
+    var explicit = tryStd(explicitRaw.trim(), requiredMajor);
+    if (explicit) return explicit;
+  }
+
+  var curVer = process.versions && process.versions.node ? parseSemver(process.versions.node) : null;
+  var curIsElectron = Boolean(process.versions && process.versions.electron);
+  if (!curIsElectron && curVer && curVer[0] >= requiredMajor) {
+    return {
+      bin: process.execPath,
+      version: curVer,
+      isElectron: false,
+    };
+  }
+
+  var nodes24 = collectSystemNodeCandidates(24);
+  for (var i = 0; i < nodes24.length; i += 1) {
+    var found24 = tryStd(nodes24[i], 24);
+    if (found24) return found24;
+  }
+
+  var nodesMin = collectSystemNodeCandidates(requiredMajor);
+  for (var j = 0; j < nodesMin.length; j += 1) {
+    var foundMin = tryStd(nodesMin[j], requiredMajor);
+    if (foundMin) return foundMin;
+  }
+
+  return null;
+}
+
 function buildChildEnv(nodeInfo, stripOuterNpm) {
   var env = Object.assign({}, process.env);
   if (stripOuterNpm) {
@@ -437,6 +482,7 @@ if (require.main === module) {
 module.exports = {
   findNode24: findNode24,
   findNode20: findNode20,
+  findStandardNode: findStandardNode,
   findAntigravityNode: findAntigravityNode,
   findNpmCli: findNpmCli,
   probeNodeVersion: probeNodeVersion,

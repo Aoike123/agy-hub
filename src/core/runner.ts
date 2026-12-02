@@ -494,7 +494,7 @@ async function runProcessExecution(
   });
   const spawnCmd = spec.command;
   const spawnArgs = spec.args;
-  const spawnEnv = { ...spec.env, ...prepared.env };
+  const spawnEnv = { ...prepared.env, ...spec.env };
   if (spec.env.ELECTRON_RUN_AS_NODE) {
     spawnEnv.ELECTRON_RUN_AS_NODE = spec.env.ELECTRON_RUN_AS_NODE;
   } else {
