@@ -17,20 +17,73 @@ import type {
   ResponsibilityPreset,
   ResponsibilityRule,
   SandboxMode,
+  UsagePriority,
   WaitMode,
 } from './types.js';
+
+const ALLOWED_USAGE_PRIORITIES = new Set<string>(['matrix', 'antigravity', 'codex', 'dsh']);
 
 export const RESPONSIBILITIES_START_MARKER = '<!-- agy-hub:responsibilities:start -->';
 export const RESPONSIBILITIES_END_MARKER = '<!-- agy-hub:responsibilities:end -->';
 
-function makePresetRules(preset: Exclude<ResponsibilityPreset, 'custom'>): ResponsibilityRule[] {
-  const uiRule: ResponsibilityRule = {
-    id: 'frontend-ui',
-    name: '前端 UI 布局与视觉样式',
+export interface AvailableModelPool {
+  codexModels?: string[];
+  dshGateways?: Array<{ id: string; models: string[]; default_model?: string }>;
+}
+
+function matchCandidateModel(candidates: string[], pattern: string): string {
+  const p = pattern.trim().toLowerCase();
+  if (!p) return '';
+  const exact = candidates.find((c) => c.trim().toLowerCase() === p);
+  if (exact) return exact.trim();
+  const partial = candidates.find((c) => c.trim().toLowerCase().includes(p));
+  return partial ? partial.trim() : '';
+}
+
+function pickModelFromPool(
+  backend: 'codex' | 'dsh',
+  preferredPatterns: string[],
+  pool?: AvailableModelPool,
+): { gateway_id: string; model: string } {
+  if (backend === 'codex') {
+    const candidates = (pool?.codexModels || []).filter(Boolean);
+    for (const pat of preferredPatterns) {
+      const hit = matchCandidateModel(candidates, pat);
+      if (hit) return { gateway_id: 'codex-native', model: hit };
+    }
+    return { gateway_id: 'codex-native', model: '' };
+  }
+
+  const gateways = pool?.dshGateways || [];
+  for (const pat of preferredPatterns) {
+    for (const gw of gateways) {
+      const list = [gw.default_model || '', ...(gw.models || [])].filter(Boolean);
+      const hit = matchCandidateModel(list, pat);
+      if (hit) return { gateway_id: gw.id, model: hit };
+    }
+  }
+  return { gateway_id: '', model: '' };
+}
+
+function makePresetRules(
+  preset: Exclude<ResponsibilityPreset, 'custom'>,
+  pool?: AvailableModelPool,
+): ResponsibilityRule[] {
+  const normalizedPreset = preset === 'max-offload'
+    ? 'budget'
+    : preset === 'dual-engine'
+      ? 'balanced'
+      : preset === 'conservative'
+        ? 'flagship'
+        : preset;
+
+  const mainDailyRule: ResponsibilityRule = {
+    id: 'main-daily',
+    name: '全栈日常主力、视觉交互与实机验收',
     enabled: true,
     priority: 10,
-    match_description: '页面布局、组件结构、HTML/CSS 视觉样式、界面打磨与浏览器实机验收',
-    path_globs: ['**/*.css', '**/*.scss', '**/web/views/**'],
+    match_description: '日常开发、需求拆解、界面布局交互与最终实机验收',
+    path_globs: [],
     owner: 'antigravity',
     backend: '',
     gateway_id: '',
@@ -38,220 +91,200 @@ function makePresetRules(preset: Exclude<ResponsibilityPreset, 'custom'>): Respo
     sandbox: 'workspace-write',
     reasoning_effort: '',
     strict_guard: false,
-    notes: '严禁委派外部子代理',
+    notes: '遵循主控原生编排，按任务性质自主判断；严守最小改动、几乎不写测试',
   };
 
-  if (preset === 'conservative') {
+  if (normalizedPreset === 'flagship') {
     return [
-      uiRule,
+      mainDailyRule,
       {
-        id: 'deep-debug',
-        name: '极端疑难 Debug / 并发竞态排查',
+        id: 'complex-codex',
+        name: '复杂疑难 Bug 攻坚与跨模块深层逻辑',
         enabled: true,
         priority: 20,
-        match_description: '跨文件根因定位、偶发并发竞态与失败单测闭环修复',
-        path_globs: [],
-        owner: 'subagent',
-        backend: 'auto',
-        gateway_id: '',
-        model: '',
-        sandbox: 'workspace-write',
-        reasoning_effort: 'high',
-        strict_guard: false,
-        notes: '指针式派单，返工带 SESSION_ID',
-      },
-      {
-        id: 'code-review',
-        name: '异构模型深度 Code Review',
-        enabled: true,
-        priority: 30,
-        match_description: '核心 PR / git diff 并发安全、边界条件与回归风险交叉审查',
-        path_globs: [],
-        owner: 'subagent',
-        backend: 'auto',
-        gateway_id: '',
-        model: '',
-        sandbox: 'read-only',
-        reasoning_effort: 'high',
-        strict_guard: false,
-        notes: '只读审查，按严重度输出',
-      },
-    ];
-  }
-
-  if (preset === 'max-offload') {
-    return [
-      uiRule,
-      {
-        id: 'code-research',
-        name: '大仓库源码研究与架构梳理',
-        enabled: true,
-        priority: 15,
-        match_description: '跨目录源码调研、调用链追踪与影响面分析（替代大量直接读文件）',
-        path_globs: [],
-        owner: 'subagent',
-        backend: 'dsh',
-        gateway_id: '',
-        model: '',
-        sandbox: 'read-only',
-        reasoning_effort: 'medium',
-        strict_guard: false,
-        notes: '尽量卸载研究消耗，仅返回精简结论',
-      },
-      {
-        id: 'backend-core',
-        name: '后端 / 核心逻辑 / 脚本与重构',
-        enabled: true,
-        priority: 20,
-        match_description: '后端接口、核心引擎、CLI、状态机、跨文件重构与缺陷修复',
-        path_globs: ['backend/**', 'server/**', 'api/**', 'src/**', 'scripts/**'],
-        owner: 'subagent',
-        backend: 'dsh',
-        gateway_id: '',
-        model: '',
-        sandbox: 'workspace-write',
-        reasoning_effort: 'high',
-        strict_guard: true,
-        notes: '按契约边界与验收命令派单',
-      },
-      {
-        id: 'tests-coverage',
-        name: '自动化测试编写与补全',
-        enabled: true,
-        priority: 25,
-        match_description: '单元/集成测试、边界异常覆盖与失败修复闭环',
-        path_globs: ['tests/**', '**/*.test.*'],
-        owner: 'subagent',
-        backend: 'dsh',
-        gateway_id: '',
-        model: '',
-        sandbox: 'workspace-write',
-        reasoning_effort: 'medium',
-        strict_guard: false,
-        notes: '自主跑测至全绿',
-      },
-      {
-        id: 'code-review',
-        name: '异构模型深度 Code Review',
-        enabled: true,
-        priority: 30,
-        match_description: 'git diff 交叉审查与安全/不变量审计',
+        match_description: '复杂约束逻辑、并发竞态与跨模块深层根因定位修复',
         path_globs: [],
         owner: 'subagent',
         backend: 'codex',
-        gateway_id: 'codex-native',
+        gateway_id: '',
+        model: '',
+        sandbox: 'workspace-write',
+        reasoning_effort: 'high',
+        strict_guard: false,
+        notes: '写清契约边界与验收命令，禁止过度工程与冗余测试',
+      },
+      {
+        id: 'code-review',
+        name: '关键 Diff 异构深度 Code Review',
+        enabled: true,
+        priority: 30,
+        match_description: '关键改动 / git diff 并发安全、边界与回归风险交叉审查',
+        path_globs: [],
+        owner: 'subagent',
+        backend: 'codex',
+        gateway_id: '',
         model: '',
         sandbox: 'read-only',
         reasoning_effort: 'high',
         strict_guard: false,
-        notes: '只读交叉审查',
+        notes: '只读审查，仅报 P0/P1 阻断与并发安全缺陷，禁 nitpick',
       },
     ];
   }
 
-  if (preset === 'dual-engine') {
+  if (normalizedPreset === 'budget') {
+    const backendRoute = pickModelFromPool('dsh', ['deepseek-v4.1-flash', 'step-5'], pool);
+    const researchRoute = pickModelFromPool('dsh', ['hy4flash-free', 'deepseek-v4.1-flash'], pool);
     return [
-      uiRule,
+      {
+        id: 'frontend-ui',
+        name: '视觉交互、架构拍板与最终验收',
+        enabled: true,
+        priority: 10,
+        match_description: '界面交互打磨、总体设计拍板与最终实机验收',
+        path_globs: [],
+        owner: 'antigravity',
+        backend: '',
+        gateway_id: '',
+        model: '',
+        sandbox: 'workspace-write',
+        reasoning_effort: '',
+        strict_guard: false,
+        notes: '严禁委派外部子代理',
+      },
       {
         id: 'backend-dsh',
-        name: '日常后端 / API / 测试补齐 (DSH 网关)',
+        name: '常规业务与脚本实现',
         enabled: true,
         priority: 20,
-        match_description: '后端接口、常规重构、批处理脚本、单元测试与仓库调研',
-        path_globs: ['backend/**', 'server/**', 'api/**', 'migrations/**', 'tests/**'],
+        match_description: '契约明确的日常逻辑开发、常规改造与脚本工具处理',
+        path_globs: [],
         owner: 'subagent',
         backend: 'dsh',
-        gateway_id: '',
-        model: '',
+        gateway_id: backendRoute.gateway_id,
+        model: backendRoute.model,
         sandbox: 'workspace-write',
-        reasoning_effort: 'medium',
-        strict_guard: true,
-        notes: '优先走 DSH + 自定义网关降本增效',
+        reasoning_effort: 'high',
+        strict_guard: false,
+        notes: '按契约与构建编译验收，不写测试',
       },
       {
-        id: 'hard-algo-codex',
-        name: '高难算法 / 状态机 / 深度 Review (Codex)',
+        id: 'research-offload',
+        name: '大仓只读调研与日志盘点卸载',
+        enabled: true,
+        priority: 25,
+        match_description: '跨模块只读扫库、调用链追踪与日志梳理摘要',
+        path_globs: [],
+        owner: 'subagent',
+        backend: 'dsh',
+        gateway_id: researchRoute.gateway_id,
+        model: researchRoute.model,
+        sandbox: 'read-only',
+        reasoning_effort: 'medium',
+        strict_guard: false,
+        notes: '零成本/极低倍率卸载上下文消耗',
+      },
+      {
+        id: 'code-review',
+        name: '低频关键 Diff 异构审查与卡死排查',
         enabled: true,
         priority: 30,
-        match_description: '复杂约束算法、疑难并发 Debug 与关键变更异构 Code Review',
+        match_description: '关键变更只读交叉审查与极端并发卡死定位',
         path_globs: [],
         owner: 'subagent',
         backend: 'codex',
-        gateway_id: 'codex-native',
+        gateway_id: '',
         model: '',
         sandbox: 'read-only',
         reasoning_effort: 'high',
         strict_guard: false,
-        notes: '核心实现按需传 workspace-write，Review 用 read-only',
+        notes: '仅报 P0/P1 缺陷，保护周额度',
       },
     ];
   }
 
-  // default: 'balanced'
+  // 'balanced' — Multi-engine parallel pipeline
+  const parallelRoute = pickModelFromPool('dsh', ['deepseek-v4.1-flash', 'step-5'], pool);
+  const researchRoute = pickModelFromPool('dsh', ['hy4flash-free', 'deepseek-v4.1-flash'], pool);
   return [
-    uiRule,
     {
-      id: 'backend-core',
-      name: '后端逻辑 / API / 复杂状态机与重构',
+      ...mainDailyRule,
+      notes: '主控先定清目标边界与验收命令，再按任务性质并发下发',
+    },
+    {
+      id: 'core-codex',
+      name: '核心架构、复杂重构与关键 Diff 异构审查',
       enabled: true,
       priority: 20,
-      match_description: '后端接口、核心逻辑、并发控制、解析器、数据库迁移与跨文件重构',
-      path_globs: ['backend/**', 'server/**', 'api/**', 'migrations/**'],
+      match_description: '复杂核心逻辑、跨模块重构、疑难定位及只读交叉审查',
+      path_globs: [],
       owner: 'subagent',
-      backend: 'auto',
+      backend: 'codex',
       gateway_id: '',
       model: '',
       sandbox: 'workspace-write',
       reasoning_effort: 'high',
-      strict_guard: true,
-      notes: '写明契约不变量与验收命令',
+      strict_guard: false,
+      notes: '写清边界，不写冗余测试，用编译/实机验收',
     },
     {
-      id: 'debug-and-tests',
-      name: '疑难 Bug 闭环与测试补齐',
+      id: 'parallel-dsh',
+      name: '独立业务与脚本模块并行实现',
       enabled: true,
       priority: 25,
-      match_description: '跨文件根因定位、测试-修复闭环与边界测试编写',
+      match_description: '契约清晰、无冲突的独立功能与脚本工具并行开发',
       path_globs: [],
       owner: 'subagent',
-      backend: 'auto',
-      gateway_id: '',
-      model: '',
+      backend: 'dsh',
+      gateway_id: parallelRoute.gateway_id,
+      model: parallelRoute.model,
       sandbox: 'workspace-write',
       reasoning_effort: 'high',
       strict_guard: false,
-      notes: '返工复用 SESSION_ID',
+      notes: '按契约与类型检查/构建闭环，不写测试',
     },
     {
-      id: 'code-review',
-      name: '异构深度 Code Review',
+      id: 'research-offload',
+      name: '大仓只读扫库、日志整理与摘要卸载',
       enabled: true,
       priority: 30,
-      match_description: '关键改动 / git diff 并发、边界与回归风险交叉审查',
+      match_description: '大仓库只读检索、依赖梳理与结构化结论回传',
       path_globs: [],
       owner: 'subagent',
-      backend: 'auto',
-      gateway_id: '',
-      model: '',
+      backend: 'dsh',
+      gateway_id: researchRoute.gateway_id,
+      model: researchRoute.model,
       sandbox: 'read-only',
-      reasoning_effort: 'high',
+      reasoning_effort: 'medium',
       strict_guard: false,
-      notes: '只读审查',
+      notes: '仅返回结构化结论，保护主控上下文',
     },
   ];
 }
 
 export function buildPresetConfig(
-  preset: Exclude<ResponsibilityPreset, 'custom'> = 'balanced',
-  overrides?: Partial<Pick<ResponsibilityConfig, 'default_delegation_model' | 'default_wait_mode' | 'fallback_owner'>>,
+  preset: Exclude<ResponsibilityPreset, 'custom'> = 'flagship',
+  overrides?: Partial<Pick<ResponsibilityConfig, 'usage_priority' | 'default_delegation_model' | 'default_wait_mode' | 'fallback_owner'>>,
+  pool?: AvailableModelPool,
 ): ResponsibilityConfig {
+  const storedPreset = preset === 'max-offload'
+    ? 'budget'
+    : preset === 'dual-engine'
+      ? 'balanced'
+      : preset === 'conservative'
+        ? 'flagship'
+        : preset;
+  const usagePriority = overrides?.usage_priority && ALLOWED_USAGE_PRIORITIES.has(overrides.usage_priority)
+    ? overrides.usage_priority
+    : 'matrix';
   return {
     schema_version: 1,
-    preset,
+    preset: storedPreset,
+    usage_priority: usagePriority,
     default_delegation_model: overrides?.default_delegation_model || 'flash_lite',
     default_wait_mode: overrides?.default_wait_mode || 'native_wait',
-    fallback_owner: overrides?.fallback_owner || (preset === 'max-offload' ? 'subagent' : 'antigravity'),
-    rules: makePresetRules(preset),
+    fallback_owner: overrides?.fallback_owner || (storedPreset === 'budget' ? 'subagent' : 'antigravity'),
+    rules: makePresetRules(storedPreset, pool),
     updated_at: new Date().toISOString(),
   };
 }
@@ -328,10 +361,15 @@ export function validateResponsibilityConfig(raw: unknown): ResponsibilityConfig
   }
   const c = raw as Record<string, unknown>;
   const presetRaw = String(c.preset || 'custom').trim().toLowerCase();
-  const validPresets = new Set(['balanced', 'max-offload', 'conservative', 'dual-engine', 'custom']);
+  const validPresets = new Set(['flagship', 'balanced', 'budget', 'max-offload', 'conservative', 'dual-engine', 'custom']);
   const preset: ResponsibilityPreset = validPresets.has(presetRaw)
     ? (presetRaw as ResponsibilityPreset)
     : 'custom';
+
+  const priorityRaw = String(c.usage_priority || 'matrix').trim().toLowerCase();
+  const usage_priority: UsagePriority = ALLOWED_USAGE_PRIORITIES.has(priorityRaw)
+    ? (priorityRaw as UsagePriority)
+    : 'matrix';
 
   const delModelRaw = String(c.default_delegation_model || 'flash_lite').trim().toLowerCase();
   const default_delegation_model: DelegationModel = ALLOWED_DELEGATION_MODELS.has(delModelRaw)
@@ -365,6 +403,7 @@ export function validateResponsibilityConfig(raw: unknown): ResponsibilityConfig
   return {
     schema_version: 1,
     preset,
+    usage_priority,
     default_delegation_model,
     default_wait_mode,
     fallback_owner,
@@ -377,40 +416,63 @@ export function loadResponsibilities(dataDir: string): ResponsibilityConfig {
   const path = getResponsibilitiesFilePath(dataDir);
   const raw = readJsonSafe(path);
   if (!raw) {
-    return buildPresetConfig('balanced');
+    return buildPresetConfig('flagship');
   }
   try {
     return validateResponsibilityConfig(raw);
   } catch {
-    return buildPresetConfig('balanced');
+    return buildPresetConfig('flagship');
   }
 }
 
-export function compileAgentsRoutingBlock(config: ResponsibilityConfig, dataDir?: string): string {
+export function compileAgentsRoutingBlock(config: ResponsibilityConfig, _dataDir?: string): string {
   const activeRules = [...config.rules]
     .filter((r) => r.enabled)
     .sort((a, b) => a.priority - b.priority);
 
-  const modeLabel = `preset=\`${config.preset}\` · 委派子代理=\`${config.default_delegation_model}\` · 等待=\`${config.default_wait_mode}\` · 兜底=\`${config.fallback_owner}\``;
+  const usagePriority: UsagePriority = config.usage_priority && ALLOWED_USAGE_PRIORITIES.has(config.usage_priority)
+    ? config.usage_priority
+    : 'matrix';
+  const modeLabel = `preset=\`${config.preset}\` · 优先级=\`${usagePriority}\` · 委派子代理=\`${config.default_delegation_model}\` · 等待=\`${config.default_wait_mode}\` · 兜底=\`${config.fallback_owner}\``;
+  const baselineCallout = '> **推进底线**：按任务性质自主判断职责（不死卡路径）· 最小必要改动 · **几乎不写测试**（除非用户显式要求）· 阻塞/返工超过 2 轮立即止损汇报。';
+  const priorityCallout = usagePriority === 'antigravity'
+    ? '> **临时算力优先级：优先消耗 Antigravity 主控**（临近刷新/余量充裕时生效：常规开发、改造与排查优先由 Antigravity 主控直接完成，仅极端疑难或用户明确要求时再委派外部引擎）。'
+    : usagePriority === 'codex'
+      ? '> **临时算力优先级：优先消耗 Codex**（临近刷新/有重置卡时生效：除前端 UI 视觉外，优先将后端、重构、排查与审查任务委派至 **Codex**；未显式指定引擎时默认优先走 `codex`）。'
+      : usagePriority === 'dsh'
+        ? '> **临时算力优先级：优先消耗 DSH**（除前端 UI 视觉外，优先将后端、调研与常规改造委派至 **DSH 网关**；未显式指定引擎时默认优先走 `dsh`，保护主控与 Codex 额度）。'
+        : '';
+  const hasAnyGlobs = activeRules.some((r) => r.path_globs.length > 0);
   const lines = [
     modeLabel,
     '',
-    '| ID | 职责与触发场景 | 路径范围 | 归属 / 引擎 / 网关 | 沙箱 / 思考 |',
-    '| :--- | :--- | :--- | :--- | :--- |',
+    baselineCallout,
+    ...(priorityCallout ? ['', priorityCallout] : []),
+    '',
+    hasAnyGlobs
+      ? '| ID | 职责与判断标准 | 路径范围 | 归属 / 引擎 / 网关 | 沙箱 / 思考 |'
+      : '| ID | 职责与判断标准 | 归属 / 引擎 / 网关 | 沙箱 / 思考 |',
+    hasAnyGlobs
+      ? '| :--- | :--- | :--- | :--- | :--- |'
+      : '| :--- | :--- | :--- | :--- |',
   ];
 
   const sanitizeCell = (s: string) => s.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ').trim();
 
   for (const r of activeRules) {
     const desc = sanitizeCell(r.match_description + (r.notes ? ` (${r.notes})` : ''));
-    const globs = r.path_globs.length ? sanitizeCell(r.path_globs.join(', ')) : '—';
     const route = r.owner === 'antigravity'
       ? '**Antigravity 主控**'
       : `**${r.backend || 'auto'}**${r.gateway_id ? ` @ \`${sanitizeCell(r.gateway_id)}\`` : ''}${r.model ? ` (\`${sanitizeCell(r.model)}\`)` : ''}`;
     const execOpts = r.owner === 'antigravity'
       ? '—'
       : `\`${r.sandbox}\`${r.reasoning_effort ? ` / \`${r.reasoning_effort}\`` : ''}${r.strict_guard ? ' 🔒' : ''}`;
-    lines.push(`| \`${r.id}\` | ${sanitizeCell(r.name)}: ${desc} | ${globs} | ${route} | ${execOpts} |`);
+    if (hasAnyGlobs) {
+      const globs = r.path_globs.length ? sanitizeCell(r.path_globs.join(', ')) : '—';
+      lines.push(`| \`${r.id}\` | ${sanitizeCell(r.name)}: ${desc} | ${globs} | ${route} | ${execOpts} |`);
+    } else {
+      lines.push(`| \`${r.id}\` | ${sanitizeCell(r.name)}: ${desc} | ${route} | ${execOpts} |`);
+    }
   }
 
   return lines.join('\n');
@@ -459,12 +521,14 @@ export function applyResponsibilityPreset(
   dataDir: string,
   pluginRoot: string,
   preset: Exclude<ResponsibilityPreset, 'custom'>,
+  pool?: AvailableModelPool,
 ): ResponsibilityConfig {
   const existing = loadResponsibilities(dataDir);
   const next = buildPresetConfig(preset, {
+    usage_priority: existing.usage_priority || 'matrix',
     default_delegation_model: existing.default_delegation_model,
     default_wait_mode: existing.default_wait_mode,
-  });
+  }, pool);
   atomicWriteJson(getResponsibilitiesFilePath(dataDir), next);
   syncResponsibilitiesToPlugin(pluginRoot, next);
   return next;

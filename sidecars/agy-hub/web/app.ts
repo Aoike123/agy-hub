@@ -77,6 +77,7 @@ import {
   type StatsEngineFilter,
   type StatsWindow,
   type SwimlaneId,
+  type UsagePriority,
   type WaitMode,
   type WorkedBlock,
 } from './types.js';
@@ -2954,6 +2955,16 @@ async function boot(): Promise<void> {
           r.id === rid ? applyTargetToRule(r, targetStr) : r
         ));
         void saveResponsibilitiesObject({ ...state.responsibilities, preset: 'custom', rules: nextRules });
+        return;
+      }
+
+      const usagePriBtn = target.closest('[data-action="resp-usage-priority"]') as HTMLElement | null;
+      if (usagePriBtn && usagePriBtn.dataset.priority && state.responsibilities) {
+        const nextPriority = usagePriBtn.dataset.priority as UsagePriority;
+        void saveResponsibilitiesObject({
+          ...state.responsibilities,
+          usage_priority: nextPriority,
+        });
         return;
       }
 

@@ -45,7 +45,8 @@ interface DbSnapshot {
 
 const dbCache = new Map<string, DbSnapshot>();
 const sdkMetaCache = new Map<string, { at: number; info: RawConversationEntry | null }>();
-const SDK_META_TTL_MS = 60_000;
+const SDK_META_HIT_TTL_MS = 10 * 60_000;
+const SDK_META_MISS_TTL_MS = 10 * 60_000;
 const CONVERSATION_CACHE_LIMIT = 2000;
 type CachedConversation = AntigravityConversationInfo & { updated_at: number };
 
@@ -375,15 +376,28 @@ export async function resolveAntigravityConversations(
     });
   }
 
+  const cachePath = resolve(options.dataDir, 'conversation-cache.json');
+  const preloadedCache = readConversationCache(cachePath);
+
   if (typeof options.getMetadata === 'function') {
     const now = Date.now();
     for (const cid of uniqueIds) {
       const cur = merged.get(cid);
       if (cur && cur.title) continue;
+      const diskHit = preloadedCache.get(cid);
+      if (diskHit && diskHit.title) {
+        merged.set(cid, {
+          title: diskHit.title,
+          parent_conversation_id: cur?.parent_conversation_id || diskHit.parent_conversation_id,
+          project_name: cur?.project_name || diskHit.project_name,
+        });
+        continue;
+      }
       const sdkKey = JSON.stringify([resolve(options.dataDir), cid]);
       const cached = sdkMetaCache.get(sdkKey);
       let fromSdk: RawConversationEntry | null = null;
-      if (cached && now - cached.at < SDK_META_TTL_MS) {
+      const ttlMs = cached?.info ? SDK_META_HIT_TTL_MS : SDK_META_MISS_TTL_MS;
+      if (cached && now - cached.at < ttlMs) {
         fromSdk = cached.info;
       } else {
         try {
@@ -405,7 +419,7 @@ export async function resolveAntigravityConversations(
   }
 
   // Keep the disk read/merge/rename together after all asynchronous source lookups.
-  const path = resolve(options.dataDir, 'conversation-cache.json');
+  const path = cachePath;
   const cache = readConversationCache(path);
   const resolveRoot = (startId: string): string => {
     let cur = startId;

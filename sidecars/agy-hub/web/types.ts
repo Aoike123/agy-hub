@@ -6,7 +6,15 @@ export type GatewayProtocol = 'native-oauth' | 'openai-responses' | 'openai-comp
 export type GatewayAuthType = 'native' | 'secret' | 'env';
 export type DelegationModel = 'flash_lite' | 'flash' | 'inherit';
 export type WaitMode = 'native_wait' | 'mcp_wait';
-export type ResponsibilityPreset = 'balanced' | 'max-offload' | 'conservative' | 'dual-engine' | 'custom';
+export type UsagePriority = 'matrix' | 'antigravity' | 'codex' | 'dsh';
+export type ResponsibilityPreset =
+  | 'flagship'
+  | 'balanced'
+  | 'budget'
+  | 'conservative'
+  | 'max-offload'
+  | 'dual-engine'
+  | 'custom';
 export type ResponsibilityOwner = 'antigravity' | 'subagent';
 export type CallSource = 'delegate' | 'codex' | 'dsh' | 'direct' | 'teamwork' | string;
 export type HostMode = 'windows' | 'posix' | string;
@@ -264,6 +272,7 @@ export interface ResponsibilityRule {
 export interface ResponsibilityConfig {
   schema_version: number;
   preset: ResponsibilityPreset;
+  usage_priority?: UsagePriority;
   default_delegation_model: DelegationModel;
   default_wait_mode: WaitMode;
   fallback_owner: ResponsibilityOwner;

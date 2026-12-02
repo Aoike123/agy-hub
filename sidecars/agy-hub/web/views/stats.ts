@@ -1,4 +1,4 @@
-import { esc } from '../api.js';
+import { compareModelSlugs, esc } from '../api.js';
 import {
   fmtCompactTokens,
   localeFor,
@@ -560,7 +560,9 @@ function renderQuotaSection(
   const wakeErrText = state.wakeNotice || (!isWaking && wake?.auto && wake.last_error ? t('wakeFail', wake.last_error) : '');
   const wakeErrHtml = wakeErrText ? `<div class="wake-note err">${esc(wakeErrText)}</div>` : '';
 
-  const models = Array.isArray(q.models_catalog) ? q.models_catalog : [];
+  const models = Array.isArray(q.models_catalog)
+    ? [...q.models_catalog].sort((a, b) => compareModelSlugs(a.slug, b.slug))
+    : [];
   const shownModels = models.slice(0, MODEL_VISIBLE);
   const hiddenModels = models.slice(MODEL_VISIBLE);
   const modelsHtml = models.length > 0
@@ -1232,7 +1234,7 @@ function renderLocalOverviewSection(
     '  </div>',
     `  <div class="period-bar stats-local-win" role="tablist">${winBtns}</div>`,
     totalTokens === 0 && (stats?.total_calls ?? 0) === 0
-      ? `<p class="empty">${esc(t('noStats'))}</p>`
+      ? `<p class="stats-empty-inline">${esc(t('noStats'))}</p>`
       : [
           '  <div class="hero">',
           `    <div class="fig num" title="${esc(totalTokens.toLocaleString(loc))}"><span data-testid="stats-tokens">${esc(fmtCompactTokens(totalTokens))}</span><span class="unit">tokens</span></div>`,
@@ -1335,10 +1337,27 @@ export function renderStatsPane(state: AppState, t: Translator): string {
     ].join('\n');
   }
 
-  // 'all' — Engine comparison overview + Codex account limits & weekly cycles (only when logged in)
+  // 'all' — Prioritize active sections so empty local blocks never create giant voids at top
+  const localUsage = stats?.usage_totals;
+  const localHasRuns = Boolean(
+    stats
+    && ((stats.total_calls ?? 0) > 0 || ((localUsage?.input_tokens || 0) + (localUsage?.output_tokens || 0)) > 0),
+  );
+  const localOverviewHtml = renderLocalOverviewSection(t('localRuns'), stats, state, scopeBtns, winBtns, true, t);
+
+  if (hasQuota && state.quota && !localHasRuns) {
+    return [
+      engSwitchHtml,
+      renderQuotaSection(state.quota, state, t, state.lang),
+      renderAccountUsageSection(state.quota, state, winBtns, t),
+      renderCyclesSection(state.quota, state, t),
+      localOverviewHtml,
+    ].join('\n');
+  }
+
   return [
     engSwitchHtml,
-    renderLocalOverviewSection(t('localRuns'), stats, state, scopeBtns, winBtns, true, t),
+    localOverviewHtml,
     codexAuthed && state.quotaFailed ? `<p class="meta" style="padding:8px 14px;">${esc(t('quotaFailed'))}</p>` : '',
     hasQuota && state.quota ? [
       renderQuotaSection(state.quota, state, t, state.lang, false),

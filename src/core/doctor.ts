@@ -33,6 +33,69 @@ export function invalidateDoctorCache(): void {
 
 const DEFAULT_MODEL_REASONING_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 
+const CURATED_MODEL_RANK: Array<[RegExp, number]> = [
+  [/^claude[-_.]?(opus|fable)[-_.]?5/i, 96000],
+  [/^claude[-_.]?sonnet[-_.]?5/i, 95000],
+  [/^deepseek[-_.]?v4\.1[-_.]?flash/i, 94000],
+  [/^step[-_.]?5$/i, 93000],
+  [/^hy4flash[-_.]?free$/i, 92000],
+  [/^deepseek[-_.]?v4[-_.]?pro/i, 88000],
+  [/^kimi[-_.]?k3\.1[-_.]?pro/i, 86000],
+  [/^glm[-_.]?5\.4$/i, 84000],
+  [/^glm[-_.]?5\.3$/i, 82000],
+  [/^hy4std$/i, 81000],
+  [/^kimi[-_.]?k2\.8/i, 79000],
+  [/^glm[-_.]?5\.2$/i, 72000],
+  [/^kimi[-_.]?k3([-_.]1)?$/i, 70000],
+  // Low-utility / budget models demoted into "More models" fold
+  [/^hy4flash$/i, 54000],
+  [/^glm[-_.]?5\.3[-_.]?flash/i, 52000],
+  [/^mimo[-_.]?/i, 45000],
+  [/^minimax[-_.]?/i, 44000],
+  [/^space[-_.]?bunny$/i, 42000],
+];
+
+export function rankModelSlug(slug: string): number {
+  const s = String(slug || '').trim().toLowerCase();
+  if (!s) return 0;
+
+  const gptMatch = s.match(/^gpt[-_.]?(\d+)(?:\.(\d+))?(?:[-_.](.+))?$/i);
+  if (gptMatch) {
+    const major = Number(gptMatch[1] || 0);
+    const minor = Number(gptMatch[2] || 0);
+    const suffix = gptMatch[3] || '';
+    let tier = 40;
+    if (/(astra|pro|opus|max)/i.test(suffix)) tier = 90;
+    else if (/(sol|fable|sonnet)/i.test(suffix)) tier = 70;
+    else if (/(terra|codex)/i.test(suffix)) tier = 50;
+    else if (/(luna|mini|flash|spark)/i.test(suffix)) tier = 30;
+    return 100_000 + major * 1000 + minor * 100 + tier;
+  }
+
+  for (const [re, score] of CURATED_MODEL_RANK) {
+    if (re.test(s)) return score;
+  }
+
+  const verMatch = s.match(/(\d+)(?:\.(\d+))?/);
+  if (verMatch) {
+    const major = Number(verMatch[1] || 0);
+    const minor = Number(verMatch[2] || 0);
+    let tier = 40;
+    if (/(astra|pro|opus|max|reasoner)/i.test(s)) tier = 70;
+    else if (/(sol|sonnet|std)/i.test(s)) tier = 55;
+    else if (/(flash|mini|free|preview|lite)/i.test(s)) tier = 30;
+    return 10_000 + major * 1000 + minor * 100 + tier;
+  }
+
+  return 5000;
+}
+
+export function compareModelSlugs(a: string, b: string): number {
+  const diff = rankModelSlug(b) - rankModelSlug(a);
+  if (diff !== 0) return diff;
+  return String(a || '').localeCompare(String(b || ''));
+}
+
 export function readCodexModelsCatalog(cachePath?: string): ModelCatalogEntry[] {
   const target = cachePath || getCodexModelsCachePath();
   const parsed = readJsonSafe<{ models?: Array<Record<string, unknown>> }>(target);
@@ -81,7 +144,11 @@ export function readCodexModelsCatalog(cachePath?: string): ModelCatalogEntry[] 
     });
   }
 
-  entries.sort((a, b) => (a.priority - b.priority) || (a.order - b.order));
+  entries.sort((a, b) => (
+    compareModelSlugs(a.entry.slug, b.entry.slug)
+    || (a.priority - b.priority)
+    || (a.order - b.order)
+  ));
   const seenSlugs = new Set<string>();
   const deduped: ModelCatalogEntry[] = [];
   for (const item of entries) {

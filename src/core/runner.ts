@@ -201,17 +201,43 @@ function prepareRunSetup(
   if (resolveBackendBinary('codex', { dataDir, pluginRoot, env }).found) availableBackends.add('codex');
   if (resolveBackendBinary('dsh', { dataDir, pluginRoot, env }).found) availableBackends.add('dsh');
 
+  const hasExplicitTarget = Boolean(req.backend || req.gateway || req.model);
+  const usagePriority = respConfig.usage_priority || 'matrix';
+  let prioritizedBackend: string | undefined = req.backend;
+  let effectiveResponsibility = responsibility;
+  if (!hasExplicitTarget) {
+    if (
+      usagePriority === 'codex'
+      && availableBackends.has('codex')
+      && config.engine_enabled?.codex !== false
+    ) {
+      prioritizedBackend = 'codex';
+      if (effectiveResponsibility && effectiveResponsibility.backend === 'dsh') {
+        effectiveResponsibility = { ...effectiveResponsibility, backend: 'codex', gateway_id: '', model: '' };
+      }
+    } else if (
+      usagePriority === 'dsh'
+      && availableBackends.has('dsh')
+      && config.engine_enabled?.dsh !== false
+    ) {
+      prioritizedBackend = 'dsh';
+      if (effectiveResponsibility && effectiveResponsibility.backend === 'codex') {
+        effectiveResponsibility = { ...effectiveResponsibility, backend: 'dsh', gateway_id: '', model: '' };
+      }
+    }
+  }
+
   const route = resolveRoute({
     dataDir,
-    requestedBackend: req.backend,
+    requestedBackend: prioritizedBackend,
     requestedGatewayId: req.gateway,
     requestedModel: req.model,
-    responsibility,
+    responsibility: effectiveResponsibility,
     config,
     availableBackends,
   });
 
-  const effectiveSandbox: SandboxMode = req.sandbox ?? responsibility?.sandbox ?? config.default_sandbox;
+  const effectiveSandbox: SandboxMode = req.sandbox ?? effectiveResponsibility?.sandbox ?? config.default_sandbox;
   const reportedSandbox = req.yolo ? 'danger-full-access' : effectiveSandbox;
   const effectiveTimeout = req.timeout_seconds && req.timeout_seconds > 0
     ? req.timeout_seconds
@@ -219,7 +245,7 @@ function prepareRunSetup(
 
   const requestedModel = String(req.model || '').trim();
   const requestedEffort = req.reasoning_effort ?? undefined;
-  let effectiveModel = requestedModel || responsibility?.model || route.gateway.default_model || config.default_model;
+  let effectiveModel = requestedModel || effectiveResponsibility?.model || route.gateway.default_model || config.default_model;
 
   const overridesApplied: string[] = [];
   if (config.lock_model && config.default_model) {
@@ -232,7 +258,7 @@ function prepareRunSetup(
   const panelEffort: ReasoningEffort = (modelParam?.reasoning_effort && modelParam.override_caller !== false
     ? modelParam.reasoning_effort
     : '') || config.default_reasoning_effort || (modelParam?.reasoning_effort || '');
-  const roleEffort: ReasoningEffort = responsibility?.reasoning_effort || '';
+  const roleEffort: ReasoningEffort = effectiveResponsibility?.reasoning_effort || '';
   const callEffort: ReasoningEffort = requestedEffort ?? '';
 
   const priority = config.param_priority || 'panel';

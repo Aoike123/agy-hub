@@ -1,8 +1,41 @@
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { extname, join, posix, resolve } from 'node:path';
-import { isDeepStrictEqual } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+
+async function fetchConversationMetadataHidden(
+  cid: string,
+  appGetMeta?: ((conversationId: string) => unknown | Promise<unknown>) | null,
+): Promise<unknown> {
+  const exe = process.env.ANTIGRAVITY_AGENTAPI_EXE;
+  if (exe) {
+    try {
+      const { stdout } = await execFileAsync(exe, ['agentapi', 'get-conversation-metadata', cid], {
+        encoding: 'utf8',
+        env: process.env,
+        windowsHide: true,
+        timeout: 3000,
+      });
+      const trimmed = String(stdout || '').trim();
+      return trimmed ? JSON.parse(trimmed) : {};
+    } catch {
+      return null;
+    }
+  }
+  // Avoid calling sidecar_sdk#execFileSync on Windows when ANTIGRAVITY_AGENTAPI_EXE is absent,
+  // because unhidden agentapi.bat / execFileSync triggers visible conhost flashes.
+  if (process.platform === 'win32') {
+    return null;
+  }
+  if (typeof appGetMeta === 'function') {
+    return appGetMeta(cid);
+  }
+  return null;
+}
 import { readCodexQuota, type CodexQuota } from '../../../dist/core/codex-quota.js';
 import {
   buildCodexWakePayload,
@@ -17,7 +50,7 @@ import {
   loadRuntimeConfig,
   updateRuntimeConfig,
 } from '../../../dist/core/config.js';
-import { invalidateDoctorCache, readCodexModelsCatalog, runDoctor } from '../../../dist/core/doctor.js';
+import { compareModelSlugs, invalidateDoctorCache, readCodexModelsCatalog, runDoctor } from '../../../dist/core/doctor.js';
 import {
   deleteGatewayProfile,
   listAvailableEngineModels,
@@ -405,11 +438,22 @@ export async function startSidecarApp(launcher?: DirectLauncher) {
     try {
       const payload = mergePayload(data, ctx);
       const preset = String(payload.preset || '').trim().toLowerCase() as Exclude<ResponsibilityPreset, 'custom'>;
-      if (!['balanced', 'max-offload', 'conservative', 'dual-engine'].includes(preset)) {
+      if (!['flagship', 'balanced', 'budget', 'max-offload', 'conservative', 'dual-engine'].includes(preset)) {
         return jsonResponse({ ok: false, error: 'invalid_preset', message: `Unsupported preset: ${preset}` }, 400);
       }
       const dataDir = resolveDataDir();
-      const saved = applyResponsibilityPreset(dataDir, PLUGIN_ROOT, preset);
+      const codexCatalog = readCodexModelsCatalog(getCodexModelsCachePath(process.env, dataDir));
+      const gwList = listMaskedGateways(dataDir).gateways || [];
+      const saved = applyResponsibilityPreset(dataDir, PLUGIN_ROOT, preset, {
+        codexModels: codexCatalog.map((m) => m.slug),
+        dshGateways: gwList
+          .filter((g) => g.enabled && g.protocol !== 'native-oauth')
+          .map((g) => ({
+            id: g.id,
+            default_model: g.default_model,
+            models: g.models || [],
+          })),
+      });
       invalidateDoctorCache();
       return jsonResponse({ ok: true, config: saved, compiled_preview: compileAgentsRoutingBlock(saved) });
     } catch (err) {
@@ -595,6 +639,9 @@ export async function startSidecarApp(launcher?: DirectLauncher) {
     const codexCatalog = readCodexModelsCatalog(getCodexModelsCachePath(process.env, dataDir));
     const engineModels = listAvailableEngineModels(dataDir, config, {
       codexCatalogModels: codexCatalog.map((m) => m.slug),
+    }).sort((a, b) => {
+      if (a.backend !== b.backend) return a.backend.localeCompare(b.backend);
+      return compareModelSlugs(a.model, b.model);
     });
     const runs = applyLiveness(readRunsWithPending(dataDir), dataDir, config.timeout_seconds);
     const runningByEngine: Record<BackendId, number> = { dsh: 0, codex: 0 };
@@ -1022,9 +1069,12 @@ export async function startSidecarApp(launcher?: DirectLauncher) {
       if (cfgCid) convIds.add(cfgCid);
       const conversations = await resolveAntigravityConversations(convIds, {
         dataDir,
-        getMetadata: typeof app.getConversationMetadata === 'function'
-          ? (cid) => app.getConversationMetadata(cid)
-          : null,
+        getMetadata: (cid) => fetchConversationMetadataHidden(
+          cid,
+          typeof app.getConversationMetadata === 'function'
+            ? (id) => app.getConversationMetadata(id)
+            : null,
+        ),
       });
       return {
         version: versionWithTitleCache(),

@@ -10,7 +10,7 @@ import { isDeepStrictEqual } from 'node:util';
 import * as zlib from 'node:zlib';
 import { readCodexModelsCatalog } from './doctor.js';
 import { getCodexModelsCachePath, resolveCodexHome } from './paths.js';
-import { buildModernCliEnv, resolveBackendBinary } from './runtimes.js';
+import { buildBackendSpawnSpec, resolveBackendBinary } from './runtimes.js';
 import type { ModelCatalogEntry, UsageTotals } from './types.js';
 
 export interface QuotaSegment {
@@ -323,8 +323,14 @@ export async function readLiveCodexRateLimits(options: LiveQueryOptions = {}): P
     const key = JSON.stringify([home, resolved.bin]);
     const cached = liveCache.get(key);
     if (!options.forceRefresh && cached && time - cached.time < 45_000) return cached.query;
-    const env = buildModernCliEnv({ ...process.env, CODEX_HOME: home }, options.pluginRoot);
-    const query = queryAppServer(resolved.bin, ['app-server'], env, time).catch(() => null).then((res) => {
+    const spec = buildBackendSpawnSpec(resolved.bin, ['app-server'], {
+      backend: 'codex',
+      source: resolved.source,
+      dataDir: options.dataDir,
+      pluginRoot: options.pluginRoot,
+      env: { ...process.env, CODEX_HOME: home },
+    });
+    const query = queryAppServer(spec.command, spec.args, spec.env, time).catch(() => null).then((res) => {
       if (!res && liveCache.get(key)?.query === query) liveCache.delete(key);
       return res;
     });

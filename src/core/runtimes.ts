@@ -461,6 +461,49 @@ export function resolveManagedEntryScriptInDir(
   return existsSync(candidate) ? candidate : '';
 }
 
+function resolveCodexNativeBinary(
+  runtimeDir: string,
+  binPath?: string,
+): { exe: string; pkgRoot: string } | null {
+  if (process.platform !== 'win32') return null;
+  const archInfo = process.arch === 'arm64'
+    ? { triple: 'aarch64-pc-windows-msvc', pkgShort: 'codex-win32-arm64' }
+    : { triple: 'x86_64-pc-windows-msvc', pkgShort: 'codex-win32-x64' };
+
+  const nodeModulesRoots: string[] = [];
+  const pushNmRoot = (dir: string) => {
+    if (!dir) return;
+    const norm = resolve(dir);
+    if (!nodeModulesRoots.includes(norm)) nodeModulesRoots.push(norm);
+  };
+  if (runtimeDir) pushNmRoot(join(runtimeDir, 'node_modules'));
+  if (binPath) {
+    const resolvedBin = resolve(binPath);
+    const binNorm = resolvedBin.replaceAll('\\', '/');
+    const nmIdx = binNorm.lastIndexOf('/node_modules/');
+    if (nmIdx >= 0) {
+      pushNmRoot(resolvedBin.slice(0, nmIdx + '/node_modules'.length));
+    } else {
+      pushNmRoot(join(dirname(resolvedBin), 'node_modules'));
+    }
+  }
+
+  for (const nm of nodeModulesRoots) {
+    const pkgRoot = join(nm, '@openai', 'codex');
+    const candidates = [
+      join(nm, '@openai', archInfo.pkgShort, 'vendor', archInfo.triple, 'bin', 'codex.exe'),
+      join(pkgRoot, 'node_modules', '@openai', archInfo.pkgShort, 'vendor', archInfo.triple, 'bin', 'codex.exe'),
+      join(pkgRoot, 'vendor', archInfo.triple, 'bin', 'codex.exe'),
+    ];
+    for (const exe of candidates) {
+      if (existsSync(exe)) {
+        return { exe, pkgRoot };
+      }
+    }
+  }
+  return null;
+}
+
 export function buildBackendSpawnSpec(
   binPath: string,
   args: string[],
@@ -473,10 +516,27 @@ export function buildBackendSpawnSpec(
   },
 ): { command: string; args: string[]; env: NodeJS.ProcessEnv } {
   const env = buildModernCliEnv(options.env || process.env, options.pluginRoot);
+  const dataDir = options.dataDir || resolveDataDir(env);
+  const runtimeDir = options.source === 'managed' ? getBackendRuntimeDir(dataDir, options.backend) : '';
+
+  // Bypass @openai/codex/bin/codex.js on Windows because its child spawn() lacks windowsHide: true
+  if (process.platform === 'win32' && options.backend === 'codex') {
+    const native = resolveCodexNativeBinary(runtimeDir, binPath);
+    if (native) {
+      return {
+        command: native.exe,
+        args,
+        env: {
+          ...env,
+          ...(existsSync(native.pkgRoot) ? { CODEX_MANAGED_PACKAGE_ROOT: native.pkgRoot } : {}),
+          CODEX_MANAGED_BY_NPM: '1',
+        },
+      };
+    }
+  }
+
   if (options.source === 'managed') {
-    const dataDir = options.dataDir || resolveDataDir(env);
     const manifest = loadBackendsManifest(options.pluginRoot).backends[options.backend];
-    const runtimeDir = getBackendRuntimeDir(dataDir, options.backend);
     const script = resolveManagedEntryScriptInDir(runtimeDir, manifest);
     if (script && /\.(mjs|cjs|js)$/i.test(script)) {
       const resolved = resolveModernNodeAndNpm(options.pluginRoot, dataDir);

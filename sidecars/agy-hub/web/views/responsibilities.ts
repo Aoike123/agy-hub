@@ -1,4 +1,4 @@
-import { esc } from '../api.js';
+import { compareModelSlugs, esc } from '../api.js';
 import { fmtEffort, fmtSandbox, type Translator } from '../i18n.js';
 import { CHECK_SVG, CROSS_SVG } from '../icons.js';
 import {
@@ -8,13 +8,17 @@ import {
   type ResponsibilityConfig,
   type ResponsibilityRule,
   type SwimlaneId,
+  type UsagePriority,
 } from '../types.js';
 
-const PRESETS: Array<{ id: 'balanced' | 'max-offload' | 'conservative' | 'dual-engine'; labelKey: 'rolesPresetBalanced' | 'rolesPresetMaxOffload' | 'rolesPresetConservative' | 'rolesPresetDualEngine' }> = [
-  { id: 'balanced', labelKey: 'rolesPresetBalanced' },
-  { id: 'max-offload', labelKey: 'rolesPresetMaxOffload' },
-  { id: 'conservative', labelKey: 'rolesPresetConservative' },
-  { id: 'dual-engine', labelKey: 'rolesPresetDualEngine' },
+const PRESETS: Array<{
+  id: 'flagship' | 'balanced' | 'budget';
+  labelKey: 'rolesPresetFlagship' | 'rolesPresetBalanced' | 'rolesPresetBudget';
+  descKey: 'rolesPresetFlagshipDesc' | 'rolesPresetBalancedDesc' | 'rolesPresetBudgetDesc';
+}> = [
+  { id: 'flagship', labelKey: 'rolesPresetFlagship', descKey: 'rolesPresetFlagshipDesc' },
+  { id: 'balanced', labelKey: 'rolesPresetBalanced', descKey: 'rolesPresetBalancedDesc' },
+  { id: 'budget', labelKey: 'rolesPresetBudget', descKey: 'rolesPresetBudgetDesc' },
 ];
 
 export function ruleToLane(rule: ResponsibilityRule): SwimlaneId {
@@ -61,6 +65,8 @@ export function applyTargetToRule(rule: ResponsibilityRule, targetStr: string): 
 interface TreeSlotOption {
   target: string;
   label: string;
+  model: string;
+  gatewayName: string;
   group: 'codex' | 'dsh';
 }
 
@@ -78,7 +84,7 @@ function collectNestedTreeSlots(state: AppState, rules: ResponsibilityRule[]): {
     const target = `subagent|codex||${m}`;
     if (seen.has(target)) return;
     seen.add(target);
-    codexModels.push({ target, label: m, group: 'codex' });
+    codexModels.push({ target, label: m, model: m, gatewayName: '', group: 'codex' });
   };
   const pushDsh = (gwId: string, gwName: string, model: string) => {
     const m = model.trim();
@@ -89,7 +95,7 @@ function collectNestedTreeSlots(state: AppState, rules: ResponsibilityRule[]): {
     seen.add(target);
     const resolvedGwName = gwName || (g ? (state.gateways.find((x) => x.id === g)?.name || g) : '');
     const label = resolvedGwName ? `${resolvedGwName} · ${m}` : m;
-    dshModels.push({ target, label, group: 'dsh' });
+    dshModels.push({ target, label, model: m, gatewayName: resolvedGwName || 'DSH', group: 'dsh' });
   };
 
   for (const slot of state.enginesOverview?.engine_models || []) {
@@ -109,6 +115,8 @@ function collectNestedTreeSlots(state: AppState, rules: ResponsibilityRule[]): {
     if (r.owner === 'subagent' && r.backend === 'codex' && r.model) pushCodex(r.model);
     if (r.owner === 'subagent' && r.backend === 'dsh' && r.model) pushDsh(r.gateway_id || '', '', r.model);
   }
+  codexModels.sort((a, b) => compareModelSlugs(a.model, b.model));
+  dshModels.sort((a, b) => a.gatewayName.localeCompare(b.gatewayName) || compareModelSlugs(a.model, b.model));
   return { codexModels, dshModels };
 }
 
@@ -146,6 +154,26 @@ function renderRuleEditor(rule: ResponsibilityRule, state: AppState, t: Translat
   ].filter(Boolean).join('\n');
 }
 
+function renderPopoverGroupWithOverflow(
+  items: TreeSlotOption[],
+  renderItem: (s: TreeSlotOption) => string,
+  moreLabel: string,
+  topLimit = 5,
+): string {
+  if (items.length <= topLimit) {
+    return items.map(renderItem).join('\n');
+  }
+  const head = items.slice(0, topLimit).map(renderItem).join('\n');
+  const tail = items.slice(topLimit).map(renderItem).join('\n');
+  return [
+    head,
+    '<details class="hub-menu-more">',
+    `  <summary class="hub-menu-more-sum">${esc(moreLabel)} (${items.length - topLimit})</summary>`,
+    tail,
+    '</details>',
+  ].join('\n');
+}
+
 function renderMovePopover(
   rule: ResponsibilityRule,
   slots: { codexModels: TreeSlotOption[]; dshModels: TreeSlotOption[] },
@@ -155,18 +183,38 @@ function renderMovePopover(
   const item = (target: string, label: string, indent = false) => (
     `<button type="button" class="hub-menu-item${indent ? ' is-indent' : ''}${cur === target ? ' is-selected' : ''}" data-action="hub-move-target" data-rule-id="${esc(rule.id)}" data-target="${esc(target)}">${esc(label)}</button>`
   );
+
+  // Sub-group DSH slots by gateway so multi-provider pools stay organized
+  const dshByGw = new Map<string, TreeSlotOption[]>();
+  for (const s of slots.dshModels) {
+    const arr = dshByGw.get(s.gatewayName) || [];
+    arr.push(s);
+    dshByGw.set(s.gatewayName, arr);
+  }
+  const multiGw = dshByGw.size > 1;
+  const dshGroupsHtml = [...dshByGw.entries()].map(([gwName, list]) => {
+    const renderedList = renderPopoverGroupWithOverflow(
+      list,
+      (s) => item(s.target, multiGw ? s.model : s.label, true),
+      t('laneMoreModels'),
+    );
+    return multiGw
+      ? `<div class="hub-menu-subgroup">${esc(gwName)}</div>\n${renderedList}`
+      : renderedList;
+  }).join('\n');
+
   return [
     `<div class="hub-popover-menu is-right" data-testid="move-menu-${esc(rule.id)}">`,
     item('antigravity', t('laneAgyTitle')),
     item('subagent|auto||', t('laneAutoTitle')),
     `<div class="hub-menu-group">Codex</div>`,
     item('subagent|codex||', t('laneDefaultModel'), true),
-    ...slots.codexModels.map((s) => item(s.target, s.label, true)),
+    renderPopoverGroupWithOverflow(slots.codexModels, (s) => item(s.target, s.label, true), t('laneMoreModels')),
     `<div class="hub-menu-group">DSH</div>`,
     item('subagent|dsh||', t('laneDefaultModel'), true),
-    ...slots.dshModels.map((s) => item(s.target, s.label, true)),
+    dshGroupsHtml,
     '</div>',
-  ].join('\n');
+  ].filter(Boolean).join('\n');
 }
 
 function renderQuickForm(targetStr: string, t: Translator): string {
@@ -177,6 +225,18 @@ function renderQuickForm(targetStr: string, t: Translator): string {
     `  <button type="button" class="quiet-btn" data-action="lane-quick-cancel" title="${esc(t('close'))}">${CROSS_SVG}</button>`,
     '</form>',
   ].join('\n');
+}
+
+function formatRouteModelLabel(rule: ResponsibilityRule, state: AppState, t: Translator): string {
+  if (rule.owner !== 'subagent' || (rule.backend !== 'codex' && rule.backend !== 'dsh')) return '';
+  if (rule.model) {
+    if (rule.backend === 'dsh' && rule.gateway_id && state.gateways.filter((g) => g.protocol !== 'native-oauth' && g.enabled).length > 1) {
+      const gwName = state.gateways.find((g) => g.id === rule.gateway_id)?.name || rule.gateway_id;
+      return `${gwName} · ${rule.model}`;
+    }
+    return rule.model;
+  }
+  return t('laneAutoModelShort');
 }
 
 function renderLaneItem(
@@ -191,6 +251,7 @@ function renderLaneItem(
   }
 
   const modText = formatInlineModifier(rule, state);
+  const routeModelLabel = formatRouteModelLabel(rule, state, t);
   const menuOpen = state.openHubMenu === `move:${rule.id}`;
 
   return [
@@ -203,7 +264,9 @@ function renderLaneItem(
     '  </button>',
     '  <div class="lane-item-acts">',
     '    <div class="hub-popover-wrap">',
-    `      <button type="button" class="quiet-btn lane-switch-btn" data-action="toggle-hub-menu" data-menu="move:${esc(rule.id)}" aria-expanded="${menuOpen}" title="${esc(t('laneMoveAria'))}"${state.respSaving ? ' disabled' : ''}>⇄</button>`,
+    routeModelLabel
+      ? `<button type="button" class="lane-model-pill ellipsis" data-action="toggle-hub-menu" data-menu="move:${esc(rule.id)}" aria-expanded="${menuOpen}" title="${esc(t('laneMoveAria'))}"${state.respSaving ? ' disabled' : ''}><span>${esc(routeModelLabel)}</span><span aria-hidden="true">▾</span></button>`
+      : `<button type="button" class="quiet-btn lane-switch-btn" data-action="toggle-hub-menu" data-menu="move:${esc(rule.id)}" aria-expanded="${menuOpen}" title="${esc(t('laneMoveAria'))}"${state.respSaving ? ' disabled' : ''}>⇄</button>`,
     menuOpen ? renderMovePopover(rule, slots, t) : '',
     '    </div>',
     `    <button type="button" class="quiet-btn danger-text lane-del-btn" data-action="resp-delete-rule" data-rule-id="${esc(rule.id)}" title="${esc(t('rolesDeleteRule'))}"${state.respSaving ? ' disabled' : ''}>${CROSS_SVG}</button>`,
@@ -226,13 +289,42 @@ export function renderRolesPane(state: AppState, t: Translator): string {
   const dshRules = rules.filter((r) => r.owner === 'subagent' && r.backend === 'dsh');
   const autoRules = rules.filter((r) => r.owner === 'subagent' && r.backend !== 'codex' && r.backend !== 'dsh');
 
+  const usagePriority: UsagePriority = cfg.usage_priority || 'matrix';
+  const resetCreditCount = state.quota?.reset_credits?.available_count ?? 0;
+  const hasCodexReset = resetCreditCount > 0;
+  const priorityOpts: Array<{ id: UsagePriority; label: string; desc: string }> = [
+    { id: 'matrix', label: t('usagePriorityMatrix'), desc: t('usagePriorityDescMatrix') },
+    { id: 'antigravity', label: t('usagePriorityAgy'), desc: t('usagePriorityDescAgy') },
+    { id: 'codex', label: t('usagePriorityCodex'), desc: t('usagePriorityDescCodex') },
+    { id: 'dsh', label: t('usagePriorityDsh'), desc: t('usagePriorityDescDsh') },
+  ];
+  const activePriorityDesc = priorityOpts.find((o) => o.id === usagePriority)?.desc || '';
+
+  const priorityBarHtml = [
+    '<div class="usage-priority-box" data-testid="usage-priority-box">',
+    '  <div class="usage-priority-head">',
+    `    <span class="usage-priority-lbl">${esc(t('usagePriorityLbl'))}</span>`,
+    hasCodexReset ? `    <span class="pill-mini is-ok">${esc(t('usagePriorityResetHint'))} ×${resetCreditCount}</span>` : '',
+    '  </div>',
+    '  <div class="seg seg-4" role="group">',
+    ...priorityOpts.map((opt) => (
+      `<button type="button" class="seg-btn" data-action="resp-usage-priority" data-priority="${opt.id}" data-testid="usage-priority-${opt.id}" aria-selected="${usagePriority === opt.id}"${state.respSaving ? ' disabled' : ''}>${esc(opt.label)}</button>`
+    )),
+    '  </div>',
+    `  <p class="usage-priority-desc">${esc(activePriorityDesc)}</p>`,
+    '</div>',
+  ].filter(Boolean).join('\n');
+
   const presetMenuOpen = state.openHubMenu === 'preset';
   const presetMenuHtml = presetMenuOpen
     ? [
         '<div class="hub-popover-menu is-right" data-testid="resp-preset-menu">',
-        ...PRESETS.map((p) => (
-          `<button type="button" class="hub-menu-item${cfg.preset === p.id ? ' is-selected' : ''}" data-action="resp-preset" data-preset="${p.id}" data-testid="resp-preset-${p.id}">${esc(t(p.labelKey))}</button>`
-        )),
+        ...PRESETS.map((p) => [
+          `<button type="button" class="hub-menu-item${cfg.preset === p.id ? ' is-selected' : ''}" data-action="resp-preset" data-preset="${p.id}" data-testid="resp-preset-${p.id}">`,
+          `  <span class="hub-menu-item-title">${esc(t(p.labelKey))}</span>`,
+          `  <span class="hub-menu-item-desc">${esc(t(p.descKey))}</span>`,
+          '</button>',
+        ].join('\n')),
         '</div>',
       ].join('\n')
     : '';
@@ -251,52 +343,6 @@ export function renderRolesPane(state: AppState, t: Translator): string {
     ].filter(Boolean).join('\n');
   };
 
-  const renderModelBranch = (
-    targetStr: string,
-    label: string,
-    list: ResponsibilityRule[],
-    allowQuickAdd = true,
-  ) => {
-    const adding = state.respQuickAddTarget === targetStr;
-    return [
-      `<div class="tree-branch" data-drop-target="${esc(targetStr)}">`,
-      '  <div class="tree-branch-head">',
-      `    <span class="tree-branch-lbl ellipsis">${esc(label)}${list.length > 0 ? ` <span class="dim num">(${list.length})</span>` : ''}</span>`,
-      allowQuickAdd
-        ? `    <button type="button" class="quiet-btn lane-add-btn" data-action="lane-add" data-target="${esc(targetStr)}"${state.respSaving ? ' disabled' : ''}>${esc(t('laneAddBtn'))}</button>`
-        : '',
-      '  </div>',
-      adding ? renderQuickForm(targetStr, t) : '',
-      list.length > 0
-        ? `  <div class="lane-items">${list.map((r) => renderLaneItem(r, slots, state, t)).join('\n')}</div>`
-        : '',
-      '</div>',
-    ].filter(Boolean).join('\n');
-  };
-
-  const codexDefaultRules = codexRules.filter((r) => !r.model);
-  const dshDefaultRules = dshRules.filter((r) => !r.model);
-
-  const codexBranchesHtml = [
-    codexDefaultRules.length > 0 || slots.codexModels.length === 0 || state.respQuickAddTarget === 'subagent|codex||'
-      ? renderModelBranch('subagent|codex||', t('laneDefaultModel'), codexDefaultRules, true)
-      : '',
-    ...slots.codexModels.map((slot) => {
-      const mRules = codexRules.filter((r) => encodeRouteTarget(r) === slot.target);
-      return renderModelBranch(slot.target, slot.label, mRules, true);
-    }),
-  ].filter(Boolean).join('\n');
-
-  const dshBranchesHtml = [
-    dshDefaultRules.length > 0 || slots.dshModels.length === 0 || state.respQuickAddTarget === 'subagent|dsh||'
-      ? renderModelBranch('subagent|dsh||', t('laneDefaultModel'), dshDefaultRules, true)
-      : '',
-    ...slots.dshModels.map((slot) => {
-      const mRules = dshRules.filter((r) => encodeRouteTarget(r) === slot.target);
-      return renderModelBranch(slot.target, slot.label, mRules, true);
-    }),
-  ].filter(Boolean).join('\n');
-
   return [
     '<section class="pane-sec" data-testid="roles-pane">',
     '  <div class="sec-head-row">',
@@ -307,6 +353,7 @@ export function renderRolesPane(state: AppState, t: Translator): string {
     '    </div>',
     '  </div>',
     noteHtml,
+    priorityBarHtml,
     '  <div class="lane-board" data-testid="resp-rules-list">',
     // 1. Main Assistant
     `    <section class="lane-sec" data-drop-target="antigravity" data-testid="lane-antigravity">`,
@@ -320,7 +367,7 @@ export function renderRolesPane(state: AppState, t: Translator): string {
     '      </header>',
     renderFlatBranch('antigravity', agyRules, t('laneEmptyHint')),
     '    </section>',
-    // 2. Codex (Nested Model Tree)
+    // 2. Codex (Scheme A: engine group + clickable model pills, zero empty model rows)
     `    <section class="lane-sec" data-drop-target="subagent|codex||" data-testid="lane-codex">`,
     '      <header class="lane-head">',
     '        <div class="lane-title-wrap">',
@@ -330,9 +377,9 @@ export function renderRolesPane(state: AppState, t: Translator): string {
     '        </div>',
     `        <button type="button" class="quiet-btn lane-add-btn" data-action="lane-add" data-target="subagent|codex||" data-testid="lane-add-codex"${state.respSaving ? ' disabled' : ''}>${esc(t('laneAddBtn'))}</button>`,
     '      </header>',
-    `      <div class="tree-children">${codexBranchesHtml}</div>`,
+    renderFlatBranch('subagent|codex||', codexRules, t('laneEmptyHint')),
     '    </section>',
-    // 3. DSH (Nested Model Tree)
+    // 3. DSH (Scheme A: engine group + clickable model pills, zero empty model rows)
     `    <section class="lane-sec" data-drop-target="subagent|dsh||" data-testid="lane-dsh">`,
     '      <header class="lane-head">',
     '        <div class="lane-title-wrap">',
@@ -342,7 +389,7 @@ export function renderRolesPane(state: AppState, t: Translator): string {
     '        </div>',
     `        <button type="button" class="quiet-btn lane-add-btn" data-action="lane-add" data-target="subagent|dsh||" data-testid="lane-add-dsh"${state.respSaving ? ' disabled' : ''}>${esc(t('laneAddBtn'))}</button>`,
     '      </header>',
-    `      <div class="tree-children">${dshBranchesHtml}</div>`,
+    renderFlatBranch('subagent|dsh||', dshRules, t('laneEmptyHint')),
     '    </section>',
     // 4. Auto Dispatch
     `    <section class="lane-sec" data-drop-target="subagent|auto||" data-testid="lane-auto">`,

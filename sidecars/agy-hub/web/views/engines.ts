@@ -327,9 +327,9 @@ export function renderDshProviderDrilldown(draft: DshProviderDraft, state: AppSt
   return [
     '<form id="dsh-provider-form" class="drill-wrap" data-testid="dsh-provider-drilldown">',
     '  <header class="drill-nav">',
-    `    <button type="button" class="drill-back" data-action="dsh-provider-back" data-testid="dsh-provider-back">${esc(t('dshProviderBackBtn'))}</button>`,
-    `    <span class="drill-title">${esc(draft.isNew ? t('dshProviderAddTitle') : t('dshProviderEditTitle'))}</span>`,
-    '    <span style="width:48px;"></span>',
+    `    <button type="button" class="drill-back" data-action="dsh-provider-back" data-testid="dsh-provider-back">← ${esc(t('dshBackCrumb'))}</button>`,
+    '    <span class="drill-crumb-sep" aria-hidden="true">/</span>',
+    `    <span class="drill-title ellipsis">${esc(draft.isNew ? t('dshProviderAddTitle') : t('dshProviderEditTitle'))}</span>`,
     '  </header>',
     `  <div class="drill-owner-note">${esc(t('dshProviderOwnerNote'))}</div>`,
     '  <div class="drill-body">',
