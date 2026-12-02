@@ -4570,6 +4570,7 @@ select, option {
   left: 0;
   right: 0;
   min-width: 100%;
+  max-width: none;
 }
 .lane-editor-route-pill {
   display: flex;

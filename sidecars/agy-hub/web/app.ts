@@ -3019,8 +3019,13 @@ async function boot(): Promise<void> {
       const editRouteBtn = target.closest('[data-action="edit-rule-route"]') as HTMLElement | null;
       if (editRouteBtn && state.respEditingRule) {
         syncEditingRuleDraftFromDom();
-        const targetStr = editRouteBtn.dataset.target || 'antigravity';
-        state.respEditingRule = applyTargetToRule(state.respEditingRule, targetStr);
+        const targetStr = editRouteBtn.dataset.target || '';
+        const nextRouted = decodeRouteTarget(targetStr);
+        if (state.respEditingRule.owner === 'subagent'
+          && nextRouted.owner === 'subagent'
+          && nextRouted.backend === state.respEditingRule.backend) {
+          state.respEditingRule = applyTargetToRule(state.respEditingRule, targetStr);
+        }
         state.openHubMenu = '';
         render(true);
         return;

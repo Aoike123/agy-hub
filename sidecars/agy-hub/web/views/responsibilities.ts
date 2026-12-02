@@ -112,7 +112,11 @@ function collectNestedTreeSlots(state: AppState, rules: ResponsibilityRule[]): {
   }
   for (const r of rules) {
     if (r.owner === 'subagent' && r.backend === 'codex' && r.model) pushCodex(r.model);
-    if (r.owner === 'subagent' && r.backend === 'dsh' && r.model) pushDsh(r.gateway_id || '', '', r.model);
+    if (r.owner === 'subagent' && r.backend === 'dsh' && r.model) {
+      const m = r.model.trim();
+      if (!r.gateway_id && dshModels.some((s) => s.model === m)) continue;
+      pushDsh(r.gateway_id || '', '', m);
+    }
   }
   codexModels.sort((a, b) => compareModelSlugs(a.model, b.model));
   dshModels.sort((a, b) => a.gatewayName.localeCompare(b.gatewayName) || compareModelSlugs(a.model, b.model));
@@ -121,12 +125,16 @@ function collectNestedTreeSlots(state: AppState, rules: ResponsibilityRule[]): {
 
 const CORE_EFFORT_CHOICES = ['', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 
-function formatEditorRouteLabel(rule: ResponsibilityRule, state: AppState, t: Translator): string {
-  if (rule.owner === 'antigravity') return t('laneAgyTitle');
-  if (rule.backend !== 'codex' && rule.backend !== 'dsh') return t('laneAutoTitle');
-  const engLabel = rule.backend === 'codex' ? 'Codex' : 'DSH';
-  const modelText = formatRouteModelLabel(rule, state, t);
-  return modelText ? `${engLabel} · ${modelText}` : engLabel;
+function formatEditorModelLabel(rule: ResponsibilityRule, state: AppState, t: Translator): string {
+  if (rule.owner !== 'subagent' || (rule.backend !== 'codex' && rule.backend !== 'dsh')) return '';
+  if (rule.model) {
+    if (rule.backend === 'dsh' && rule.gateway_id && state.gateways.filter((g) => g.protocol !== 'native-oauth' && g.enabled).length > 1) {
+      const gwName = state.gateways.find((g) => g.id === rule.gateway_id)?.name || rule.gateway_id;
+      return `${gwName} · ${rule.model}`;
+    }
+    return rule.model;
+  }
+  return t('laneDefaultModel');
 }
 
 function renderRuleEditor(
@@ -139,8 +147,16 @@ function renderRuleEditor(
   if (rule.reasoning_effort && !effortChoices.includes(rule.reasoning_effort)) {
     effortChoices.push(rule.reasoning_effort);
   }
-  const routeMenuOpen = state.openHubMenu === 'edit-route';
-  const routeLabel = formatEditorRouteLabel(rule, state, t);
+  const hasModelSelector = rule.owner === 'subagent' && (rule.backend === 'codex' || rule.backend === 'dsh');
+  const laneTitle = rule.owner === 'antigravity'
+    ? t('laneAgyTitle')
+    : rule.backend === 'codex'
+      ? t('laneCodexTitle')
+      : rule.backend === 'dsh'
+        ? t('laneDshTitle')
+        : t('laneAutoTitle');
+  const routeMenuOpen = hasModelSelector && state.openHubMenu === 'edit-route';
+  const modelLabel = hasModelSelector ? formatEditorModelLabel(rule, state, t) : '';
   const routeDotCls = rule.owner === 'antigravity'
     ? 'is-agy'
     : rule.backend === 'codex'
@@ -152,16 +168,20 @@ function renderRuleEditor(
   return [
     `<form id="resp-rule-form" class="lane-editor" data-testid="resp-rule-form">`,
     '  <div class="lane-editor-head">',
-    `    <span class="lane-editor-lbl">${esc(t('rolesRuleRoute'))}</span>`,
+    hasModelSelector
+      ? `    <span class="lane-editor-lbl">${esc(t('rolesRuleModel'))}</span>`
+      : `    <span class="lane-editor-lbl lane-editor-route-main"><span class="conc-dot ${routeDotCls}" aria-hidden="true"></span><span>${esc(laneTitle)}</span></span>`,
     `    <button type="button" class="quiet-btn lane-editor-close" data-action="resp-cancel-edit" aria-label="${esc(t('close'))}" data-testid="resp-rule-close">${CROSS_SVG}</button>`,
     '  </div>',
-    '  <div class="hub-popover-wrap is-full">',
-    `    <button type="button" class="lane-editor-route-pill" data-action="toggle-hub-menu" data-menu="edit-route" aria-expanded="${routeMenuOpen}" aria-label="${esc(t('rolesRuleRoute'))}">`,
-    `      <span class="lane-editor-route-main ellipsis"><span class="conc-dot ${routeDotCls}" aria-hidden="true"></span><span class="ellipsis">${esc(routeLabel)}</span></span>`,
-    '      <span aria-hidden="true">▾</span>',
-    '    </button>',
-    routeMenuOpen ? renderMovePopover(rule, slots, t, 'edit-rule-route', false) : '',
-    '  </div>',
+    hasModelSelector ? [
+      '  <div class="hub-popover-wrap is-full">',
+      `    <button type="button" class="lane-editor-route-pill" data-action="toggle-hub-menu" data-menu="edit-route" aria-expanded="${routeMenuOpen}" aria-label="${esc(t('rolesRuleModel'))}">`,
+      `      <span class="lane-editor-route-main ellipsis"><span class="conc-dot ${routeDotCls}" aria-hidden="true"></span><span class="ellipsis">${esc(modelLabel)}</span></span>`,
+      '      <span aria-hidden="true">▾</span>',
+      '    </button>',
+      routeMenuOpen ? renderModelPopover(rule, slots, t, 'edit-rule-route') : '',
+      '  </div>',
+    ].filter(Boolean).join('\n') : '',
     '  <label class="lane-editor-field">',
     `    <span class="lane-editor-lbl">${esc(t('rolesRuleName'))}</span>`,
     `    <input type="text" name="name" class="ctrl-input" required value="${esc(rule.name)}" placeholder="${esc(t('laneAddPh'))}" data-testid="resp-rule-name">`,
@@ -216,17 +236,28 @@ function renderPopoverGroupWithOverflow(
   ].join('\n');
 }
 
-function renderMovePopover(
+function renderModelPopover(
   rule: ResponsibilityRule,
   slots: { codexModels: TreeSlotOption[]; dshModels: TreeSlotOption[] },
   t: Translator,
-  pickAction = 'hub-move-target',
-  alignRight = true,
+  pickAction = 'edit-rule-route',
 ): string {
+  if (rule.owner !== 'subagent' || (rule.backend !== 'codex' && rule.backend !== 'dsh')) {
+    return '';
+  }
   const cur = encodeRouteTarget(rule);
-  const item = (target: string, label: string, indent = false) => (
-    `<button type="button" class="hub-menu-item${indent ? ' is-indent' : ''}${cur === target ? ' is-selected' : ''}" data-action="${esc(pickAction)}" data-rule-id="${esc(rule.id)}" data-target="${esc(target)}">${esc(label)}</button>`
+  const item = (target: string, label: string, indent = false, selectedOverride = false) => (
+    `<button type="button" class="hub-menu-item${indent ? ' is-indent' : ''}${selectedOverride || cur === target ? ' is-selected' : ''}" data-action="${esc(pickAction)}" data-rule-id="${esc(rule.id)}" data-target="${esc(target)}">${esc(label)}</button>`
   );
+
+  if (rule.backend === 'codex') {
+    return [
+      `<div class="hub-popover-menu" data-testid="move-menu-${esc(rule.id)}">`,
+      item('subagent|codex||', t('laneDefaultModel')),
+      renderPopoverGroupWithOverflow(slots.codexModels, (s) => item(s.target, s.label), t('laneMoreModels')),
+      '</div>',
+    ].filter(Boolean).join('\n');
+  }
 
   // Sub-group DSH slots by gateway so multi-provider pools stay organized
   const dshByGw = new Map<string, TreeSlotOption[]>();
@@ -235,11 +266,17 @@ function renderMovePopover(
     arr.push(s);
     dshByGw.set(s.gatewayName, arr);
   }
+  const singleModelSlotTarget = !rule.gateway_id && rule.model
+    ? (() => {
+        const matched = slots.dshModels.filter((x) => x.model === rule.model);
+        return matched.length === 1 ? matched[0].target : '';
+      })()
+    : '';
   const multiGw = dshByGw.size > 1;
   const dshGroupsHtml = [...dshByGw.entries()].map(([gwName, list]) => {
     const renderedList = renderPopoverGroupWithOverflow(
       list,
-      (s) => item(s.target, multiGw ? s.model : s.label, true),
+      (s) => item(s.target, multiGw ? s.model : s.label, multiGw, Boolean(singleModelSlotTarget && s.target === singleModelSlotTarget)),
       t('laneMoreModels'),
     );
     return multiGw
@@ -248,14 +285,8 @@ function renderMovePopover(
   }).join('\n');
 
   return [
-    `<div class="hub-popover-menu${alignRight ? ' is-right' : ''}" data-testid="move-menu-${esc(rule.id)}">`,
-    item('antigravity', t('laneAgyTitle')),
-    item('subagent|auto||', t('laneAutoTitle')),
-    `<div class="hub-menu-group">Codex</div>`,
-    item('subagent|codex||', t('laneDefaultModel'), true),
-    renderPopoverGroupWithOverflow(slots.codexModels, (s) => item(s.target, s.label, true), t('laneMoreModels')),
-    `<div class="hub-menu-group">DSH</div>`,
-    item('subagent|dsh||', t('laneDefaultModel'), true),
+    `<div class="hub-popover-menu" data-testid="move-menu-${esc(rule.id)}">`,
+    item('subagent|dsh||', t('laneDefaultModel')),
     dshGroupsHtml,
     '</div>',
   ].filter(Boolean).join('\n');
@@ -269,18 +300,6 @@ function renderQuickForm(targetStr: string, t: Translator): string {
     `  <button type="button" class="quiet-btn lane-quick-cancel" data-action="lane-quick-cancel" aria-label="${esc(t('close'))}">${CROSS_SVG}</button>`,
     '</form>',
   ].join('\n');
-}
-
-function formatRouteModelLabel(rule: ResponsibilityRule, state: AppState, t: Translator): string {
-  if (rule.owner !== 'subagent' || (rule.backend !== 'codex' && rule.backend !== 'dsh')) return '';
-  if (rule.model) {
-    if (rule.backend === 'dsh' && rule.gateway_id && state.gateways.filter((g) => g.protocol !== 'native-oauth' && g.enabled).length > 1) {
-      const gwName = state.gateways.find((g) => g.id === rule.gateway_id)?.name || rule.gateway_id;
-      return `${gwName} · ${rule.model}`;
-    }
-    return rule.model;
-  }
-  return t('laneAutoModelShort');
 }
 
 function renderLaneItem(
