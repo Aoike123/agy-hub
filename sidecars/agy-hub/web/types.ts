@@ -151,6 +151,7 @@ export interface ActivityDay {
 }
 
 export interface CodexQuota {
+  logged_in?: boolean;
   observed_at: number | null;
   plan_type: string | null;
   credits: { balance: string | null; unlimited: boolean; has_credits: boolean } | null;
@@ -391,12 +392,25 @@ export interface EngineModelSlot {
   enabled: boolean;
 }
 
+export interface CodexLoginStatus {
+  active: boolean;
+  mode: 'browser' | 'device' | 'api_key' | null;
+  status: 'idle' | 'pending' | 'done' | 'error';
+  url: string;
+  code: string;
+  message: string;
+  error?: string;
+  updated_at: number;
+}
+
 export interface EnginesOverviewPayload {
   ok: boolean;
   checked_at: string;
   registry: string;
   backends: Record<BackendId, RuntimeBackendInfo>;
-  progress?: RuntimeInstallProgress;
+  progress?: RuntimeInstallProgress & { progress_by_backend?: Partial<Record<BackendId, RuntimeInstallProgress>> };
+  progress_by_backend?: Partial<Record<BackendId, RuntimeInstallProgress>>;
+  codex_login?: CodexLoginStatus;
   gateways: MaskedGatewayProfile[];
   engine_models: EngineModelSlot[];
   running_counts: {
@@ -828,6 +842,8 @@ export interface AppState {
   respEditingRule: ResponsibilityRule | null;
   respIsNewRule: boolean;
   respQuickAddLane: SwimlaneId | null;
+  respQuickAddTarget: string;
+  openHubMenu: string;
   gateways: MaskedGatewayProfile[];
   defaultGatewayId: string;
   gatewayEditing: (Partial<MaskedGatewayProfile> & { api_key?: string; isNew?: boolean }) | null;
@@ -838,6 +854,7 @@ export interface AppState {
   runtimes: Record<BackendId, RuntimeBackendInfo> | null;
   runtimesRegistry: string;
   runtimesProgress: RuntimeInstallProgress | null;
+  runtimesProgressByBackend: Partial<Record<BackendId, RuntimeInstallProgress>>;
   runtimesChecking: boolean;
   runtimesNote: string;
   runtimesNoteErr: boolean;
@@ -846,6 +863,8 @@ export interface AppState {
   enginesNote: string;
   enginesNoteErr: boolean;
   codexImporting: boolean;
+  codexLogin: CodexLoginStatus | null;
+  stripIssuesOpen: boolean;
   dshProviderDraft: DshProviderDraft | null;
   directComposerOpen: boolean;
   directPrompt: string;

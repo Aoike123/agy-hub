@@ -397,14 +397,37 @@ const DICT = {
     enginesCheckingBtn: 'Checking…',
     enginesUpToDate: 'Up to date',
     enginesUpdateBtn: 'Update',
+    enginesUpdatingBtn: 'Updating',
     enginesInstallBtn: 'Install',
+    enginesInstallingBtn: 'Installing',
     enginesMissing: 'Not installed',
     enginesRemovingBtn: 'Remove',
+    engineStageCleaning: 'Preparing workspace…',
+    engineStageInstalling: 'Downloading & installing…',
+    engineStageVerifying: 'Verifying runtime…',
+    engineStageDone: 'Ready',
+    engineBannerUpdating: 'Updating engines…',
     codexAccountSignedIn: 'Signed in (isolated)',
-    codexAccountSignedOut: 'Not signed in yet',
-    codexImportLoginBtn: 'Import local login',
+    codexAccountSignedOut: 'Not signed in',
+    codexLoginBtn: 'Sign in',
+    codexDeviceLoginBtn: 'Device code',
+    codexSwitchAccountBtn: 'Switch',
+    codexImportLoginBtn: 'Import local',
     codexImportingBtn: 'Importing…',
     codexImportedOk: 'Local Codex login imported.',
+    codexLoginPending: 'Waiting for Codex sign-in…',
+    codexLoginOpenUrl: 'Open sign-in page',
+    codexLoginDeviceHint: 'One-time code:',
+    codexLoginDone: 'Codex signed in.',
+    codexLoginCancel: 'Cancel',
+    issueFixInstallDsh: 'Install DSH',
+    issueFixInstallCodex: 'Install Codex',
+    issueFixLoginCodex: 'Sign in Codex',
+    issueFixImportCodex: 'Import local',
+    issueGotoEngines: 'Open Engines',
+    laneDefaultModel: 'Default model (auto)',
+    laneTemplatesBtn: 'Templates',
+    statsCodexSignInHint: 'Sign in to Codex in the Engines tab to view isolated subscription quota and cycle history.',
     codexModelsLbl: 'Ready models',
     dshProvidersTitle: 'Providers',
     dshAddProviderBtn: '+ Add',
@@ -833,14 +856,37 @@ const DICT = {
     enginesCheckingBtn: '检查中…',
     enginesUpToDate: '已最新',
     enginesUpdateBtn: '更新',
+    enginesUpdatingBtn: '更新中',
     enginesInstallBtn: '自动安装',
+    enginesInstallingBtn: '安装中',
     enginesMissing: '未安装',
     enginesRemovingBtn: '卸载',
+    engineStageCleaning: '准备隔离环境…',
+    engineStageInstalling: '正在下载安装…',
+    engineStageVerifying: '正在校验运行环境…',
+    engineStageDone: '已就绪',
+    engineBannerUpdating: '正在后台更新引擎…',
     codexAccountSignedIn: '插件独立账号 · 已登录',
     codexAccountSignedOut: '插件独立账号 · 未登录',
-    codexImportLoginBtn: '导入本机登录',
+    codexLoginBtn: '登录账号',
+    codexDeviceLoginBtn: '设备码',
+    codexSwitchAccountBtn: '切换账号',
+    codexImportLoginBtn: '导入本机',
     codexImportingBtn: '导入中…',
     codexImportedOk: '已将本机 Codex 登录导入当前插件。',
+    codexLoginPending: '正在等待 Codex 登录完成…',
+    codexLoginOpenUrl: '打开登录页',
+    codexLoginDeviceHint: '浏览器验证设备码：',
+    codexLoginDone: 'Codex 独立账号登录成功。',
+    codexLoginCancel: '取消',
+    issueFixInstallDsh: '立即安装 DSH',
+    issueFixInstallCodex: '立即安装 Codex',
+    issueFixLoginCodex: '登录 Codex',
+    issueFixImportCodex: '导入本机',
+    issueGotoEngines: '前往引擎页',
+    laneDefaultModel: '默认模型（自动）',
+    laneTemplatesBtn: '套用模板',
+    statsCodexSignInHint: '插件独立 Codex 账号尚未登录，登录后即可实时同步订阅额度与历史周期。',
     codexModelsLbl: '已就绪模型',
     dshProvidersTitle: '服务商',
     dshAddProviderBtn: '+ 添加',
@@ -992,11 +1038,12 @@ export function fmtRunStatus(status: RunStatus, lang: Lang): string {
 
 export function fmtAuthStatus(statusText: string, authenticated: boolean, lang: Lang): string {
   const raw = String(statusText || '').trim();
+  const isNotLoggedOrErr = /not\s+logged\s+in|unauthenticated|login\s+required|logged\s+out|error loading configuration|CODEX_HOME points to|does not exist/i.test(raw);
   if (lang === 'zh') {
     if (/logged in using chatgpt/i.test(raw)) return '已登录（ChatGPT）';
     if (/logged in using api\s*key/i.test(raw)) return '已配置密钥';
     if (/(?:^|\n)\s*logged in\s*(?:$|\n)/i.test(raw)) return '已登录';
-    if (/not\s+logged\s+in|unauthenticated|login\s+required|logged\s+out/i.test(raw)) return '未登录';
+    if (isNotLoggedOrErr) return '未登录';
     if (/timed out/i.test(raw)) return '状态检查超时';
     if (/not found/i.test(raw)) return '尚未安装';
     if (!raw || /^warning:/i.test(raw)) return authenticated ? '已就绪' : '未登录';
@@ -1004,7 +1051,7 @@ export function fmtAuthStatus(statusText: string, authenticated: boolean, lang: 
   }
   if (/logged in using chatgpt/i.test(raw)) return 'Signed in (ChatGPT)';
   if (/logged in using api\s*key/i.test(raw)) return 'API Key ready';
-  if (/not\s+logged\s+in|unauthenticated|login\s+required|logged\s+out/i.test(raw)) return 'Not signed in';
+  if (isNotLoggedOrErr) return 'Not signed in';
   if (/timed out/i.test(raw)) return 'Check timed out';
   if (/not found/i.test(raw)) return 'Not installed';
   if (!raw || /^warning:/i.test(raw)) return authenticated ? 'Ready' : 'Not signed in';

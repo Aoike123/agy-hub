@@ -42,6 +42,7 @@ import {
   assertSafeRunId,
   getCodexModelsCachePath,
   getUpdateCacheFilePath,
+  resolveCodexHome,
   resolveDataDir,
   resolvePluginRoot,
 } from '../../../dist/core/paths.js';
@@ -59,15 +60,18 @@ import {
   installOrUpgradeBackend,
   removeManagedBackend,
   resolveModernNodeAndNpm,
+  startCodexLoginProcess,
 } from '../../../dist/core/runtimes.js';
 import { decodeProcessOutput } from '../../../dist/core/subprocess.js';
 import {
   BACKEND_IDS,
   type BackendId,
+  type CodexLoginStatus,
   type ConfigPatch,
   type HistoryRecord,
   type ResponsibilityPreset,
   type RuntimeInstallProgress,
+  type RuntimeProgressMap,
 } from '../../../dist/core/types.js';
 import {
   cancelRun,
@@ -474,8 +478,77 @@ export async function startSidecarApp(launcher?: DirectLauncher) {
   app.api('/api/engines/codex/import-login', async () => {
     const dataDir = resolveDataDir();
     const res = importHostCodexLogin(dataDir);
+    if (res.ok) {
+      lastFullQuota = null;
+      lastQuotaAt = 0;
+      cachedQuota = null;
+    }
     invalidateDoctorCache();
     return jsonResponse(res, res.ok ? 200 : 400);
+  }, 'POST');
+
+  let codexLoginState: CodexLoginStatus = {
+    active: false,
+    mode: null,
+    status: 'idle',
+    url: '',
+    code: '',
+    message: '',
+    updated_at: 0,
+  };
+  let codexLoginHandle: { cancel: () => void } | null = null;
+
+  app.api('/api/engines/codex/login', async (data, ctx) => {
+    const payload = mergePayload(data, ctx);
+    const rawMode = String(payload.mode || 'browser').trim().toLowerCase();
+    const mode: 'browser' | 'device' | 'api_key' =
+      rawMode === 'device' ? 'device' : rawMode === 'api_key' ? 'api_key' : 'browser';
+    const apiKey = typeof payload.api_key === 'string' ? payload.api_key.trim() : '';
+    if (mode === 'api_key' && !apiKey) {
+      return jsonResponse({ ok: false, error: 'missing_api_key', message: 'API key required' }, 400);
+    }
+    if (codexLoginHandle) {
+      try { codexLoginHandle.cancel(); } catch { /* ignore */ }
+      codexLoginHandle = null;
+    }
+    codexLoginHandle = startCodexLoginProcess({
+      mode,
+      apiKey,
+      dataDir: resolveDataDir(),
+      pluginRoot: PLUGIN_ROOT,
+      onUpdate: (st) => {
+        codexLoginState = st;
+      },
+      onComplete: () => {
+        codexLoginHandle = null;
+        lastFullQuota = null;
+        lastQuotaAt = 0;
+        cachedQuota = null;
+        invalidateDoctorCache();
+      },
+    });
+    return jsonResponse({ ok: true, login: codexLoginState });
+  }, 'POST');
+
+  app.api('/api/engines/codex/login/status', async () => {
+    return jsonResponse({ ok: true, login: codexLoginState });
+  }, 'GET');
+
+  app.api('/api/engines/codex/login/cancel', async () => {
+    if (codexLoginHandle) {
+      try { codexLoginHandle.cancel(); } catch { /* ignore */ }
+      codexLoginHandle = null;
+    }
+    codexLoginState = {
+      active: false,
+      mode: null,
+      status: 'idle',
+      url: '',
+      code: '',
+      message: '',
+      updated_at: Date.now(),
+    };
+    return jsonResponse({ ok: true, login: codexLoginState });
   }, 'POST');
 
   app.api('/api/engines/model-params', async (data, ctx) => {
@@ -544,7 +617,9 @@ export async function startSidecarApp(launcher?: DirectLauncher) {
     return jsonResponse({
       ok: true,
       ...rt,
-      progress: runtimeProgress,
+      progress: summarizeRuntimeProgress(),
+      progress_by_backend: runtimeProgressByBackend,
+      codex_login: codexLoginState,
       gateways: gw.gateways,
       engine_models: engineModels,
       running_counts: {
@@ -563,16 +638,97 @@ export async function startSidecarApp(launcher?: DirectLauncher) {
     });
   }, 'GET');
 
-  // --- Runtimes & Upstream Watcher API ---
-  let runtimeProgress: RuntimeInstallProgress = {
+  // --- Runtimes & Upstream Watcher API (Per-Backend Non-Blocking Async) ---
+  const makeIdleProgress = (backend: BackendId): RuntimeInstallProgress => ({
     active: false,
-    backend: null,
+    backend,
     stage: 'idle',
     message: '',
     pct: 0,
     updated_at: 0,
+  });
+  const runtimeProgressByBackend: RuntimeProgressMap = {
+    codex: makeIdleProgress('codex'),
+    dsh: makeIdleProgress('dsh'),
   };
-  let runtimeOpInFlight: Promise<unknown> | null = null;
+  const runtimeOpInFlight: Partial<Record<BackendId, Promise<void>>> = {};
+
+  const summarizeRuntimeProgress = (): RuntimeInstallProgress & { progress_by_backend: RuntimeProgressMap } => {
+    const entries = [runtimeProgressByBackend.dsh, runtimeProgressByBackend.codex];
+    const activeOnes = entries.filter((p) => p.active);
+    if (activeOnes.length > 0) {
+      const avgPct = Math.round(activeOnes.reduce((s, p) => s + (p.pct || 0), 0) / activeOnes.length);
+      const latest = activeOnes.sort((a, b) => b.updated_at - a.updated_at)[0];
+      return {
+        active: true,
+        backend: activeOnes.length > 1 ? 'all' : latest.backend,
+        stage: latest.stage,
+        message: latest.message,
+        pct: avgPct,
+        updated_at: latest.updated_at,
+        progress_by_backend: { ...runtimeProgressByBackend },
+      };
+    }
+    const recent = [...entries].sort((a, b) => b.updated_at - a.updated_at)[0];
+    return {
+      ...recent,
+      progress_by_backend: { ...runtimeProgressByBackend },
+    };
+  };
+
+  const launchBackendInstallAsync = (backend: BackendId): boolean => {
+    if (runtimeOpInFlight[backend]) return false;
+    const dataDir = resolveDataDir();
+    runtimeProgressByBackend[backend] = {
+      active: true,
+      backend,
+      stage: 'cleaning',
+      message: `Preparing ${backend}...`,
+      pct: 8,
+      updated_at: Date.now(),
+    };
+    runtimeOpInFlight[backend] = (async () => {
+      try {
+        const res = await installOrUpgradeBackend(backend, {
+          dataDir,
+          pluginRoot: PLUGIN_ROOT,
+          onProgress: (p) => {
+            runtimeProgressByBackend[backend] = p;
+          },
+        });
+        invalidateDoctorCache();
+        try {
+          await checkAllRuntimesStatus({ dataDir, pluginRoot: PLUGIN_ROOT, force: true });
+        } catch {
+          // ignore status refresh transient error
+        }
+        runtimeProgressByBackend[backend] = {
+          active: false,
+          backend,
+          stage: res.ok ? 'done' : 'error',
+          message: res.ok ? 'Ready' : (res.error || 'Install failed'),
+          pct: res.ok ? 100 : 0,
+          ...(!res.ok && res.error ? { error: res.error } : {}),
+          updated_at: Date.now(),
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        invalidateDoctorCache();
+        runtimeProgressByBackend[backend] = {
+          active: false,
+          backend,
+          stage: 'error',
+          message: msg,
+          pct: 0,
+          error: msg,
+          updated_at: Date.now(),
+        };
+      } finally {
+        delete runtimeOpInFlight[backend];
+      }
+    })();
+    return true;
+  };
 
   app.api('/api/runtimes', async (data) => {
     const status = await checkAllRuntimesStatus({
@@ -580,7 +736,12 @@ export async function startSidecarApp(launcher?: DirectLauncher) {
       pluginRoot: PLUGIN_ROOT,
       force: truthy(data?.refresh),
     });
-    return jsonResponse({ ok: true, ...status, progress: runtimeProgress });
+    return jsonResponse({
+      ok: true,
+      ...status,
+      progress: summarizeRuntimeProgress(),
+      progress_by_backend: runtimeProgressByBackend,
+    });
   }, 'GET');
 
   app.api('/api/runtimes/check', async () => {
@@ -590,41 +751,15 @@ export async function startSidecarApp(launcher?: DirectLauncher) {
       force: true,
     });
     invalidateDoctorCache();
-    return jsonResponse({ ok: true, ...status });
+    return jsonResponse({
+      ok: true,
+      ...status,
+      progress: summarizeRuntimeProgress(),
+      progress_by_backend: runtimeProgressByBackend,
+    });
   }, 'POST');
 
-  app.api('/api/runtimes/progress', async () => jsonResponse(runtimeProgress), 'GET');
-
-  const runRuntimeInstall = async (backends: BackendId[]) => {
-    if (runtimeOpInFlight) return runtimeOpInFlight;
-    const dataDir = resolveDataDir();
-    runtimeOpInFlight = (async () => {
-      const results = [];
-      for (const b of backends) {
-        const res = await installOrUpgradeBackend(b, {
-          dataDir,
-          pluginRoot: PLUGIN_ROOT,
-          onProgress: (p) => { runtimeProgress = p; },
-        });
-        results.push(res);
-      }
-      invalidateDoctorCache();
-      const status = await checkAllRuntimesStatus({ dataDir, pluginRoot: PLUGIN_ROOT, force: true });
-      runtimeProgress = {
-        active: false,
-        backend: backends.length > 1 ? 'all' : backends[0],
-        stage: results.every((r) => r.ok) ? 'done' : 'error',
-        message: results.every((r) => r.ok) ? 'Ready' : (results.find((r) => !r.ok)?.error || 'Install failed'),
-        pct: results.every((r) => r.ok) ? 100 : 0,
-        ...(results.some((r) => !r.ok) ? { error: results.find((r) => !r.ok)?.error } : {}),
-        updated_at: Date.now(),
-      };
-      return { ok: results.every((r) => r.ok), results, ...status };
-    })().finally(() => {
-      runtimeOpInFlight = null;
-    });
-    return runtimeOpInFlight;
-  };
+  app.api('/api/runtimes/progress', async () => jsonResponse(summarizeRuntimeProgress()), 'GET');
 
   app.api('/api/runtimes/install', async (data, ctx) => {
     const payload = mergePayload(data, ctx);
@@ -632,8 +767,14 @@ export async function startSidecarApp(launcher?: DirectLauncher) {
     if (!BACKEND_IDS.includes(backend)) {
       return jsonResponse({ ok: false, error: 'invalid_backend', message: `Unsupported backend: ${backend}` }, 400);
     }
-    const res = await runRuntimeInstall([backend]);
-    return jsonResponse(res);
+    const started = launchBackendInstallAsync(backend);
+    return jsonResponse({
+      ok: true,
+      started,
+      backends: [backend],
+      progress: summarizeRuntimeProgress(),
+      progress_by_backend: runtimeProgressByBackend,
+    });
   }, 'POST');
 
   app.api('/api/runtimes/upgrade', async (data, ctx) => {
@@ -642,16 +783,31 @@ export async function startSidecarApp(launcher?: DirectLauncher) {
     if (!BACKEND_IDS.includes(backend)) {
       return jsonResponse({ ok: false, error: 'invalid_backend', message: `Unsupported backend: ${backend}` }, 400);
     }
-    const res = await runRuntimeInstall([backend]);
-    return jsonResponse(res);
+    const started = launchBackendInstallAsync(backend);
+    return jsonResponse({
+      ok: true,
+      started,
+      backends: [backend],
+      progress: summarizeRuntimeProgress(),
+      progress_by_backend: runtimeProgressByBackend,
+    });
   }, 'POST');
 
   app.api('/api/runtimes/upgrade-all', async () => {
     const dataDir = resolveDataDir();
     const cur = await checkAllRuntimesStatus({ dataDir, pluginRoot: PLUGIN_ROOT, force: false });
-    const targets = BACKEND_IDS.filter((id) => cur.backends[id].update_available || cur.backends[id].source === 'managed');
-    const res = await runRuntimeInstall(targets.length ? targets : [...BACKEND_IDS]);
-    return jsonResponse(res);
+    const targets = BACKEND_IDS.filter((id) => cur.backends[id].update_available || !cur.backends[id].found);
+    const launchList = targets.length ? targets : [...BACKEND_IDS];
+    for (const id of launchList) {
+      launchBackendInstallAsync(id);
+    }
+    return jsonResponse({
+      ok: true,
+      started: true,
+      backends: launchList,
+      progress: summarizeRuntimeProgress(),
+      progress_by_backend: runtimeProgressByBackend,
+    });
   }, 'POST');
 
   app.api('/api/runtimes/remove', async (data, ctx) => {
@@ -674,8 +830,43 @@ export async function startSidecarApp(launcher?: DirectLauncher) {
   const quotaDataDir = resolveDataDir();
   let cachedQuota: QuotaSnapshot | null = null;
   let lastFullQuota: CodexQuota | null = null;
+  let lastQuotaAt = 0;
+  let quotaRefreshPromise: Promise<CodexQuota> | null = null;
   let wakeInFlight = false;
   let resumedAt = -Infinity;
+
+  const isCodexAuthedFast = () => (
+    Boolean(process.env.OPENAI_API_KEY?.trim())
+    || existsSync(join(resolveCodexHome(process.env, quotaDataDir), 'auth.json'))
+  );
+
+  const emptyQuotaResponse = () => {
+    const zero = {
+      total_tokens: 0,
+      input_tokens: 0,
+      cached_input_tokens: 0,
+      output_tokens: 0,
+      calls: 0,
+      spend_usd: null,
+      cost_partial: false,
+      weekly_percent: null,
+    };
+    return {
+      logged_in: false,
+      plan_type: null,
+      observed_at: null,
+      live_synced: false,
+      five_hour: null,
+      weekly: null,
+      credits: null,
+      overview: { today: { ...zero }, '7d': { ...zero }, '30d': { ...zero }, all: { ...zero } },
+      daily: [],
+      hourly_today: [],
+      cycles: [],
+      models_catalog: [],
+      quota_guard: null,
+    };
+  };
 
   function wakeStatusPayload() {
     return buildCodexWakePayload(loadWakeState(quotaDataDir), lastFullQuota, { inFlight: wakeInFlight });
@@ -702,22 +893,54 @@ export async function startSidecarApp(launcher?: DirectLauncher) {
   }
 
   async function refreshQuota(forceRefresh: boolean) {
-    const quota = await readCodexQuota(Date.now(), { dataDir: quotaDataDir, pluginRoot: PLUGIN_ROOT, forceRefresh });
-    lastFullQuota = quota;
-    if (quota.observed_at !== null && quota.observed_at > resumedAt
-      && quota.observed_at >= (cachedQuota?.observed_at ?? -Infinity)) {
-      const { five_hour, weekly, credits, observed_at } = quota;
-      cachedQuota = { five_hour, weekly, credits, observed_at };
+    if (!isCodexAuthedFast()) {
+      lastFullQuota = null;
+      cachedQuota = null;
+      lastQuotaAt = 0;
+      return emptyQuotaResponse() as unknown as CodexQuota;
     }
-    return quota;
+    if (!forceRefresh && quotaRefreshPromise) return quotaRefreshPromise;
+    const p = readCodexQuota(Date.now(), { dataDir: quotaDataDir, pluginRoot: PLUGIN_ROOT, forceRefresh })
+      .then((quota) => {
+        lastFullQuota = quota;
+        lastQuotaAt = Date.now();
+        if (quota.observed_at !== null && quota.observed_at > resumedAt
+          && quota.observed_at >= (cachedQuota?.observed_at ?? -Infinity)) {
+          const { five_hour, weekly, credits, observed_at } = quota;
+          cachedQuota = { five_hour, weekly, credits, observed_at };
+        }
+        return quota;
+      })
+      .finally(() => {
+        if (quotaRefreshPromise === p) quotaRefreshPromise = null;
+      });
+    quotaRefreshPromise = p;
+    return p;
   }
 
   app.api('/api/quota', async (data) => {
-    const quota = await refreshQuota(truthy(data?.refresh));
-    syncQuotaGuard(quotaDataDir, PLUGIN_ROOT, cachedQuota);
-    invalidateDoctorCache();
+    if (!isCodexAuthedFast()) {
+      return emptyQuotaResponse();
+    }
+    const force = truthy(data?.refresh);
+    let quota: CodexQuota;
+    if (!force && lastFullQuota && Date.now() - lastQuotaAt < 60_000) {
+      quota = lastFullQuota;
+    } else if (!force && !lastFullQuota) {
+      quota = await readCodexQuota(Date.now(), { dataDir: quotaDataDir, pluginRoot: PLUGIN_ROOT, skipLive: true });
+      lastFullQuota = quota;
+      lastQuotaAt = Date.now();
+      void refreshQuota(false).catch(() => {});
+    } else {
+      quota = await refreshQuota(force);
+    }
+    const prevGuard = readQuotaGuard(quotaDataDir, -Infinity);
+    const nextGuard = syncQuotaGuard(quotaDataDir, PLUGIN_ROOT, cachedQuota);
+    if (!isDeepStrictEqual(prevGuard, nextGuard)) {
+      invalidateDoctorCache();
+    }
     scheduleCodexAutoWake(quota);
-    return { ...quota, quota_guard: readQuotaGuard(quotaDataDir) };
+    return { ...quota, logged_in: true, quota_guard: readQuotaGuard(quotaDataDir) };
   }, 'GET');
 
   app.api('/api/quota/guard/resume', () => {
@@ -1096,7 +1319,6 @@ export async function startSidecarApp(launcher?: DirectLauncher) {
       if (
         truthy(process.env.AGY_HUB_DISABLE_UPSTREAM_CHECK)
         || truthy(process.env.AGY_HUB_DISABLE_AUTO_PULL)
-        || runtimeOpInFlight
       ) {
         return;
       }
@@ -1104,13 +1326,12 @@ export async function startSidecarApp(launcher?: DirectLauncher) {
       if (!cfg.auto_update_engines) return;
       const status = await checkAllRuntimesStatus({ dataDir: quotaDataDir, pluginRoot: PLUGIN_ROOT, force: false });
       const activeRuns = liveRuns(quotaDataDir).filter((r) => r.status === 'running');
-      const toUpgrade = BACKEND_IDS.filter((id) => {
+      for (const id of BACKEND_IDS) {
+        if (runtimeOpInFlight[id]) continue;
         const info = status.backends[id];
-        if (!info || info.source !== 'managed' || !info.update_available) return false;
-        return !activeRuns.some((r) => r.backend === id);
-      });
-      if (toUpgrade.length > 0) {
-        await runRuntimeInstall(toUpgrade);
+        if (!info || info.source !== 'managed' || !info.update_available) continue;
+        if (activeRuns.some((r) => r.backend === id)) continue;
+        launchBackendInstallAsync(id);
       }
     } catch (err) {
       console.error('Could not reconcile engine updates:', err);

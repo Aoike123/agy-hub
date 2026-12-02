@@ -120,7 +120,32 @@ export function buildUpdateBannerState(state: AppState, t: Translator): UpdateBa
     };
   }
 
+  const runtimeEntries = Object.values(state.runtimesProgressByBackend || {});
+  const activeRuntimes = runtimeEntries.filter((p) => p && p.active);
+  const topRtProg = activeRuntimes.length > 0
+    ? {
+        active: true,
+        pct: Math.round(activeRuntimes.reduce((s, p) => s + (p.pct || 0), 0) / activeRuntimes.length),
+      }
+    : (state.runtimesProgress?.active ? state.runtimesProgress : null);
+
   if (!info || !info.update_available || !latest || state.dismissedUpdateVersion === latest) {
+    if (topRtProg && topRtProg.active) {
+      const pct = Math.max(0, Math.min(100, Math.round(topRtProg.pct || 0)));
+      const label = t('engineBannerUpdating');
+      const pctText = `${pct}%`;
+      return {
+        visible: true,
+        isErr: false,
+        isProgress: true,
+        html: `<div class="update-head"><span class="update-msg num"><span class="spin" aria-hidden="true"></span><span class="ellipsis" data-update-label>${esc(label)}</span></span><span class="update-acts"><span class="update-pct num" data-update-pct>${esc(pctText)}</span></span></div>`
+          + `<div class="update-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><div class="update-progress-fill" style="width:${pct}%"></div></div>`,
+        progressLabel: label,
+        progressPct: pct,
+        progressPctText: pctText,
+        progressDone: pct >= 100,
+      };
+    }
     const outdated = state.runtimes
       ? (['codex', 'dsh'] as const).filter((id) => state.runtimes?.[id]?.update_available)
       : [];

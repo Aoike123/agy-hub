@@ -38,13 +38,47 @@ export const PROVIDER_TEMPLATES: Record<ProviderTemplateId, { labelKey: 'dshTplD
   },
 };
 
-function renderEngineProgress(backend: BackendId, state: AppState): string {
-  const prog = state.runtimesProgress;
-  if (!prog || !prog.active || (prog.backend !== backend && prog.backend !== 'all')) return '';
-  const pct = Math.max(4, Math.min(100, prog.pct || 0));
+function getBackendProgress(backend: BackendId, state: AppState) {
+  const byMap = state.runtimesProgressByBackend?.[backend];
+  if (byMap && (byMap.active || byMap.stage === 'error' || byMap.updated_at > 0)) {
+    return byMap;
+  }
+  const top = state.runtimesProgress;
+  if (top && (top.backend === backend || top.backend === 'all') && (top.active || top.stage === 'error')) {
+    return top;
+  }
+  return null;
+}
+
+function formatProgressStageLabel(stage: string, pct: number, t: Translator): string {
+  if (stage === 'cleaning') return t('engineStageCleaning');
+  if (stage === 'verifying') return t('engineStageVerifying');
+  if (stage === 'done') return t('engineStageDone');
+  return `${t('engineStageInstalling')}${pct > 0 ? '' : ''}`;
+}
+
+function renderEngineProgress(backend: BackendId, state: AppState, t: Translator): string {
+  const prog = getBackendProgress(backend, state);
+  if (!prog) return '';
+  if (prog.stage === 'error' && !prog.active) {
+    const errTxt = (prog.error || prog.message || '').trim();
+    return errTxt
+      ? `<div class="eng-prog-err" data-testid="rt-progress-err-${backend}">${esc(errTxt)}</div>`
+      : '';
+  }
+  if (!prog.active) return '';
+  const pct = Math.max(4, Math.min(100, Math.round(prog.pct || 0)));
+  const countMatch = String(prog.message || '').match(/\((\d+)\)/);
+  const stageText = formatProgressStageLabel(prog.stage, pct, t) + (countMatch ? ` (${countMatch[1]})` : '');
   return [
-    '<div class="eng-prog-track" data-testid="rt-progress">',
-    `  <div class="eng-prog-fill" style="width:${pct}%"></div>`,
+    `<div class="eng-prog-wrap" data-testid="rt-progress-${backend}">`,
+    '  <div class="eng-prog-head">',
+    `    <span class="ellipsis"><span class="spin" aria-hidden="true"></span> ${esc(stageText)}</span>`,
+    `    <span class="num">${pct}%</span>`,
+    '  </div>',
+    '  <div class="eng-prog-track" data-testid="rt-progress">',
+    `    <div class="eng-prog-fill" style="width:${pct}%"></div>`,
+    '  </div>',
     '</div>',
   ].join('\n');
 }
@@ -107,11 +141,16 @@ export function renderEnginesPane(state: AppState, t: Translator): string {
   const codexInfo = overview?.backends?.codex ?? state.runtimes?.codex;
   const dshInfo = overview?.backends?.dsh ?? state.runtimes?.dsh;
   const engineEnabled = overview?.engine_enabled ?? state.doctor?.defaults?.engine_enabled ?? { codex: true, dsh: true };
-  const busyRt = Boolean(state.runtimesProgress?.active);
+  const codexProg = getBackendProgress('codex', state);
+  const dshProg = getBackendProgress('dsh', state);
+  const codexBusy = Boolean(codexProg?.active);
+  const dshBusy = Boolean(dshProg?.active);
 
   const codexDoc = state.doctor?.backends?.codex;
   const codexAuthed = Boolean(codexDoc?.authenticated);
   const hostLoginAvail = Boolean(overview?.host_codex_login_available);
+  const codexLogin = state.codexLogin;
+  const codexLoginBusy = Boolean(codexLogin?.active);
   const dshModelSet = new Set(
     state.gateways
       .filter((g) => g.protocol !== 'native-oauth')
@@ -128,16 +167,20 @@ export function renderEnginesPane(state: AppState, t: Translator): string {
         .filter((slug) => slug && !dshModelSet.has(slug))
   ).slice(0, 6);
 
-  const codexActionBtn = !codexInfo?.found
-    ? `<button type="button" class="btn-xs btn-primary" data-action="rt-install" data-backend="codex" data-testid="rt-install-codex"${busyRt ? ' disabled' : ''}>${esc(t('enginesInstallBtn'))}</button>`
+  const codexActionBtn = !codexInfo?.found || codexBusy
+    ? !codexInfo?.found
+      ? `<button type="button" class="btn-xs btn-primary" data-action="rt-install" data-backend="codex" data-testid="rt-install-codex"${codexBusy ? ' disabled' : ''}>${codexBusy ? `<span class="spin" aria-hidden="true"></span> ${esc(t('enginesInstallingBtn'))} ${Math.round(codexProg?.pct || 0)}%` : esc(t('enginesInstallBtn'))}</button>`
+      : `<button type="button" class="btn-xs btn-primary" data-action="rt-upgrade" data-backend="codex" data-testid="rt-upgrade-codex" disabled><span class="spin" aria-hidden="true"></span> ${esc(t('enginesUpdatingBtn'))} ${Math.round(codexProg?.pct || 0)}%</button>`
     : codexInfo.update_available
-      ? `<button type="button" class="btn-xs btn-primary" data-action="rt-upgrade" data-backend="codex" data-testid="rt-upgrade-codex"${busyRt ? ' disabled' : ''}>${esc(t('enginesUpdateBtn'))}</button>`
+      ? `<button type="button" class="btn-xs btn-primary" data-action="rt-upgrade" data-backend="codex" data-testid="rt-upgrade-codex">${esc(t('enginesUpdateBtn'))}</button>`
       : '';
 
-  const dshActionBtn = !dshInfo?.found
-    ? `<button type="button" class="btn-xs btn-primary" data-action="rt-install" data-backend="dsh" data-testid="rt-install-dsh"${busyRt ? ' disabled' : ''}>${esc(t('enginesInstallBtn'))}</button>`
+  const dshActionBtn = !dshInfo?.found || dshBusy
+    ? !dshInfo?.found
+      ? `<button type="button" class="btn-xs btn-primary" data-action="rt-install" data-backend="dsh" data-testid="rt-install-dsh"${dshBusy ? ' disabled' : ''}>${dshBusy ? `<span class="spin" aria-hidden="true"></span> ${esc(t('enginesInstallingBtn'))} ${Math.round(dshProg?.pct || 0)}%` : esc(t('enginesInstallBtn'))}</button>`
+      : `<button type="button" class="btn-xs btn-primary" data-action="rt-upgrade" data-backend="dsh" data-testid="rt-upgrade-dsh" disabled><span class="spin" aria-hidden="true"></span> ${esc(t('enginesUpdatingBtn'))} ${Math.round(dshProg?.pct || 0)}%</button>`
     : dshInfo.update_available
-      ? `<button type="button" class="btn-xs btn-primary" data-action="rt-upgrade" data-backend="dsh" data-testid="rt-upgrade-dsh"${busyRt ? ' disabled' : ''}>${esc(t('enginesUpdateBtn'))}</button>`
+      ? `<button type="button" class="btn-xs btn-primary" data-action="rt-upgrade" data-backend="dsh" data-testid="rt-upgrade-dsh">${esc(t('enginesUpdateBtn'))}</button>`
       : '';
 
   const dshProviders = state.gateways.filter((g) => g.protocol !== 'native-oauth');
@@ -145,8 +188,48 @@ export function renderEnginesPane(state: AppState, t: Translator): string {
     ? dshProviders.map((gw) => renderDshProviderRow(gw, state, t)).join('\n')
     : `<p class="meta" style="padding:8px 0;">${esc(t('dshNoProviders'))}</p>`;
 
-  const noteHtml = state.enginesNote
-    ? `<p class="${state.enginesNoteErr ? 'error' : 'ctrl-note'}" style="padding:8px 14px 0;margin:0;" data-testid="engines-note">${esc(state.enginesNote)}</p>`
+  const noticeText = state.enginesNote || state.runtimesNote;
+  const noticeErr = state.enginesNote ? state.enginesNoteErr : state.runtimesNoteErr;
+  const noteHtml = noticeText
+    ? `<p class="${noticeErr ? 'error' : 'ctrl-note'}" style="padding:8px 14px 0;margin:0;" data-testid="engines-note">${esc(noticeText)}</p>`
+    : '';
+
+  const codexAcctActs = codexAuthed
+    ? [
+        `<button type="button" class="quiet-btn" data-action="codex-login" data-mode="browser" data-testid="codex-login-btn"${codexLoginBusy ? ' disabled' : ''}>${esc(t('codexSwitchAccountBtn'))}</button>`,
+        hostLoginAvail
+          ? `<button type="button" class="quiet-btn" data-action="import-codex-login" data-testid="import-codex-login-btn"${state.codexImporting ? ' disabled' : ''}>${esc(state.codexImporting ? t('codexImportingBtn') : t('codexImportLoginBtn'))}</button>`
+          : '',
+      ].filter(Boolean).join('')
+    : [
+        codexInfo?.found
+          ? `<button type="button" class="btn-xs btn-primary" data-action="codex-login" data-mode="browser" data-testid="codex-login-btn"${codexLoginBusy ? ' disabled' : ''}>${esc(t('codexLoginBtn'))}</button>`
+          : '',
+        codexInfo?.found
+          ? `<button type="button" class="quiet-btn" data-action="codex-login" data-mode="device" data-testid="codex-device-login-btn"${codexLoginBusy ? ' disabled' : ''}>${esc(t('codexDeviceLoginBtn'))}</button>`
+          : '',
+        hostLoginAvail
+          ? `<button type="button" class="quiet-btn" data-action="import-codex-login" data-testid="import-codex-login-btn"${state.codexImporting ? ' disabled' : ''}>${esc(state.codexImporting ? t('codexImportingBtn') : t('codexImportLoginBtn'))}</button>`
+          : '',
+      ].filter(Boolean).join('');
+
+  const codexLoginBoxHtml = codexLogin && (codexLogin.active || codexLogin.status === 'error')
+    ? [
+        `<div class="codex-login-box${codexLogin.status === 'error' ? ' is-err' : ''}" data-testid="codex-login-box">`,
+        '  <div class="codex-login-top">',
+        `    <span class="ellipsis">${codexLogin.active ? '<span class="spin" aria-hidden="true"></span> ' : ''}${esc(codexLogin.status === 'error' ? (codexLogin.error || codexLogin.message) : (codexLogin.message || t('codexLoginPending')))}</span>`,
+        codexLogin.active
+          ? `    <button type="button" class="quiet-btn" data-action="codex-login-cancel">${esc(t('codexLoginCancel'))}</button>`
+          : '',
+        '  </div>',
+        codexLogin.code
+          ? `<div class="codex-login-code-row"><span class="dim">${esc(t('codexLoginDeviceHint'))}</span><code class="codex-login-code num" data-copy-text="${esc(codexLogin.code)}">${esc(codexLogin.code)}</code></div>`
+          : '',
+        codexLogin.url
+          ? `<div class="codex-login-url-row"><a class="inline-link-btn" href="${esc(codexLogin.url)}" target="_blank" rel="noopener noreferrer">${esc(t('codexLoginOpenUrl'))} ↗</a></div>`
+          : '',
+        '</div>',
+      ].filter(Boolean).join('\n')
     : '';
 
   return [
@@ -167,13 +250,12 @@ export function renderEnginesPane(state: AppState, t: Translator): string {
     '        </button>',
     '      </div>',
     '    </div>',
-    renderEngineProgress('codex', state),
+    renderEngineProgress('codex', state, t),
     '    <div class="eng-acct-row">',
     `      <span>${esc(codexAuthed ? t('codexAccountSignedIn') : t('codexAccountSignedOut'))}</span>`,
-    hostLoginAvail
-      ? `<button type="button" class="quiet-btn" data-action="import-codex-login" data-testid="import-codex-login-btn"${state.codexImporting ? ' disabled' : ''}>${esc(state.codexImporting ? t('codexImportingBtn') : t('codexImportLoginBtn'))}</button>`
-      : '',
+    `      <div class="codex-acct-acts">${codexAcctActs}</div>`,
     '    </div>',
+    codexLoginBoxHtml,
     codexModels.length > 0
       ? `<div class="eng-model-tags">${codexModels.map((m) => `<span class="eng-model-tag">${esc(m)}</span>`).join('')}</div>`
       : '',
@@ -193,7 +275,7 @@ export function renderEnginesPane(state: AppState, t: Translator): string {
     '        </button>',
     '      </div>',
     '    </div>',
-    renderEngineProgress('dsh', state),
+    renderEngineProgress('dsh', state, t),
     '    <div class="dsh-sub-head">',
     `      <span>${esc(t('dshProvidersTitle'))} <span class="num">(${dshProviders.length})</span></span>`,
     `      <button type="button" class="btn-xs" data-action="dsh-add-provider" data-testid="gw-add-btn">${esc(t('dshAddProviderBtn'))}</button>`,

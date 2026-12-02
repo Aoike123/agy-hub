@@ -324,6 +324,21 @@ export function importHostCodexLoginApi(): Promise<{ ok: boolean; imported_files
   return postJson<{ ok: boolean; imported_files?: string[]; error?: string }>('/api/engines/codex/import-login', {});
 }
 
+export function startCodexLoginApi(payload: {
+  mode?: 'browser' | 'device' | 'api_key';
+  api_key?: string;
+} = {}): Promise<{ ok: boolean; login?: import('./types.js').CodexLoginStatus; error?: string; message?: string }> {
+  return postJson('/api/engines/codex/login', payload);
+}
+
+export function fetchCodexLoginStatusApi(): Promise<{ ok: boolean; login?: import('./types.js').CodexLoginStatus }> {
+  return getJson('/api/engines/codex/login/status');
+}
+
+export function cancelCodexLoginApi(): Promise<{ ok: boolean; login?: import('./types.js').CodexLoginStatus }> {
+  return postJson('/api/engines/codex/login/cancel', {});
+}
+
 export function saveEngineSettingsApi(payload: {
   engine_enabled?: Partial<Record<BackendId, boolean>>;
   auto_update_engines?: boolean;
@@ -335,12 +350,18 @@ export function saveEngineSettingsApi(payload: {
 
 export interface RuntimesApiResponse {
   ok: boolean;
-  checked_at: string;
-  registry: string;
-  backends: Record<BackendId, RuntimeBackendInfo>;
-  progress?: RuntimeInstallProgress;
+  started?: boolean;
+  checked_at?: string;
+  registry?: string;
+  backends?: Record<BackendId, RuntimeBackendInfo>;
+  progress?: RuntimeInstallProgress & { progress_by_backend?: Partial<Record<BackendId, RuntimeInstallProgress>> };
+  progress_by_backend?: Partial<Record<BackendId, RuntimeInstallProgress>>;
   results?: Array<{ ok: boolean; backend: BackendId; version?: string; error?: string }>;
 }
+
+export type RuntimeProgressApiResponse = RuntimeInstallProgress & {
+  progress_by_backend?: Partial<Record<BackendId, RuntimeInstallProgress>>;
+};
 
 export function fetchRuntimes(refresh = false): Promise<RuntimesApiResponse> {
   return getJson<RuntimesApiResponse>('/api/runtimes', refresh ? { refresh: 'true' } : undefined);
@@ -350,8 +371,8 @@ export function checkRuntimeUpdatesApi(): Promise<RuntimesApiResponse> {
   return postJson<RuntimesApiResponse>('/api/runtimes/check', {});
 }
 
-export function fetchRuntimeProgress(): Promise<RuntimeInstallProgress> {
-  return getJson<RuntimeInstallProgress>('/api/runtimes/progress');
+export function fetchRuntimeProgress(): Promise<RuntimeProgressApiResponse> {
+  return getJson<RuntimeProgressApiResponse>('/api/runtimes/progress');
 }
 
 export function installRuntimeApi(backend: BackendId): Promise<RuntimesApiResponse> {

@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { ALLOWED_REASONING_EFFORTS, loadRuntimeConfig, readHooksState } from './config.js';
 import { readJsonSafe } from './fs-atomic.js';
@@ -15,7 +15,7 @@ import {
 import { readQuotaGuard } from './quota-guard.js';
 import { collectStrictGuardPatterns, loadResponsibilities } from './responsibilities.js';
 import { checkAllRuntimesStatus } from './runtime-updater.js';
-import { buildModernCliEnv } from './runtimes.js';
+import { buildBackendSpawnSpec } from './runtimes.js';
 import { runSubprocess } from './subprocess.js';
 import type {
   BackendDoctorInfo,
@@ -93,7 +93,11 @@ export function readCodexModelsCatalog(cachePath?: string): ModelCatalogEntry[] 
 }
 
 function cleanAuthText(stdout: string, stderr: string, exitCode: number | null): string {
-  const lines = `${stdout}\n${stderr}`
+  const combined = `${stdout}\n${stderr}`;
+  if (/error loading configuration|CODEX_HOME points to|does not exist/i.test(combined)) {
+    return 'Not logged in';
+  }
+  const lines = combined
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean);
@@ -153,7 +157,11 @@ export async function runDoctor(options: {
   let codexAuthText = codexAuthed ? 'OPENAI_API_KEY set' : 'Not checked';
 
   if (!codexAuthed) {
-    const authJsonExists = existsSync(join(resolveCodexHome(env, dataDir), 'auth.json'));
+    const codexHome = resolveCodexHome(env, dataDir);
+    try {
+      mkdirSync(codexHome, { recursive: true });
+    } catch { /* ignore */ }
+    const authJsonExists = existsSync(join(codexHome, 'auth.json'));
     if (!codexInfo.found) {
       codexAuthed = false;
       codexAuthText = 'Codex CLI missing';
@@ -161,10 +169,16 @@ export async function runDoctor(options: {
       codexAuthed = authJsonExists;
       codexAuthText = authJsonExists ? 'Logged in (auth.json)' : 'Not logged in';
     } else {
-      const probeEnv = buildModernCliEnv({ ...env, CODEX_HOME: resolveCodexHome(env, dataDir) }, pluginRoot);
-      const authRes = await runSubprocess(codexInfo.bin, ['login', 'status'], {
-        timeoutMs: 1400,
-        env: probeEnv,
+      const spec = buildBackendSpawnSpec(codexInfo.bin, ['login', 'status'], {
+        backend: 'codex',
+        source: codexInfo.source,
+        dataDir,
+        pluginRoot,
+        env: { ...env, CODEX_HOME: codexHome },
+      });
+      const authRes = await runSubprocess(spec.command, spec.args, {
+        timeoutMs: 3000,
+        env: spec.env,
       });
       codexAuthed = authRes.exitCode === 0;
       codexAuthText = cleanAuthText(authRes.stdout, authRes.stderr, authRes.exitCode);

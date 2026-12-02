@@ -24,7 +24,11 @@ import {
   type ParamPriority,
 } from '../types.js';
 import { renderRolesPane } from './responsibilities.js';
-import { collectEffortOptions, renderModelOptionsHtml } from './status-strip.js';
+import {
+  collectEffortOptions,
+  renderIssueActionBtns,
+  renderModelOptionsHtml,
+} from './status-strip.js';
 
 export function renderTopBar(state: AppState, t: Translator): string {
   const isLive = state.activeTab === 'live';
@@ -124,9 +128,12 @@ export function renderConfigPane(state: AppState, t: Translator): string {
   const dshOk = Boolean(doc?.dsh_cli?.found);
   const authOk = Boolean(doc?.auth?.authenticated);
 
-  const issues = doc?.issues && doc.issues.length > 0
-    ? doc.issues.map((i) => fmtDoctorIssue(i, state.lang)).filter(Boolean)
+  const rawIssues = doc?.issues && doc.issues.length > 0
+    ? doc.issues
     : (state.doctorError ? [state.doctorError] : []);
+  const issues = rawIssues
+    .map((raw) => ({ raw, text: fmtDoctorIssue(raw, state.lang) }))
+    .filter((item) => Boolean(item.text));
 
   const diagItems: Array<{ label: string; ok: boolean; text: string }> = [
     { label: t('diagRuntime'), ok: true, text: fmtMode(mode, state.lang) },
@@ -219,7 +226,11 @@ export function renderConfigPane(state: AppState, t: Translator): string {
     '      </summary>',
     `      <ul class="diag-check-list" style="margin-top:8px;">${diagListHtml}</ul>`,
     issues.length > 0
-      ? `<div class="error" data-testid="doctor-issues" role="alert">${issues.map((i) => `<div>${esc(i)}</div>`).join('')}</div>`
+      ? `<div class="error" data-testid="doctor-issues" role="alert">${issues.map((item) => {
+          const btns = renderIssueActionBtns(item.raw, state, t)
+            || `<button type="button" class="btn-xs" data-action="goto-engines">${esc(t('issueGotoEngines'))}</button>`;
+          return `<div class="diag-issue-row"><span>${esc(item.text)}</span><div class="diag-issue-acts">${btns}</div></div>`;
+        }).join('')}</div>`
       : '',
     '    </details>',
     '  </section>',

@@ -359,3 +359,16 @@ export interface DoctorReport {
   models_catalog: ModelCatalogEntry[];
   issues: string[];
 }
+
+export type RuntimeProgressMap = Record<BackendId, RuntimeInstallProgress>;
+
+export interface CodexLoginStatus {
+  active: boolean;
+  mode: 'browser' | 'device' | 'api_key' | null;
+  status: 'idle' | 'pending' | 'done' | 'error';
+  url: string;
+  code: string;
+  message: string;
+  error?: string;
+  updated_at: number;
+}

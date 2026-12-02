@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import {
   chmodSync,
@@ -24,11 +25,12 @@ import {
   resolveHostCodexHome,
   resolvePluginRoot,
 } from './paths.js';
-import { runSubprocess } from './subprocess.js';
+import { decodeProcessOutput, runSubprocess } from './subprocess.js';
 import type {
   BackendId,
   BackendManifestEntry,
   BackendsManifest,
+  CodexLoginStatus,
   PackageVersionStatus,
   RuntimeBackendInfo,
   RuntimeInstallProgress,
@@ -631,6 +633,97 @@ export interface InstallBackendResult {
   error?: string;
 }
 
+function safeRmDir(targetPath: string): void {
+  try {
+    rmSync(targetPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  } catch {
+    // Ignore transient Windows Defender / handle release locks on temp staging dirs
+  }
+}
+
+async function pickFastestRegistryOrder(
+  registries: string[],
+  fetchFn: typeof fetch,
+): Promise<string[]> {
+  if (registries.length <= 1) return registries;
+  const timed = await Promise.all(
+    registries.map(async (reg, idx) => {
+      const started = performance.now();
+      try {
+        const resp = await fetchFn(`${reg}/-/ping`, {
+          method: 'GET',
+          signal: AbortSignal.timeout(2500),
+        });
+        if (!resp.ok) return { reg, idx, ms: 90_000 + idx };
+        return { reg, idx, ms: performance.now() - started };
+      } catch {
+        return { reg, idx, ms: 95_000 + idx };
+      }
+    }),
+  );
+  timed.sort((a, b) => a.ms - b.ms);
+  return timed.map((item) => item.reg);
+}
+
+function runNpmInstallStreaming(
+  command: string,
+  args: string[],
+  options: {
+    cwd: string;
+    env: NodeJS.ProcessEnv;
+    timeoutMs: number;
+    onFetchProgress: (fetchedCount: number) => void;
+  },
+): Promise<{ exitCode: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolvePromise) => {
+    const child = spawn(command, args, {
+      cwd: options.cwd,
+      env: options.env,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const outChunks: Buffer[] = [];
+    const errChunks: Buffer[] = [];
+    let fetchedCount = 0;
+    let settled = false;
+    const finish = (exitCode: number | null, extraErr?: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const stdout = decodeProcessOutput(Buffer.concat(outChunks));
+      const stderr = decodeProcessOutput(Buffer.concat(errChunks)) + (extraErr ? `\n${extraErr}` : '');
+      resolvePromise({ exitCode, stdout, stderr: stderr.trim() });
+    };
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch { /* ignore */ }
+      finish(124, `npm install timed out after ${Math.round(options.timeoutMs / 1000)}s`);
+    }, options.timeoutMs);
+
+    const inspectChunk = (buf: Buffer) => {
+      const text = decodeProcessOutput(buf);
+      const matches = text.match(/npm http fetch/gi);
+      if (matches && matches.length > 0) {
+        fetchedCount += matches.length;
+        options.onFetchProgress(fetchedCount);
+      }
+    };
+    child.stdout?.on('data', (chunk: Buffer) => {
+      outChunks.push(chunk);
+      inspectChunk(chunk);
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      errChunks.push(chunk);
+      inspectChunk(chunk);
+    });
+    child.on('error', (err) => {
+      finish(1, err.message);
+    });
+    child.on('exit', (code) => {
+      finish(code);
+    });
+  });
+}
+
 export async function installOrUpgradeBackend(
   backend: BackendId,
   options: {
@@ -670,7 +763,10 @@ export async function installOrUpgradeBackend(
     emit('cleaning', `Preparing staged update for ${backend}...`, 12);
     mkdirSync(stagingDir, { recursive: true });
 
-    const registries = resolveRegistryCandidates(env);
+    const rawRegistries = resolveRegistryCandidates(env);
+    const registries = options.runCommand
+      ? rawRegistries.slice(0, 1)
+      : await pickFastestRegistryOrder(rawRegistries, fetchFn);
     const resolvedNode = resolveModernNodeAndNpm(pluginRoot, dataDir);
     let npmCli = resolvedNode.npmCli;
     if (!npmCli) {
@@ -691,11 +787,12 @@ export async function installOrUpgradeBackend(
 
     let installedOk = false;
     let lastErr = '';
-    const regList = options.runCommand ? registries.slice(0, 1) : registries;
 
-    for (let i = 0; i < regList.length; i += 1) {
-      const reg = regList[i];
-      emit('installing', `Downloading ${pkgSpecs.join(', ')}...`, Math.min(72, 40 + i * 16));
+    for (let i = 0; i < registries.length; i += 1) {
+      const reg = registries[i];
+      let currentPct = Math.min(45, 36 + i * 5);
+      let fetchedPackages = 0;
+      emit('installing', `Downloading ${pkgSpecs.join(', ')}...`, currentPct);
       const npmArgs = [
         npmCli,
         'install',
@@ -703,20 +800,52 @@ export async function installOrUpgradeBackend(
         stagingDir,
         '--registry',
         reg,
+        '--prefer-offline',
+        '--loglevel=http',
+        '--fetch-retries=2',
+        '--fetch-retry-mintimeout=2000',
+        '--fetch-retry-maxtimeout=10000',
         ...manifest.npm_install_flags,
         ...pkgSpecs,
       ];
-      const installRes = await runFn(resolvedNode.nodeBin, npmArgs, {
-        cwd: stagingDir,
-        env: childEnv,
-        timeoutMs: 180_000,
-      });
+      const tickTimer = setInterval(() => {
+        if (currentPct < 79) {
+          currentPct = Math.min(79, currentPct + 2);
+          const countHint = fetchedPackages > 0 ? ` (${fetchedPackages})` : '';
+          emit('installing', `Downloading ${pkgSpecs.join(', ')}${countHint}...`, currentPct);
+        }
+      }, 1200);
+      tickTimer.unref?.();
+      let installRes: { exitCode: number | null; stdout: string; stderr: string };
+      try {
+        installRes = options.runCommand
+          ? await runFn(resolvedNode.nodeBin, npmArgs, {
+              cwd: stagingDir,
+              env: childEnv,
+              timeoutMs: 420_000,
+            })
+          : await runNpmInstallStreaming(resolvedNode.nodeBin, npmArgs, {
+              cwd: stagingDir,
+              env: childEnv,
+              timeoutMs: 420_000,
+              onFetchProgress: (count) => {
+                fetchedPackages = count;
+                const mapped = Math.min(78, 38 + Math.round(Math.min(1, count / (backend === 'dsh' ? 90 : 12)) * 40));
+                if (mapped > currentPct) {
+                  currentPct = mapped;
+                  emit('installing', `Downloading ${pkgSpecs.join(', ')} (${count})...`, currentPct);
+                }
+              },
+            });
+      } finally {
+        clearInterval(tickTimer);
+      }
       if (installRes.exitCode === 0) {
         installedOk = true;
         break;
       }
       lastErr = (installRes.stderr || installRes.stdout || `npm exited with code ${installRes.exitCode}`).trim();
-      rmSync(join(stagingDir, 'node_modules'), { recursive: true, force: true });
+      safeRmDir(join(stagingDir, 'node_modules'));
     }
 
     if (!installedOk) {
@@ -730,7 +859,7 @@ export async function installOrUpgradeBackend(
     if (backend === 'dsh') {
       const webAppPkg = join(stagingDir, 'node_modules', '@deepseek-ai', 'dsh-web-app');
       if (existsSync(webAppPkg)) {
-        rmSync(webAppPkg, { recursive: true, force: true });
+        safeRmDir(webAppPkg);
       }
     }
 
@@ -775,7 +904,7 @@ export async function installOrUpgradeBackend(
     try {
       if (hadOld) renameSync(targetDir, oldRecycle);
       renameSync(stagingDir, targetDir);
-      if (hadOld) rmSync(oldRecycle, { recursive: true, force: true });
+      if (hadOld) safeRmDir(oldRecycle);
     } catch (swapErr) {
       if (hadOld && existsSync(oldRecycle) && !existsSync(targetDir)) {
         try { renameSync(oldRecycle, targetDir); } catch { /* ignore */ }
@@ -807,8 +936,159 @@ export async function installOrUpgradeBackend(
     emit('error', msg, 0, msg);
     return { ok: false, backend, installed_version: null, bin: '', packages: [], error: msg };
   } finally {
-    rmSync(stagingDir, { recursive: true, force: true });
+    safeRmDir(stagingDir);
   }
+}
+
+function stripAnsi(s: string): string {
+  // eslint-disable-next-line no-control-regex
+  return s.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '').replace(/\x1b\][^\x07]*\x07/g, '');
+}
+
+export function startCodexLoginProcess(options: {
+  mode: 'browser' | 'device' | 'api_key';
+  apiKey?: string;
+  dataDir?: string;
+  pluginRoot?: string;
+  env?: NodeJS.ProcessEnv;
+  onUpdate: (status: CodexLoginStatus) => void;
+  onComplete?: () => void;
+}): { cancel: () => void } {
+  const env = options.env || process.env;
+  const dataDir = options.dataDir || resolveDataDir(env);
+  const pluginRoot = options.pluginRoot || resolvePluginRoot(env);
+  const codexHome = resolveCodexHome(env, dataDir);
+  try {
+    mkdirSync(codexHome, { recursive: true });
+  } catch { /* ignore */ }
+
+  const resolved = resolveBackendBinary('codex', { dataDir, pluginRoot, env });
+  if (!resolved.found) {
+    options.onUpdate({
+      active: false,
+      mode: options.mode,
+      status: 'error',
+      url: '',
+      code: '',
+      message: 'Codex CLI is not installed yet.',
+      error: 'Codex CLI is not installed yet.',
+      updated_at: Date.now(),
+    });
+    return { cancel: () => {} };
+  }
+
+  const args = options.mode === 'device'
+    ? ['login', '--device-auth']
+    : options.mode === 'api_key'
+      ? ['login', '--with-api-key']
+      : ['login'];
+  const spec = buildBackendSpawnSpec(resolved.bin, args, {
+    backend: 'codex',
+    source: resolved.source,
+    dataDir,
+    pluginRoot,
+    env: { ...env, CODEX_HOME: codexHome },
+  });
+
+  const child = spawn(spec.command, spec.args, {
+    env: spec.env,
+    windowsHide: true,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  if (options.mode === 'api_key') {
+    child.stdin?.write(`${String(options.apiKey || '').trim()}\n`);
+    child.stdin?.end();
+  }
+
+  let cancelled = false;
+  let settled = false;
+  let foundUrl = '';
+  let foundCode = '';
+  let lastLine = '';
+  let rawText = '';
+
+  const emitState = (status: CodexLoginStatus['status'], message: string, error?: string) => {
+    options.onUpdate({
+      active: status === 'pending',
+      mode: options.mode,
+      status,
+      url: foundUrl,
+      code: foundCode,
+      message,
+      ...(error ? { error } : {}),
+      updated_at: Date.now(),
+    });
+  };
+
+  emitState('pending', options.mode === 'device' ? 'Requesting device code…' : 'Waiting for Codex sign-in…');
+
+  const inspectOutput = (chunk: Buffer) => {
+    const clean = stripAnsi(decodeProcessOutput(chunk));
+    if (!clean) return;
+    rawText += clean;
+    const urlMatch = rawText.match(/https:\/\/[^\s"'<>]+/i);
+    if (urlMatch && urlMatch[0]) {
+      foundUrl = urlMatch[0].replace(/[),.]+$/, '');
+    }
+    const codeMatch = rawText.match(/\b([A-Z0-9]{4,5}-[A-Z0-9]{4,5})\b/);
+    if (codeMatch && codeMatch[1]) {
+      foundCode = codeMatch[1];
+    }
+    const lines = clean.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    if (lines.length > 0) {
+      lastLine = lines[lines.length - 1];
+    }
+    if (!settled) {
+      emitState('pending', foundCode ? `Code: ${foundCode}` : (lastLine || 'Waiting for Codex sign-in…'));
+    }
+  };
+
+  child.stdout?.on('data', inspectOutput);
+  child.stderr?.on('data', inspectOutput);
+
+  const timeoutTimer = setTimeout(() => {
+    if (settled) return;
+    settled = true;
+    try { child.kill(); } catch { /* ignore */ }
+    emitState('error', 'Codex sign-in timed out.', 'Codex sign-in timed out after 5 minutes.');
+  }, 5 * 60_000);
+  timeoutTimer.unref?.();
+
+  child.on('error', (err) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timeoutTimer);
+    if (cancelled) return;
+    emitState('error', err.message, err.message);
+  });
+
+  child.on('exit', (code) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timeoutTimer);
+    if (cancelled) {
+      emitState('idle', '');
+      return;
+    }
+    if (code === 0) {
+      emitState('done', 'Signed in to Codex');
+      options.onComplete?.();
+    } else {
+      const errMsg = (lastLine || `Codex login exited with code ${code ?? 1}`).slice(0, 300);
+      emitState('error', errMsg, errMsg);
+    }
+  });
+
+  return {
+    cancel: () => {
+      if (settled) return;
+      cancelled = true;
+      clearTimeout(timeoutTimer);
+      try { child.kill(); } catch { /* ignore */ }
+      emitState('idle', '');
+    },
+  };
 }
 
 export function removeManagedBackend(

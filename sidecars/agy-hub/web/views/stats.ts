@@ -1291,9 +1291,28 @@ export function renderStatsPane(state: AppState, t: Translator): string {
     `<button type="button" class="pill" data-scope="${esc(sc)}" data-testid="stats-scope-${esc(sc)}" aria-selected="${state.scopeFilter === sc}">${esc(scopeLabels[sc] || sc)}</button>`
   )).join('');
 
-  const hasQuota = Boolean(state.quota && (state.quota.five_hour || state.quota.weekly || state.quota.cycles?.length));
+  const codexAuthed = Boolean(state.doctor?.backends?.codex?.authenticated);
+  const hasQuota = Boolean(
+    codexAuthed
+    && state.quota
+    && state.quota.logged_in !== false
+    && (state.quota.five_hour || state.quota.weekly || state.quota.cycles?.length),
+  );
 
   if (state.statsEngine === 'codex') {
+    if (!codexAuthed) {
+      return [
+        engSwitchHtml,
+        `<section class="stats-sec stats-sec-first">`,
+        `  <div class="pool-label">${esc(t('statsCodexTitle'))}</div>`,
+        `  <p class="empty">${esc(t('statsCodexSignInHint'))}</p>`,
+        '  <div class="empty-actions" style="justify-content:center;margin-top:10px;">',
+        `    <button type="button" class="btn-xs btn-primary" data-action="codex-login" data-mode="browser">${esc(t('codexLoginBtn'))}</button>`,
+        `    <button type="button" class="btn-xs" data-action="goto-engines">${esc(t('issueGotoEngines'))}</button>`,
+        '  </div>',
+        '</section>',
+      ].join('\n');
+    }
     if (hasQuota && state.quota) {
       return [
         engSwitchHtml,
@@ -1316,11 +1335,11 @@ export function renderStatsPane(state: AppState, t: Translator): string {
     ].join('\n');
   }
 
-  // 'all' — Engine comparison overview + Codex account limits & weekly cycles
+  // 'all' — Engine comparison overview + Codex account limits & weekly cycles (only when logged in)
   return [
     engSwitchHtml,
     renderLocalOverviewSection(t('localRuns'), stats, state, scopeBtns, winBtns, true, t),
-    state.quotaFailed ? `<p class="meta" style="padding:8px 14px;">${esc(t('quotaFailed'))}</p>` : '',
+    codexAuthed && state.quotaFailed ? `<p class="meta" style="padding:8px 14px;">${esc(t('quotaFailed'))}</p>` : '',
     hasQuota && state.quota ? [
       renderQuotaSection(state.quota, state, t, state.lang, false),
       renderCyclesSection(state.quota, state, t),

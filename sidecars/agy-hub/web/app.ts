@@ -1,10 +1,12 @@
 import {
   applyResponsibilityPresetApi,
+  cancelCodexLoginApi,
   cancelRunApi,
   checkRuntimeUpdatesApi,
   copyText,
   deleteGatewayApi,
   esc,
+  fetchCodexLoginStatusApi,
   fetchDoctor,
   fetchEnginesOverviewApi,
   fetchGateways,
@@ -31,6 +33,7 @@ import {
   sendDirectRunApi,
   sendFollowupApi,
   setCodexAutoWakeApi,
+  startCodexLoginApi,
   testGatewayApi,
   updateConfigApi,
   upgradeAllRuntimesApi,
@@ -99,7 +102,11 @@ import {
   renderDetailHeader,
 } from './views/run-detail.js';
 import { getFilteredSessions, renderSessionTree } from './views/run-tree.js';
-import { applyLaneToRule, decodeRouteTarget } from './views/responsibilities.js';
+import {
+  applyLaneToRule,
+  applyTargetToRule,
+  decodeRouteTarget,
+} from './views/responsibilities.js';
 import {
   computeSinceIso,
   findCycleByKey,
@@ -318,6 +325,8 @@ async function boot(): Promise<void> {
     respEditingRule: null,
     respIsNewRule: false,
     respQuickAddLane: null,
+    respQuickAddTarget: '',
+    openHubMenu: '',
     gateways: [],
     defaultGatewayId: 'codex-native',
     gatewayEditing: null,
@@ -328,6 +337,7 @@ async function boot(): Promise<void> {
     runtimes: null,
     runtimesRegistry: '',
     runtimesProgress: null,
+    runtimesProgressByBackend: {},
     runtimesChecking: false,
     runtimesNote: '',
     runtimesNoteErr: false,
@@ -336,6 +346,8 @@ async function boot(): Promise<void> {
     enginesNote: '',
     enginesNoteErr: false,
     codexImporting: false,
+    codexLogin: null,
+    stripIssuesOpen: false,
     dshProviderDraft: null,
     directComposerOpen: false,
     directPrompt: '',
@@ -360,9 +372,12 @@ async function boot(): Promise<void> {
   let liveTickTimer: ReturnType<typeof setInterval> | null = null;
   let updateProgressTimer: ReturnType<typeof setInterval> | null = null;
   let runtimeProgressTimer: ReturnType<typeof setInterval> | null = null;
+  let codexLoginTimer: ReturnType<typeof setInterval> | null = null;
   let dshAutoProbeTimer: ReturnType<typeof setTimeout> | null = null;
   let updateProgressInFlight = false;
   let runtimeProgressInFlight = false;
+  let codexLoginInFlight = false;
+  const prevRuntimeActive: Record<BackendId, boolean> = { codex: false, dsh: false };
   let lastUpdateCheckAt = 0;
   let lastManualUpdateForceAt = 0;
   let deferredEnginesPatch = false;
@@ -1194,27 +1209,111 @@ async function boot(): Promise<void> {
     runtimeProgressInFlight = false;
   }
 
+  function applyRuntimeProgressPayload(prog: ReturnType<typeof fetchRuntimeProgress> extends Promise<infer U> ? U : never): boolean {
+    state.runtimesProgress = prog;
+    const byBackend = prog.progress_by_backend || {};
+    let finishedAny = false;
+    let errMsg = '';
+    for (const b of ['codex', 'dsh'] as const) {
+      const entry = byBackend[b] || (prog.backend === b ? prog : undefined);
+      if (entry) {
+        const wasActive = prevRuntimeActive[b];
+        state.runtimesProgressByBackend = {
+          ...state.runtimesProgressByBackend,
+          [b]: entry,
+        };
+        if (wasActive && !entry.active) {
+          finishedAny = true;
+          if (entry.stage === 'error') {
+            errMsg = entry.error || entry.message || '';
+          }
+        }
+        prevRuntimeActive[b] = Boolean(entry.active);
+      }
+    }
+    if (finishedAny) {
+      if (errMsg) {
+        state.enginesNote = errMsg;
+        state.enginesNoteErr = true;
+      } else {
+        state.enginesNote = t('saved');
+        state.enginesNoteErr = false;
+      }
+      void Promise.all([loadDoctor(true), loadEnginesOverview()]).then(() => {
+        renderUpdateBanner();
+        render(true);
+      });
+    }
+    return Boolean(
+      prog.active
+      || state.runtimesProgressByBackend.codex?.active
+      || state.runtimesProgressByBackend.dsh?.active,
+    );
+  }
+
   function startRuntimeProgressPoll(): void {
-    stopRuntimeProgressPoll();
+    if (runtimeProgressTimer !== null) return;
     if (typeof setInterval !== 'function') return;
     runtimeProgressTimer = setInterval(() => {
       if (runtimeProgressInFlight) return;
       runtimeProgressInFlight = true;
       void fetchRuntimeProgress()
         .then((prog) => {
-          state.runtimesProgress = prog;
+          const stillActive = applyRuntimeProgressPayload(prog);
+          renderUpdateBanner();
           render();
-          if (!prog.active) {
+          if (!stillActive) {
             stopRuntimeProgressPoll();
           }
         })
         .catch(() => {
-          // Wait for main request to finish
+          // Wait for next tick
         })
         .finally(() => {
           runtimeProgressInFlight = false;
         });
-    }, 350);
+    }, 500);
+  }
+
+  function stopCodexLoginPoll(): void {
+    if (codexLoginTimer !== null && typeof clearInterval === 'function') {
+      clearInterval(codexLoginTimer);
+    }
+    codexLoginTimer = null;
+    codexLoginInFlight = false;
+  }
+
+  function startCodexLoginPoll(): void {
+    if (codexLoginTimer !== null) return;
+    if (typeof setInterval !== 'function') return;
+    codexLoginTimer = setInterval(() => {
+      if (codexLoginInFlight) return;
+      codexLoginInFlight = true;
+      void fetchCodexLoginStatusApi()
+        .then(async (res) => {
+          if (!res?.ok || !res.login) return;
+          state.codexLogin = res.login;
+          if (!res.login.active) {
+            stopCodexLoginPoll();
+            if (res.login.status === 'done') {
+              state.enginesNote = t('codexLoginDone');
+              state.enginesNoteErr = false;
+              await Promise.all([loadDoctor(true), loadEnginesOverview()]);
+              if (state.activeTab === 'stats') void loadTabStats(true, true);
+            } else if (res.login.status === 'error') {
+              state.enginesNote = res.login.error || res.login.message;
+              state.enginesNoteErr = true;
+            }
+          }
+          render(true);
+        })
+        .catch(() => {
+          // Ignore transient polling errors
+        })
+        .finally(() => {
+          codexLoginInFlight = false;
+        });
+    }, 1000);
   }
 
   async function loadRuntimes(force = false): Promise<void> {
@@ -1223,7 +1322,13 @@ async function boot(): Promise<void> {
       if (res?.ok && res.backends) {
         state.runtimes = res.backends;
         state.runtimesRegistry = res.registry || '';
-        if (res.progress) state.runtimesProgress = res.progress;
+        if (res.progress) {
+          const stillActive = applyRuntimeProgressPayload({
+            ...res.progress,
+            progress_by_backend: res.progress_by_backend || res.progress.progress_by_backend,
+          });
+          if (stillActive) startRuntimeProgressPoll();
+        }
         renderUpdateBanner();
       }
     } catch {
@@ -1239,6 +1344,17 @@ async function boot(): Promise<void> {
         state.enginesOverview = res;
         if (res.backends) {
           state.runtimes = res.backends;
+        }
+        if (res.codex_login) {
+          state.codexLogin = res.codex_login;
+          if (res.codex_login.active) startCodexLoginPoll();
+        }
+        if (res.progress) {
+          const stillActive = applyRuntimeProgressPayload({
+            ...res.progress,
+            progress_by_backend: res.progress_by_backend || res.progress.progress_by_backend,
+          });
+          if (stillActive) startRuntimeProgressPoll();
         }
         renderUpdateBanner();
       }
@@ -1314,44 +1430,78 @@ async function boot(): Promise<void> {
     }, 600);
   }
 
-  async function runRuntimeAction(fn: () => ReturnType<typeof installRuntimeApi>): Promise<void> {
+  async function runRuntimeAction(
+    backends: BackendId[],
+    fn: () => ReturnType<typeof installRuntimeApi>,
+  ): Promise<void> {
     state.runtimesNote = '';
     state.runtimesNoteErr = false;
+    state.enginesNote = '';
+    state.enginesNoteErr = false;
+    const now = Date.now();
+    for (const b of backends) {
+      prevRuntimeActive[b] = true;
+      state.runtimesProgressByBackend = {
+        ...state.runtimesProgressByBackend,
+        [b]: {
+          active: true,
+          backend: b,
+          stage: 'cleaning',
+          message: `Preparing ${b}...`,
+          pct: 8,
+          updated_at: now,
+        },
+      };
+    }
     state.runtimesProgress = {
       active: true,
-      backend: 'all',
-      stage: 'installing',
-      message: 'Installing…',
-      pct: 10,
-      updated_at: Date.now(),
+      backend: backends.length > 1 ? 'all' : backends[0],
+      stage: 'cleaning',
+      message: 'Preparing…',
+      pct: 8,
+      updated_at: now,
     };
+    renderUpdateBanner();
     render(true);
     startRuntimeProgressPoll();
     try {
       const res = await fn();
-      stopRuntimeProgressPoll();
-      state.runtimesProgress = {
-        active: false,
-        backend: null,
-        stage: res.ok ? 'done' : 'error',
-        message: res.ok ? 'Ready' : (res.results?.find((r) => !r.ok)?.error || 'Operation failed'),
-        pct: res.ok ? 100 : 0,
-        updated_at: Date.now(),
-      };
-      if (res.backends) {
+      if (res.progress || res.progress_by_backend) {
+        applyRuntimeProgressPayload({
+          ...(res.progress || state.runtimesProgress!),
+          progress_by_backend: res.progress_by_backend || res.progress?.progress_by_backend,
+        });
+      }
+      if (!res.started && res.backends) {
         state.runtimes = res.backends;
         state.runtimesRegistry = res.registry || state.runtimesRegistry;
+        stopRuntimeProgressPoll();
+        for (const b of backends) prevRuntimeActive[b] = false;
+        state.enginesNote = res.ok ? t('saved') : (res.results?.find((r) => !r.ok)?.error || t('doctorErr'));
+        state.enginesNoteErr = !res.ok;
+        await Promise.all([loadDoctor(true), loadEnginesOverview()]);
       }
-      state.runtimesNote = res.ok ? t('saved') : (res.results?.find((r) => !r.ok)?.error || t('doctorErr'));
-      state.runtimesNoteErr = !res.ok;
-      renderUpdateBanner();
-      await Promise.all([loadDoctor(true), loadEnginesOverview()]);
     } catch (err) {
       stopRuntimeProgressPoll();
-      state.runtimesProgress = null;
-      state.runtimesNote = err instanceof Error ? err.message : String(err);
-      state.runtimesNoteErr = true;
+      for (const b of backends) {
+        prevRuntimeActive[b] = false;
+        state.runtimesProgressByBackend = {
+          ...state.runtimesProgressByBackend,
+          [b]: {
+            active: false,
+            backend: b,
+            stage: 'error',
+            message: err instanceof Error ? err.message : String(err),
+            pct: 0,
+            error: err instanceof Error ? err.message : String(err),
+            updated_at: Date.now(),
+          },
+        };
+      }
+      state.enginesNote = err instanceof Error ? err.message : String(err);
+      state.enginesNoteErr = true;
     }
+    renderUpdateBanner();
     render(true);
   }
 
@@ -2225,6 +2375,11 @@ async function boot(): Promise<void> {
       const target = ev.target as HTMLElement | null;
       if (!target || typeof target.closest !== 'function') return;
 
+      if (state.openHubMenu && !target.closest('.hub-popover-wrap')) {
+        state.openHubMenu = '';
+        render(true);
+      }
+
       const tabBtn = target.closest('[data-tab]') as HTMLElement | null;
       if (tabBtn && tabBtn.dataset.tab) {
         const nextTab = tabBtn.dataset.tab as ActiveTab;
@@ -2234,16 +2389,36 @@ async function boot(): Promise<void> {
           state.detailMode = 'run';
           state.dshProviderDraft = null;
           state.directComposerOpen = false;
+          state.openHubMenu = '';
           writeStorage('agyHub.tab', nextTab);
           render(true);
           if (nextTab === 'stats') {
-            void loadTabStats().then(() => render());
+            const needQuota = Boolean(state.doctor?.backends?.codex?.authenticated && (!state.quota || state.quota.logged_in === false));
+            void loadTabStats(needQuota).then(() => render());
           } else if (nextTab === 'engines') {
             void Promise.all([loadEnginesOverview(), loadGateways()]).then(() => render());
           } else if (nextTab === 'config' && !state.responsibilities) {
             void loadResponsibilities().then(() => render(true));
           }
         }
+        return;
+      }
+
+      if (target.closest('[data-action="goto-engines"]')) {
+        state.activeTab = 'engines';
+        state.mobilePane = 'master';
+        state.detailMode = 'run';
+        state.dshProviderDraft = null;
+        state.openHubMenu = '';
+        writeStorage('agyHub.tab', 'engines');
+        render(true);
+        void Promise.all([loadEnginesOverview(), loadGateways()]).then(() => render());
+        return;
+      }
+
+      if (target.closest('[data-action="toggle-strip-issues"]')) {
+        state.stripIssuesOpen = !state.stripIssuesOpen;
+        render(true);
         return;
       }
 
@@ -2497,6 +2672,7 @@ async function boot(): Promise<void> {
         state.doctorLoading = true;
         render();
         void checkUpdate(Date.now() - lastManualUpdateForceAt >= UPDATE_MANUAL_FORCE_COOLDOWN_MS);
+        void checkRuntimeUpdatesApi().catch(() => {});
         void (async () => {
           await Promise.all([
             loadDoctor(true),
@@ -2505,7 +2681,7 @@ async function boot(): Promise<void> {
             loadRuntimes(true),
             loadEnginesOverview(),
             loadRuns(),
-            state.activeTab === 'stats' ? loadTabStats(true, true) : Promise.resolve(),
+            state.activeTab === 'stats' ? loadTabStats(Boolean(state.doctor?.backends?.codex?.authenticated), true) : Promise.resolve(),
           ]);
           render();
           if (state.selectedRunId) await loadSessionDetails(state.selectedRunId, true);
@@ -2760,10 +2936,31 @@ async function boot(): Promise<void> {
         return;
       }
 
-      // --- Roles / Responsibilities Handlers ---
+      // --- Roles / Responsibilities Handlers (Nested Engine->Model Tree + Dark Popover) ---
+      const hubMenuBtn = target.closest('[data-action="toggle-hub-menu"]') as HTMLElement | null;
+      if (hubMenuBtn && hubMenuBtn.dataset.menu) {
+        const nextMenu = hubMenuBtn.dataset.menu;
+        state.openHubMenu = state.openHubMenu === nextMenu ? '' : nextMenu;
+        render(true);
+        return;
+      }
+
+      const hubMoveBtn = target.closest('[data-action="hub-move-target"]') as HTMLElement | null;
+      if (hubMoveBtn && hubMoveBtn.dataset.ruleId && state.responsibilities) {
+        const rid = hubMoveBtn.dataset.ruleId;
+        const targetStr = hubMoveBtn.dataset.target || 'antigravity';
+        state.openHubMenu = '';
+        const nextRules = state.responsibilities.rules.map((r) => (
+          r.id === rid ? applyTargetToRule(r, targetStr) : r
+        ));
+        void saveResponsibilitiesObject({ ...state.responsibilities, preset: 'custom', rules: nextRules });
+        return;
+      }
+
       const presetBtn = target.closest('[data-action="resp-preset"]') as HTMLElement | null;
       if (presetBtn && presetBtn.dataset.preset) {
         const preset = presetBtn.dataset.preset as Exclude<ResponsibilityPreset, 'custom'>;
+        state.openHubMenu = '';
         state.respSaving = true;
         state.respNote = t('saving');
         state.respNoteErr = false;
@@ -2792,13 +2989,15 @@ async function boot(): Promise<void> {
 
       if (target.closest('[data-action="lane-add"]')) {
         const laneBtn = target.closest('[data-action="lane-add"]') as HTMLElement | null;
-        const lane = laneBtn?.dataset.lane as SwimlaneId | undefined;
-        if (lane) {
-          state.respQuickAddLane = state.respQuickAddLane === lane ? null : lane;
+        const nextTarget = laneBtn?.dataset.target || (laneBtn?.dataset.lane ? (laneBtn.dataset.lane === 'antigravity' ? 'antigravity' : `subagent|${laneBtn.dataset.lane}||`) : '');
+        if (nextTarget) {
+          state.respQuickAddTarget = state.respQuickAddTarget === nextTarget ? '' : nextTarget;
+          state.respQuickAddLane = null;
           state.respEditingRule = null;
           state.respIsNewRule = false;
+          state.openHubMenu = '';
           render(true);
-          if (state.respQuickAddLane) {
+          if (state.respQuickAddTarget) {
             requestAnimationFrame(() => getElById('lane-quick-input')?.focus());
           }
         }
@@ -2806,6 +3005,7 @@ async function boot(): Promise<void> {
       }
 
       if (target.closest('[data-action="lane-quick-cancel"]')) {
+        state.respQuickAddTarget = '';
         state.respQuickAddLane = null;
         render(true);
         return;
@@ -2921,6 +3121,7 @@ async function boot(): Promise<void> {
             if (!res?.ok) throw new Error(res?.error || 'Import failed');
             state.enginesNote = t('codexImportedOk');
             state.enginesNoteErr = false;
+            state.codexLogin = null;
             await Promise.all([loadEnginesOverview(), loadDoctor(true)]);
           })
           .catch((err) => {
@@ -2929,6 +3130,61 @@ async function boot(): Promise<void> {
           })
           .finally(() => {
             state.codexImporting = false;
+            render(true);
+          });
+        return;
+      }
+
+      const codexLoginBtn = target.closest('[data-action="codex-login"]') as HTMLElement | null;
+      if (codexLoginBtn) {
+        const mode = (codexLoginBtn.dataset.mode === 'device' ? 'device' : 'browser') as 'browser' | 'device';
+        state.enginesNote = '';
+        state.enginesNoteErr = false;
+        state.activeTab = 'engines';
+        state.mobilePane = 'master';
+        writeStorage('agyHub.tab', 'engines');
+        state.codexLogin = {
+          active: true,
+          mode,
+          status: 'pending',
+          url: '',
+          code: '',
+          message: t('codexLoginPending'),
+          updated_at: Date.now(),
+        };
+        render(true);
+        startCodexLoginPoll();
+        void startCodexLoginApi({ mode })
+          .then((res) => {
+            if (res?.login) state.codexLogin = res.login;
+            render(true);
+          })
+          .catch((err) => {
+            stopCodexLoginPoll();
+            state.codexLogin = {
+              active: false,
+              mode,
+              status: 'error',
+              url: '',
+              code: '',
+              message: err instanceof Error ? err.message : String(err),
+              error: err instanceof Error ? err.message : String(err),
+              updated_at: Date.now(),
+            };
+            render(true);
+          });
+        return;
+      }
+
+      if (target.closest('[data-action="codex-login-cancel"]')) {
+        stopCodexLoginPoll();
+        void cancelCodexLoginApi()
+          .then((res) => {
+            state.codexLogin = res?.login || null;
+            render(true);
+          })
+          .catch(() => {
+            state.codexLogin = null;
             render(true);
           });
         return;
@@ -3144,19 +3400,34 @@ async function boot(): Promise<void> {
       const rtInstallBtn = target.closest('[data-action="rt-install"]') as HTMLElement | null;
       if (rtInstallBtn && rtInstallBtn.dataset.backend) {
         const backend = rtInstallBtn.dataset.backend as BackendId;
-        void runRuntimeAction(() => installRuntimeApi(backend));
+        state.activeTab = 'engines';
+        state.mobilePane = 'master';
+        writeStorage('agyHub.tab', 'engines');
+        void runRuntimeAction([backend], () => installRuntimeApi(backend));
         return;
       }
 
       const rtUpgradeBtn = target.closest('[data-action="rt-upgrade"]') as HTMLElement | null;
       if (rtUpgradeBtn && rtUpgradeBtn.dataset.backend) {
         const backend = rtUpgradeBtn.dataset.backend as BackendId;
-        void runRuntimeAction(() => upgradeRuntimeApi(backend));
+        state.activeTab = 'engines';
+        state.mobilePane = 'master';
+        writeStorage('agyHub.tab', 'engines');
+        void runRuntimeAction([backend], () => upgradeRuntimeApi(backend));
         return;
       }
 
       if (target.closest('[data-action="rt-upgrade-all"]')) {
-        void runRuntimeAction(() => upgradeAllRuntimesApi());
+        const targets = (['codex', 'dsh'] as const).filter(
+          (id) => state.runtimes?.[id]?.update_available || !state.runtimes?.[id]?.found,
+        );
+        const list: BackendId[] = targets.length > 0 ? [...targets] : ['codex', 'dsh'];
+        state.activeTab = 'engines';
+        state.mobilePane = 'master';
+        state.detailMode = 'run';
+        state.dshProviderDraft = null;
+        writeStorage('agyHub.tab', 'engines');
+        void runRuntimeAction(list, () => upgradeAllRuntimesApi());
         return;
       }
 
@@ -3311,13 +3582,13 @@ async function boot(): Promise<void> {
       if (!form) return;
       if (form.id === 'lane-quick-form' && state.responsibilities) {
         ev.preventDefault();
-        const lane = (form.dataset.lane as SwimlaneId) || 'auto';
+        const targetStr = form.dataset.target || (form.dataset.lane ? (form.dataset.lane === 'antigravity' ? 'antigravity' : `subagent|${form.dataset.lane}||`) : 'subagent|auto||');
         const inp = form.querySelector('#lane-quick-input') as HTMLInputElement | null;
         const label = (inp?.value || '').trim();
         if (!label) return;
         const rules = state.responsibilities.rules || [];
         const maxPri = rules.reduce((m, r) => Math.max(m, r.priority || 0), 0);
-        const baseRule: ResponsibilityRule = applyLaneToRule({
+        const baseRule: ResponsibilityRule = applyTargetToRule({
           id: `rule-${Date.now()}`,
           name: label,
           enabled: true,
@@ -3332,7 +3603,8 @@ async function boot(): Promise<void> {
           reasoning_effort: '',
           strict_guard: false,
           notes: '',
-        }, lane);
+        }, targetStr);
+        state.respQuickAddTarget = '';
         state.respQuickAddLane = null;
         void saveResponsibilitiesObject({
           ...state.responsibilities,
@@ -3345,18 +3617,20 @@ async function boot(): Promise<void> {
         ev.preventDefault();
         const fd = new FormData(form);
         const nameVal = String(fd.get('name') || '').trim();
-        const routed = decodeRouteTarget(String(fd.get('route_target') || 'antigravity'));
+        const routeRaw = fd.has('route_target') ? String(fd.get('route_target') || 'antigravity') : '';
+        const routed = routeRaw ? decodeRouteTarget(routeRaw) : null;
         const updatedRule: ResponsibilityRule = {
           ...state.respEditingRule,
           name: nameVal,
           match_description: nameVal || state.respEditingRule.match_description,
           path_globs: state.respEditingRule.path_globs || [],
-          owner: routed.owner,
-          backend: routed.backend,
-          gateway_id: routed.gateway_id,
-          model: routed.model,
-          sandbox: (String(fd.get('sandbox') || 'workspace-write') as SandboxMode),
-          reasoning_effort: String(fd.get('reasoning_effort') || ''),
+          ...(routed || {}),
+          sandbox: fd.has('sandbox')
+            ? (String(fd.get('sandbox') || 'workspace-write') as SandboxMode)
+            : state.respEditingRule.sandbox,
+          reasoning_effort: fd.has('reasoning_effort')
+            ? String(fd.get('reasoning_effort') || '')
+            : state.respEditingRule.reasoning_effort,
           strict_guard: false,
           notes: String(fd.get('notes') || '').trim(),
         };
@@ -3428,44 +3702,55 @@ async function boot(): Promise<void> {
       }
     });
 
-    // Drag-and-drop swimlane transfers for Config rules
+    // Drag-and-drop nested Engine -> Model tree transfers for Config rules
     let dragRuleId = '';
     root.addEventListener('dragstart', (ev: DragEvent) => {
       const row = (ev.target as HTMLElement | null)?.closest('[data-drag-rule-id]') as HTMLElement | null;
       if (!row || !row.dataset.dragRuleId) return;
       dragRuleId = row.dataset.dragRuleId;
+      state.openHubMenu = '';
+      row.classList.add('is-dragging');
       if (ev.dataTransfer) {
         ev.dataTransfer.effectAllowed = 'move';
         ev.dataTransfer.setData('text/plain', dragRuleId);
       }
     });
+    root.addEventListener('dragend', () => {
+      dragRuleId = '';
+      root.querySelectorAll('.is-dragging').forEach((el) => el.classList.remove('is-dragging'));
+      root.querySelectorAll('.is-drag-over').forEach((el) => el.classList.remove('is-drag-over'));
+    });
     root.addEventListener('dragover', (ev: DragEvent) => {
-      const lane = (ev.target as HTMLElement | null)?.closest('[data-drop-lane]') as HTMLElement | null;
-      if (!lane || !dragRuleId) return;
+      const dropEl = (ev.target as HTMLElement | null)?.closest('[data-drop-target]') as HTMLElement | null;
+      if (!dropEl || !dragRuleId) return;
       ev.preventDefault();
       if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
-      lane.classList.add('is-drag-over');
+      root.querySelectorAll('.is-drag-over').forEach((el) => {
+        if (el !== dropEl) el.classList.remove('is-drag-over');
+      });
+      dropEl.classList.add('is-drag-over');
     });
     root.addEventListener('dragleave', (ev: DragEvent) => {
-      const lane = (ev.target as HTMLElement | null)?.closest('[data-drop-lane]') as HTMLElement | null;
-      if (lane && !lane.contains(ev.relatedTarget as Node | null)) {
-        lane.classList.remove('is-drag-over');
+      const dropEl = (ev.target as HTMLElement | null)?.closest('[data-drop-target]') as HTMLElement | null;
+      if (dropEl && !dropEl.contains(ev.relatedTarget as Node | null)) {
+        dropEl.classList.remove('is-drag-over');
       }
     });
     root.addEventListener('drop', (ev: DragEvent) => {
-      const laneEl = (ev.target as HTMLElement | null)?.closest('[data-drop-lane]') as HTMLElement | null;
-      root.querySelectorAll('.lane-sec.is-drag-over').forEach((el) => el.classList.remove('is-drag-over'));
-      if (!laneEl || !dragRuleId || !state.responsibilities) {
+      const dropEl = (ev.target as HTMLElement | null)?.closest('[data-drop-target]') as HTMLElement | null;
+      root.querySelectorAll('.is-drag-over').forEach((el) => el.classList.remove('is-drag-over'));
+      root.querySelectorAll('.is-dragging').forEach((el) => el.classList.remove('is-dragging'));
+      if (!dropEl || !dragRuleId || !state.responsibilities) {
         dragRuleId = '';
         return;
       }
       ev.preventDefault();
-      const targetLane = laneEl.dataset.dropLane as SwimlaneId | undefined;
+      const targetStr = dropEl.dataset.dropTarget;
       const rid = dragRuleId;
       dragRuleId = '';
-      if (!targetLane) return;
+      if (!targetStr) return;
       const nextRules = state.responsibilities.rules.map((r) => (
-        r.id === rid ? applyLaneToRule(r, targetLane) : r
+        r.id === rid ? applyTargetToRule(r, targetStr) : r
       ));
       void saveResponsibilitiesObject({ ...state.responsibilities, preset: 'custom', rules: nextRules });
     });
