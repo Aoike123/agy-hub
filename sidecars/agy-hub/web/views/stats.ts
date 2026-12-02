@@ -488,7 +488,7 @@ function renderModelChip(m: ModelCatalogEntry): string {
   return `<span class="tag" title="${esc(m.slug)}">${esc(m.display_name || m.slug)}${hint ? `<span class="dim">${esc(hint)}</span>` : ''}</span>`;
 }
 
-function renderQuotaSection(q: CodexQuota, t: Translator, lang: AppState['lang']): string {
+function renderQuotaSection(q: CodexQuota, state: AppState, t: Translator, lang: AppState['lang']): string {
   const plan = q.plan_type
     ? (Object.hasOwn(PLAN_NAMES, q.plan_type) ? PLAN_NAMES[q.plan_type] : q.plan_type)
     : '';
@@ -519,14 +519,31 @@ function renderQuotaSection(q: CodexQuota, t: Translator, lang: AppState['lang']
     const cardTip = t('resetCardTip', cardTitle, expiresStr);
     resetCardHtml = `<span class="reset-card-pill" data-testid="reset-card-badge" title="${esc(cardTip)}">${esc(t('resetCardBadge', availCards))}</span>`;
   }
-  const headRight = resetCardHtml || metaBits.length > 0
-    ? `<div class="stats-head-right">${resetCardHtml}${metaBits.length > 0 ? `<span class="meta num stats-head-meta" title="${esc(metaTip)}">${esc(metaBits.join(' · '))}</span>` : ''}</div>`
+  const wake = state.wakeState;
+  const wakeModelName = wake?.model?.display_name || '';
+  const autoOn = Boolean(wake?.auto);
+  const isWaking = Boolean(wake?.in_flight);
+  const wakeTipParts = [t('wakeAutoTip', wakeModelName)];
+  if (wake?.last_success_at) {
+    const okMs = Date.parse(wake.last_success_at);
+    if (Number.isFinite(okMs)) wakeTipParts.push(t('wakeAutoOnMeta', fmtClock(okMs, lang)));
+  }
+  const wakeLabel = isWaking
+    ? `<span class="spin" aria-hidden="true"></span><span>${esc(t('wakeBusy'))}</span>`
+    : `<span>${esc(t('wakeAuto'))}</span>`;
+  const wakeToggleHtml = q.weekly
+    ? `<button type="button" class="wake-toggle" role="switch" aria-checked="${autoOn}" data-wake-toggle="codex" data-testid="codex-wake-toggle" title="${esc(wakeTipParts.join(' · '))}"${state.wakeToggleBusy || isWaking ? ' disabled' : ''}>${wakeLabel}<i class="switch-track" aria-hidden="true"></i></button>`
+    : '';
+  const headRight = resetCardHtml || metaBits.length > 0 || wakeToggleHtml
+    ? `<div class="stats-head-right">${resetCardHtml}${metaBits.length > 0 ? `<span class="meta num stats-head-meta" title="${esc(metaTip)}">${esc(metaBits.join(' · '))}</span>` : ''}${wakeToggleHtml}</div>`
     : '';
 
   const limitsHtml = [
     q.weekly ? renderLimit(q.weekly, t('weeklyLimit'), true, t, lang) : '',
     q.five_hour ? renderLimit(q.five_hour, t('shortLimit'), false, t, lang) : '',
   ].filter(Boolean).join('');
+  const wakeErrText = state.wakeNotice || (!isWaking && wake?.auto && wake.last_error ? t('wakeFail', wake.last_error) : '');
+  const wakeErrHtml = wakeErrText ? `<div class="wake-note err">${esc(wakeErrText)}</div>` : '';
 
   const models = Array.isArray(q.models_catalog) ? q.models_catalog : [];
   const shownModels = models.slice(0, MODEL_VISIBLE);
@@ -547,6 +564,7 @@ function renderQuotaSection(q: CodexQuota, t: Translator, lang: AppState['lang']
     headRight ? `    ${headRight}` : '',
     '  </div>',
     limitsHtml || `<p class="meta" style="margin-top:12px">${esc(t('noQuota'))}</p>`,
+    wakeErrHtml,
     modelsHtml,
     '</section>',
   ].filter(Boolean).join('\n');
@@ -1186,7 +1204,7 @@ export function renderStatsPane(state: AppState, t: Translator): string {
   return [
     state.quotaFailed ? `<p class="meta">${esc(t('quotaFailed'))}</p>` : '',
     state.quota ? [
-      renderQuotaSection(state.quota, t, state.lang),
+      renderQuotaSection(state.quota, state, t, state.lang),
       renderAccountUsageSection(state.quota, state, winBtns, t),
       renderCyclesSection(state.quota, state, t),
     ].join('\n') : (!state.quotaFailed ? `<p class="meta">${esc(t('quotaLoading'))}</p>` : ''),

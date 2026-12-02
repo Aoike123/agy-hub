@@ -1004,6 +1004,70 @@ h2 .hint {
   white-space: nowrap;
   flex: none;
 }
+.wake-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  border: 0;
+  border-radius: 6px;
+  padding: 3px 6px;
+  margin-right: -4px;
+  font-size: 11.5px;
+  line-height: 16px;
+  color: var(--dim);
+  background: transparent;
+  cursor: pointer;
+}
+.wake-toggle:hover {
+  color: var(--fg);
+  background: var(--raise);
+}
+.wake-toggle[aria-checked="true"] {
+  color: var(--fg);
+}
+.wake-toggle .switch-track {
+  position: relative;
+  display: inline-block;
+  width: 24px;
+  height: 14px;
+  flex: none;
+  border-radius: 999px;
+  background: var(--empty);
+  transition: background-color 0.16s var(--ease);
+}
+.wake-toggle .switch-track::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--fg);
+  opacity: 0.78;
+  transition: transform 0.16s var(--ease), opacity 0.16s var(--ease);
+}
+.wake-toggle[aria-checked="true"] .switch-track {
+  background: var(--accent);
+}
+.wake-toggle[aria-checked="true"] .switch-track::after {
+  transform: translateX(10px);
+  background: #fff;
+  opacity: 1;
+}
+.wake-toggle .spin {
+  margin-right: 0;
+}
+.wake-note {
+  margin-top: 6px;
+  font-size: 11.5px;
+  line-height: 16px;
+  color: var(--dim);
+}
+.wake-note.err {
+  color: var(--crit);
+}
 .stats-sec-sub {
   margin-top: 4px;
   font-size: 12px;

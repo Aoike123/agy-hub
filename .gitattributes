@@ -6,3 +6,10 @@
 *.json text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf
+
+tests/** linguist-detectable=false
+sidecars/agy-hub/tests/** linguist-detectable=false
+scripts/tests/** linguist-detectable=false
+scripts/*.mjs linguist-detectable=false
+sidecars/agy-hub/scripts/*.mjs linguist-detectable=false
+bin/run-node.cjs linguist-detectable=false

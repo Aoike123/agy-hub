@@ -232,6 +232,19 @@ export function resumeQuotaGuardApi(): Promise<QuotaGuardResumeResponse> {
   return postJson<QuotaGuardResumeResponse>('/api/quota/guard/resume', {});
 }
 
+export function fetchCodexWakeStatus(): Promise<{ ok?: boolean; wake?: import('./types.js').CodexWakePayload }> {
+  return getJson<{ ok?: boolean; wake?: import('./types.js').CodexWakePayload }>('/api/quota/wake');
+}
+
+export function setCodexAutoWakeApi(
+  auto: boolean,
+): Promise<{ ok: boolean; wake?: import('./types.js').CodexWakePayload; error?: string; message?: string }> {
+  return postJson<{ ok: boolean; wake?: import('./types.js').CodexWakePayload; error?: string; message?: string }>(
+    '/api/quota/wake/config',
+    { auto },
+  );
+}
+
 // --- Responsibilities API ---
 
 export interface ResponsibilitiesApiResponse {

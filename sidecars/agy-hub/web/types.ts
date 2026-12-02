@@ -780,4 +780,20 @@ export interface AppState {
   directSending: boolean;
   directNote: string;
   directNoteErr: boolean;
+  wakeState: CodexWakePayload | null;
+  wakeToggleBusy: boolean;
+  wakeNotice: string;
+}
+
+export interface CodexWakePayload {
+  auto: boolean;
+  pending: boolean;
+  latched: boolean;
+  in_flight: boolean;
+  model: { id: string; display_name: string } | null;
+  last_attempt_at: string | null;
+  last_success_at: string | null;
+  last_model: string | null;
+  last_model_name: string | null;
+  last_error: string | null;
 }

@@ -335,11 +335,22 @@ export async function readLiveCodexRateLimits(options: LiveQueryOptions = {}): P
   }
 }
 
+function startsNearObservation(window: Window, observedAt: number): boolean {
+  return number(window.resets_at) > 0 && number(window.window_minutes) > 0
+    && isFiniteNumber(observedAt)
+    && Math.abs((window.resets_at - window.window_minutes * 60_000) - observedAt) <= 15 * 60_000;
+}
+
+function isUnactivatedRollingWindow(window: Window | null | undefined, observedAt: number): boolean {
+  return window?.used_percent === 0 && startsNearObservation(window, observedAt);
+}
+
 function sameSnapshot(a: LiveCodexRateLimits, b: LiveCodexRateLimits): boolean {
   return kinds.every((kind) => {
     const x = a.observation[kind];
     const y = b.observation[kind];
     if (!x || !y) return x === y;
+    if (isUnactivatedRollingWindow(x, a.observed_at) && isUnactivatedRollingWindow(y, b.observed_at)) return true;
     const tolerance = x.used_percent >= 100 ? 0 : RESET_DRIFT;
     return x.used_percent === y.used_percent && Math.abs(x.resets_at - y.resets_at) <= tolerance;
   }) && isDeepStrictEqual(a.observation.credits, b.observation.credits)
@@ -558,7 +569,11 @@ function splitCycles(samples: SessionSample[], kind: Kind, now: number, redeemed
     const redeemedAt = active
       ? redeemedTimes.find((t) => t > active!.lastObsTime && t <= time)
       : undefined;
-    if (active && !sameCycleReset(active, window, kind)) {
+    if (active && active.peakUsed === 0 && redeemedAt === undefined && time < active.resets_at && end >= active.resets_at
+      && (isUnactivatedRollingWindow(window, time) || (used > 0 && startsNearObservation(window, time)))) {
+      active.resets_at = end;
+      active.start_at = Math.max(active.start_at, cycles.at(-2)?.ended_at ?? -Infinity);
+    } else if (active && !sameCycleReset(active, window, kind)) {
       const early = time < active.resets_at - 3_600_000;
       active.ended_at = early ? time : active.resets_at;
       active.reset_reason = redeemedAt !== undefined ? 'manual' : (early ? 'early' : 'scheduled');

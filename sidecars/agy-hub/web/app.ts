@@ -18,6 +18,7 @@ import {
   fetchQuota,
   fetchUpdateProgress,
   fetchUpdateStatus,
+  fetchCodexWakeStatus,
   installRuntimeApi,
   installUpdateApi,
   removeRuntimeApi,
@@ -26,6 +27,7 @@ import {
   saveResponsibilitiesApi,
   sendDirectRunApi,
   sendFollowupApi,
+  setCodexAutoWakeApi,
   setDefaultGatewayApi,
   testGatewayApi,
   updateConfigApi,
@@ -322,6 +324,9 @@ async function boot(): Promise<void> {
     directSending: false,
     directNote: '',
     directNoteErr: false,
+    wakeState: null,
+    wakeToggleBusy: false,
+    wakeNotice: '',
   };
 
   let t = createTranslator(state.lang);
@@ -1399,12 +1404,70 @@ async function boot(): Promise<void> {
     }
   }
 
+  let wakeNoticeTimer: ReturnType<typeof setTimeout> | null = null;
+  function loadWakeState(): Promise<void> {
+    return fetchCodexWakeStatus().then((res) => {
+      if (res && res.wake) {
+        state.wakeState = res.wake;
+        if (state.activeTab === 'stats') render();
+      }
+    }).catch(() => {
+      // ignore if wake endpoint unavailable
+    });
+  }
+
+  async function toggleCodexAutoWake(): Promise<void> {
+    if (state.wakeToggleBusy || state.wakeState?.in_flight) return;
+    const nextAuto = !Boolean(state.wakeState?.auto);
+    state.wakeToggleBusy = true;
+    state.wakeNotice = '';
+    if (wakeNoticeTimer) {
+      clearTimeout(wakeNoticeTimer);
+      wakeNoticeTimer = null;
+    }
+    render();
+    try {
+      const res = await setCodexAutoWakeApi(nextAuto);
+      if (res.wake) state.wakeState = res.wake;
+      if (!res.ok) {
+        state.wakeNotice = res.message || res.error || 'Failed to update auto-wake setting';
+      } else if (nextAuto && res.wake?.pending && !res.wake?.in_flight) {
+        setTimeout(() => { void loadWakeState(); }, 2500);
+      }
+    } catch (err) {
+      state.wakeNotice = err instanceof Error ? err.message : String(err);
+    } finally {
+      state.wakeToggleBusy = false;
+      render();
+      if (state.wakeNotice) {
+        wakeNoticeTimer = setTimeout(() => {
+          state.wakeNotice = '';
+          if (state.activeTab === 'stats') render();
+        }, 5000);
+      }
+    }
+  }
+
   let quotaRequest: Promise<void> | null = null;
   function loadQuota(forceRefresh = false): Promise<void> {
     if (forceRefresh) quotaRequest = null;
     quotaRequest ??= fetchQuota(forceRefresh).then(quota => {
       state.quota = quota;
       state.quotaFailed = false;
+      const wasPaused = Boolean(state.doctor?.quota_guard?.paused);
+      const stillExhausted = quota.five_hour && quota.weekly
+        ? !(quota.credits?.unlimited || quota.credits?.has_credits)
+          && (quota.weekly.used_percent >= 100 || quota.five_hour.used_percent >= 100)
+        : true;
+      if (wasPaused && !stillExhausted && state.doctor) {
+        state.doctor.quota_guard = null;
+        renderQuotaBanner();
+        render();
+        void loadDoctor(true);
+      } else if (wasPaused && quota.observed_at !== null) {
+        void loadDoctor(true);
+      }
+      void loadWakeState();
     }).catch(() => {
       state.quotaFailed = true;
     }).finally(() => {
@@ -2435,6 +2498,11 @@ async function boot(): Promise<void> {
 
       if (target.closest('[data-action="resume-quota-guard"]')) {
         void resumeQuotaGuard();
+        return;
+      }
+
+      if (target.closest('[data-wake-toggle="codex"]')) {
+        void toggleCodexAutoWake();
         return;
       }
 

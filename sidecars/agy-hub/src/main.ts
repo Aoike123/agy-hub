@@ -2,10 +2,16 @@ import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { extname, join, posix, resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { readCodexQuota, type CodexQuota } from '../../../dist/core/codex-quota.js';
 import {
-  readCodexQuota,
-  type CodexQuota,
-} from '../../../dist/core/codex-quota.js';
+  buildCodexWakePayload,
+  isCodexWeeklyPendingStart,
+  loadWakeState,
+  reconcileCodexWakeState,
+  setCodexAutoWake,
+  wakeCodexCycle,
+} from '../../../dist/core/codex-wake.js';
 import {
   DEFAULT_RUNTIME_CONFIG,
   loadRuntimeConfig,
@@ -562,18 +568,51 @@ export async function startSidecarApp(launcher?: DirectLauncher) {
 
   const quotaDataDir = resolveDataDir();
   let cachedQuota: QuotaSnapshot | null = null;
+  let lastFullQuota: CodexQuota | null = null;
+  let wakeInFlight = false;
   let resumedAt = -Infinity;
-  app.api('/api/quota', async (data) => {
-    const forceRefresh = truthy(data?.refresh);
+
+  function wakeStatusPayload() {
+    return buildCodexWakePayload(loadWakeState(quotaDataDir), lastFullQuota, { inFlight: wakeInFlight });
+  }
+
+  function scheduleCodexAutoWake(quota: CodexQuota | null) {
+    if (!quota || truthy(process.env.AGY_HUB_NO_AUTO_WAKE)) return;
+    const st = reconcileCodexWakeState(quotaDataDir, quota);
+    if (!st.auto || !isCodexWeeklyPendingStart(quota) || wakeInFlight) return;
+    wakeInFlight = true;
+    void wakeCodexCycle({
+      dataDir: quotaDataDir,
+      pluginRoot: PLUGIN_ROOT,
+      quota,
+      catalog: quota.models_catalog,
+      refreshQuota: (force) => refreshQuota(force),
+    })
+      .catch((err) => {
+        console.error('Codex auto-wake failed:', err);
+      })
+      .finally(() => {
+        wakeInFlight = false;
+      });
+  }
+
+  async function refreshQuota(forceRefresh: boolean) {
     const quota = await readCodexQuota(Date.now(), { dataDir: quotaDataDir, pluginRoot: PLUGIN_ROOT, forceRefresh });
+    lastFullQuota = quota;
     if (quota.observed_at !== null && quota.observed_at > resumedAt
       && quota.observed_at >= (cachedQuota?.observed_at ?? -Infinity)) {
       const { five_hour, weekly, credits, observed_at } = quota;
       cachedQuota = { five_hour, weekly, credits, observed_at };
     }
+    return quota;
+  }
+
+  app.api('/api/quota', async (data) => {
+    const quota = await refreshQuota(truthy(data?.refresh));
     syncQuotaGuard(quotaDataDir, PLUGIN_ROOT, cachedQuota);
     invalidateDoctorCache();
-    return quota as unknown as CodexQuota;
+    scheduleCodexAutoWake(quota);
+    return { ...quota, quota_guard: readQuotaGuard(quotaDataDir) };
   }, 'GET');
 
   app.api('/api/quota/guard/resume', () => {
@@ -584,6 +623,20 @@ export async function startSidecarApp(launcher?: DirectLauncher) {
     }
     invalidateDoctorCache();
     return { ok: true, resumed, quota_guard: null };
+  }, 'POST');
+
+  app.api('/api/quota/wake', () => ({ ok: true, wake: wakeStatusPayload() }), 'GET');
+
+  app.api('/api/quota/wake/config', (data, ctx) => {
+    const payload = mergePayload(data, ctx);
+    if (typeof payload.auto !== 'boolean') {
+      return jsonResponse({ ok: false, error: 'invalid_config', message: 'Expected boolean "auto".', wake: wakeStatusPayload() }, 400);
+    }
+    setCodexAutoWake(quotaDataDir, payload.auto);
+    if (payload.auto && lastFullQuota) {
+      scheduleCodexAutoWake(lastFullQuota);
+    }
+    return { ok: true, wake: wakeStatusPayload() };
   }, 'POST');
 
   app.api('/api/stats', async (data) => {
@@ -912,14 +965,25 @@ export async function startSidecarApp(launcher?: DirectLauncher) {
     }
   }, 'POST');
 
-  const reconcileQuota = () => {
+  const reconcileQuota = async () => {
     try {
-      syncQuotaGuard(quotaDataDir, PLUGIN_ROOT, cachedQuota);
+      if (readQuotaGuard(quotaDataDir) || loadWakeState(quotaDataDir).auto) {
+        try {
+          const fresh = await refreshQuota(false);
+          scheduleCodexAutoWake(fresh);
+        } catch (err) {
+          console.error('Could not refresh quota:', err);
+        }
+      }
+      // Include an expired guard so restoring its rules also invalidates the cached doctor report.
+      const previous = readQuotaGuard(quotaDataDir, -Infinity);
+      const next = syncQuotaGuard(quotaDataDir, PLUGIN_ROOT, cachedQuota);
+      if (!isDeepStrictEqual(previous, next)) invalidateDoctorCache();
     } catch (err) {
       console.error('Could not synchronize quota guard:', err);
     }
   };
-  reconcileQuota();
+  void reconcileQuota();
   const timer = setInterval(reconcileQuota, 60_000).unref();
   const close = app.close.bind(app);
   app.close = async () => {

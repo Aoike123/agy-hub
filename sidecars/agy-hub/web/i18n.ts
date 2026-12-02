@@ -299,6 +299,13 @@ const DICT = {
     quotaPausedResume: 'Resume now',
     quotaPausedResuming: 'Resuming…',
     quotaPausedBadge: 'Paused',
+    wakeAuto: 'Auto-wake',
+    wakeAutoTip: (model: string) => model
+      ? `Automatically send one minimal probe on ${model} when the weekly quota resets to 100% unactivated so the 7-day countdown starts immediately`
+      : 'Automatically send one minimal probe when the weekly quota resets to 100% unactivated so the 7-day countdown starts immediately',
+    wakeAutoOnMeta: (ts: string) => `Last woke ${ts}`,
+    wakeBusy: 'Waking…',
+    wakeFail: (msg: string) => (msg ? `Auto-wake failed: ${msg}` : 'Auto-wake failed'),
     agyActiveChat: 'Active Antigravity chat',
     agyCurrentBadge: 'Current',
     agyCurrentProjectBadge: 'Current workspace',
@@ -688,6 +695,13 @@ const DICT = {
     quotaPausedResume: '立即恢复',
     quotaPausedResuming: '恢复中…',
     quotaPausedBadge: '已暂停',
+    wakeAuto: '自动唤醒',
+    wakeAutoTip: (model: string) => model
+      ? `周额度重置为 100% 未激活状态时，自动使用 ${model} 发送极简探测以立刻激活新周期倒计时`
+      : '周额度重置为 100% 未激活状态时，自动发送极简探测以立刻激活新周期倒计时',
+    wakeAutoOnMeta: (ts: string) => `上次唤醒 ${ts}`,
+    wakeBusy: '唤醒中…',
+    wakeFail: (msg: string) => (msg ? `自动唤醒失败：${msg}` : '自动唤醒失败'),
     agyActiveChat: '当前反重力对话',
     agyCurrentBadge: '当前对话',
     agyCurrentProjectBadge: '当前项目',

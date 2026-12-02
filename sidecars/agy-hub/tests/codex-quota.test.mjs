@@ -423,6 +423,33 @@ test('display merges through a nearby valley and absorbs a small tail without lo
   assert.equal(q.weekly.segments[0].end_at, start + 3 * minute);
 });
 
+test('six idle rolling polls and first usage share one cycle and persist just two snapshots', async t => {
+  sandbox(t);
+  const dataDir = join(resolveCodexHome(), 'ledger');
+  const first = Date.now();
+  const polls = [];
+  for (let i = 0; i < 7; i++) {
+    const time = first + i * 3 * minute;
+    const used = i === 6 ? 1 : 0;
+    const window = minutes => ({ window_minutes: minutes, resets_at: time + minutes * minute, used_percent: used });
+    const liveSnapshot = {
+      observed_at: time, reset_credits: null,
+      observation: { weekly: window(10080), five_hour: window(300), plan_type: 'plus', credits: null },
+    };
+    polls.push(liveSnapshot);
+    const q = await readCodexQuota(time, { dataDir, liveSnapshot });
+    assert.deepEqual(q.cycles.map(c => [c.resets_at, c.used_percent, c.early_reset]), [
+      [time + 7 * dayMs, used, false],
+    ]);
+    assert.deepEqual(JSON.parse(readFileSync(join(dataDir, 'quota-snapshots.json'))),
+      used ? [polls[0], liveSnapshot] : [polls[0]]);
+  }
+  // Older ledgers can still contain every idle poll.
+  writeFileSync(join(dataDir, 'quota-snapshots.json'), JSON.stringify(polls));
+  const q = await readCodexQuota(polls.at(-1).observed_at, { dataDir, skipLive: true });
+  assert.deepEqual(q.cycles.map(c => [c.used_percent, c.reset_reason]), [[1, null]]);
+});
+
 test('live reset is durable without new rollout activity, snapshots deduplicate drift and preserve credit history', async t => {
   const dir = sandbox(t);
   const now = Date.now();

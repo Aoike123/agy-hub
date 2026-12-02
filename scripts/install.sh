@@ -97,8 +97,14 @@ else
   SUMS_URL="https://github.com/${REPO}/releases/latest/download/SHA256SUMS.txt"
 fi
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+SCRIPT_DIR=""
+REPO_ROOT=""
+if [ -n "${BASH_SOURCE[0]:-}" ]; then
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+elif [ "$LOCAL_MODE" -eq 1 ]; then
+  REPO_ROOT="$(pwd)"
+fi
 
 if [ "$DRY_RUN" -eq 1 ]; then
   echo "[dry-run] Agy Hub installer (pure Node >= 20, zero Python)"

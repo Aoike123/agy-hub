@@ -157,7 +157,7 @@ test('GET /api/quota reads isolated rollouts and returns an empty snapshot befor
   assert.equal(recovered.data.weekly.used_percent, 0);
 });
 
-test('quota polling pauses delegation and an authorized resume restores the effective policy', async (t) => {
+test('quota polling pauses delegation and both quota recovery and authorized resume restore the policy', async (t) => {
   const sb = createSandbox('agy-api-quota-guard-');
   t.after(() => sb.cleanup());
   mkdirSync(join(sb.pluginRoot, 'rules'));
@@ -170,14 +170,29 @@ test('quota polling pauses delegation and an authorized resume restores the effe
   } });
   sb.track(() => api.stop());
   const now = Date.now();
-  writeFileSync(join(sb.dataDir, 'quota-snapshots.json'), JSON.stringify([{ observed_at: now,
-    observation: { weekly: { window_minutes: 10080, used_percent: 100, resets_at: now + 60_000 },
+  const writeSnapshot = (observed_at, used_percent) =>
+    writeFileSync(join(sb.dataDir, 'quota-snapshots.json'), JSON.stringify([{ observed_at,
+    observation: { weekly: { window_minutes: 10080, used_percent, resets_at: now + 60_000 },
       five_hour: null, plan_type: 'plus', credits: null }, reset_credits: null }]));
-  assert.equal((await api.getJson('/api/quota')).data.weekly.used_percent, 100);
+  writeSnapshot(now - 2000, 100);
+  const paused = await api.getJson('/api/quota');
+  assert.equal(paused.data.weekly.used_percent, 100);
   const guardPath = join(sb.dataDir, 'quota-guard.json');
   const guard = JSON.parse(readFileSync(guardPath));
   assert.equal(guard.window, 'secondary');
+  assert.deepEqual(paused.data.quota_guard, guard);
   assert.deepEqual((await api.getJson('/api/doctor')).data.quota_guard, guard);
+  writeSnapshot(now - 1000, 0);
+  const recovered = await api.getJson('/api/quota?refresh=1');
+  assert.equal(recovered.status, 200);
+  assert.equal(recovered.data.weekly.used_percent, 0);
+  assert.equal(recovered.data.quota_guard, null);
+  assert.equal(existsSync(guardPath), false);
+  assert.match(readFileSync(rules, 'utf8'), /\| ID \|/);
+  assert.equal((await api.getJson('/api/doctor')).data.quota_guard, null);
+
+  writeSnapshot(now, 100);
+  await api.getJson('/api/quota');
   const url = '/api/quota/guard/resume';
   assert.equal((await api.postJson(url, {})).status, 401);
   assert.match(readFileSync(rules, 'utf8'), /Codex 订阅额度暂已耗尽/);
@@ -650,4 +665,21 @@ test('Sidecar exposes responsibilities, gateways, runtimes, and direct action ro
   const gwDel = await api.postJson('/api/gateways/delete', { id: 'ds-custom' });
   assert.equal(gwDel.status, 200);
   assert.equal(gwDel.data.gateways.some((g) => g.id === 'ds-custom'), false);
+
+  const wakeInitial = await api.getJson('/api/quota/wake');
+  assert.equal(wakeInitial.status, 200);
+  assert.equal(wakeInitial.data.ok, true);
+  assert.equal(wakeInitial.data.wake.auto, false);
+
+  const wakeBad = await api.postJson('/api/quota/wake/config', { auto: 'yes' });
+  assert.equal(wakeBad.status, 400);
+
+  const wakeOn = await api.postJson('/api/quota/wake/config', { auto: true });
+  assert.equal(wakeOn.status, 200);
+  assert.equal(wakeOn.data.ok, true);
+  assert.equal(wakeOn.data.wake.auto, true);
+
+  const wakeOff = await api.postJson('/api/quota/wake/config', { auto: false });
+  assert.equal(wakeOff.status, 200);
+  assert.equal(wakeOff.data.wake.auto, false);
 });

@@ -118,6 +118,7 @@ test('background timer applies MCP pauses and restores delegation without quota 
   const { sb, guard, rules } = fixture(t);
   for (const [key, value] of Object.entries({
     AGY_HUB_DATA_DIR: sb.dataDir, AGY_HUB_PLUGIN_ROOT: sb.pluginRoot, AGY_HUB_NO_SERVER: '1',
+    AGY_HUB_DISABLE_UPSTREAM_CHECK: '1', AGY_HUB_CODEX_BIN: join(sb.root, 'missing-codex'),
   })) {
     const previous = process.env[key];
     process.env[key] = value;
@@ -129,7 +130,7 @@ test('background timer applies MCP pauses and restores delegation without quota 
   await import('./helpers/mock-sdk-loader.mjs');
   const { SidecarApp } = await import('./helpers/mock-sdk.mjs');
   const server = new EventEmitter();
-  t.mock.method(SidecarApp.prototype, 'run', async () => server);
+  const run = t.mock.method(SidecarApp.prototype, 'run', async () => server);
   const { startSidecarApp } = await import('../dist/main.js');
   const interval = t.mock.method(globalThis, 'setInterval');
   const clear = t.mock.method(globalThis, 'clearInterval');
@@ -139,17 +140,36 @@ test('background timer applies MCP pauses and restores delegation without quota 
   assert.equal(period, 60_000);
   assert.equal(timer.hasRef(), false);
   const now = Date.now();
-  writeFileSync(guard, JSON.stringify({
+  const pause = time => writeFileSync(guard, JSON.stringify({
     schema_version: 1, paused: true, reason: 'quota_exhausted', window: 'unknown',
-    paused_at: new Date(now).toISOString(), resets_at: now + period, source: 'mcp', policy_applied: false,
+    paused_at: new Date(time).toISOString(), resets_at: time + period, source: 'mcp', policy_applied: false,
   }));
-  tick();
+  pause(now);
+  await tick();
   assert.equal(JSON.parse(readFileSync(guard)).policy_applied, true);
   assert.match(readFileSync(rules, 'utf8'), /Codex 订阅额度暂已耗尽/);
   t.mock.method(Date, 'now', () => now + period);
-  tick();
+  await tick();
   assert.equal(existsSync(guard), false);
   assert.match(readFileSync(rules, 'utf8'), /\| ID \|/);
+
+  const restoredRules = readFileSync(rules, 'utf8');
+  const time = Date.now();
+  pause(time);
+  await tick();
+  const doctorGuard = async () => {
+    const res = await run.mock.calls[0].this.dispatch('GET', '/api/doctor');
+    assert.equal(res.status, 200);
+    return JSON.parse(res.body).quota_guard;
+  };
+  assert.equal((await doctorGuard()).paused, true);
+  writeFileSync(join(sb.dataDir, 'quota-snapshots.json'), JSON.stringify([{ observed_at: time,
+    observation: { weekly: { ...windowAt(time + 604_800_000, 0), window_minutes: 10080 },
+      five_hour: null, credits: null, plan_type: 'plus' }, reset_credits: null }]));
+  await tick();
+  assert.equal(existsSync(guard), false);
+  assert.equal(readFileSync(rules, 'utf8'), restoredRules);
+  assert.equal(await doctorGuard(), null);
   server.emit('close');
   assert.ok(clear.mock.calls.some(call => call.arguments[0] === timer));
 });
