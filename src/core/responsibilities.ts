@@ -117,10 +117,10 @@ function makePresetRules(
       },
       {
         id: 'code-review',
-        name: '关键 Diff 异构深度 Code Review',
+        name: '关键 Diff、全仓深度代码审计与并发安全排查',
         enabled: true,
         priority: 30,
-        match_description: '关键改动 / git diff 并发安全、边界与回归风险交叉审查',
+        match_description: '关键改动 / git diff 交叉审查，以及无 diff 的全仓/模块只读深度代码审计、存量并发与安全隐患排查',
         path_globs: [],
         owner: 'subagent',
         backend: 'codex',
@@ -542,7 +542,7 @@ export function compileAgentsRoutingBlock(config: ResponsibilityConfig, _dataDir
         ? '> **临时算力优先级：优先消耗 DSH**（除前端 UI 视觉外，优先将后端、调研与常规改造委派至 **DSH 网关**；未显式指定引擎时默认优先走 `dsh`，保护主控与 Codex 额度）。'
         : '';
   const fallbackLabel = config.fallback_owner === 'subagent' ? '并发引擎子代理' : 'Antigravity 主控';
-  const dispatchCallout = `> **调度约定**：派单传 \`responsibility_id\`；括号内已写定的模型与思考深度按表执行，标注「自动选模 / 跟随默认」时由主控自主选择（查看开放模型池调 \`delegate_doctor\`）；未命中场景默认归 ${fallbackLabel}。`;
+  const dispatchCallout = `> **调度约定**：命中外部引擎场景（含多模块并行审查/开发）时优先走 \`agy-hub\` 并发派单，勿用原生 \`research\`/\`self(inherit)\` 替代；派单传 \`responsibility_id\`，括号内已写定的模型与思考深度按表执行，标注「自动选模 / 跟随默认」时由主控自主选择（查看开放模型池调 \`delegate_doctor\`）；未命中场景默认归 ${fallbackLabel}。`;
   const hasAnyGlobs = activeRules.some((r) => r.path_globs.length > 0);
   const lines = [
     baselineCallout,

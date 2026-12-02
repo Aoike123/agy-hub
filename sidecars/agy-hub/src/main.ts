@@ -85,6 +85,7 @@ import {
   compileAgentsRoutingBlock,
   loadResponsibilities,
   saveResponsibilities,
+  syncResponsibilitiesToPlugin,
 } from '../../../dist/core/responsibilities.js';
 import { checkAllRuntimesStatus } from '../../../dist/core/runtime-updater.js';
 import {
@@ -1341,6 +1342,14 @@ export async function startSidecarApp(launcher?: DirectLauncher) {
       };
     }
   }, 'POST');
+
+  try {
+    if (!readQuotaGuard(quotaDataDir)) {
+      syncResponsibilitiesToPlugin(PLUGIN_ROOT, loadResponsibilities(quotaDataDir));
+    }
+  } catch (err) {
+    console.error('Could not synchronize responsibilities to AGENTS.md on boot:', err);
+  }
 
   const reconcileQuota = async () => {
     try {

@@ -866,6 +866,47 @@ function collectManagedFiles(rootDir: string): string[] {
   return files;
 }
 
+const AGENTS_START_MARKER = '<!-- agy-hub:responsibilities:start -->';
+const AGENTS_END_MARKER = '<!-- agy-hub:responsibilities:end -->';
+
+export function preserveAgentsManagedBlock(existingAgentsPath: string, incomingAgentsBuf: Buffer): Buffer {
+  try {
+    if (!existsSync(existingAgentsPath)) return incomingAgentsBuf;
+    const localRaw = readFileSync(existingAgentsPath, 'utf8');
+    const localStart = localRaw.indexOf(AGENTS_START_MARKER);
+    const localEnd = localRaw.indexOf(AGENTS_END_MARKER);
+    if (
+      localStart < 0
+      || localEnd < localStart + AGENTS_START_MARKER.length
+      || localStart !== localRaw.lastIndexOf(AGENTS_START_MARKER)
+      || localEnd !== localRaw.lastIndexOf(AGENTS_END_MARKER)
+    ) {
+      return incomingAgentsBuf;
+    }
+
+    const nextRaw = incomingAgentsBuf.toString('utf8');
+    const nextStart = nextRaw.indexOf(AGENTS_START_MARKER);
+    const nextEnd = nextRaw.indexOf(AGENTS_END_MARKER);
+    if (
+      nextStart < 0
+      || nextEnd < nextStart + AGENTS_START_MARKER.length
+      || nextStart !== nextRaw.lastIndexOf(AGENTS_START_MARKER)
+      || nextEnd !== nextRaw.lastIndexOf(AGENTS_END_MARKER)
+    ) {
+      return incomingAgentsBuf;
+    }
+
+    const fromLocal = localStart + AGENTS_START_MARKER.length;
+    const managedBody = localRaw.slice(fromLocal, localEnd);
+    const fromNext = nextStart + AGENTS_START_MARKER.length;
+    const nextNewline = nextRaw.startsWith('\r\n', fromNext) || nextRaw.includes('\r\n') ? '\r\n' : '\n';
+    const normalizedBody = managedBody.replace(/\r\n/g, '\n').replaceAll('\n', nextNewline);
+    return Buffer.from(nextRaw.slice(0, fromNext) + normalizedBody + nextRaw.slice(nextEnd), 'utf8');
+  } catch {
+    return incomingAgentsBuf;
+  }
+}
+
 function preserveLocalHooksState(existingHooksPath: string, nextHooksBuf: Buffer): Buffer {
   try {
     if (!existsSync(existingHooksPath)) return nextHooksBuf;
@@ -1048,6 +1089,10 @@ export async function installReleaseUpdate({
   const hooksEntry = entries.get('hooks.json');
   if (hooksEntry) {
     entries.set('hooks.json', preserveLocalHooksState(join(resolvedRoot, 'hooks.json'), hooksEntry));
+  }
+  const agentsEntry = entries.get('rules/AGENTS.md');
+  if (agentsEntry) {
+    entries.set('rules/AGENTS.md', preserveAgentsManagedBlock(join(resolvedRoot, 'rules', 'AGENTS.md'), agentsEntry));
   }
 
   const resolvedRootPrefix = resolvedRoot.endsWith(sep) ? resolvedRoot : resolvedRoot + sep;
