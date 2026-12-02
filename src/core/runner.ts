@@ -483,7 +483,7 @@ async function runProcessExecution(
     prepared,
   );
 
-  const gitBefore = await captureGitSnapshot(cdStr);
+  const gitBefore = setup.reportedSandbox === 'read-only' ? null : await captureGitSnapshot(cdStr);
 
   const spec = buildBackendSpawnSpec(binInfo.bin, args, {
     backend: setup.backend,
@@ -604,8 +604,9 @@ async function runProcessExecution(
       cancelled = true;
     }
 
-    const gitAfter = await captureGitSnapshot(cdStr);
-    const changedFiles = diffGitSnapshots(gitBefore, gitAfter);
+    const changedFiles = gitBefore
+      ? diffGitSnapshots(gitBefore, await captureGitSnapshot(cdStr))
+      : [];
     const combinedMessages = allMessages.join('\n\n').trim();
     const combinedErrors = [...errors, ...(stderrLines.length ? [stderrLines.slice(-8).join('\n')] : [])]
       .filter(Boolean)

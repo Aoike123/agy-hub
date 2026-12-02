@@ -21,6 +21,48 @@ function mapProtocolToDshApi(protocol: GatewayProtocol): string {
   return 'openai-completions';
 }
 
+const HEADLESS_DISABLED_PLUGIN_IDS = [
+  'session-title-llm',
+  'session-telemetry-otel',
+  'llm-deepseek',
+  'llm-deepseek-account',
+  'plugin-package-inventory-deepseek',
+  'session-log-deepseek',
+  'plan-mode',
+  'tool-agent-team',
+  'agent-team',
+  'tool-subagent',
+  'tool-subagent-fork',
+  'tool-subagent-control',
+  'subagent-spawn-in-process',
+  'subagent-fork-in-process',
+  'subagent',
+  'tool-workflow',
+  'workflow-ptc',
+  'ptc-runtime',
+  'tool-goal',
+  'goal',
+  'goal-round-driver',
+  'command-goal',
+  'tool-web',
+  'web',
+  'web-search-deepseek',
+  'web-deepseek-api',
+  'web-fetch-http',
+  'tool-skill',
+  'skill',
+  'skill-filesystem',
+  'tool-todo',
+  'tool-jobs',
+  'command-feedback',
+  'command-compact',
+  'user-questions',
+  'mcp-resources',
+  'remote-access',
+  'typert-gateway',
+  'typert-loader',
+] as const;
+
 function cleanupLegacyBrokenConfig(isolatedHomeDir: string): void {
   try {
     const legacySettings = join(isolatedHomeDir, 'settings.yaml');
@@ -95,6 +137,15 @@ export const dshAdapter: BackendAdapter = {
       '  config:',
       `    provider: ${yamlQuote(gateway.id)}`,
       `    model: ${yamlQuote(effectiveModel)}`,
+      '- id: tool-result-pruner',
+      '  config:',
+      '    thresholdChars: 6000',
+      '    headChars: 3000',
+      '    tailChars: 1000',
+      '- id: spill-policy',
+      '  config:',
+      '    maxInlineTokens: 8000',
+      ...HEADLESS_DISABLED_PLUGIN_IDS.flatMap((id) => [`- id: ${id}`, '  disabled: true']),
     ];
 
     const patchFilePath = join(isolatedHomeDir, 'agy-hub-overlay.patch.yml');
@@ -102,6 +153,7 @@ export const dshAdapter: BackendAdapter = {
 
     env.DSH_HOME = isolatedHomeDir;
     env.DSH_PERMISSION_MODE = sandbox;
+    env.DSH_TELEMETRY_DISABLED = '1';
     delete env.DSH_PROFILE;
     delete env.DSH_REASONING_EFFORT;
 

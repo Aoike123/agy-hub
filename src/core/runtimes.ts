@@ -122,8 +122,18 @@ export interface ResolvedNodeAndNpm {
   major: number;
 }
 
+const standardNodeCache = new Map<string, string | null>();
+const modernNodeCache = new Map<string, ResolvedNodeAndNpm>();
+
 export function resolveStandardNodeBin(pluginRoot?: string): string | null {
   const root = pluginRoot || resolvePluginRoot();
+  const cacheKey = `${root}|${process.env.AGY_HUB_NODE_BIN || ''}`;
+  if (standardNodeCache.has(cacheKey)) {
+    const cached = standardNodeCache.get(cacheKey) ?? null;
+    if (!cached || existsSync(cached)) return cached;
+  }
+
+  let resolved: string | null = null;
   const wrapperPath = join(root, 'bin', 'run-node.cjs');
   if (existsSync(wrapperPath)) {
     try {
@@ -131,21 +141,32 @@ export function resolveStandardNodeBin(pluginRoot?: string): string | null {
         findStandardNode?: (minMajor?: number) => { bin: string } | null;
       };
       const found = mod.findStandardNode?.(20);
-      if (found?.bin) return found.bin;
+      if (found?.bin) resolved = found.bin;
     } catch {
       // fall through
     }
   }
-  const major = Number(process.versions.node?.split('.')[0] || 0);
-  if (!process.versions.electron && major >= 20) {
-    return process.execPath;
+  if (!resolved) {
+    const major = Number(process.versions.node?.split('.')[0] || 0);
+    if (!process.versions.electron && major >= 20) {
+      resolved = process.execPath;
+    } else {
+      resolved = findInPath(process.platform === 'win32' ? ['node.exe'] : ['node']) || null;
+    }
   }
-  return findInPath(process.platform === 'win32' ? ['node.exe'] : ['node']) || null;
+  standardNodeCache.set(cacheKey, resolved);
+  return resolved;
 }
 
 export function resolveModernNodeAndNpm(pluginRoot?: string, dataDir?: string): ResolvedNodeAndNpm {
   const root = pluginRoot || resolvePluginRoot();
   const resolvedData = dataDir || resolveDataDir();
+  const cacheKey = `${root}|${resolvedData}|${process.env.AGY_HUB_NODE_BIN || ''}`;
+  const cached = modernNodeCache.get(cacheKey);
+  if (cached && cached.nodeBin && existsSync(cached.nodeBin)) {
+    return cached;
+  }
+
   const cachedNpmCli = join(getRuntimesDir(resolvedData), '_npm', 'package', 'bin', 'npm-cli.js');
   const wrapperPath = join(root, 'bin', 'run-node.cjs');
 
@@ -167,12 +188,14 @@ export function resolveModernNodeAndNpm(pluginRoot?: string, dataDir?: string): 
           npmCli = mod.findNpmCli({ bin: pathNode }) || '';
         }
       }
-      return {
+      const result: ResolvedNodeAndNpm = {
         nodeBin: nodeInfo.bin,
         npmCli,
         isElectron: Boolean(nodeInfo.isElectron),
         major: Number(nodeInfo.major || 24),
       };
+      modernNodeCache.set(cacheKey, result);
+      return result;
     } catch {
       // fall through
     }
@@ -185,12 +208,14 @@ export function resolveModernNodeAndNpm(pluginRoot?: string, dataDir?: string): 
     cachedNpmCli,
   ];
   const npmCli = candidates.find((c) => existsSync(c)) || '';
-  return {
+  const fallback: ResolvedNodeAndNpm = {
     nodeBin: process.execPath,
     npmCli,
     isElectron: Boolean(process.versions.electron),
     major: Number(process.versions.node?.split('.')[0] || 20),
   };
+  modernNodeCache.set(cacheKey, fallback);
+  return fallback;
 }
 
 export function buildModernCliEnv(baseEnv: NodeJS.ProcessEnv = process.env, pluginRoot?: string): NodeJS.ProcessEnv {
