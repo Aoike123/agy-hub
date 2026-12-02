@@ -120,10 +120,48 @@ export function sessionHasConversation(
   return Array.isArray(sess.runs) && sess.runs.some((r) => matchesId(r.conversation_id));
 }
 
-export function sessionInWorkspaces(sess: SessionTreeNode, workspaces: string[]): boolean {
+function workspaceBasenames(workspaces: string[]): Set<string> {
+  const names = new Set<string>();
+  for (const rawWs of workspaces) {
+    const cleaned = normalizeWorkspacePath(rawWs).replace(/\/+$/, '');
+    if (!cleaned) continue;
+    const parts = cleaned.split('/').filter(Boolean);
+    const base = parts[parts.length - 1];
+    if (base) names.add(base.toLowerCase());
+  }
+  return names;
+}
+
+export function sessionInWorkspaces(
+  sess: SessionTreeNode,
+  workspaces: string[],
+  conversations?: Record<string, AntigravityConversationInfo>
+): boolean {
   if (workspaces.length === 0) return false;
   if (runMatchesWorkspaces(sess.cd, workspaces)) return true;
-  return Array.isArray(sess.runs) && sess.runs.some((r) => runMatchesWorkspaces(r.cd, workspaces));
+  if (Array.isArray(sess.runs) && sess.runs.some((r) => runMatchesWorkspaces(r.cd, workspaces))) {
+    return true;
+  }
+  if (!conversations) return false;
+
+  const wsNames = workspaceBasenames(workspaces);
+  if (wsNames.size === 0) return false;
+
+  const convIds = new Set<string>(sess.conversation_ids || []);
+  for (const r of sess.runs || []) {
+    if (r.conversation_id) convIds.add(r.conversation_id);
+  }
+  for (const cid of convIds) {
+    const info = conversations[cid];
+    const pName = (info?.project_name || '').trim().toLowerCase();
+    if (pName && wsNames.has(pName)) return true;
+    const rootId = (info?.root_conversation_id || '').trim();
+    if (rootId && rootId !== cid) {
+      const rootPName = (conversations[rootId]?.project_name || '').trim().toLowerCase();
+      if (rootPName && wsNames.has(rootPName)) return true;
+    }
+  }
+  return false;
 }
 
 export function sessionMatchesScope(
@@ -138,7 +176,7 @@ export function sessionMatchesScope(
     return sessionHasConversation(sess, conversationId, conversations);
   }
   if (scope === 'workspace') {
-    return sessionInWorkspaces(sess, workspaces);
+    return sessionInWorkspaces(sess, workspaces, conversations);
   }
   return true;
 }
@@ -147,12 +185,12 @@ export function resolveDefaultScope(
   sessions: SessionTreeNode[],
   conversationId: string,
   workspaces: string[],
-  _conversations?: Record<string, AntigravityConversationInfo>
+  conversations?: Record<string, AntigravityConversationInfo>
 ): ScopeFilter {
   if (conversationId.trim()) {
     return 'conversation';
   }
-  if (workspaces.length > 0 && sessions.some((s) => sessionInWorkspaces(s, workspaces))) {
+  if (workspaces.length > 0 && sessions.some((s) => sessionInWorkspaces(s, workspaces, conversations))) {
     return 'workspace';
   }
   return 'all';

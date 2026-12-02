@@ -152,15 +152,15 @@ function renderRuleEditor(
   return [
     `<form id="resp-rule-form" class="lane-editor" data-testid="resp-rule-form">`,
     '  <div class="lane-editor-head">',
-    '    <div class="hub-popover-wrap">',
-    `      <button type="button" class="lane-editor-route-pill" data-action="toggle-hub-menu" data-menu="edit-route" aria-expanded="${routeMenuOpen}" aria-label="${esc(t('rolesRuleRoute'))}">`,
-    `        <span class="conc-dot ${routeDotCls}" aria-hidden="true"></span>`,
-    `        <span class="ellipsis">${esc(routeLabel)}</span>`,
-    '        <span aria-hidden="true">▾</span>',
-    '      </button>',
-    routeMenuOpen ? renderMovePopover(rule, slots, t, 'edit-rule-route', false) : '',
-    '    </div>',
+    `    <span class="lane-editor-lbl">${esc(t('rolesRuleRoute'))}</span>`,
     `    <button type="button" class="quiet-btn lane-editor-close" data-action="resp-cancel-edit" aria-label="${esc(t('close'))}" data-testid="resp-rule-close">${CROSS_SVG}</button>`,
+    '  </div>',
+    '  <div class="hub-popover-wrap is-full">',
+    `    <button type="button" class="lane-editor-route-pill" data-action="toggle-hub-menu" data-menu="edit-route" aria-expanded="${routeMenuOpen}" aria-label="${esc(t('rolesRuleRoute'))}">`,
+    `      <span class="lane-editor-route-main ellipsis"><span class="conc-dot ${routeDotCls}" aria-hidden="true"></span><span class="ellipsis">${esc(routeLabel)}</span></span>`,
+    '      <span aria-hidden="true">▾</span>',
+    '    </button>',
+    routeMenuOpen ? renderMovePopover(rule, slots, t, 'edit-rule-route', false) : '',
     '  </div>',
     '  <label class="lane-editor-field">',
     `    <span class="lane-editor-lbl">${esc(t('rolesRuleName'))}</span>`,
@@ -294,15 +294,20 @@ function renderLaneItem(
     return renderRuleEditor(state.respEditingRule, slots, state, t);
   }
 
-  const routeModelLabel = formatRouteModelLabel(rule, state, t);
-  const menuOpen = state.openHubMenu === `move:${rule.id}`;
-  const effortChip = rule.owner === 'subagent' && rule.reasoning_effort
-    ? `<span class="lane-chip">${esc(fmtEffort(rule.reasoning_effort, state.lang))}</span>`
-    : '';
-  const roChip = rule.owner === 'subagent' && rule.sandbox === 'read-only'
-    ? `<span class="lane-chip is-ro">${esc(t('laneReadOnlyShort'))}</span>`
-    : '';
-  const chipsHtml = effortChip || roChip ? `<span class="lane-item-chips">${effortChip}${roChip}</span>` : '';
+  const metaParts: string[] = [];
+  if (rule.owner === 'subagent') {
+    if (rule.model) {
+      if (rule.backend === 'dsh' && rule.gateway_id && state.gateways.filter((g) => g.protocol !== 'native-oauth' && g.enabled).length > 1) {
+        const gwName = state.gateways.find((g) => g.id === rule.gateway_id)?.name || rule.gateway_id;
+        metaParts.push(`${gwName} · ${rule.model}`);
+      } else {
+        metaParts.push(rule.model);
+      }
+    }
+    if (rule.reasoning_effort) metaParts.push(fmtEffort(rule.reasoning_effort, state.lang));
+    if (rule.sandbox === 'read-only') metaParts.push(t('laneReadOnlyShort'));
+  }
+  const metaText = metaParts.join(' · ');
 
   return [
     `<div class="lane-item${rule.enabled ? '' : ' is-disabled'}" draggable="true" data-drag-rule-id="${esc(rule.id)}" data-testid="resp-rule-${esc(rule.id)}">`,
@@ -310,15 +315,9 @@ function renderLaneItem(
     `  <input type="checkbox" class="hub-rule-toggle" data-action="resp-toggle-rule" data-rule-id="${esc(rule.id)}" ${rule.enabled ? 'checked' : ''} aria-label="${esc(t('rolesRuleEnabled'))}">`,
     `  <button type="button" class="lane-item-btn" data-action="resp-edit-rule" data-rule-id="${esc(rule.id)}">`,
     `    <span class="ellipsis lane-item-name">${esc(rule.name)}</span>`,
-    chipsHtml,
+    metaText ? `    <span class="lane-item-meta ellipsis">${esc(metaText)}</span>` : '',
     '  </button>',
     '  <div class="lane-item-acts">',
-    '    <div class="hub-popover-wrap">',
-    routeModelLabel
-      ? `<button type="button" class="lane-model-pill ellipsis" data-action="toggle-hub-menu" data-menu="move:${esc(rule.id)}" aria-expanded="${menuOpen}" aria-label="${esc(t('laneMoveAria'))}"${state.respSaving ? ' disabled' : ''}><span class="ellipsis">${esc(routeModelLabel)}</span><span aria-hidden="true">▾</span></button>`
-      : `<button type="button" class="quiet-btn lane-switch-btn" data-action="toggle-hub-menu" data-menu="move:${esc(rule.id)}" aria-expanded="${menuOpen}" aria-label="${esc(t('laneMoveAria'))}"${state.respSaving ? ' disabled' : ''}>⇄</button>`,
-    menuOpen ? renderMovePopover(rule, slots, t) : '',
-    '    </div>',
     `    <button type="button" class="quiet-btn danger-text lane-del-btn" data-action="resp-delete-rule" data-rule-id="${esc(rule.id)}" aria-label="${esc(t('rolesDeleteRule'))}"${state.respSaving ? ' disabled' : ''}>${CROSS_SVG}</button>`,
     '  </div>',
     '</div>',
