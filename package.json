@@ -1,0 +1,29 @@
+{
+  "name": "agy-hub",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "typecheck:core": "node bin/run-node.cjs node_modules/typescript/bin/tsc --noEmit -p tsconfig.json",
+    "typecheck:sidecar": "node bin/run-node.cjs node_modules/typescript/bin/tsc --noEmit -p sidecars/agy-hub/tsconfig.json",
+    "typecheck:web": "node bin/run-node.cjs node_modules/typescript/bin/tsc --noEmit -p sidecars/agy-hub/tsconfig.web.json",
+    "typecheck:scripts": "node bin/run-node.cjs node_modules/typescript/bin/tsc --noEmit -p scripts/tsconfig.json",
+    "typecheck": "node bin/run-node.cjs --typecheck",
+    "build:core": "node bin/run-node.cjs scripts/build-core.mjs",
+    "build:sidecar": "node bin/run-node.cjs sidecars/agy-hub/scripts/build.mjs",
+    "build:scripts": "node bin/run-node.cjs scripts/build-scripts.mjs",
+    "build": "node bin/run-node.cjs --build",
+    "build:release": "node bin/run-node.cjs --build && node bin/run-node.cjs scripts/dist/build-release.mjs",
+    "auto-push": "node bin/run-node.cjs scripts/dist/auto-push.mjs",
+    "test": "node bin/run-node.cjs --test",
+    "test:e2e": "node bin/run-node.cjs tests/e2e/run_e2e.mjs"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.9.3"
+  }
+}

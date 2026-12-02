@@ -1,0 +1,343 @@
+export type BackendId = 'codex' | 'dsh';
+export type BackendSelection = BackendId | 'auto' | '';
+
+export type GatewayProtocol =
+  | 'native-oauth'
+  | 'openai-responses'
+  | 'openai-completions'
+  | 'anthropic-messages';
+
+export type GatewayAuthType = 'native' | 'secret' | 'env';
+
+export type SandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access';
+export type ReasoningEffort = '' | 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
+export type ReasoningSummary = 'auto' | 'concise' | 'detailed' | 'none';
+export type WaitMode = 'native_wait' | 'mcp_wait';
+export type DelegationModel = 'flash_lite' | 'flash' | 'inherit';
+export type ResponsibilityPreset = 'balanced' | 'max-offload' | 'conservative' | 'dual-engine' | 'custom';
+export type ResponsibilityOwner = 'antigravity' | 'subagent';
+export type RunStatus = 'running' | 'completed' | 'error' | 'timeout' | 'cancelled';
+export type ResponseMode = 'summary' | 'full';
+export type HostMode = 'windows' | 'posix';
+
+export const BACKEND_IDS: readonly BackendId[] = ['dsh', 'codex'] as const;
+export const GATEWAY_PROTOCOLS: readonly GatewayProtocol[] = [
+  'native-oauth',
+  'openai-responses',
+  'openai-completions',
+  'anthropic-messages',
+] as const;
+export const SANDBOX_MODES: readonly SandboxMode[] = [
+  'read-only',
+  'workspace-write',
+  'danger-full-access',
+] as const;
+export const REASONING_EFFORT_VALUES: readonly ReasoningEffort[] = [
+  '',
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+  'ultra',
+] as const;
+
+export interface GatewayProfile {
+  id: string;
+  name: string;
+  protocol: GatewayProtocol;
+  base_url: string;
+  auth_type: GatewayAuthType;
+  secret_ref: string;
+  default_model: string;
+  models: string[];
+  extra_headers: Record<string, string>;
+  preferred_backend: BackendSelection;
+  enabled: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface MaskedGatewayProfile extends GatewayProfile {
+  has_secret: boolean;
+  secret_masked: string;
+}
+
+export interface GatewaysStore {
+  schema_version: 1;
+  default_gateway_id: string;
+  gateways: GatewayProfile[];
+  updated_at: string;
+}
+
+export interface ResponsibilityRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  priority: number;
+  match_description: string;
+  path_globs: string[];
+  owner: ResponsibilityOwner;
+  backend: BackendSelection;
+  gateway_id: string;
+  model: string;
+  sandbox: SandboxMode;
+  reasoning_effort: ReasoningEffort;
+  strict_guard: boolean;
+  notes: string;
+}
+
+export interface ResponsibilityConfig {
+  schema_version: 1;
+  preset: ResponsibilityPreset;
+  default_delegation_model: DelegationModel;
+  default_wait_mode: WaitMode;
+  fallback_owner: ResponsibilityOwner;
+  rules: ResponsibilityRule[];
+  updated_at: string;
+}
+
+export interface RuntimeConfig {
+  schema_version: 2;
+  default_backend: BackendSelection;
+  default_gateway_id: string;
+  default_model: string;
+  default_reasoning_effort: ReasoningEffort;
+  default_sandbox: SandboxMode;
+  timeout_seconds: number;
+  lock_model: boolean;
+  lock_reasoning_effort: boolean;
+  reasoning_summary: ReasoningSummary;
+  delegation_model: DelegationModel;
+  wait_mode: WaitMode;
+  guard_dirs: string[];
+  updated_at: string;
+}
+
+export interface ConfigPatch {
+  default_backend?: BackendSelection;
+  default_gateway_id?: string;
+  default_model?: string;
+  default_reasoning_effort?: ReasoningEffort;
+  reasoning_effort?: ReasoningEffort;
+  default_sandbox?: SandboxMode;
+  timeout_seconds?: number;
+  lock_model?: boolean;
+  lock_reasoning_effort?: boolean;
+  reasoning_summary?: ReasoningSummary;
+  delegation_model?: DelegationModel;
+  wait_mode?: WaitMode;
+  guard_dirs?: string[];
+  hook_enabled?: boolean;
+}
+
+export interface UsageTotals {
+  input_tokens: number;
+  cached_input_tokens: number;
+  output_tokens: number;
+  reasoning_output_tokens: number;
+}
+
+export type StreamEventKind =
+  | 'prompt'
+  | 'step'
+  | 'command'
+  | 'command_output'
+  | 'message'
+  | 'reconnect'
+  | 'error'
+  | 'status'
+  | string;
+
+export interface StreamEvent {
+  seq: number;
+  ts: string;
+  kind: StreamEventKind;
+  phase_id: string;
+  duration_ms: number;
+  title: string;
+  text: string;
+  command: string;
+  exit_code: number | null;
+  raw_type: string;
+}
+
+export interface HistoryRecord {
+  schema_version: number;
+  event: string;
+  run_id: string;
+  timestamp: string;
+  finished_at: string;
+  duration_ms: number;
+  status: RunStatus;
+  source: string;
+  backend: BackendId;
+  gateway_id: string;
+  protocol: GatewayProtocol;
+  responsibility_id?: string;
+  title: string;
+  title_source?: string;
+  prompt_preview: string;
+  cd: string;
+  conversation_id: string;
+  session_id: string;
+  parent_session_id: string;
+  is_continuation: boolean;
+  mode: string;
+  model: string;
+  reasoning_effort: string;
+  sandbox: string;
+  changed_files: string[];
+  changed_files_count: number;
+  summary: string;
+  error: string;
+  events_file: string;
+  usage?: UsageTotals | null;
+}
+
+export interface DirectRequest {
+  run_id: string;
+  prompt: string;
+  cd: string;
+  backend?: BackendSelection;
+  gateway_id?: string;
+  responsibility_id?: string;
+  session_id: string;
+  model: string;
+  reasoning_effort: string;
+  sandbox: string;
+  source: string;
+  conversation_id: string;
+  title: string;
+}
+
+export interface ModelCatalogEntry {
+  slug: string;
+  display_name: string;
+  description?: string;
+  default_reasoning_level?: string;
+  supported_reasoning_levels: string[];
+}
+
+export interface BackendManifestEntry {
+  display_name: string;
+  install_kind: 'npm';
+  package: string;
+  extra_packages: string[];
+  profile?: string;
+  exclude_profiles?: string[];
+  npm_install_flags: string[];
+  dist_tag: string;
+  upstream_check: {
+    kind: 'npm-dist-tags';
+    packages: string[];
+    github_repo?: string;
+  };
+  bin_name: string;
+  supported_protocols: GatewayProtocol[];
+}
+
+export interface BackendsManifest {
+  schema_version: 1;
+  backends: Record<BackendId, BackendManifestEntry>;
+}
+
+export type RuntimeSource = 'env' | 'managed' | 'host' | 'missing';
+
+export interface PackageVersionStatus {
+  name: string;
+  installed_version: string | null;
+  latest_version: string | null;
+  update_available: boolean;
+  error?: string;
+}
+
+export interface RuntimeBackendInfo {
+  id: BackendId;
+  display_name: string;
+  found: boolean;
+  source: RuntimeSource;
+  bin: string;
+  entry_script?: string;
+  installed_version: string | null;
+  latest_version: string | null;
+  update_available: boolean;
+  packages: PackageVersionStatus[];
+  supported_protocols: GatewayProtocol[];
+  checked_at: string | null;
+  release_url?: string | null;
+  error?: string | null;
+}
+
+export interface RuntimeInstallProgress {
+  active: boolean;
+  backend: BackendId | 'all' | null;
+  stage: 'idle' | 'cleaning' | 'installing' | 'verifying' | 'done' | 'error';
+  message: string;
+  pct: number;
+  error?: string;
+  updated_at: number;
+}
+
+export interface QuotaGuard {
+  schema_version: 1;
+  paused: true;
+  reason: 'quota_exhausted';
+  window: 'primary' | 'secondary' | 'unknown';
+  resets_at: number;
+  paused_at: string;
+  source: 'sidecar' | 'mcp';
+  policy_applied: boolean;
+}
+
+export interface BackendDoctorInfo {
+  id: BackendId;
+  display_name: string;
+  found: boolean;
+  source: RuntimeSource;
+  bin: string;
+  version: string;
+  latest_version: string | null;
+  update_available: boolean;
+  authenticated: boolean;
+  auth_text: string;
+  supported_protocols: GatewayProtocol[];
+}
+
+export interface DoctorReport {
+  ok: boolean;
+  checked_at: string;
+  latency_ms: number;
+  mode: HostMode;
+  backends: Record<BackendId, BackendDoctorInfo>;
+  codex_cli: { found: boolean; bin: string; version: string };
+  dsh_cli: { found: boolean; bin: string; version: string };
+  auth: { authenticated: boolean; status_text: string };
+  active_gateway: MaskedGatewayProfile | null;
+  gateways_count: number;
+  responsibilities_count: number;
+  defaults: {
+    backend: BackendSelection;
+    gateway_id: string;
+    model: string;
+    reasoning_effort: string;
+    sandbox: SandboxMode;
+    timeout_seconds: number;
+    lock_model: boolean;
+    lock_reasoning_effort: boolean;
+    delegation_model: DelegationModel;
+    wait_mode: WaitMode;
+  };
+  hook: {
+    name: string;
+    enabled: boolean;
+    config_path: string;
+    guard_dirs: string[];
+  };
+  data_dir: string;
+  quota_guard: QuotaGuard | null;
+  models_catalog: ModelCatalogEntry[];
+  issues: string[];
+}

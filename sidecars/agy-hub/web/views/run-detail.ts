@@ -1,0 +1,1047 @@
+import { esc, formatInlineCodeHtml, formatMessageMarkdownHtml } from '../api.js';
+import type { ReconcileItem } from '../dom.js';
+import {
+  fmtDuration,
+  fmtEffort,
+  fmtRunStatus,
+  fmtSandbox,
+  fmtTurnTokenUsage,
+  fmtUsageTotalsLine,
+  fmtWorkedBlockLabel,
+  liveDurSpan,
+  middleEllipsis,
+  shortSessionId,
+  type Translator,
+} from '../i18n.js';
+import {
+  CHAT_SVG,
+  CHECK_SVG,
+  CHEV_DOWN_SVG,
+  CHEV_LEFT_SVG,
+  CHEV_SVG,
+  COPY_SVG,
+  CROSS_SVG,
+  EDIT_SVG,
+  FOLDER_SVG,
+  LOCK_SVG,
+  SEND_SVG,
+  SPARK_SVG,
+  STOP_SVG,
+  TERMINAL_SVG,
+  TODO_SVG,
+} from '../icons.js';
+import {
+  SANDBOX_MODES,
+  type AppState,
+  type CachedRunDetail,
+  type HistoryRecord,
+  type QueuedFollowup,
+  type SessionTreeNode,
+  type SessionTurnNode,
+  type StreamEvent,
+  type WorkedBlock,
+} from '../types.js';
+import { resolveConversationDisplay } from './run-tree.js';
+import { collectEffortOptions, collectModelOptions } from './status-strip.js';
+
+const LIFECYCLE_RAW_TYPES = new Set(['thread.started', 'turn.started', 'turn.completed']);
+
+function isLifecycleNoiseEvent(ev: StreamEvent): boolean {
+  if (ev.kind !== 'status') return false;
+  const rt = String(ev.raw_type || '').toLowerCase();
+  if (LIFECYCLE_RAW_TYPES.has(rt)) return true;
+  const title = String(ev.title || '').toLowerCase();
+  return title === 'session started' || title === 'turn started' || title === 'turn completed';
+}
+
+export function findSelectedSession(state: AppState): SessionTreeNode | undefined {
+  if (!state.selectedRunId) return undefined;
+  return state.sessions.find((s) =>
+    s.latest_run_id === state.selectedRunId || (s.runs || []).some((r) => r.run_id === state.selectedRunId)
+  );
+}
+
+export function findSelectedTurn(state: AppState): SessionTurnNode | undefined {
+  for (const s of state.sessions) {
+    for (const r of s.runs || []) {
+      if (r.run_id === state.selectedRunId) return r;
+    }
+  }
+  return undefined;
+}
+
+export function turnToHistoryFallback(turn: SessionTurnNode): HistoryRecord {
+  return {
+    schema_version: 1,
+    event: turn.status === 'running' ? 'run.started' : 'run.finished',
+    run_id: turn.run_id,
+    timestamp: turn.timestamp,
+    finished_at: turn.finished_at,
+    duration_ms: turn.duration_ms,
+    status: turn.status,
+    source: turn.source,
+    title: turn.title,
+    prompt_preview: turn.prompt_preview,
+    cd: turn.cd || '',
+    conversation_id: turn.conversation_id || '',
+    session_id: turn.session_id,
+    parent_session_id: turn.parent_session_id,
+    is_continuation: turn.is_continuation,
+    mode: turn.mode,
+    model: turn.model,
+    reasoning_effort: turn.reasoning_effort,
+    sandbox: turn.sandbox,
+    changed_files: turn.changed_files,
+    changed_files_count: turn.changed_files_count,
+    summary: turn.summary || turn.summary_preview || '',
+    error: turn.error,
+    events_file: turn.events_file,
+    usage: turn.usage ?? null,
+  };
+}
+
+export function getSelectedRunRecord(state: AppState): HistoryRecord | undefined {
+  const turnFallback = findSelectedTurn(state);
+  const cached = state.selectedRunId ? state.detailCache.get(state.selectedRunId) : undefined;
+  return cached?.run ?? (turnFallback ? turnToHistoryFallback(turnFallback) : undefined);
+}
+
+export function getReviewRunRecord(state: AppState): HistoryRecord | undefined {
+  const latest = getSelectedRunRecord(state);
+  if (!latest) return undefined;
+  const latestCount = latest.changed_files_count || (latest.changed_files?.length ?? 0);
+  if (latestCount > 0) return latest;
+  const sess = findSelectedSession(state);
+  if (sess && sess.runs.length > 1) {
+    for (let i = sess.runs.length - 1; i >= 0; i -= 1) {
+      const turn = sess.runs[i];
+      const count = turn.changed_files_count || (turn.changed_files?.length ?? 0);
+      if (count > 0) {
+        return state.detailCache.get(turn.run_id)?.run ?? turnToHistoryFallback(turn);
+      }
+    }
+  }
+  return latest;
+}
+
+interface MergedCommandEvent {
+  type: 'command';
+  seq: number;
+  command: string;
+  text: string;
+  exit_code: number | null;
+  duration_ms: number;
+}
+
+type BlockDisplayItem =
+  | MergedCommandEvent
+  | { type: 'event'; event: StreamEvent };
+
+function isDraft(ev: StreamEvent): boolean {
+  return ev.raw_type === 'item.updated' && ev.title === 'Drafting response';
+}
+
+function isReasoning(ev: StreamEvent): boolean {
+  return ev.kind === 'reasoning' || ev.title === 'Reasoning';
+}
+
+// History emits cumulative snapshots. Keep the first seq as the identity until completion.
+function* mergeReasoning(events: StreamEvent[]): Generator<StreamEvent> {
+  for (let i = 0; i < events.length; i++) {
+    let ev = events[i];
+    while (isReasoning(ev) && ev.raw_type === 'item.updated') {
+      const next = events[i + 1];
+      if (!next || !isReasoning(next) || next.phase_id !== ev.phase_id) break;
+      ev = { ...next, seq: ev.seq, text: next.text || ev.text };
+      i++;
+    }
+    yield ev;
+  }
+}
+
+function detailsAttrs(key: string, state: AppState, isRunning: boolean): string {
+  const open = (isRunning || state.openKeys.has(key)) && !state.closedKeys.has(key);
+  return `data-key="${esc(key)}"${open ? ' open data-rendered-open' : ''}`;
+}
+
+function cmdDetailsAttrs(key: string, state: AppState): string {
+  const open = state.openKeys.has(key) && !state.closedKeys.has(key);
+  return `data-key="${esc(key)}"${open ? ' open data-rendered-open' : ''}`;
+}
+
+function parseReasoningText(raw: string):
+  | { mode: 'milestones'; titles: string[] }
+  | { mode: 'detailed'; heading: string; body: string } {
+  const lines = String(raw || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (lines.length > 0 && lines.every((l) => /^\*\*[^*]+\*\*$/.test(l))) {
+    const titles = lines.map((l) => l.slice(2, -2).trim()).filter(Boolean);
+    if (titles.length > 0) return { mode: 'milestones', titles };
+  }
+  if (lines.length > 1 && /^\*\*[^*]+\*\*$/.test(lines[0])) {
+    const heading = lines[0].slice(2, -2).trim();
+    const firstIdx = raw.indexOf(lines[0]);
+    const rest = firstIdx >= 0 ? raw.slice(firstIdx + lines[0].length).trim() : lines.slice(1).join('\n');
+    if (heading && rest) return { mode: 'detailed', heading, body: rest };
+  }
+  return { mode: 'detailed', heading: '', body: raw };
+}
+
+function renderReasoning(
+  runId: string, ev: StreamEvent, state: AppState, t: Translator, isRunning: boolean, duration = ''
+): ReconcileItem {
+  const key = `reason:${runId}:${ev.seq}`;
+  const rawText = String(ev.text || '').trim();
+  const parsed = parseReasoningText(rawText);
+  if (parsed.mode === 'milestones') {
+    const rows = parsed.titles.map((title, idx) => (
+      `  <div class="work-thought-row">${SPARK_SVG}<span class="work-thought-text">${esc(title)}</span>${idx === 0 ? duration : ''}</div>`
+    )).join('\n');
+    const html = [
+      `<div class="work-thought reasoning-block" data-item-key="${ev.seq}" data-testid="reasoning-block">`,
+      rows,
+      '</div>',
+    ].join('\n');
+    return { key, sig: html, html };
+  }
+  const summaryLabel = parsed.heading || t('thinkingLabel');
+  const html = [
+    `<details class="work-sub reasoning-block" data-item-key="${ev.seq}" ${detailsAttrs(key, state, isRunning)} data-testid="reasoning-block">`,
+    `  <summary class="work-sub-summary">${CHEV_SVG}${SPARK_SVG}<span>${esc(summaryLabel)}</span>${duration}</summary>`,
+    parsed.body ? `  <div class="work-sub-body md-body">${formatMessageMarkdownHtml(parsed.body, t('copyCmd'))}</div>` : '',
+    '</details>',
+  ].filter(Boolean).join('\n');
+  return { key, sig: html, html };
+}
+
+function formatCommandLabel(raw: string): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  let inner = trimmed;
+  const psMatch = /^(?:"[^"]*(?:powershell|pwsh)(?:\.exe)?"|(?:powershell|pwsh)(?:\.exe)?)\s+(?:-[A-Za-z]+\s+)*-Command\s+([\s\S]+)$/i.exec(inner);
+  if (psMatch) {
+    inner = psMatch[1].trim();
+  } else {
+    const shMatch = /^(?:"[^"]*(?:bash|sh|zsh)"|\/(?:usr\/)?bin\/(?:bash|sh|zsh)|(?:bash|sh|zsh))\s+-(?:l?c)\s+([\s\S]+)$/i.exec(inner);
+    if (shMatch) inner = shMatch[1].trim();
+  }
+  if (
+    inner.length >= 2
+    && ((inner.startsWith("'") && inner.endsWith("'") && !inner.slice(1, -1).includes("'"))
+      || (inner.startsWith('"') && inner.endsWith('"') && !inner.slice(1, -1).includes('"')))
+  ) {
+    inner = inner.slice(1, -1).trim();
+  }
+  return inner || trimmed;
+}
+
+function mergeBlockEvents(events: StreamEvent[]): BlockDisplayItem[] {
+  const meaningful = [...mergeReasoning(events)].filter((ev) => !isLifecycleNoiseEvent(ev) && !isDraft(ev));
+
+  const out: BlockDisplayItem[] = [];
+  const pendingByCmd = new Map<string, MergedCommandEvent[]>();
+  const pendingAll: MergedCommandEvent[] = [];
+
+  const enqueuePending = (entry: MergedCommandEvent) => {
+    if (entry.exit_code !== null) return;
+    pendingAll.push(entry);
+    if (!entry.command) return;
+    let q = pendingByCmd.get(entry.command);
+    if (!q) {
+      q = [];
+      pendingByCmd.set(entry.command, q);
+    }
+    q.push(entry);
+  };
+
+  const takePending = (cmdStr: string): MergedCommandEvent | undefined => {
+    if (cmdStr) {
+      const q = pendingByCmd.get(cmdStr);
+      if (q && q.length > 0) {
+        const match = q.shift()!;
+        const idx = pendingAll.indexOf(match);
+        if (idx >= 0) pendingAll.splice(idx, 1);
+        return match;
+      }
+      return undefined;
+    }
+    const match = pendingAll.shift();
+    if (match && match.command) {
+      const q = pendingByCmd.get(match.command);
+      if (q) {
+        const idx = q.indexOf(match);
+        if (idx >= 0) q.splice(idx, 1);
+      }
+    }
+    return match;
+  };
+
+  for (const ev of meaningful) {
+    if (ev.kind === 'command') {
+      const entry: MergedCommandEvent = {
+        type: 'command',
+        seq: ev.seq,
+        command: String(ev.command || ev.title || '').trim(),
+        text: String(ev.text || ''),
+        exit_code: typeof ev.exit_code === 'number' ? ev.exit_code : null,
+        duration_ms: typeof ev.duration_ms === 'number' ? ev.duration_ms : 0,
+      };
+      out.push(entry);
+      enqueuePending(entry);
+      continue;
+    }
+
+    if (ev.kind === 'command_output') {
+      const cmdStr = String(ev.command || '').trim();
+      const target = takePending(cmdStr);
+      if (target) {
+        if (ev.text) target.text = String(ev.text);
+        if (typeof ev.exit_code === 'number') target.exit_code = ev.exit_code;
+        if (typeof ev.duration_ms === 'number' && ev.duration_ms > 0) target.duration_ms = ev.duration_ms;
+        if (target.exit_code === null) enqueuePending(target);
+      } else {
+        out.push({
+          type: 'command',
+          seq: ev.seq,
+          command: String(ev.command || ev.title || '').trim(),
+          text: String(ev.text || ''),
+          exit_code: typeof ev.exit_code === 'number' ? ev.exit_code : null,
+          duration_ms: typeof ev.duration_ms === 'number' ? ev.duration_ms : 0,
+        });
+      }
+      continue;
+    }
+
+    out.push({ type: 'event', event: ev });
+  }
+  return out;
+}
+
+function renderTodoListHtml(seq: number, rawText: string, title: string): string {
+  const lines = String(rawText || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const items = lines.map((line) => {
+    const m = /^\[(x| )\]\s+(.+)$/i.exec(line);
+    if (!m) {
+      return `<li class="todo-item"><span>${formatInlineCodeHtml(line)}</span></li>`;
+    }
+    const done = m[1].toLowerCase() === 'x';
+    return [
+      `<li class="todo-item${done ? ' is-done' : ''}">`,
+      `  <span class="todo-box" aria-hidden="true">${done ? CHECK_SVG : ''}</span>`,
+      `  <span>${formatInlineCodeHtml(m[2])}</span>`,
+      '</li>',
+    ].join('');
+  }).join('');
+  return [
+    `<div class="work-step work-plan" data-item-key="${seq}">`,
+    `  <div class="work-step-head"><span class="step-label-ico">${TODO_SVG}<span>${esc(title)}</span></span></div>`,
+    `  <ul class="todo-list">${items}</ul>`,
+    '</div>',
+  ].join('\n');
+}
+
+function renderEditedFilesStepHtml(seq: number, rawText: string, title: string, durHtml: string): string {
+  const lines = String(rawText || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const items = lines.map((line) => {
+    const parts = line.split(/\s+/, 2);
+    if (parts.length === 2) {
+      return `<li class="edited-file-item"><span class="diff-badge">${esc(parts[0])}</span><span class="mono ellipsis">${esc(parts[1])}</span></li>`;
+    }
+    return `<li class="edited-file-item"><span class="mono ellipsis">${esc(line)}</span></li>`;
+  }).join('');
+  return [
+    `<div class="work-step work-files" data-item-key="${seq}">`,
+    `  <div class="work-step-head"><span class="step-label-ico">${EDIT_SVG}<span>${esc(title)}</span></span>${durHtml}</div>`,
+    items ? `  <ul class="edited-file-list">${items}</ul>` : '',
+    '</div>',
+  ].filter(Boolean).join('\n');
+}
+
+function renderWorkedBlock(
+  runId: string,
+  block: WorkedBlock,
+  state: AppState,
+  t: Translator,
+  isRunning: boolean
+): { key: string; sig: string; html: string } | null {
+  const displayItems = mergeBlockEvents(block.events || []);
+  if (displayItems.length === 0) return null;
+
+  const key = `wb:${runId}:${block.start_seq}`;
+  const label = fmtWorkedBlockLabel(block.duration_ms, displayItems.length, state.lang);
+
+  const innerItems = displayItems.map((item) => {
+    if (item.type === 'command') {
+      const cmdKey = `cmd:${runId}:${item.seq}`;
+      const exitCode = item.exit_code;
+      const statusCls = exitCode === null ? '' : exitCode === 0 ? 'is-ok' : 'is-err';
+      const statusBadge = exitCode !== null
+        ? `<span class="exit-pill ${statusCls}" data-testid="cmd-status">${esc(exitCode === 0 ? t('cmdSucceeded') : t('cmdFailed'))}</span>`
+        : '';
+      const durBadge = item.duration_ms > 0
+        ? `<span class="dim num">${esc(fmtDuration(item.duration_ms, state.lang))}</span>`
+        : '';
+      const copyKey = `cmd:${runId}:${item.seq}`;
+      const isCopied = state.copiedKey === copyKey;
+      const copyBtn = item.command
+        ? `<button type="button" class="mini-copy-btn" data-copy-text="${esc(item.command)}" data-copy-key="${esc(copyKey)}" data-copied="${isCopied}" title="${esc(t('copyCmd'))}" aria-label="${esc(t('copyCmd'))}">${COPY_SVG}</button>`
+        : '';
+      const bodyHtml = item.text
+        ? `  <pre class="cmd-output">${esc(item.text)}</pre>`
+        : `  <div class="cmd-output-empty dim">${esc(t('cmdNoOutput'))}</div>`;
+      const cmdLabel = formatCommandLabel(item.command);
+      return [
+        `<details class="work-cmd" data-item-key="${item.seq}" data-testid="merged-command" ${cmdDetailsAttrs(cmdKey, state)}>`,
+        '  <summary class="work-cmd-head">',
+        `    <span class="work-cmd-title" title="${esc(item.command)}">${CHEV_SVG}${TERMINAL_SVG}<code class="mono ellipsis">${esc(cmdLabel)}</code></span>`,
+        `    <span class="work-cmd-meta">${durBadge}${statusBadge}${copyBtn}</span>`,
+        '  </summary>',
+        bodyHtml,
+        '</details>',
+      ].join('\n');
+    }
+
+    const ev = item.event;
+    const durHtml = typeof ev.duration_ms === 'number' && ev.duration_ms > 0
+      ? `<span class="dim num">${esc(fmtDuration(ev.duration_ms, state.lang))}</span>`
+      : '';
+
+    if (isReasoning(ev)) {
+      return renderReasoning(runId, ev, state, t, isRunning, durHtml).html;
+    }
+
+    if (ev.title === 'Updated plan' || ev.title === 'Todo list') {
+      return renderTodoListHtml(ev.seq, String(ev.text || ''), t('planLabel'));
+    }
+
+    if (ev.title === 'Edited files') {
+      return renderEditedFilesStepHtml(ev.seq, String(ev.text || ''), t('editedFilesLabel'), durHtml);
+    }
+
+    const title = ev.title || ev.kind;
+    return [
+      `<div class="work-step" data-item-key="${ev.seq}">`,
+      `  <div class="work-step-head"><span>${esc(title)}</span>${durHtml}</div>`,
+      ev.text ? `  <div class="dim">${formatInlineCodeHtml(ev.text)}</div>` : '',
+      '</div>',
+    ].filter(Boolean).join('\n');
+  }).join('');
+
+  const html = [
+    `<details class="worked-block" ${detailsAttrs(key, state, isRunning)} data-testid="worked-block">`,
+    `  <summary class="worked-summary">${CHEV_SVG}<span>${esc(label)}</span></summary>`,
+    `  <div class="worked-body">${innerItems}</div>`,
+    '</details>',
+  ].join('\n');
+
+  return { key, sig: html, html };
+}
+
+function renderResponse(runId: string, seq: number, ev: StreamEvent, state: AppState, t: Translator): ReconcileItem {
+  const txt = String(ev.text || '');
+  return {
+    key: `ev:${runId}:msg:${seq}`,
+    sig: `${state.lang}:${txt}`,
+    html: [
+      '<div class="stream-response" data-testid="stream-message">',
+      `  <div class="stream-lbl">${esc(t('responseLabel'))}</div>`,
+      `  <div class="stream-message md-body">${formatMessageMarkdownHtml(txt, t('copyCmd'))}</div>`,
+      '</div>',
+    ].join('\n'),
+  };
+}
+
+function renderSingleEvent(
+  runId: string,
+  ev: StreamEvent,
+  state: AppState,
+  t: Translator,
+  isRunning: boolean
+): { key: string; sig: string; html: string } | null {
+  if (ev.kind === 'prompt') {
+    const rawText = String(ev.text || '');
+    const isLong = rawText.length > 180 || rawText.split(/\r?\n/).length > 3;
+    const promptKey = `${runId}:${ev.seq}`;
+    const expanded = state.expandedPrompts.has(promptKey) || state.expandedPrompts.has(runId);
+    const key = `ev:${runId}:prompt:${ev.seq}`;
+    const sig = `${rawText.length}:${expanded ? '1' : '0'}:${state.lang}`;
+    const html = [
+      '<div class="stream-prompt" data-testid="stream-prompt">',
+      `  <div class="stream-prompt-text md-body${isLong && !expanded ? ' is-clamped' : ''}">${formatMessageMarkdownHtml(rawText, t('copyCmd'))}</div>`,
+      isLong
+        ? `  <div class="stream-prompt-foot"><button type="button" class="quiet-btn prompt-toggle-btn" data-action="toggle-prompt" data-run-id="${esc(promptKey)}" data-testid="toggle-prompt-btn">${esc(expanded ? t('collapsePrompt') : t('expandPrompt'))}</button></div>`
+        : '',
+      '</div>',
+    ].filter(Boolean).join('\n');
+    return { key, sig, html };
+  }
+
+  if (isReasoning(ev)) {
+    return renderReasoning(runId, ev, state, t, isRunning);
+  }
+
+  if (ev.kind === 'reconnect') {
+    return {
+      key: `ev:${runId}:reconn:${ev.seq}`,
+      sig: `${ev.text || ''}`,
+      html: `<div class="stream-banner is-warn" data-testid="stream-reconnect">${esc(ev.text || ev.title || '')}</div>`,
+    };
+  }
+
+  if (ev.kind === 'error') {
+    return {
+      key: `ev:${runId}:err:${ev.seq}`,
+      sig: `${ev.text || ''}`,
+      html: `<div class="stream-banner is-crit" data-testid="stream-error">${esc(ev.text || ev.title || '')}</div>`,
+    };
+  }
+
+  if (isLifecycleNoiseEvent(ev)) return null;
+
+  return {
+    key: `ev:${runId}:other:${ev.seq}`,
+    sig: `${ev.kind}:${ev.title || ''}:${ev.text || ''}`,
+    html: [
+      '<div class="work-step">',
+      `  <div class="work-step-head"><span>${esc(ev.title || ev.kind)}</span></div>`,
+      ev.text ? `  <div class="dim">${formatInlineCodeHtml(ev.text)}</div>` : '',
+      '</div>',
+    ].filter(Boolean).join('\n'),
+  };
+}
+
+function extractTokenUsageLine(run: HistoryRecord, events: StreamEvent[], state: AppState): string {
+  if (run.usage) {
+    const structured = fmtUsageTotalsLine(run.usage, state.lang);
+    if (structured) return structured;
+  }
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const ev = events[i];
+    if (String(ev.raw_type || '').toLowerCase() === 'turn.completed' && ev.text) {
+      const formatted = fmtTurnTokenUsage(ev.text, state.lang);
+      if (formatted) return formatted;
+    }
+  }
+  return '';
+}
+
+function appendTurnStreamItems(
+  items: ReconcileItem[],
+  turnRun: HistoryRecord,
+  turnCached: CachedRunDetail | undefined,
+  state: AppState,
+  t: Translator
+): void {
+  const turnRunning = turnRun.status === 'running';
+  const events = turnCached?.events ?? [];
+  const workedBlocks = turnCached?.workedBlocks ?? [];
+  if (turnCached?.error && events.length === 0 && workedBlocks.length === 0) {
+    items.push({
+      key: `turn-err:${turnRun.run_id}`,
+      sig: turnCached.error,
+      html: `<div class="stream-banner is-crit" data-testid="stream-error">${esc(turnCached.error)}</div>`,
+    });
+    return;
+  }
+
+  if (events.length === 0 && workedBlocks.length === 0) {
+    if (turnRun.prompt_preview) {
+      items.push({
+        key: `fb:${turnRun.run_id}:prompt`,
+        sig: `${turnRun.prompt_preview}:${state.lang}`,
+        html: `<div class="stream-prompt" data-testid="stream-prompt"><div class="stream-prompt-text md-body">${formatMessageMarkdownHtml(turnRun.prompt_preview, t('copyCmd'))}</div></div>`,
+      });
+    }
+    if (turnRun.error) {
+      items.push({
+        key: `fb:${turnRun.run_id}:err`,
+        sig: turnRun.error,
+        html: `<div class="stream-banner is-crit" data-testid="stream-error">${esc(turnRun.error)}</div>`,
+      });
+    }
+    if (turnRun.summary) {
+      items.push({
+        key: `fb:${turnRun.run_id}:msg`,
+        sig: `${turnRun.summary}:${state.lang}`,
+        html: `<div class="stream-response" data-testid="stream-message"><div class="stream-lbl">${esc(t('responseLabel'))}</div><div class="stream-message md-body">${formatMessageMarkdownHtml(turnRun.summary, t('copyCmd'))}</div></div>`,
+      });
+    }
+    return;
+  }
+
+  const blockByStart = new Map<number, WorkedBlock>();
+  for (const b of workedBlocks) {
+    blockByStart.set(b.start_seq, b);
+  }
+
+  let skipUntilSeq = -1;
+  let draft: { seq: number; index: number; latest: StreamEvent } | undefined;
+  for (const ev of mergeReasoning(events)) {
+    const block = blockByStart.get(ev.seq);
+    if (block) {
+      const rendered = renderWorkedBlock(turnRun.run_id, block, state, t, turnRunning);
+      if (rendered) items.push(rendered);
+      skipUntilSeq = block.end_seq;
+    }
+    if (isDraft(ev)) {
+      if (draft) draft.latest = ev;
+      else draft = { seq: ev.seq, index: items.length, latest: ev };
+    } else if (ev.kind === 'message') {
+      // Complete the response where its first draft appeared, even across other events.
+      const response = renderResponse(turnRun.run_id, draft?.seq ?? ev.seq, ev, state, t);
+      items.splice(draft?.index ?? items.length, 0, response);
+      draft = undefined;
+    } else if (ev.seq > skipUntilSeq) {
+      const single = renderSingleEvent(turnRun.run_id, ev, state, t, turnRunning);
+      if (single) items.push(single);
+    }
+  }
+  if (draft) {
+    items.splice(draft.index, 0, renderResponse(turnRun.run_id, draft.seq, draft.latest, state, t));
+  }
+  if (turnCached?.error) {
+    items.push({
+      key: `turn-err:${turnRun.run_id}`,
+      sig: `warn:${turnCached.error}`,
+      html: `<div class="stream-banner is-warn" data-testid="stream-error">${esc(turnCached.error)}</div>`,
+    });
+  }
+}
+
+export function renderDirectComposerHtml(state: AppState, t: Translator): string {
+  const models = collectModelOptions(state);
+  const backendOpts = [
+    `<option value="auto"${(state.directBackend || 'auto') === 'auto' ? ' selected' : ''}>${esc(t('rolesBackendAuto'))}</option>`,
+    `<option value="codex"${state.directBackend === 'codex' ? ' selected' : ''}>Codex CLI</option>`,
+    `<option value="dsh"${state.directBackend === 'dsh' ? ' selected' : ''}>Minimal DSH CLI</option>`,
+  ].join('');
+  const gwOpts = [
+    `<option value="">${esc(t('rolesGatewayDefault'))}</option>`,
+    ...state.gateways.map((gw) => (
+      `<option value="${esc(gw.id)}"${state.directGatewayId === gw.id ? ' selected' : ''}>${esc(gw.name)} (${esc(gw.protocol)})</option>`
+    )),
+  ].join('');
+  const effortOpts = collectEffortOptions(state, state.directModel).map((ef) => (
+    `<option value="${esc(ef)}"${state.directEffort === ef ? ' selected' : ''}>${esc(ef ? fmtEffort(ef, state.lang) : t('followupEffortDefault'))}</option>`
+  ));
+  effortOpts.unshift(`<option value=""${!state.directEffort ? ' selected' : ''}>${esc(t('followupEffortDefault'))}</option>`);
+  const sandboxOpts = SANDBOX_MODES.map((sb) => (
+    `<option value="${esc(sb)}"${state.directSandbox === sb ? ' selected' : ''}>${esc(fmtSandbox(sb, state.lang))}</option>`
+  )).join('');
+  const noteHtml = state.directNote
+    ? `<p class="${state.directNoteErr ? 'error' : 'ctrl-note'}" data-testid="direct-note">${esc(state.directNote)}</p>`
+    : '';
+  const busyAttr = state.directSending ? ' disabled' : '';
+
+  return [
+    '<section class="direct-composer-card" data-testid="direct-composer">',
+    '  <div class="sec-head-row">',
+    '    <div>',
+    `      <h2>${esc(t('directTitle'))}</h2>`,
+    `      <p class="meta">${esc(t('directSubtitle'))}</p>`,
+    '    </div>',
+    `    <button type="button" class="quiet-btn" data-action="close-direct-composer" data-testid="close-direct-btn">${esc(t('close'))}</button>`,
+    '  </div>',
+    `  <textarea id="direct-prompt-input" class="composer-input" rows="4" data-testid="direct-prompt-input" placeholder="${esc(t('directPromptPh'))}"${busyAttr}>${esc(state.directPrompt)}</textarea>`,
+    '  <div class="hub-editor-grid">',
+    '    <label class="hub-field hub-field-span">',
+    `      <span>${esc(t('dirLabel'))}</span>`,
+    `      <input id="direct-cd-input" type="text" class="ctrl-input mono" data-testid="direct-cd-input" value="${esc(state.directCd || state.workspaceUris[0] || '')}" placeholder="${esc(t('directCdPh'))}"${busyAttr}>`,
+    '    </label>',
+    '    <label class="hub-field">',
+    `      <span>${esc(t('rolesRuleBackend'))}</span>`,
+    `      <select id="direct-backend-select" class="ctrl-select" data-testid="direct-backend-select"${busyAttr}>${backendOpts}</select>`,
+    '    </label>',
+    '    <label class="hub-field">',
+    `      <span>${esc(t('rolesRuleGateway'))}</span>`,
+    `      <select id="direct-gateway-select" class="ctrl-select" data-testid="direct-gateway-select"${busyAttr}>${gwOpts}</select>`,
+    '    </label>',
+    '    <label class="hub-field">',
+    `      <span>${esc(t('followupModelLabel'))}</span>`,
+    `      <input id="direct-model-input" list="direct-model-list" type="text" class="ctrl-input mono" data-testid="direct-model-input" value="${esc(state.directModel)}" placeholder="${esc(t('followupModelDefault'))}"${busyAttr}>`,
+    `      <datalist id="direct-model-list">${models.map((m) => `<option value="${esc(m)}">`).join('')}</datalist>`,
+    '    </label>',
+    '    <label class="hub-field">',
+    `      <span>${esc(t('followupEffortLabel'))}</span>`,
+    `      <select id="direct-effort-select" class="ctrl-select" data-testid="direct-effort-select"${busyAttr}>${effortOpts.join('')}</select>`,
+    '    </label>',
+    '    <label class="hub-field">',
+    `      <span>${esc(t('followupSandboxLabel'))}</span>`,
+    `      <select id="direct-sandbox-select" class="ctrl-select" data-testid="direct-sandbox-select"${busyAttr}>${sandboxOpts}</select>`,
+    '    </label>',
+    '  </div>',
+    noteHtml,
+    '  <div class="hub-editor-actions">',
+    `    <button type="button" class="btn-xs btn-primary" data-action="send-direct-submit" data-testid="send-direct-btn"${busyAttr}>${SEND_SVG}<span>${esc(state.directSending ? t('directLaunchingBtn') : t('directLaunchBtn'))}</span></button>`,
+    '  </div>',
+    '</section>',
+  ].filter(Boolean).join('\n');
+}
+
+export function buildDetailStreamItems(state: AppState, t: Translator): {
+  mode: 'empty' | 'loading' | 'error' | 'items';
+  emptyHtml?: string;
+  items: ReconcileItem[];
+} {
+  if (state.directComposerOpen) {
+    return { mode: 'empty', emptyHtml: renderDirectComposerHtml(state, t), items: [] };
+  }
+  const run = getSelectedRunRecord(state);
+  if (!state.selectedRunId || !run) {
+    return {
+      mode: 'empty',
+      emptyHtml: `<div class="empty-detail-wrap"><p class="empty">${esc(t('selectRun'))}</p><button type="button" class="btn-xs btn-primary" data-action="open-direct-composer" data-testid="empty-open-direct-btn">${esc(t('directBtn'))}</button></div>`,
+      items: [],
+    };
+  }
+
+  const sess = findSelectedSession(state);
+  const turns: HistoryRecord[] = sess && sess.runs.length > 0
+    ? sess.runs.map((turn) => state.detailCache.get(turn.run_id)?.run ?? turnToHistoryFallback(turn))
+    : [run];
+  const latestRun = turns[turns.length - 1] ?? run;
+  const cachedLatest = state.detailCache.get(latestRun.run_id);
+  const anyCached = turns.some((tr) => state.detailCache.has(tr.run_id));
+  if (!cachedLatest && !anyCached) {
+    return { mode: 'loading', emptyHtml: `<p class="empty">${esc(t('loadingDetail'))}</p>`, items: [] };
+  }
+  if (
+    turns.length === 1
+    && cachedLatest?.error
+    && (cachedLatest.events?.length ?? 0) === 0
+    && (cachedLatest.workedBlocks?.length ?? 0) === 0
+  ) {
+    return {
+      mode: 'error',
+      emptyHtml: `<div class="error"><b>${esc(t('doctorErr'))}</b>${esc(cachedLatest.error)}</div>`,
+      items: [],
+    };
+  }
+
+  const title = sess?.title || latestRun.title || latestRun.prompt_preview || latestRun.run_id;
+  const sid = latestRun.session_id || sess?.session_id || '';
+  const shortSid = shortSessionId(sid);
+  const copyKey = `detail:${sid}`;
+  const isCopied = state.copiedKey === copyKey;
+  const runningTurn = turns.find((tr) => tr.status === 'running') ?? null;
+  const isRunning = Boolean(runningTurn);
+  const finishedSumMs = turns.reduce(
+    (acc, tr) => (tr.status === 'running' ? acc : acc + (tr.duration_ms || 0)),
+    0
+  );
+  const durMetaSig = isRunning ? 'running' : fmtDuration(finishedSumMs, state.lang);
+
+  const metaItems = [
+    latestRun.backend ? latestRun.backend.toUpperCase() : '',
+    latestRun.gateway_id || '',
+    turns.length > 1 ? t('turnsCount', turns.length) : '',
+  ].filter(Boolean);
+
+  const sidBtnHtml = sid
+    ? `<button type="button" class="sid-copy-btn" data-testid="copy-session-btn" data-copy-sid="${esc(sid)}" data-copy-key="${esc(copyKey)}" data-copied="${isCopied ? 'true' : 'false'}" title="${esc(sid)}"><span class="dim">${esc(t('sessionLabel'))}</span><span class="mono">${esc(shortSid)}</span><span class="sid-act">${esc(isCopied ? t('copied') : t('copySid'))}</span></button>`
+    : '';
+
+  const cdCopyKey = `cd:${latestRun.run_id}`;
+  const cdBtnHtml = latestRun.cd
+    ? `<button type="button" class="sid-copy-btn" data-copy-text="${esc(latestRun.cd)}" data-copy-key="${esc(cdCopyKey)}" data-copied="${state.copiedKey === cdCopyKey ? 'true' : 'false'}" title="${esc(latestRun.cd)}">${FOLDER_SVG}<span class="mono">${esc(middleEllipsis(latestRun.cd, 28))}</span></button>`
+    : '';
+
+  const runCid = String(latestRun.conversation_id || '').trim();
+  const convInfo = runCid ? resolveConversationDisplay(runCid, state, t) : null;
+  const convCopyKey = `conv:${latestRun.run_id}`;
+  const convChipHtml = convInfo
+    ? `<button type="button" class="sid-copy-btn conv-chip${convInfo.isCurrent ? ' is-current' : ''}" data-testid="detail-conv-chip" data-copy-text="${esc(convInfo.rootId || runCid)}" data-copy-key="${esc(convCopyKey)}" data-copied="${state.copiedKey === convCopyKey ? 'true' : 'false'}" title="${esc(`${t('agyConvChipLabel')}: ${convInfo.title} (${runCid})`)}">${CHAT_SVG}<span class="ellipsis conv-chip-title">${esc(convInfo.title)}</span>${convInfo.isCurrent ? `<span class="conv-cur-pill">${esc(t('agyCurrentBadge'))}</span>` : ''}</button>`
+    : '';
+
+  const durHtml = runningTurn
+    ? `<span class="meta-item">${liveDurSpan(runningTurn, finishedSumMs, state.lang)}</span>`
+    : `<span class="meta-item">${liveDurSpan({ status: 'completed', duration_ms: finishedSumMs }, 0, state.lang)}</span>`;
+  const introKey = `intro:${sess?.session_key || latestRun.run_id}`;
+  const introHtml = [
+    '<div class="detail-intro">',
+    `  <h1 class="detail-title" title="${esc(title)}">${esc(title)}</h1>`,
+    `  <div class="detail-meta num" data-testid="detail-meta">${metaItems.map((m) => `<span class="meta-item">${esc(m)}</span>`).join('')}${durHtml}</div>`,
+    (convChipHtml || sidBtnHtml || cdBtnHtml) ? `  <div class="detail-sid-row">${convChipHtml}${sidBtnHtml}${cdBtnHtml}</div>` : '',
+    '</div>',
+  ].filter(Boolean).join('\n');
+
+  const items: ReconcileItem[] = [
+    {
+      key: introKey,
+      sig: `${title}:${metaItems.join('|')}:${durMetaSig}:${sid}:${latestRun.cd}:${latestRun.run_id}:${runCid}:${convInfo?.title || ''}:${convInfo?.isCurrent ? '1' : '0'}:${state.copiedKey}:${state.lang}`,
+      html: introHtml,
+    },
+  ];
+
+  for (const turnRun of turns) {
+    appendTurnStreamItems(items, turnRun, state.detailCache.get(turnRun.run_id), state, t);
+  }
+
+  if (runningTurn) {
+    const runEvents = state.detailCache.get(runningTurn.run_id)?.events ?? [];
+    const meaningful = runEvents.filter((ev) => !isLifecycleNoiseEvent(ev));
+    const lastEv = meaningful[meaningful.length - 1];
+    const pendingCmd = lastEv && lastEv.kind === 'command'
+      ? String(lastEv.command || lastEv.title || '').trim()
+      : '';
+    if (pendingCmd) {
+      items.push({
+        key: `live-indicator:${runningTurn.run_id}`,
+        sig: `cmd:${pendingCmd}:${state.lang}`,
+        html: `<div class="stream-live-indicator" data-testid="live-indicator"><span class="ring-pulse" aria-hidden="true"></span><span class="live-ind-label">${esc(t('runningCmdLive'))}</span><code class="mono ellipsis">${esc(pendingCmd)}</code><span class="dim live-ind-dur">${liveDurSpan(runningTurn, 0, state.lang)}</span></div>`,
+      });
+    } else {
+      items.push({
+        key: `live-indicator:${runningTurn.run_id}`,
+        sig: `thinking:${state.lang}`,
+        html: `<div class="stream-live-indicator" data-testid="live-indicator"><span class="ring-pulse" aria-hidden="true"></span><span class="live-ind-label">${esc(t('thinkingLive'))}</span><span class="dim live-ind-dur">${liveDurSpan(runningTurn, 0, state.lang)}</span></div>`,
+      });
+    }
+  } else if (items.length === 1) {
+    items.push({
+      key: `fb:${latestRun.run_id}:empty`,
+      sig: state.lang,
+      html: `<p class="empty">${esc(t('noEvents'))}</p>`,
+    });
+  }
+
+  const sessionUsageLine = sess?.usage_totals
+    ? fmtUsageTotalsLine(sess.usage_totals, state.lang)
+    : '';
+  const usageLine = sessionUsageLine || extractTokenUsageLine(latestRun, cachedLatest?.events ?? [], state);
+  if (usageLine) {
+    items.push({
+      key: `usage:${sess?.session_key || latestRun.run_id}`,
+      sig: usageLine,
+      html: `<div class="stream-usage num">${esc(usageLine)}</div>`,
+    });
+  }
+
+  return { mode: 'items', items };
+}
+
+export function renderDetailHeader(state: AppState, t: Translator): string {
+  const run = getSelectedRunRecord(state);
+  if (!state.selectedRunId || !run) {
+    return '<div class="detail-bar-empty"></div>';
+  }
+
+  const sess = findSelectedSession(state);
+  const status = sess?.status || run.status;
+  const statusLiveCls =
+    status === 'error' || status === 'cancelled'
+      ? 'live err'
+      : status === 'timeout'
+        ? 'live warn'
+        : status === 'running'
+          ? 'live running'
+          : 'live on';
+
+  const actionBtnHtml = `<button type="button" class="full-view-btn" data-action="toggle-full-view" data-testid="full-view-btn" aria-pressed="${state.fullView}">${esc(state.fullView ? t('exitFullView') : t('fullView'))}</button>`;
+
+  const runTitle = sess?.title || run.title || run.prompt_preview || run.run_id;
+
+  return [
+    `  <button type="button" class="icon-btn back-btn" data-action="back-master" data-testid="back-sessions-btn" aria-label="${esc(t('backSessionsLabel'))}" title="${esc(t('backSessionsLabel'))}">${CHEV_LEFT_SVG}</button>`,
+    `  <span class="detail-bar-title ellipsis">${esc(runTitle)}</span>`,
+    `  <span class="detail-bar-status"><span class="${statusLiveCls}" aria-hidden="true"></span><span>${esc(fmtRunStatus(status, state.lang))}</span></span>`,
+    '  <div class="detail-actions">',
+    `    ${actionBtnHtml}`,
+    '  </div>',
+  ].join('\n');
+}
+
+export function renderDetailFooter(state: AppState, t: Translator): string {
+  const run = getSelectedRunRecord(state);
+  if (!state.selectedRunId || !run) return '';
+
+  const sess = findSelectedSession(state);
+  const reviewRun = getReviewRunRecord(state) ?? run;
+  const changedCount = reviewRun.changed_files_count || (reviewRun.changed_files ? reviewRun.changed_files.length : 0);
+  const canReview = changedCount > 0 || (reviewRun.changed_files && reviewRun.changed_files.length > 0);
+  const cachedFiles = state.filesCache.get(reviewRun.run_id);
+
+  let diffNums = '';
+  if (cachedFiles && cachedFiles.ok && cachedFiles.files.length > 0) {
+    let addedSum = 0;
+    let deletedSum = 0;
+    let hasStats = false;
+    for (const f of cachedFiles.files) {
+      if (typeof f.added === 'number') {
+        addedSum += f.added;
+        hasStats = true;
+      }
+      if (typeof f.deleted === 'number') {
+        deletedSum += f.deleted;
+        hasStats = true;
+      }
+    }
+    if (hasStats) {
+      diffNums = ` <span class="diff-stat-add">+${addedSum}</span> <span class="diff-stat-del">-${deletedSum}</span>`;
+    }
+  }
+
+  const isRunning = run.status === 'running';
+  const hasSid = Boolean(run.session_id || sess?.session_id);
+  const isFailure = run.status === 'error' || run.status === 'timeout' || run.status === 'cancelled';
+  const action = hasSid ? state.followupAction : 'retry';
+  const busyAttr = state.followupSending ? ' disabled' : '';
+  const retryDisabledAttr = state.followupSending || isRunning ? ' disabled' : '';
+
+  const noteHtml = state.followupNote
+    ? `<div class="followup-note${state.followupNoteErr ? ' is-err' : ' is-ok'}" data-testid="followup-note">${esc(state.followupNote)}</div>`
+    : '';
+
+  const doc = state.doctor?.defaults;
+  const lockModel = Boolean(doc?.lock_model && doc?.model);
+  const lockEffort = Boolean(doc?.lock_reasoning_effort && doc?.reasoning_effort);
+  const effectiveModel = lockModel ? doc!.model : (state.followupModel || run.model || doc?.model || '');
+  const effectiveEffort = lockEffort
+    ? doc!.reasoning_effort
+    : (state.followupEffort || run.reasoning_effort || doc?.reasoning_effort || '');
+  const effectiveSandbox = action === 'review'
+    ? 'read-only'
+    : (state.followupSandbox || run.sandbox || doc?.sandbox || 'workspace-write');
+
+  const modelChoices = collectModelOptions(state);
+  if (run.model && !modelChoices.includes(run.model)) {
+    modelChoices.push(run.model);
+  }
+  if (effectiveModel && !modelChoices.includes(effectiveModel)) {
+    modelChoices.push(effectiveModel);
+  }
+  const modelOpen = state.quickMenu === 'followup-model';
+  const effortOpen = state.quickMenu === 'followup-effort';
+  const sandboxOpen = state.quickMenu === 'followup-sandbox' && action !== 'review';
+
+  const modelMenuItems = modelChoices.map((m) => ({ value: m, label: m }));
+  const modelMenuHtml = modelOpen
+    ? [
+        '<div class="quick-menu is-up" role="listbox" data-testid="followup-model-menu">',
+        ...modelMenuItems.map((item) => {
+          const selected = effectiveModel === item.value;
+          return `<button type="button" class="quick-menu-item" role="option" data-followup-model="${esc(item.value)}" aria-selected="${selected}"><span class="ellipsis">${esc(item.label)}</span>${selected ? CHECK_SVG : ''}</button>`;
+        }),
+        '</div>',
+      ].join('')
+    : '';
+
+  const effortOptions = collectEffortOptions(state, effectiveModel, effectiveEffort);
+  const effortMenuItems = effortOptions.map((v) => ({ value: v, label: fmtEffort(v, state.lang) }));
+  const effortMenuHtml = effortOpen
+    ? [
+        '<div class="quick-menu is-up" role="listbox" data-testid="followup-effort-menu">',
+        ...effortMenuItems.map((item) => {
+          const selected = effectiveEffort === item.value;
+          return `<button type="button" class="quick-menu-item" role="option" data-followup-effort="${esc(item.value)}" aria-selected="${selected}"><span class="ellipsis">${esc(item.label)}</span>${selected ? CHECK_SVG : ''}</button>`;
+        }),
+        '</div>',
+      ].join('')
+    : '';
+
+  const sandboxDisabledAttr = state.followupSending || action === 'review' ? ' disabled' : '';
+  const sandboxMenuHtml = sandboxOpen
+    ? [
+        '<div class="quick-menu is-up" role="listbox" data-testid="followup-sandbox-menu">',
+        ...SANDBOX_MODES.map((sb) => {
+          const selected = effectiveSandbox === sb;
+          return `<button type="button" class="quick-menu-item" role="option" data-followup-sandbox="${esc(sb)}" aria-selected="${selected}"><span class="ellipsis">${esc(fmtSandbox(sb, state.lang))}</span>${selected ? CHECK_SVG : ''}</button>`;
+        }),
+        '</div>',
+      ].join('')
+    : '';
+
+  const lockActive = Boolean(doc?.lock_model || doc?.lock_reasoning_effort);
+  const composerPlaceholder = isRunning ? t('composerBusy')
+    : action === 'retry' ? t('composerPhRetry') : t('composerPhResume');
+  const confirmingCancel = state.cancelConfirmRunId === run.run_id;
+  const cancelling = state.cancellingRunId === run.run_id;
+  const stopOrConfirmHtml = confirmingCancel
+    ? [
+        '<div class="inline-confirm">',
+        `  <button type="button" class="btn-danger-xs" data-action="confirm-cancel-run" data-run-id="${esc(run.run_id)}" data-testid="confirm-cancel-run-btn"${cancelling ? ' disabled' : ''}>${esc(cancelling ? t('stopping') : t('confirmStop'))}</button>`,
+        `  <button type="button" class="quiet-btn" data-action="abort-cancel-run">${esc(t('cancelStop'))}</button>`,
+        '</div>',
+      ].join('')
+    : `<button type="button" class="composer-stop" data-action="request-cancel-run" data-run-id="${esc(run.run_id)}" data-testid="cancel-run-btn">${STOP_SVG}<span>${esc(t('stopRun'))}</span></button>`;
+  const queueBtnHtml = `<button type="button" class="composer-send" data-action="send-followup-submit" data-testid="queue-followup-btn" aria-label="${esc(t('queueBtn'))}" title="${esc(t('sendHint'))}"${busyAttr}>${SEND_SVG}<span>${esc(t('queueBtn'))}</span></button>`;
+  const composerActHtml = isRunning
+    ? `${queueBtnHtml}${stopOrConfirmHtml}`
+    : `<button type="button" class="composer-send" data-action="send-followup-submit" data-testid="send-followup-btn" aria-label="${esc(t('sendBtn'))}" title="${esc(t('sendHint'))}"${busyAttr}>${SEND_SVG}<span>${esc(state.followupSending ? t('sendingBtn') : t('sendBtn'))}</span></button>`;
+
+  const sessionKey = sess?.session_key || '';
+  const sessionRunIds = new Set<string>([run.run_id, ...(sess?.runs || []).map((r) => r.run_id)]);
+  const queuedItems: Array<{ item: QueuedFollowup; index: number }> = [];
+  state.followupQueue.forEach((item, index) => {
+    if ((sessionKey && item.sessionKey === sessionKey) || sessionRunIds.has(item.runId)) {
+      queuedItems.push({ item, index });
+    }
+  });
+  const queueHtml = queuedItems.length > 0
+    ? [
+        '<div class="composer-queue" data-testid="followup-queue">',
+        ...queuedItems.map(({ item, index }) => [
+          '<div class="composer-queue-row" data-testid="followup-queue-item">',
+          `  <span class="composer-queue-tag dim">${esc(t('queuedLabel'))}</span>`,
+          `  <span class="composer-queue-text ellipsis" title="${esc(item.note)}">${esc(item.note)}</span>`,
+          `  <button type="button" class="mini-copy-btn composer-queue-del" data-action="remove-queued-followup" data-queue-idx="${index}" title="${esc(t('queueRemove'))}" aria-label="${esc(t('queueRemove'))}">${CROSS_SVG}</button>`,
+          '</div>',
+        ].join('')),
+        '</div>',
+      ].join('\n')
+    : '';
+
+  const composerHtml = [
+    '<div class="composer" data-testid="followup-box">',
+    queueHtml,
+    `  <textarea id="followup-input" class="composer-input" rows="3" data-testid="followup-input" placeholder="${esc(composerPlaceholder)}"${busyAttr}>${esc(state.followupDraft)}</textarea>`,
+    '  <div class="composer-bar">',
+    '    <div class="composer-tools">',
+    '      <div class="quick-field">',
+    `        <button type="button" class="pill quick-trigger" data-action="toggle-quick-menu" data-menu="followup-model" data-testid="followup-model-trigger" aria-haspopup="listbox" aria-expanded="${modelOpen}"${busyAttr}>`,
+    `          <span class="dim">${esc(t('followupModelLabel'))}</span>`,
+    `          <span class="ellipsis quick-val" data-testid="followup-model-val">${esc(effectiveModel || t('followupModelDefault'))}</span>`,
+    `          ${CHEV_DOWN_SVG}`,
+    '        </button>',
+    modelMenuHtml,
+    '      </div>',
+    '      <div class="quick-field">',
+    `        <button type="button" class="pill quick-trigger" data-action="toggle-quick-menu" data-menu="followup-effort" data-testid="followup-effort-trigger" aria-haspopup="listbox" aria-expanded="${effortOpen}"${busyAttr}>`,
+    `          <span class="dim">${esc(t('followupEffortLabel'))}</span>`,
+    `          <span class="ellipsis quick-val" data-testid="followup-effort-val">${esc(effectiveEffort ? fmtEffort(effectiveEffort, state.lang) : t('followupEffortDefault'))}</span>`,
+    `          ${CHEV_DOWN_SVG}`,
+    '        </button>',
+    effortMenuHtml,
+    '      </div>',
+    '      <div class="quick-field">',
+    `        <button type="button" class="pill quick-trigger" data-action="toggle-quick-menu" data-menu="followup-sandbox" data-testid="followup-sandbox-trigger" aria-haspopup="listbox" aria-expanded="${sandboxOpen}"${sandboxDisabledAttr}>`,
+    `          <span class="dim">${esc(t('followupSandboxLabel'))}</span>`,
+    `          <span class="ellipsis quick-val" data-testid="followup-sandbox-val">${esc(fmtSandbox(effectiveSandbox, state.lang))}</span>`,
+    `          ${CHEV_DOWN_SVG}`,
+    '        </button>',
+    sandboxMenuHtml,
+    '      </div>',
+    lockActive
+      ? `      <span class="composer-lock" data-testid="followup-lock-note" title="${esc(t('followupLockOverride'))}" aria-label="${esc(t('followupLockOverride'))}">${LOCK_SVG}</span>`
+      : '',
+    '    </div>',
+    '    <div class="composer-acts">',
+    `      ${composerActHtml}`,
+    '    </div>',
+    '  </div>',
+    '</div>',
+  ].filter(Boolean).join('\n');
+
+  return [
+    noteHtml,
+    '<div class="detail-foot-row">',
+    `  <span class="foot-summary num" data-testid="files-changed-count">${esc(changedCount > 0 ? t('filesChanged', changedCount) : t('noChanges'))}${diffNums}</span>`,
+    '  <div class="foot-actions">',
+    `    <button type="button" class="review-btn" data-action="open-drawer" data-testid="review-btn"${canReview ? '' : ' disabled'}>${esc(t('review'))}</button>`,
+    isFailure || !hasSid
+      ? `<button type="button" class="btn-xs" data-action="followup-retry" data-testid="followup-retry-btn" aria-pressed="${action === 'retry'}"${retryDisabledAttr}>${esc(t('retryBtn'))}</button>`
+      : '',
+    '  </div>',
+    '</div>',
+    composerHtml,
+  ].filter(Boolean).join('\n');
+}

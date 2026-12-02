@@ -1,0 +1,412 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { atomicWriteJson, readJsonSafe } from './fs-atomic.js';
+import {
+  getCodexTomlPath,
+  getConfigFilePath,
+  getHooksFilePath,
+  resolveDataDir,
+  resolvePluginRoot,
+} from './paths.js';
+import {
+  REASONING_EFFORT_VALUES,
+  SANDBOX_MODES,
+  type BackendSelection,
+  type ConfigPatch,
+  type DelegationModel,
+  type ReasoningEffort,
+  type ReasoningSummary,
+  type RuntimeConfig,
+  type SandboxMode,
+  type WaitMode,
+} from './types.js';
+
+export const ALLOWED_SANDBOXES = new Set<string>(SANDBOX_MODES);
+export const ALLOWED_REASONING_EFFORTS = new Set<string>(REASONING_EFFORT_VALUES);
+export const ALLOWED_BACKENDS = new Set<string>(['', 'auto', 'codex', 'dsh']);
+export const ALLOWED_REASONING_SUMMARIES = new Set<string>(['auto', 'concise', 'detailed', 'none']);
+export const ALLOWED_DELEGATION_MODELS = new Set<string>(['flash_lite', 'flash', 'inherit']);
+export const ALLOWED_WAIT_MODES = new Set<string>(['native_wait', 'mcp_wait']);
+
+export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = {
+  schema_version: 2,
+  default_backend: 'auto',
+  default_gateway_id: '',
+  default_model: '',
+  default_reasoning_effort: '',
+  default_sandbox: 'workspace-write',
+  timeout_seconds: 600,
+  lock_model: false,
+  lock_reasoning_effort: false,
+  reasoning_summary: 'detailed',
+  delegation_model: 'flash_lite',
+  wait_mode: 'native_wait',
+  guard_dirs: ['backend', 'server', 'api', 'migrations'],
+  updated_at: '',
+};
+
+const TRUTHY_VALUES = new Set(['1', 'true', 'yes', 'on']);
+const FALSY_VALUES = new Set(['0', 'false', 'no', 'off']);
+
+export function parseBool(value: unknown, fallback: boolean): boolean {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'string') {
+    const norm = value.trim().toLowerCase();
+    if (TRUTHY_VALUES.has(norm)) return true;
+    if (FALSY_VALUES.has(norm)) return false;
+  }
+  return fallback;
+}
+
+export function normalizeGuardDirs(raw: unknown): string[] {
+  if (!Array.isArray(raw)) {
+    throw new Error('guard_dirs must be an array of relative directory names');
+  }
+  if (raw.length > 32) {
+    throw new Error('guard_dirs cannot exceed 32 entries');
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') {
+      throw new Error('guard_dirs entries must be strings');
+    }
+    if (/[\0\r\n]/.test(item)) {
+      throw new Error(`Invalid guard_dirs pattern: ${item}`);
+    }
+    const cleaned = item.trim().replaceAll('\\', '/').replace(/^\/+|\/+$/g, '');
+    if (!cleaned || cleaned.length > 200 || cleaned === '.' || cleaned.split('/').some((seg) => seg === '..')) {
+      throw new Error(`Invalid guard_dirs pattern: ${item}`);
+    }
+    if (!seen.has(cleaned)) {
+      seen.add(cleaned);
+      out.push(cleaned);
+    }
+  }
+  return out;
+}
+
+function stripTomlInlineComment(line: string): string {
+  let quote: '"' | "'" | null = null;
+  let escaped = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (quote === '"') {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') quote = null;
+      continue;
+    }
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '#') return line.slice(0, i);
+  }
+  return line;
+}
+
+function unquoteTomlString(raw: string): string | undefined {
+  const s = raw.trim();
+  if (!s) return undefined;
+  if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) {
+    return s.slice(1, -1).replace(/\\(["\\nrt])/g, (_, esc: string) => {
+      if (esc === 'n') return '\n';
+      if (esc === 'r') return '\r';
+      if (esc === 't') return '\t';
+      return esc;
+    });
+  }
+  if (s.startsWith("'") && s.endsWith("'") && s.length >= 2) {
+    return s.slice(1, -1);
+  }
+  return s;
+}
+
+export function parseCodexTomlTopLevel(raw: string): { model?: string; model_reasoning_effort?: string } {
+  const text = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
+  const out: { model?: string; model_reasoning_effort?: string } = {};
+  let inTopLevel = true;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const cleaned = stripTomlInlineComment(rawLine).trim();
+    if (!cleaned) continue;
+    if (cleaned.startsWith('[') && cleaned.endsWith(']')) {
+      inTopLevel = false;
+      continue;
+    }
+    if (!inTopLevel) continue;
+    const eqIdx = cleaned.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = cleaned.slice(0, eqIdx).trim();
+    const val = unquoteTomlString(cleaned.slice(eqIdx + 1).trim());
+    if (key === 'model' && val !== undefined) out.model = val;
+    if (key === 'model_reasoning_effort' && val !== undefined) out.model_reasoning_effort = val;
+  }
+  return out;
+}
+
+export function readCodexTomlTopLevel(codexTomlPath?: string): { model?: string; model_reasoning_effort?: string } {
+  const target = codexTomlPath || getCodexTomlPath();
+  try {
+    if (!existsSync(target)) return {};
+    return parseCodexTomlTopLevel(readFileSync(target, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+export interface LoadConfigOptions {
+  dataDir?: string;
+  env?: NodeJS.ProcessEnv;
+  codexTomlPath?: string;
+  includeToml?: boolean;
+}
+
+export function loadRuntimeConfig(options: LoadConfigOptions = {}): RuntimeConfig {
+  const env = options.env || process.env;
+  const dataDir = options.dataDir || resolveDataDir(env);
+  const cfgPath = getConfigFilePath(dataDir);
+  const stored = readJsonSafe<Record<string, unknown>>(cfgPath) || {};
+  const toml = options.includeToml === false ? {} : readCodexTomlTopLevel(options.codexTomlPath);
+
+  const envBackend = (env.AGY_HUB_DEFAULT_BACKEND || '').trim().toLowerCase();
+  const rawBackend = typeof stored.default_backend === 'string'
+    ? stored.default_backend.trim().toLowerCase()
+    : envBackend;
+  const default_backend: BackendSelection = ALLOWED_BACKENDS.has(rawBackend)
+    ? (rawBackend as BackendSelection)
+    : DEFAULT_RUNTIME_CONFIG.default_backend;
+
+  const default_gateway_id = typeof stored.default_gateway_id === 'string'
+    ? stored.default_gateway_id.trim()
+    : (env.AGY_HUB_DEFAULT_GATEWAY || '').trim();
+
+  const envModel = (env.AGY_HUB_DEFAULT_MODEL || '').trim();
+  const default_model = typeof stored.default_model === 'string' && stored.default_model.trim()
+    ? stored.default_model.trim()
+    : (envModel || (default_backend !== 'dsh' ? (toml.model || '') : ''));
+
+  const rawEffort = typeof stored.default_reasoning_effort === 'string'
+    ? stored.default_reasoning_effort.trim().toLowerCase()
+    : ((env.AGY_HUB_DEFAULT_REASONING_EFFORT || toml.model_reasoning_effort || '').trim().toLowerCase());
+  const default_reasoning_effort: ReasoningEffort = ALLOWED_REASONING_EFFORTS.has(rawEffort)
+    ? (rawEffort as ReasoningEffort)
+    : '';
+
+  const rawSandbox = typeof stored.default_sandbox === 'string'
+    ? stored.default_sandbox.trim()
+    : ((env.AGY_HUB_DEFAULT_SANDBOX || '').trim());
+  const default_sandbox: SandboxMode = ALLOWED_SANDBOXES.has(rawSandbox)
+    ? (rawSandbox as SandboxMode)
+    : DEFAULT_RUNTIME_CONFIG.default_sandbox;
+
+  const rawTimeout = typeof stored.timeout_seconds === 'number'
+    ? stored.timeout_seconds
+    : Number(env.AGY_HUB_TIMEOUT_SECONDS || DEFAULT_RUNTIME_CONFIG.timeout_seconds);
+  const timeout_seconds = Number.isFinite(rawTimeout) && rawTimeout > 0
+    ? Math.min(3600, Math.max(10, Math.round(rawTimeout)))
+    : DEFAULT_RUNTIME_CONFIG.timeout_seconds;
+
+  const rawSummary = typeof stored.reasoning_summary === 'string'
+    ? stored.reasoning_summary.trim().toLowerCase()
+    : ((env.AGY_HUB_REASONING_SUMMARY || '').trim().toLowerCase());
+  const reasoning_summary: ReasoningSummary = ALLOWED_REASONING_SUMMARIES.has(rawSummary)
+    ? (rawSummary as ReasoningSummary)
+    : DEFAULT_RUNTIME_CONFIG.reasoning_summary;
+
+  const rawDelModel = typeof stored.delegation_model === 'string'
+    ? stored.delegation_model.trim().toLowerCase()
+    : DEFAULT_RUNTIME_CONFIG.delegation_model;
+  const delegation_model: DelegationModel = ALLOWED_DELEGATION_MODELS.has(rawDelModel)
+    ? (rawDelModel as DelegationModel)
+    : DEFAULT_RUNTIME_CONFIG.delegation_model;
+
+  const rawWaitMode = typeof stored.wait_mode === 'string'
+    ? stored.wait_mode.trim().toLowerCase()
+    : DEFAULT_RUNTIME_CONFIG.wait_mode;
+  const wait_mode: WaitMode = ALLOWED_WAIT_MODES.has(rawWaitMode)
+    ? (rawWaitMode as WaitMode)
+    : DEFAULT_RUNTIME_CONFIG.wait_mode;
+
+  let guard_dirs = [...DEFAULT_RUNTIME_CONFIG.guard_dirs];
+  if (Array.isArray(stored.guard_dirs)) {
+    try {
+      guard_dirs = normalizeGuardDirs(stored.guard_dirs);
+    } catch {
+      guard_dirs = [...DEFAULT_RUNTIME_CONFIG.guard_dirs];
+    }
+  } else if (typeof env.AGY_HUB_GUARD_DIRS === 'string') {
+    guard_dirs = env.AGY_HUB_GUARD_DIRS
+      .replaceAll(';', ',')
+      .split(',')
+      .map((s) => s.trim().replaceAll('\\', '/').replace(/^\/+|\/+$/g, ''))
+      .filter(Boolean);
+  }
+
+  return {
+    schema_version: 2,
+    default_backend,
+    default_gateway_id,
+    default_model,
+    default_reasoning_effort,
+    default_sandbox,
+    timeout_seconds,
+    lock_model: parseBool(stored.lock_model, parseBool(env.AGY_HUB_LOCK_MODEL, false)),
+    lock_reasoning_effort: parseBool(stored.lock_reasoning_effort, parseBool(env.AGY_HUB_LOCK_EFFORT, false)),
+    reasoning_summary,
+    delegation_model,
+    wait_mode,
+    guard_dirs,
+    updated_at: typeof stored.updated_at === 'string' ? stored.updated_at : '',
+  };
+}
+
+export function readHooksState(pluginRoot: string): {
+  name: string;
+  enabled: boolean;
+  config_path: string;
+} {
+  const hooksPath = getHooksFilePath(pluginRoot);
+  const raw = readJsonSafe<Record<string, unknown>>(hooksPath);
+  const section = raw && typeof raw['agy-hub-path-guard'] === 'object' && raw['agy-hub-path-guard'] !== null
+    ? (raw['agy-hub-path-guard'] as Record<string, unknown>)
+    : null;
+  return {
+    name: 'agy-hub-path-guard',
+    enabled: Boolean(section?.enabled),
+    config_path: existsSync(hooksPath) ? hooksPath : join(pluginRoot, 'hooks.json'),
+  };
+}
+
+export function writeHookEnabled(pluginRoot: string, enabled: boolean): boolean {
+  const hooksPath = getHooksFilePath(pluginRoot);
+  const raw = readJsonSafe<Record<string, unknown>>(hooksPath) || {
+    'agy-hub-path-guard': {
+      enabled: false,
+      PreToolUse: [
+        {
+          matcher: 'edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file',
+          hooks: [
+            {
+              type: 'command',
+              command: 'node ./bin/run-node.cjs ./dist/hooks/guard-paths.mjs',
+              timeout: 10,
+            },
+          ],
+        },
+      ],
+    },
+  };
+  const existing = (raw['agy-hub-path-guard'] as Record<string, unknown>) || {};
+  raw['agy-hub-path-guard'] = { ...existing, enabled: Boolean(enabled) };
+  atomicWriteJson(hooksPath, raw);
+  return Boolean(enabled);
+}
+
+export function updateRuntimeConfig(
+  patch: ConfigPatch,
+  options: { dataDir?: string; pluginRoot?: string; env?: NodeJS.ProcessEnv } = {},
+): RuntimeConfig & { hook_enabled: boolean } {
+  const env = options.env || process.env;
+  const dataDir = options.dataDir || resolveDataDir(env);
+  const pluginRoot = options.pluginRoot || resolvePluginRoot(env);
+  const current = loadRuntimeConfig({ dataDir, env, includeToml: false });
+
+  const next: RuntimeConfig = { ...current, schema_version: 2 };
+
+  if (patch.default_backend !== undefined) {
+    const val = String(patch.default_backend).trim().toLowerCase();
+    if (!ALLOWED_BACKENDS.has(val)) {
+      throw new Error(`Unsupported backend: ${patch.default_backend}`);
+    }
+    next.default_backend = val as BackendSelection;
+  }
+
+  if (patch.default_gateway_id !== undefined) {
+    next.default_gateway_id = String(patch.default_gateway_id).trim();
+  }
+
+  if (patch.default_model !== undefined) {
+    const val = String(patch.default_model).trim();
+    if (val && !/^[A-Za-z0-9._:/-]{1,128}$/.test(val)) {
+      throw new Error('Invalid default_model identifier');
+    }
+    next.default_model = val;
+  }
+
+  const rawEffort = patch.default_reasoning_effort ?? patch.reasoning_effort;
+  if (rawEffort !== undefined) {
+    const val = String(rawEffort).trim().toLowerCase();
+    if (!ALLOWED_REASONING_EFFORTS.has(val)) {
+      throw new Error(`Unsupported reasoning_effort: ${rawEffort}`);
+    }
+    next.default_reasoning_effort = val as ReasoningEffort;
+  }
+
+  if (patch.default_sandbox !== undefined) {
+    const val = String(patch.default_sandbox).trim();
+    if (!ALLOWED_SANDBOXES.has(val)) {
+      throw new Error(`Unsupported sandbox: ${patch.default_sandbox}`);
+    }
+    next.default_sandbox = val as SandboxMode;
+  }
+
+  if (patch.timeout_seconds !== undefined) {
+    const n = Number(patch.timeout_seconds);
+    if (!Number.isFinite(n) || n < 10 || n > 3600) {
+      throw new Error('timeout_seconds must be between 10 and 3600');
+    }
+    next.timeout_seconds = Math.round(n);
+  }
+
+  if (patch.lock_model !== undefined) {
+    if (typeof patch.lock_model !== 'boolean') {
+      throw new Error('lock_model must be a boolean');
+    }
+    next.lock_model = patch.lock_model;
+  }
+  if (patch.lock_reasoning_effort !== undefined) {
+    if (typeof patch.lock_reasoning_effort !== 'boolean') {
+      throw new Error('lock_reasoning_effort must be a boolean');
+    }
+    next.lock_reasoning_effort = patch.lock_reasoning_effort;
+  }
+  if (patch.reasoning_summary !== undefined) {
+    const val = String(patch.reasoning_summary).trim().toLowerCase();
+    if (!ALLOWED_REASONING_SUMMARIES.has(val)) {
+      throw new Error(`Unsupported reasoning_summary: ${patch.reasoning_summary}`);
+    }
+    next.reasoning_summary = val as ReasoningSummary;
+  }
+  if (patch.delegation_model !== undefined) {
+    const val = String(patch.delegation_model).trim().toLowerCase();
+    if (!ALLOWED_DELEGATION_MODELS.has(val)) {
+      throw new Error(`Unsupported delegation_model: ${patch.delegation_model}`);
+    }
+    next.delegation_model = val as DelegationModel;
+  }
+  if (patch.wait_mode !== undefined) {
+    const val = String(patch.wait_mode).trim().toLowerCase();
+    if (!ALLOWED_WAIT_MODES.has(val)) {
+      throw new Error(`Unsupported wait_mode: ${patch.wait_mode}`);
+    }
+    next.wait_mode = val as WaitMode;
+  }
+  if (patch.guard_dirs !== undefined) {
+    next.guard_dirs = normalizeGuardDirs(patch.guard_dirs);
+  }
+
+  next.updated_at = new Date().toISOString();
+  atomicWriteJson(getConfigFilePath(dataDir), next);
+
+  let hookEnabled = readHooksState(pluginRoot).enabled;
+  if (patch.hook_enabled !== undefined) {
+    hookEnabled = writeHookEnabled(pluginRoot, Boolean(patch.hook_enabled));
+  }
+
+  return { ...next, hook_enabled: hookEnabled };
+}

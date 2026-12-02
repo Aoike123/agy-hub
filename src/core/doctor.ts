@@ -1,0 +1,304 @@
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { ALLOWED_REASONING_EFFORTS, loadRuntimeConfig, readHooksState } from './config.js';
+import { readJsonSafe } from './fs-atomic.js';
+import {
+  listMaskedGateways,
+  readGatewayModelsCache,
+} from './gateways.js';
+import {
+  getCodexModelsCachePath,
+  resolveCodexHome,
+  resolveDataDir,
+  resolvePluginRoot,
+} from './paths.js';
+import { readQuotaGuard } from './quota-guard.js';
+import { collectStrictGuardPatterns, loadResponsibilities } from './responsibilities.js';
+import { checkAllRuntimesStatus } from './runtime-updater.js';
+import { buildModernCliEnv } from './runtimes.js';
+import { runSubprocess } from './subprocess.js';
+import type {
+  BackendDoctorInfo,
+  BackendId,
+  DoctorReport,
+  ModelCatalogEntry,
+} from './types.js';
+
+const DOCTOR_CACHE_TTL_MS = 10_000;
+let cachedDoctor: { key: string; at: number; report: DoctorReport } | null = null;
+
+export function invalidateDoctorCache(): void {
+  cachedDoctor = null;
+}
+
+const DEFAULT_MODEL_REASONING_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+
+export function readCodexModelsCatalog(cachePath?: string): ModelCatalogEntry[] {
+  const target = cachePath || getCodexModelsCachePath();
+  const parsed = readJsonSafe<{ models?: Array<Record<string, unknown>> }>(target);
+  if (!parsed || !Array.isArray(parsed.models)) return [];
+
+  const entries: Array<{ priority: number; order: number; entry: ModelCatalogEntry }> = [];
+  let order = 0;
+  for (const item of parsed.models) {
+    if (!item || typeof item !== 'object') continue;
+    const slug = typeof item.slug === 'string' ? item.slug.trim() : '';
+    if (!slug) continue;
+    const visibility = String(item.visibility || 'list').trim().toLowerCase();
+    if (visibility === 'hide' || visibility === 'hidden') continue;
+
+    const rawLevels = Array.isArray(item.supported_reasoning_levels)
+      ? item.supported_reasoning_levels
+      : [];
+    const seenLevels = new Set<string>();
+    const levels: string[] = [];
+    for (const lvl of rawLevels) {
+      const val = typeof lvl === 'string'
+        ? lvl.trim().toLowerCase()
+        : (lvl && typeof lvl === 'object' ? String((lvl as Record<string, unknown>).effort || '').trim().toLowerCase() : '');
+      if (val && ALLOWED_REASONING_EFFORTS.has(val) && !seenLevels.has(val)) {
+        seenLevels.add(val);
+        levels.push(val);
+      }
+    }
+
+    const priority = typeof item.priority === 'number' && Number.isFinite(item.priority)
+      ? item.priority
+      : 9999;
+
+    entries.push({
+      priority,
+      order: order++,
+      entry: {
+        slug,
+        display_name: String(item.display_name || slug).trim(),
+        ...(typeof item.description === 'string' && item.description ? { description: item.description } : {}),
+        ...(typeof item.default_reasoning_level === 'string' && item.default_reasoning_level
+          ? { default_reasoning_level: item.default_reasoning_level }
+          : {}),
+        supported_reasoning_levels: levels.length > 0 ? levels : [...DEFAULT_MODEL_REASONING_LEVELS],
+      },
+    });
+  }
+
+  entries.sort((a, b) => (a.priority - b.priority) || (a.order - b.order));
+  const seenSlugs = new Set<string>();
+  const deduped: ModelCatalogEntry[] = [];
+  for (const item of entries) {
+    if (seenSlugs.has(item.entry.slug)) continue;
+    seenSlugs.add(item.entry.slug);
+    deduped.push(item.entry);
+  }
+  return deduped;
+}
+
+function cleanAuthText(stdout: string, stderr: string, exitCode: number | null): string {
+  const lines = `${stdout}\n${stderr}`
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  for (const line of lines) {
+    if (/(logged\s+in|not\s+logged\s+in|unauthenticated|login\s+required)/i.test(line)
+      && !/^warning:/i.test(line)) {
+      return line;
+    }
+  }
+  const filtered = lines.filter((l) => !/^(warning:|warn\b|location:|caused\s+by:)/i.test(l));
+  if (filtered.length > 0) return filtered[filtered.length - 1];
+  return exitCode === 0 ? 'Logged in' : 'Not logged in';
+}
+
+export async function runDoctor(options: {
+  dataDir?: string;
+  pluginRoot?: string;
+  env?: NodeJS.ProcessEnv;
+  forceRefresh?: boolean;
+  skipAuthProbe?: boolean;
+} = {}): Promise<DoctorReport> {
+  const env = options.env || process.env;
+  const dataDir = options.dataDir || resolveDataDir(env);
+  const pluginRoot = options.pluginRoot || resolvePluginRoot(env);
+  const cacheKey = `${dataDir}|${pluginRoot}`;
+
+  if (
+    !options.forceRefresh
+    && cachedDoctor
+    && cachedDoctor.key === cacheKey
+    && Date.now() - cachedDoctor.at < DOCTOR_CACHE_TTL_MS
+  ) {
+    return cachedDoctor.report;
+  }
+
+  const started = performance.now();
+  const config = loadRuntimeConfig({ dataDir, env });
+  const hookState = readHooksState(pluginRoot);
+  const respConfig = loadResponsibilities(dataDir);
+  const strictPatterns = collectStrictGuardPatterns(dataDir, config.guard_dirs);
+  const gwList = listMaskedGateways(dataDir, env);
+  const activeGatewayId = config.default_gateway_id || gwList.default_gateway_id;
+  const activeGateway = gwList.gateways.find((g) => g.id === activeGatewayId) || gwList.gateways[0] || null;
+  const quotaGuard = readQuotaGuard(dataDir);
+
+  const runtimeCheck = await checkAllRuntimesStatus({
+    dataDir,
+    pluginRoot,
+    env,
+    force: Boolean(options.forceRefresh),
+  });
+
+  const codexInfo = runtimeCheck.backends.codex;
+  const dshInfo = runtimeCheck.backends.dsh;
+
+  let codexAuthed = Boolean(env.OPENAI_API_KEY?.trim());
+  let codexAuthText = codexAuthed ? 'OPENAI_API_KEY set' : 'Not checked';
+
+  if (!codexAuthed) {
+    const authJsonExists = existsSync(join(resolveCodexHome(env), 'auth.json'));
+    if (!codexInfo.found) {
+      codexAuthed = false;
+      codexAuthText = 'Codex CLI missing';
+    } else if (options.skipAuthProbe) {
+      codexAuthed = authJsonExists;
+      codexAuthText = authJsonExists ? 'Logged in (auth.json)' : 'Not logged in';
+    } else {
+      const authRes = await runSubprocess(codexInfo.bin, ['login', 'status'], {
+        timeoutMs: 1400,
+        env: buildModernCliEnv(env, pluginRoot),
+      });
+      codexAuthed = authRes.exitCode === 0;
+      codexAuthText = cleanAuthText(authRes.stdout, authRes.stderr, authRes.exitCode);
+    }
+  }
+
+  const customGatewayReady = Boolean(
+    activeGateway && activeGateway.protocol !== 'native-oauth' && activeGateway.has_secret,
+  );
+  const dshAuthed = Boolean(
+    dshInfo.found && (customGatewayReady || gwList.gateways.some((g) => g.protocol !== 'native-oauth' && g.has_secret)),
+  );
+  const dshAuthText = !dshInfo.found
+    ? 'DSH CLI missing'
+    : dshAuthed
+      ? 'Gateway API key ready'
+      : 'Configure a gateway API key in Settings';
+
+  const backends: Record<BackendId, BackendDoctorInfo> = {
+    codex: {
+      id: 'codex',
+      display_name: codexInfo.display_name,
+      found: codexInfo.found,
+      source: codexInfo.source,
+      bin: codexInfo.bin,
+      version: codexInfo.installed_version || '',
+      latest_version: codexInfo.latest_version,
+      update_available: codexInfo.update_available,
+      authenticated: codexAuthed || Boolean(activeGateway?.protocol === 'openai-responses' && activeGateway.has_secret),
+      auth_text: codexAuthText,
+      supported_protocols: codexInfo.supported_protocols,
+    },
+    dsh: {
+      id: 'dsh',
+      display_name: dshInfo.display_name,
+      found: dshInfo.found,
+      source: dshInfo.source,
+      bin: dshInfo.bin,
+      version: dshInfo.installed_version || '',
+      latest_version: dshInfo.latest_version,
+      update_available: dshInfo.update_available,
+      authenticated: dshAuthed,
+      auth_text: dshAuthText,
+      supported_protocols: dshInfo.supported_protocols,
+    },
+  };
+
+  // Merge Codex models_cache.json + custom gateway cached/configured models
+  const codexCatalog = readCodexModelsCatalog(getCodexModelsCachePath(env));
+  const gwModelCache = readGatewayModelsCache(dataDir);
+  const seenSlugs = new Set(codexCatalog.map((m) => m.slug));
+  const combinedCatalog: ModelCatalogEntry[] = [...codexCatalog];
+  for (const gw of gwList.gateways) {
+    const models = [...gw.models, ...(gwModelCache[gw.id]?.models || [])];
+    for (const slug of models) {
+      if (slug && !seenSlugs.has(slug)) {
+        seenSlugs.add(slug);
+        combinedCatalog.push({
+          slug,
+          display_name: `${slug} (${gw.name})`,
+          supported_reasoning_levels: ['low', 'medium', 'high'],
+        });
+      }
+    }
+  }
+
+  const issues: string[] = [];
+  if (!codexInfo.found && !dshInfo.found) {
+    issues.push('No CLI backend installed. Install DSH (minimal) or Codex in Settings -> Runtimes.');
+  } else {
+    if (!dshInfo.found) {
+      issues.push('Minimal DSH CLI not installed (recommended for third-party OpenAI/Anthropic gateways).');
+    }
+    if (!codexInfo.found) {
+      issues.push('Codex CLI not installed.');
+    }
+  }
+  if (activeGateway && activeGateway.protocol === 'native-oauth' && codexInfo.found && !codexAuthed) {
+    issues.push('Codex CLI is not logged in (`codex login`) and OPENAI_API_KEY is unset.');
+  }
+  if (activeGateway && activeGateway.protocol !== 'native-oauth' && !activeGateway.has_secret) {
+    issues.push(`Active gateway "${activeGateway.name}" is missing its API key.`);
+  }
+  if (quotaGuard) {
+    issues.push(`Codex native quota exhausted; resets at ${new Date(quotaGuard.resets_at).toLocaleString()}.`);
+  }
+
+  const anyEngineReady = (codexInfo.found && backends.codex.authenticated)
+    || (dshInfo.found && backends.dsh.authenticated);
+
+  const report: DoctorReport = {
+    ok: anyEngineReady,
+    checked_at: new Date().toISOString(),
+    latency_ms: Math.max(0, Math.round(performance.now() - started)),
+    mode: process.platform === 'win32' ? 'windows' : 'posix',
+    backends,
+    codex_cli: {
+      found: codexInfo.found,
+      bin: codexInfo.bin,
+      version: codexInfo.installed_version || '',
+    },
+    dsh_cli: {
+      found: dshInfo.found,
+      bin: dshInfo.bin,
+      version: dshInfo.installed_version || '',
+    },
+    auth: {
+      authenticated: anyEngineReady,
+      status_text: activeGateway?.protocol === 'native-oauth' ? codexAuthText : (dshAuthed ? dshAuthText : codexAuthText),
+    },
+    active_gateway: activeGateway,
+    gateways_count: gwList.gateways.length,
+    responsibilities_count: respConfig.rules.filter((r) => r.enabled).length,
+    defaults: {
+      backend: config.default_backend,
+      gateway_id: activeGatewayId,
+      model: config.default_model,
+      reasoning_effort: config.default_reasoning_effort,
+      sandbox: config.default_sandbox,
+      timeout_seconds: config.timeout_seconds,
+      lock_model: config.lock_model,
+      lock_reasoning_effort: config.lock_reasoning_effort,
+      delegation_model: respConfig.default_delegation_model || config.delegation_model,
+      wait_mode: respConfig.default_wait_mode || config.wait_mode,
+    },
+    hook: {
+      ...hookState,
+      guard_dirs: strictPatterns,
+    },
+    data_dir: dataDir,
+    quota_guard: quotaGuard,
+    models_catalog: combinedCatalog,
+    issues,
+  };
+
+  cachedDoctor = { key: cacheKey, at: Date.now(), report };
+  return report;
+}

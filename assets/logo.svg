@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <title>Agy Codex</title>
+  <defs>
+    <linearGradient id="ac-bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1c212b"/>
+      <stop offset="100%" stop-color="#101319"/>
+    </linearGradient>
+    <radialGradient id="ac-ambient" cx="0.70" cy="0.32" r="0.62">
+      <stop offset="0%" stop-color="#3186ff" stop-opacity="0.22"/>
+      <stop offset="55%" stop-color="#6366f1" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#101319" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ac-chev" x1="14" y1="24" x2="31" y2="47" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#cbd5e1"/>
+    </linearGradient>
+    <linearGradient id="ac-bar" x1="31" y1="46" x2="49" y2="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60a5fa"/>
+      <stop offset="100%" stop-color="#818cf8"/>
+    </linearGradient>
+    <!-- Official Google Gemini 4-color star (Top=Red, Left=Yellow, Bottom=Green, Right/Center=Blue) -->
+    <clipPath id="ac-star-clip">
+      <path d="M43.80 7.60 C45.54 14.43 50.37 19.26 57.20 21.00 C50.37 22.74 45.54 27.57 43.80 34.40 C42.06 27.57 37.23 22.74 30.40 21.00 C37.23 19.26 42.06 14.43 43.80 7.60 Z"/>
+    </clipPath>
+    <radialGradient id="gem-blue" cx="50.3" cy="21.5" r="18.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3b8eff"/>
+      <stop offset="55%" stop-color="#3186ff"/>
+      <stop offset="100%" stop-color="#4285f4"/>
+    </radialGradient>
+    <radialGradient id="gem-red" cx="42.3" cy="9.5" r="13.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ff4d45"/>
+      <stop offset="52%" stop-color="#ea4335" stop-opacity="0.96"/>
+      <stop offset="100%" stop-color="#ea4335" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="gem-green" cx="42.3" cy="32.5" r="13.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22c55e"/>
+      <stop offset="52%" stop-color="#34a853" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#34a853" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="gem-yellow" cx="32.0" cy="21.0" r="13.2" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffd426"/>
+      <stop offset="54%" stop-color="#fbbc04" stop-opacity="0.98"/>
+      <stop offset="100%" stop-color="#fbbc04" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="1" y="1" width="62" height="62" rx="15" fill="url(#ac-bg)" stroke="#303846" stroke-width="1.25"/>
+  <rect x="1.6" y="1.6" width="60.8" height="60.8" rx="14.4" fill="url(#ac-ambient)"/>
+  <!-- Subtle header dots -->
+  <g fill="#2b3444">
+    <circle cx="13.5" cy="13.5" r="1.6"/>
+    <circle cx="19.5" cy="13.5" r="1.6"/>
+    <circle cx="25.5" cy="13.5" r="1.6"/>
+  </g>
+  <!-- Enlarged official Gemini 4-color sparkle star -->
+  <g clip-path="url(#ac-star-clip)">
+    <rect x="29.4" y="6.6" width="28.8" height="28.8" fill="url(#gem-blue)"/>
+    <rect x="29.4" y="6.6" width="28.8" height="28.8" fill="url(#gem-red)"/>
+    <rect x="29.4" y="6.6" width="28.8" height="28.8" fill="url(#gem-green)"/>
+    <rect x="29.4" y="6.6" width="28.8" height="28.8" fill="url(#gem-yellow)"/>
+  </g>
+  <!-- Bold geometric Codex prompt chevron > -->
+  <path d="M15 26.5 L27.5 36.25 L15 46" stroke="url(#ac-chev)" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Luminous Codex indigo-blue cursor bar _ -->
+  <line x1="31.5" y1="46" x2="47.5" y2="46" stroke="url(#ac-bar)" stroke-width="5.2" stroke-linecap="round"/>
+</svg>

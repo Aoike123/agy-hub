@@ -1,0 +1,1269 @@
+import {
+  appendFileSync,
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  statSync,
+} from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { appendJsonlRecord } from './fs-atomic.js';
+import {
+  assertSafeRunId,
+  getHistoryFilePath,
+  getRunEventsFilePath,
+  resolveDataDir,
+} from './paths.js';
+import type {
+  BackendId,
+  GatewayProtocol,
+  HistoryRecord,
+  RunStatus,
+  StreamEvent,
+  UsageTotals,
+} from './types.js';
+
+const WORK_EVENT_KINDS = new Set(['step', 'reasoning', 'command', 'command_output', 'status']);
+const OVERFLOW_FILE_RE = /^\.\.\.\s+\(\+(\d+)\s+more\)$/;
+
+export interface WorkedBlock {
+  id: string;
+  phase_id: string;
+  label: string;
+  duration_ms: number;
+  start_seq: number;
+  end_seq: number;
+  event_count: number;
+  events: StreamEvent[];
+}
+
+export interface SessionTurnNode {
+  run_id: string;
+  timestamp: string;
+  finished_at: string;
+  duration_ms: number;
+  status: RunStatus;
+  source: string;
+  backend: BackendId;
+  gateway_id: string;
+  protocol: GatewayProtocol;
+  responsibility_id?: string;
+  title: string;
+  title_source: string;
+  prompt_preview: string;
+  cd: string;
+  conversation_id: string;
+  usage: UsageTotals | null;
+  session_id: string;
+  parent_session_id: string;
+  is_continuation: boolean;
+  mode: string;
+  model: string;
+  reasoning_effort: string;
+  sandbox: string;
+  changed_files: string[];
+  changed_files_count: number;
+  summary: string;
+  summary_preview: string;
+  summary_truncated?: boolean;
+  error: string;
+  events_file: string;
+}
+
+export interface SessionTreeNode {
+  session_key: string;
+  cd: string;
+  conversation_ids: string[];
+  usage_totals: UsageTotals | null;
+  session_id: string;
+  title: string;
+  source: string;
+  backend: BackendId;
+  gateway_id: string;
+  status: RunStatus;
+  latest_timestamp: string;
+  total_duration_ms: number;
+  turn_count: number;
+  latest_run_id: string;
+  changed_files_count: number;
+  runs: SessionTurnNode[];
+}
+
+export interface StatsRecentRun {
+  run_id: string;
+  timestamp: string;
+  duration_ms: number;
+  source: string;
+  backend: BackendId;
+  gateway_id: string;
+  status: RunStatus;
+  session_id: string;
+  changed_files: string[];
+  changed_files_count: number;
+  title: string;
+}
+
+export interface StatsSummary {
+  total_calls: number;
+  by_source: Record<string, number>;
+  by_backend: Record<string, number>;
+  by_gateway: Record<string, number>;
+  by_responsibility: Record<string, number>;
+  by_model: Record<string, number>;
+  by_effort: Record<string, number>;
+  cancelled_count: number;
+  usage_totals: UsageTotals;
+  cache_hit_rate: number;
+  success_count: number;
+  error_count: number;
+  avg_duration_ms: number;
+  recent_runs: StatsRecentRun[];
+}
+
+export interface RunDetailResponse {
+  ok: boolean;
+  run?: HistoryRecord;
+  events: StreamEvent[];
+  next_seq: number;
+  worked_blocks: WorkedBlock[];
+  worked_blocks_omitted?: boolean;
+  error?: string;
+  message?: string;
+}
+
+export function utcIsoNow(): string {
+  return new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+}
+
+export function makeRunId(): string {
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[-:]/g, '') + 'Z';
+  return `${stamp}-${randomBytes(4).toString('hex')}`;
+}
+
+function compactTitleText(text: string, maxLen: number): string {
+  const collapsed = text.replace(/\s+/g, ' ').trim();
+  if (collapsed.length <= maxLen) return collapsed;
+  return collapsed.slice(0, Math.max(0, maxLen - 3)).trimEnd() + '...';
+}
+
+export function stripMarkdownForTitle(rawLine: string): string {
+  let s = String(rawLine || '').trim();
+  if (!s) return '';
+  s = s
+    .replace(/^#{1,6}\s+/, '')
+    .replace(/^(?:>\s*)+/, '')
+    .replace(/^(?:[-*+]|\d+[.)])\s+/, '')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/(\*\*|__|`)/g, '')
+    .replace(/\|/g, ' ');
+  return s.replace(/\s+/g, ' ').trim();
+}
+
+function isIgnorableMarkdownLine(rawLine: string): boolean {
+  const trimmed = rawLine.trim();
+  if (!trimmed) return true;
+  if (/^```/.test(trimmed)) return true;
+  if (/^\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?$/.test(trimmed)) return true;
+  if (/^[-*_]{3,}$/.test(trimmed)) return true;
+  return false;
+}
+
+export function derivePromptTitle(prompt: string, maxLen = 80): string {
+  const lines = String(prompt || '').split(/\r?\n/);
+  let firstNonEmpty = '';
+  for (const rawLine of lines) {
+    if (isIgnorableMarkdownLine(rawLine)) continue;
+    const cleaned = stripMarkdownForTitle(rawLine);
+    if (!cleaned) continue;
+    if (!firstNonEmpty) firstNonEmpty = cleaned;
+    if (cleaned.length >= 6) return compactTitleText(cleaned, maxLen);
+  }
+  if (firstNonEmpty) return compactTitleText(firstNonEmpty, maxLen);
+  return '';
+}
+
+export function firstSentenceSummary(summary: string, maxLen = 60): string {
+  const lines = String(summary || '').split(/\r?\n/);
+  const cleanedLines: string[] = [];
+  for (const rawLine of lines) {
+    if (isIgnorableMarkdownLine(rawLine)) continue;
+    const cleaned = stripMarkdownForTitle(rawLine);
+    if (cleaned) cleanedLines.push(cleaned);
+  }
+  const joined = cleanedLines.join('\n').trim();
+  if (!joined) return '';
+  const match = /[。！？.!?\n；;]/.exec(joined);
+  const first = match ? joined.slice(0, match.index).trim() : joined;
+  const candidate = first || joined;
+  return compactTitleText(candidate, maxLen);
+}
+
+export function displayTitle(
+  record: Pick<HistoryRecord, 'run_id' | 'status' | 'title' | 'title_source' | 'prompt_preview' | 'summary'>,
+): string {
+  const explicitSource = (record.title_source || '').trim();
+  if (explicitSource) {
+    if (record.title && record.title.trim()) return record.title.trim();
+    const fromPrompt = derivePromptTitle(record.prompt_preview, 80);
+    if (fromPrompt) return fromPrompt;
+    return record.run_id || 'Delegate run';
+  }
+  if (record.status !== 'running' && record.summary && record.summary.trim()) {
+    const fromSummary = firstSentenceSummary(record.summary, 60);
+    if (fromSummary) return fromSummary;
+  }
+  const fromPrompt = derivePromptTitle(record.prompt_preview || record.title, 80);
+  if (fromPrompt) return fromPrompt;
+  return record.run_id || 'Delegate run';
+}
+
+function countChangedFiles(files: string[]): number {
+  if (files.length === 0) return 0;
+  const last = files[files.length - 1].trim();
+  const m = OVERFLOW_FILE_RE.exec(last);
+  return m ? (files.length - 1) + Number(m[1]) : files.length;
+}
+
+function normalizeString(val: unknown, fallback = ''): string {
+  return typeof val === 'string' ? val : fallback;
+}
+
+function normalizeStringArray(val: unknown): string[] {
+  if (!Array.isArray(val)) return [];
+  return val.filter((x): x is string => typeof x === 'string' && x.length > 0);
+}
+
+function normalizeStatus(val: unknown, eventName = 'run.finished'): RunStatus {
+  if (val === 'running' || val === 'completed' || val === 'error' || val === 'timeout' || val === 'cancelled') {
+    return val;
+  }
+  return eventName === 'run.started' ? 'running' : 'completed';
+}
+
+const USAGE_KEYS = ['input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_output_tokens'] as const;
+
+export function emptyUsage(): UsageTotals {
+  return { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, reasoning_output_tokens: 0 };
+}
+
+export function normalizeUsage(raw: unknown): UsageTotals | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const usage = emptyUsage();
+  let hasValue = false;
+  for (const key of USAGE_KEYS) {
+    const value = (raw as Record<string, unknown>)[key];
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+      usage[key] = Math.floor(value);
+      hasValue = true;
+    }
+  }
+  return hasValue ? usage : null;
+}
+
+function sumUsage(runs: { usage?: UsageTotals | null }[]): UsageTotals | null {
+  let total: UsageTotals | null = null;
+  for (const { usage } of runs) {
+    if (!usage) continue;
+    total ??= emptyUsage();
+    for (const key of USAGE_KEYS) total[key] += usage[key];
+  }
+  return total;
+}
+
+function clampLimit(raw: unknown, def: number, max: number): number {
+  const n = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return def;
+  return Math.min(max, Math.max(1, Math.floor(n)));
+}
+
+function normalizeBackend(raw: unknown): BackendId {
+  const s = normalizeString(raw, 'codex').trim().toLowerCase();
+  return s === 'dsh' ? 'dsh' : 'codex';
+}
+
+function normalizeProtocol(raw: unknown): GatewayProtocol {
+  const s = normalizeString(raw, 'native-oauth').trim().toLowerCase();
+  if (s === 'openai-responses' || s === 'openai-completions' || s === 'anthropic-messages') {
+    return s;
+  }
+  return 'native-oauth';
+}
+
+function normalizeHistoryRecord(raw: Record<string, unknown>): HistoryRecord {
+  const changedFiles = normalizeStringArray(raw.changed_files);
+  const parsedCount = countChangedFiles(changedFiles);
+  const eventName = normalizeString(raw.event, 'run.finished').trim() || 'run.finished';
+  const durationMs =
+    typeof raw.duration_ms === 'number' && Number.isFinite(raw.duration_ms) && raw.duration_ms >= 0
+      ? raw.duration_ms
+      : 0;
+
+  return {
+    schema_version: typeof raw.schema_version === 'number' ? raw.schema_version : 1,
+    event: eventName,
+    run_id: normalizeString(raw.run_id).trim(),
+    timestamp: normalizeString(raw.timestamp),
+    finished_at: normalizeString(raw.finished_at),
+    duration_ms: durationMs,
+    status: normalizeStatus(raw.status, eventName),
+    source: normalizeString(raw.source, ''),
+    backend: normalizeBackend(raw.backend),
+    gateway_id: normalizeString(raw.gateway_id, 'codex-native').trim() || 'codex-native',
+    protocol: normalizeProtocol(raw.protocol),
+    responsibility_id: normalizeString(raw.responsibility_id, '').trim() || undefined,
+    title: normalizeString(raw.title),
+    title_source: normalizeString(raw.title_source).trim(),
+    prompt_preview: normalizeString(raw.prompt_preview),
+    cd: normalizeString(raw.cd),
+    conversation_id: normalizeString(raw.conversation_id).trim(),
+    usage: normalizeUsage(raw.usage),
+    session_id: normalizeString(raw.session_id).trim(),
+    parent_session_id: normalizeString(raw.parent_session_id).trim(),
+    is_continuation: Boolean(raw.is_continuation),
+    mode: normalizeString(raw.mode, ''),
+    model: normalizeString(raw.model),
+    reasoning_effort: normalizeString(raw.reasoning_effort),
+    sandbox: normalizeString(raw.sandbox),
+    changed_files: changedFiles,
+    changed_files_count:
+      typeof raw.changed_files_count === 'number' && Number.isFinite(raw.changed_files_count) && raw.changed_files_count >= 0
+        ? Math.max(Math.floor(raw.changed_files_count), parsedCount)
+        : parsedCount,
+    summary: normalizeString(raw.summary),
+    error: normalizeString(raw.error),
+    events_file: normalizeString(raw.events_file),
+  };
+}
+
+function mergeHistoryRecords(prev: HistoryRecord, next: HistoryRecord): HistoryRecord {
+  const pickNonEmpty = (a: string, b: string) => (b && b.trim() !== '' ? b : a);
+  const changedFiles = next.changed_files.length > 0 ? next.changed_files : prev.changed_files;
+  const explicitCount =
+    next.changed_files.length > 0
+      ? next.changed_files_count
+      : Math.max(prev.changed_files_count, next.changed_files_count);
+  const changedCount = Math.max(explicitCount, countChangedFiles(changedFiles));
+  const isTerminal = next.event === 'run.finished' || next.status !== 'running';
+
+  return {
+    schema_version: next.schema_version || prev.schema_version || 1,
+    event: pickNonEmpty(prev.event, next.event),
+    run_id: pickNonEmpty(prev.run_id, next.run_id),
+    timestamp: prev.timestamp || next.timestamp,
+    finished_at: pickNonEmpty(prev.finished_at, next.finished_at),
+    duration_ms: next.duration_ms > 0 || isTerminal ? next.duration_ms : prev.duration_ms,
+    status: isTerminal ? next.status : (next.status || prev.status),
+    source: pickNonEmpty(prev.source, next.source),
+    backend: next.backend || prev.backend,
+    gateway_id: pickNonEmpty(prev.gateway_id, next.gateway_id),
+    protocol: next.protocol || prev.protocol,
+    responsibility_id: pickNonEmpty(prev.responsibility_id || '', next.responsibility_id || '') || undefined,
+    title: pickNonEmpty(prev.title, next.title),
+    title_source: pickNonEmpty(prev.title_source ?? '', next.title_source ?? ''),
+    prompt_preview: pickNonEmpty(prev.prompt_preview, next.prompt_preview),
+    cd: pickNonEmpty(prev.cd, next.cd),
+    conversation_id: pickNonEmpty(prev.conversation_id ?? '', next.conversation_id ?? ''),
+    usage: next.usage ?? prev.usage ?? null,
+    session_id: pickNonEmpty(prev.session_id, next.session_id),
+    parent_session_id: pickNonEmpty(prev.parent_session_id, next.parent_session_id),
+    is_continuation: prev.is_continuation || next.is_continuation,
+    mode: pickNonEmpty(prev.mode, next.mode),
+    model: pickNonEmpty(prev.model, next.model),
+    reasoning_effort: pickNonEmpty(prev.reasoning_effort, next.reasoning_effort),
+    sandbox: pickNonEmpty(prev.sandbox, next.sandbox),
+    changed_files: changedFiles,
+    changed_files_count: changedCount,
+    summary: pickNonEmpty(prev.summary, next.summary),
+    error: pickNonEmpty(prev.error, next.error),
+    events_file: pickNonEmpty(prev.events_file, next.events_file),
+  };
+}
+
+interface HistorySnapshot {
+  stamp: string;
+  runs: HistoryRecord[];
+}
+
+const historyCache = new Map<string, HistorySnapshot>();
+
+function parseHistory(raw: string): HistoryRecord[] {
+  const byRunId = new Map<string, HistoryRecord>();
+  const order: string[] = [];
+
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+    const rec = normalizeHistoryRecord(parsed as Record<string, unknown>);
+    if (!rec.run_id) continue;
+
+    const existing = byRunId.get(rec.run_id);
+    if (!existing) {
+      byRunId.set(rec.run_id, rec);
+      order.push(rec.run_id);
+    } else {
+      byRunId.set(rec.run_id, mergeHistoryRecords(existing, rec));
+    }
+  }
+
+  return order.map((id) => {
+    const rec = byRunId.get(id)!;
+    const normalized: HistoryRecord = {
+      ...rec,
+      source: rec.source || 'delegate',
+      mode: rec.mode || (process.platform === 'win32' ? 'windows' : 'posix'),
+    };
+    return {
+      ...normalized,
+      title: displayTitle(normalized),
+    };
+  });
+}
+
+export function readHistorySnapshot(dataDir: string): HistorySnapshot {
+  const historyPath = getHistoryFilePath(resolve(dataDir));
+  let snapshot = historyCache.get(historyPath);
+  try {
+    const { size, mtimeMs } = statSync(historyPath);
+    const stamp = `${size}:${mtimeMs}`;
+    if (snapshot?.stamp !== stamp) {
+      snapshot = { stamp, runs: parseHistory(readFileSync(historyPath, 'utf8')) };
+      historyCache.set(historyPath, snapshot);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { stamp: '-', runs: [] };
+    if (!snapshot) throw err;
+  }
+  return { stamp: snapshot.stamp, runs: snapshot.runs.slice() };
+}
+
+export function readHistoryRuns(dataDir: string = resolveDataDir()): HistoryRecord[] {
+  return readHistorySnapshot(dataDir).runs;
+}
+
+function compareTimestampAsc(a: string, b: string): number {
+  if (a === b) return 0;
+  if (!a) return -1;
+  if (!b) return 1;
+  return a < b ? -1 : 1;
+}
+
+export function readActivePid(dataDir: string, runId: string): number | null {
+  const path = resolve(dataDir, 'active', `${assertSafeRunId(runId)}.json`);
+  let raw: string;
+  try {
+    raw = readFileSync(path, 'utf8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw err;
+  }
+  const pid = JSON.parse(raw)?.pid;
+  if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error('Invalid active process id.');
+  return pid;
+}
+
+export function applyLiveness(runs: HistoryRecord[], dataDir: string, timeoutSeconds: number): HistoryRecord[] {
+  const now = Date.now();
+  return runs.map((run) => {
+    if (run.status !== 'running') return run;
+    const age = now - Date.parse(run.timestamp);
+    let pid: number | null;
+    try {
+      pid = readActivePid(dataDir, run.run_id);
+    } catch {
+      return run;
+    }
+    if (pid === null) {
+      if (!(age > (timeoutSeconds + 120) * 1000)) return run;
+    } else {
+      try {
+        process.kill(pid, 0);
+        return run;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'EPERM' || !(age > 30_000)) return run;
+      }
+    }
+    return { ...run, status: 'error', error: run.error || 'Run did not report completion (worker may have exited).' };
+  });
+}
+
+function summaryPreview(summary: string): string {
+  const collapsed = summary.replace(/\s+/gu, ' ');
+  const preview = collapsed.match(/^.{0,300}/u)![0];
+  return /^.{301}/su.test(summary) ? preview + '…' : preview;
+}
+
+export function buildSessionTree(runs: HistoryRecord[], limit: number = 100, lite = false): SessionTreeNode[] {
+  const maxSessions = clampLimit(limit, 100, 500);
+  const parentMap = new Map<string, string>();
+  for (const run of runs) {
+    if (run.session_id && run.parent_session_id && run.parent_session_id !== run.session_id) {
+      if (!parentMap.has(run.session_id)) {
+        parentMap.set(run.session_id, run.parent_session_id);
+      }
+    }
+  }
+
+  const resolveRootSessionId = (sessionId: string): string => {
+    let cur = sessionId;
+    const visited = new Set<string>([cur]);
+    while (parentMap.has(cur)) {
+      const parent = parentMap.get(cur)!;
+      if (!parent || visited.has(parent)) break;
+      visited.add(parent);
+      cur = parent;
+    }
+    return cur;
+  };
+
+  const groups = new Map<string, { rootSessionId: string; runs: HistoryRecord[] }>();
+  for (const run of runs) {
+    let sessionKey: string;
+    let rootSessionId = '';
+    if (run.session_id) {
+      rootSessionId = resolveRootSessionId(run.session_id);
+      sessionKey = `session:${run.backend || 'codex'}:${rootSessionId}`;
+    } else {
+      sessionKey = `run:${run.run_id}`;
+    }
+
+    let grp = groups.get(sessionKey);
+    if (!grp) {
+      grp = { rootSessionId, runs: [] };
+      groups.set(sessionKey, grp);
+    }
+    grp.runs.push(run);
+  }
+
+  const nodes: SessionTreeNode[] = [];
+  for (const [sessionKey, grp] of groups.entries()) {
+    const sortedTurns = [...grp.runs].sort((a, b) => {
+      const cmp = compareTimestampAsc(a.timestamp, b.timestamp);
+      if (cmp !== 0) return cmp;
+      return a.run_id < b.run_id ? -1 : a.run_id > b.run_id ? 1 : 0;
+    });
+
+    const turns: SessionTurnNode[] = sortedTurns.map((r, idx) => ({
+      run_id: r.run_id,
+      timestamp: r.timestamp,
+      finished_at: r.finished_at,
+      duration_ms: r.duration_ms,
+      status: r.status,
+      source: r.source,
+      backend: r.backend,
+      gateway_id: r.gateway_id,
+      protocol: r.protocol,
+      responsibility_id: r.responsibility_id,
+      title: displayTitle(r),
+      title_source: r.title_source || '',
+      prompt_preview: r.prompt_preview,
+      cd: r.cd,
+      conversation_id: r.conversation_id ?? '',
+      usage: r.usage ?? null,
+      session_id: r.session_id,
+      parent_session_id: r.parent_session_id,
+      is_continuation: Boolean(r.is_continuation || idx > 0),
+      mode: r.mode,
+      model: r.model,
+      reasoning_effort: r.reasoning_effort,
+      sandbox: r.sandbox,
+      changed_files: r.changed_files,
+      changed_files_count: r.changed_files_count,
+      summary: lite ? '' : r.summary,
+      summary_preview: summaryPreview(r.summary),
+      ...(lite && r.summary ? { summary_truncated: true } : {}),
+      error: r.error,
+      events_file: r.events_file,
+    }));
+
+    const first = turns[0];
+    const latest = turns[turns.length - 1];
+    const hasRunning = turns.some((t) => t.status === 'running');
+    let latestTimestamp = '';
+    let totalDurationMs = 0;
+    for (const t of turns) {
+      totalDurationMs += t.duration_ms || 0;
+      const activityTs = t.finished_at || t.timestamp;
+      if (compareTimestampAsc(latestTimestamp, activityTs) < 0) {
+        latestTimestamp = activityTs;
+      }
+    }
+
+    const title = (latest.title_source === 'explicit' && latest.title)
+      ? latest.title
+      : (turns.find((t) => t.title)?.title || first.run_id);
+
+    nodes.push({
+      session_key: sessionKey,
+      cd: latest.cd || turns.find((t) => t.cd)?.cd || '',
+      conversation_ids: [...new Set(turns.map((t) => t.conversation_id).filter(Boolean))],
+      usage_totals: sumUsage(turns),
+      session_id: grp.rootSessionId || first.session_id,
+      title,
+      source: first.source || 'delegate',
+      backend: latest.backend,
+      gateway_id: latest.gateway_id,
+      status: hasRunning ? 'running' : latest.status,
+      latest_timestamp: latestTimestamp,
+      total_duration_ms: totalDurationMs,
+      turn_count: turns.length,
+      latest_run_id: latest.run_id,
+      changed_files_count: latest.changed_files_count,
+      runs: turns,
+    });
+  }
+
+  nodes.sort((a, b) => {
+    const cmp = compareTimestampAsc(b.latest_timestamp, a.latest_timestamp);
+    if (cmp !== 0) return cmp;
+    return b.latest_run_id < a.latest_run_id ? -1 : b.latest_run_id > a.latest_run_id ? 1 : 0;
+  });
+
+  return nodes.slice(0, maxSessions);
+}
+
+export function formatWorkedLabel(durationMs: number): string {
+  const safeMs = Number.isFinite(durationMs) && durationMs > 0 ? durationMs : 0;
+  if (safeMs === 0) return 'Worked for 0s';
+  if (safeMs < 1000) return 'Worked for <1s';
+  const totalSec = Math.round(safeMs / 1000);
+  if (totalSec < 60) return `Worked for ${totalSec}s`;
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return secs > 0 ? `Worked for ${mins}m ${secs}s` : `Worked for ${mins}m`;
+}
+
+export function computeWorkedBlocks(events: StreamEvent[]): WorkedBlock[] {
+  const blocks: WorkedBlock[] = [];
+  let current: StreamEvent[] = [];
+  let currentPhaseId = '';
+
+  const flush = () => {
+    if (current.length === 0) return;
+    let sumDuration = 0;
+    for (const ev of current) {
+      if (typeof ev.duration_ms === 'number' && Number.isFinite(ev.duration_ms) && ev.duration_ms > 0) {
+        sumDuration += ev.duration_ms;
+      }
+    }
+    let durationMs = sumDuration;
+    if (durationMs <= 0 && current.length >= 1) {
+      const firstTs = Date.parse(current[0].ts || '');
+      const lastTs = Date.parse(current[current.length - 1].ts || '');
+      if (Number.isFinite(firstTs) && Number.isFinite(lastTs) && lastTs >= firstTs) {
+        durationMs = lastTs - firstTs;
+      }
+    }
+    const startSeq = current[0].seq;
+    const endSeq = current[current.length - 1].seq;
+    const phaseId = currentPhaseId || `block-${blocks.length + 1}`;
+    blocks.push({
+      id: `${phaseId}:${startSeq}-${endSeq}`,
+      phase_id: phaseId,
+      label: formatWorkedLabel(durationMs),
+      duration_ms: durationMs,
+      start_seq: startSeq,
+      end_seq: endSeq,
+      event_count: current.length,
+      events: current,
+    });
+    current = [];
+    currentPhaseId = '';
+  };
+
+  for (const ev of events) {
+    if (!WORK_EVENT_KINDS.has(ev.kind)) {
+      flush();
+      continue;
+    }
+    const evPhase = typeof ev.phase_id === 'string' ? ev.phase_id.trim() : '';
+    if (current.length > 0 && evPhase && currentPhaseId && evPhase !== currentPhaseId) {
+      flush();
+    }
+    if (!currentPhaseId && evPhase) {
+      currentPhaseId = evPhase;
+    }
+    current.push(ev);
+  }
+  flush();
+
+  return blocks;
+}
+
+interface EventSnapshot {
+  size: number;
+  mtimeMs: number;
+  ino: number;
+  offset: number;
+  remainder: Buffer;
+  events: StreamEvent[];
+  syntheticSeq: number;
+  worked?: { count: number; latestSeq: number; blocks: WorkedBlock[] };
+}
+
+const eventCache = new Map<string, EventSnapshot>();
+const MAX_CACHED_STREAMS = 32;
+
+function appendEventLines(snapshot: EventSnapshot, raw: string): void {
+  const events = snapshot.events;
+  let needsSort = false;
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+    const obj = parsed as Record<string, unknown>;
+    if (
+      (obj.event === 'run.started' || obj.event === 'run.finished')
+      && typeof obj.kind !== 'string'
+      && typeof obj.seq !== 'number'
+    ) {
+      continue;
+    }
+
+    const seq = typeof obj.seq === 'number' && Number.isFinite(obj.seq) ? obj.seq : snapshot.syntheticSeq;
+    snapshot.syntheticSeq = Math.max(snapshot.syntheticSeq + 1, seq + 1);
+    if (events.length && seq < events[events.length - 1].seq) needsSort = true;
+    const kind = normalizeString(obj.kind, normalizeString(obj.event, 'status'));
+    const ts = normalizeString(obj.ts, normalizeString(obj.timestamp));
+
+    events.push({
+      seq,
+      ts,
+      kind,
+      phase_id: normalizeString(obj.phase_id),
+      duration_ms: typeof obj.duration_ms === 'number' ? obj.duration_ms : 0,
+      title: normalizeString(obj.title),
+      text: normalizeString(obj.text),
+      command: normalizeString(obj.command),
+      exit_code: typeof obj.exit_code === 'number' ? obj.exit_code : null,
+      raw_type: normalizeString(obj.raw_type),
+    });
+  }
+
+  if (needsSort) events.sort((a, b) => a.seq - b.seq);
+}
+
+function readEventSnapshot(eventsPath: string): EventSnapshot | undefined {
+  try {
+    const { size, mtimeMs, ino } = statSync(eventsPath);
+    let snapshot = eventCache.get(eventsPath);
+    if (!snapshot || ino !== snapshot.ino || size < snapshot.offset || mtimeMs < snapshot.mtimeMs
+      || (size === snapshot.offset && mtimeMs !== snapshot.mtimeMs)) {
+      snapshot = { size, mtimeMs, ino, offset: 0, remainder: Buffer.alloc(0), events: [], syntheticSeq: 1 };
+    }
+    if (size > snapshot.offset) {
+      const tail = Buffer.allocUnsafe(size - snapshot.offset);
+      const fd = openSync(eventsPath, 'r');
+      let bytes = 0;
+      try {
+        while (bytes < tail.length) {
+          const n = readSync(fd, tail, bytes, tail.length - bytes, snapshot.offset + bytes);
+          if (!n) break;
+          bytes += n;
+        }
+      } finally {
+        closeSync(fd);
+      }
+      const incoming = tail.subarray(0, bytes);
+      const data = snapshot.remainder.length ? Buffer.concat([snapshot.remainder, incoming]) : incoming;
+      const end = data.lastIndexOf(0x0a) + 1;
+      if (end) appendEventLines(snapshot, data.toString('utf8', 0, end));
+      snapshot.remainder = Buffer.from(data.subarray(end));
+      snapshot.offset += bytes;
+    }
+    snapshot.size = size;
+    snapshot.mtimeMs = mtimeMs;
+    eventCache.delete(eventsPath);
+    eventCache.set(eventsPath, snapshot);
+    if (eventCache.size > MAX_CACHED_STREAMS) eventCache.delete(eventCache.keys().next().value!);
+    return snapshot;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') eventCache.delete(eventsPath);
+    return undefined;
+  }
+}
+
+export function readRunEvents(dataDir: string, runId: string): StreamEvent[] {
+  const path = getRunEventsFilePath(resolve(dataDir), runId);
+  return readEventSnapshot(path)?.events.slice() ?? [];
+}
+
+function snapshotWorkedBlocks(snapshot: EventSnapshot): WorkedBlock[] {
+  const count = snapshot.events.length;
+  const latestSeq = snapshot.events.at(-1)?.seq ?? 0;
+  if (snapshot.worked?.count !== count || snapshot.worked.latestSeq !== latestSeq) {
+    snapshot.worked = { count, latestSeq, blocks: computeWorkedBlocks(snapshot.events) };
+  }
+  return snapshot.worked.blocks.map((block) => ({ ...block, events: block.events.slice() }));
+}
+
+function eventsAfter(events: StreamEvent[], seq: number): StreamEvent[] {
+  if (!seq) return events.slice();
+  let lo = 0;
+  let hi = events.length;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (events[mid].seq <= seq) lo = mid + 1;
+    else hi = mid;
+  }
+  return events.slice(lo);
+}
+
+export function getRunDetail(
+  dataDir: string,
+  runId: string,
+  afterSeqRaw: unknown = 0,
+  { lite = false }: { lite?: boolean } = {},
+): RunDetailResponse {
+  const omitted = lite ? { worked_blocks_omitted: true } : {};
+  let eventsPath: string;
+  try {
+    eventsPath = getRunEventsFilePath(resolve(dataDir), runId);
+  } catch (err) {
+    return {
+      ok: false,
+      events: [],
+      next_seq: 0,
+      worked_blocks: [],
+      ...omitted,
+      error: 'invalid_run_id',
+      message: (err as Error).message,
+    };
+  }
+
+  const afterNum = Number(afterSeqRaw);
+  const afterSeq = Number.isFinite(afterNum) && afterNum > 0 ? Math.floor(afterNum) : 0;
+
+  const runs = readHistoryRuns(dataDir);
+  const matchedRun = runs.find((r) => r.run_id === runId);
+  if (!matchedRun && !existsSync(eventsPath)) {
+    return {
+      ok: false,
+      events: [],
+      next_seq: afterSeq,
+      worked_blocks: [],
+      ...omitted,
+      error: 'not_found',
+      message: `Run not found: ${runId}`,
+    };
+  }
+
+  const snapshot = readEventSnapshot(eventsPath);
+  const allEvents = snapshot?.events ?? [];
+
+  return {
+    ok: true,
+    run: matchedRun,
+    events: eventsAfter(allEvents, afterSeq),
+    next_seq: allEvents.at(-1)?.seq ?? afterSeq,
+    worked_blocks: snapshot && !lite ? snapshotWorkedBlocks(snapshot) : [],
+    ...omitted,
+  };
+}
+
+export function normalizeWorkspacePath(raw: string): string {
+  let path = raw.trim();
+  if (/^file:\/\//i.test(path)) {
+    try {
+      const uri = new URL(path);
+      path = (uri.host ? '//' + uri.host : '') + decodeURIComponent(uri.pathname);
+    } catch {
+      return '';
+    }
+  }
+  path = path.replace(/\\/g, '/').replace(/^\/([a-z]:\/)/i, '$1');
+  if (path === '/') return path;
+  path = path.replace(/\/+$/, '');
+  return /^[a-z]:/i.test(path) ? path.toLowerCase() : path;
+}
+
+export function runMatchesWorkspaces(cd: string, workspaces: string[]): boolean {
+  const path = normalizeWorkspacePath(cd);
+  return workspaces.some((raw) => {
+    const ws = normalizeWorkspacePath(raw);
+    return !!ws && (path === ws || path.startsWith(ws === '/' ? '/' : ws + '/'));
+  });
+}
+
+function parseWorkspaces(raw: unknown): string[] {
+  if (typeof raw === 'string') {
+    try { raw = JSON.parse(raw); } catch { return []; }
+  }
+  return normalizeStringArray(raw).filter((ws) => normalizeWorkspacePath(ws));
+}
+
+export function computeStats(
+  input: string | HistoryRecord[] = resolveDataDir(),
+  opts: {
+    limit?: unknown;
+    source?: unknown;
+    backend?: unknown;
+    gateway?: unknown;
+    since?: unknown;
+    conversation_id?: unknown;
+    workspaces?: unknown;
+  } = {},
+): StatsSummary {
+  const limit = clampLimit(opts.limit, 20, 500);
+  const sourceFilter = typeof opts.source === 'string' ? opts.source.trim().toLowerCase() : '';
+  const backendFilter = typeof opts.backend === 'string' ? opts.backend.trim().toLowerCase() : '';
+  const gatewayFilter = typeof opts.gateway === 'string' ? opts.gateway.trim() : '';
+
+  const allRuns = typeof input === 'string' ? readHistoryRuns(input) : input;
+  const since = Date.parse(normalizeString(opts.since));
+  const conversationId = normalizeString(opts.conversation_id);
+  const workspaces = parseWorkspaces(opts.workspaces);
+
+  const filtered = allRuns.filter((run) =>
+    (!sourceFilter || run.source.toLowerCase() === sourceFilter)
+    && (!backendFilter || run.backend.toLowerCase() === backendFilter)
+    && (!gatewayFilter || run.gateway_id === gatewayFilter)
+    && (!conversationId || run.conversation_id === conversationId)
+    && (!Number.isFinite(since) || Date.parse(run.finished_at || run.timestamp) >= since)
+    && (!workspaces.length || runMatchesWorkspaces(run.cd, workspaces)),
+  ).sort((a, b) => {
+    const aTs = a.finished_at || a.timestamp;
+    const bTs = b.finished_at || b.timestamp;
+    const cmp = compareTimestampAsc(bTs, aTs);
+    if (cmp !== 0) return cmp;
+    return b.run_id < a.run_id ? -1 : b.run_id > a.run_id ? 1 : 0;
+  });
+
+  const bySource = new Map<string, number>([['delegate', 0], ['codex', 0], ['dsh', 0], ['teamwork', 0]]);
+  const byBackend = new Map<string, number>([['codex', 0], ['dsh', 0]]);
+  const byGateway = new Map<string, number>();
+  const byResponsibility = new Map<string, number>();
+  const byModel = new Map<string, number>();
+  const byEffort = new Map<string, number>();
+  const usage = sumUsage(filtered) ?? emptyUsage();
+  let cancelledCount = 0;
+  let successCount = 0;
+  let errorCount = 0;
+  let durationSum = 0;
+  let durationCount = 0;
+
+  for (const run of filtered) {
+    const src = (run.source || 'delegate').toLowerCase();
+    bySource.set(src, (bySource.get(src) ?? 0) + 1);
+    byBackend.set(run.backend, (byBackend.get(run.backend) ?? 0) + 1);
+    byGateway.set(run.gateway_id || 'codex-native', (byGateway.get(run.gateway_id || 'codex-native') ?? 0) + 1);
+    if (run.responsibility_id) {
+      byResponsibility.set(run.responsibility_id, (byResponsibility.get(run.responsibility_id) ?? 0) + 1);
+    }
+    const model = run.model || '';
+    const effort = run.reasoning_effort || 'auto';
+    byModel.set(model, (byModel.get(model) ?? 0) + 1);
+    byEffort.set(effort, (byEffort.get(effort) ?? 0) + 1);
+
+    if (run.status === 'completed') successCount += 1;
+    else if (run.status === 'error' || run.status === 'timeout') errorCount += 1;
+    else if (run.status === 'cancelled') cancelledCount += 1;
+
+    if (run.status !== 'running' && typeof run.duration_ms === 'number' && Number.isFinite(run.duration_ms) && run.duration_ms >= 0) {
+      durationSum += run.duration_ms;
+      durationCount += 1;
+    }
+  }
+
+  const recentRuns: StatsRecentRun[] = filtered.slice(0, limit).map((r) => ({
+    run_id: r.run_id,
+    timestamp: r.timestamp,
+    duration_ms: r.duration_ms,
+    source: r.source,
+    backend: r.backend,
+    gateway_id: r.gateway_id,
+    status: r.status,
+    session_id: r.session_id,
+    changed_files: r.changed_files,
+    changed_files_count: r.changed_files_count,
+    title: r.title || r.prompt_preview || r.run_id,
+  }));
+
+  return {
+    total_calls: filtered.length,
+    by_source: Object.fromEntries(bySource),
+    by_backend: Object.fromEntries(byBackend),
+    by_gateway: Object.fromEntries(byGateway),
+    by_responsibility: Object.fromEntries(byResponsibility),
+    by_model: Object.fromEntries(byModel),
+    by_effort: Object.fromEntries(byEffort),
+    cancelled_count: cancelledCount,
+    usage_totals: usage,
+    cache_hit_rate: usage.input_tokens > 0 ? Math.min(1, usage.cached_input_tokens / usage.input_tokens) : 0,
+    success_count: successCount,
+    error_count: errorCount,
+    avg_duration_ms: durationCount > 0 ? Math.round(durationSum / durationCount) : 0,
+    recent_runs: recentRuns,
+  };
+}
+
+export class RunStreamRecorder {
+  readonly dataDir: string;
+  readonly runId: string;
+  readonly eventsFile: string;
+  readonly historyPath: string;
+  readonly eventsPath: string;
+  readonly startedMono: number;
+
+  startedAt: string;
+  seq = 0;
+  phaseIndex = 1;
+  phaseStartMono: number;
+  started = false;
+  finished = false;
+
+  source = 'delegate';
+  backend: BackendId = 'codex';
+  gatewayId = 'codex-native';
+  protocol: GatewayProtocol = 'native-oauth';
+  responsibilityId = '';
+  title = 'Delegate run';
+  titleSource = 'prompt';
+  promptPreview = '';
+  cd = '';
+  conversationId = '';
+  parentSessionId = '';
+  isContinuation = false;
+  mode: 'windows' | 'posix' = process.platform === 'win32' ? 'windows' : 'posix';
+  model = '';
+  reasoningEffort = '';
+  sandbox = 'read-only';
+  usageTotals: UsageTotals = emptyUsage();
+  hasUsage = false;
+
+  private eventsFd: number | null = null;
+
+  constructor(options: { dataDir?: string; runId?: string } = {}) {
+    this.dataDir = options.dataDir || resolveDataDir();
+    this.runId = options.runId ? assertSafeRunId(options.runId) : makeRunId();
+    this.eventsFile = `runs/${this.runId}.jsonl`;
+    this.historyPath = getHistoryFilePath(this.dataDir);
+    this.eventsPath = getRunEventsFilePath(this.dataDir, this.runId);
+    this.startedAt = utcIsoNow();
+    this.startedMono = performance.now();
+    this.phaseStartMono = this.startedMono;
+  }
+
+  openEvents(exclusive = false): void {
+    if (this.eventsFd !== null) return;
+    mkdirSync(dirname(this.eventsPath), { recursive: true });
+    const flags = fsConstants.O_CREAT | fsConstants.O_WRONLY | fsConstants.O_APPEND | (exclusive ? fsConstants.O_EXCL : 0);
+    this.eventsFd = openSync(this.eventsPath, flags, 0o666);
+  }
+
+  close(): void {
+    if (this.eventsFd !== null) {
+      try { closeSync(this.eventsFd); } catch { /* ignore */ }
+      this.eventsFd = null;
+    }
+  }
+
+  private appendEventRecord(record: Record<string, unknown>): void {
+    this.openEvents(false);
+    appendFileSync(this.eventsFd!, JSON.stringify(record) + '\n', 'utf8');
+  }
+
+  start(params: {
+    prompt: string;
+    cd: string;
+    source: string;
+    backend: BackendId;
+    gatewayId: string;
+    protocol: GatewayProtocol;
+    responsibilityId?: string;
+    mode: 'windows' | 'posix';
+    model: string;
+    reasoningEffort: string;
+    sandbox: string;
+    parentSessionId?: string;
+    isContinuation?: boolean;
+    conversationId?: string;
+    title?: string;
+  }): void {
+    if (this.started) return;
+    this.started = true;
+    this.startedAt = utcIsoNow();
+    this.phaseStartMono = performance.now();
+
+    this.source = params.source || 'delegate';
+    this.backend = params.backend;
+    this.gatewayId = params.gatewayId;
+    this.protocol = params.protocol;
+    this.responsibilityId = params.responsibilityId || '';
+    const explicitTitle = (params.title || '').trim().slice(0, 80);
+    this.title = explicitTitle || derivePromptTitle(params.prompt) || 'Delegate run';
+    this.titleSource = explicitTitle ? 'explicit' : 'prompt';
+    this.promptPreview = compactTitleText(params.prompt, 240);
+    this.cd = params.cd;
+    this.conversationId = (params.conversationId || '').trim();
+    this.parentSessionId = params.parentSessionId || '';
+    this.isContinuation = Boolean(params.isContinuation);
+    this.mode = params.mode;
+    this.model = params.model;
+    this.reasoningEffort = params.reasoningEffort;
+    this.sandbox = params.sandbox;
+
+    const startedRecord: Record<string, unknown> = {
+      schema_version: 2,
+      event: 'run.started',
+      run_id: this.runId,
+      timestamp: this.startedAt,
+      finished_at: '',
+      duration_ms: 0,
+      status: 'running',
+      source: this.source,
+      backend: this.backend,
+      gateway_id: this.gatewayId,
+      protocol: this.protocol,
+      ...(this.responsibilityId ? { responsibility_id: this.responsibilityId } : {}),
+      title: this.title,
+      title_source: this.titleSource,
+      prompt_preview: this.promptPreview,
+      cd: this.cd,
+      session_id: this.parentSessionId,
+      conversation_id: this.conversationId,
+      parent_session_id: this.parentSessionId,
+      is_continuation: this.isContinuation,
+      mode: this.mode,
+      model: this.model,
+      reasoning_effort: this.reasoningEffort,
+      sandbox: this.sandbox,
+      changed_files: [],
+      changed_files_count: 0,
+      summary: '',
+      error: '',
+      events_file: this.eventsFile,
+    };
+
+    appendJsonlRecord(this.historyPath, startedRecord);
+    this.appendEventRecord(startedRecord);
+
+    this.emitEvent({
+      kind: 'prompt',
+      phase_id: '',
+      duration_ms: 0,
+      title: 'Prompt',
+      text: params.prompt,
+      raw_type: 'prompt',
+    });
+  }
+
+  emitEvent(params: {
+    kind: string;
+    phase_id?: string;
+    duration_ms?: number;
+    title?: string;
+    text?: string;
+    command?: string;
+    exit_code?: number | null;
+    raw_type?: string;
+  }): StreamEvent {
+    this.seq += 1;
+    const ev: StreamEvent = {
+      seq: this.seq,
+      ts: utcIsoNow(),
+      kind: params.kind,
+      phase_id: params.phase_id ?? `phase-${this.phaseIndex}`,
+      duration_ms: Math.max(0, Math.round(params.duration_ms ?? 0)),
+      title: params.title ?? '',
+      text: params.text ?? '',
+      command: params.command ?? '',
+      exit_code: params.exit_code ?? null,
+      raw_type: params.raw_type ?? params.kind,
+    };
+    this.appendEventRecord(ev as unknown as Record<string, unknown>);
+    return ev;
+  }
+
+  addUsage(usage: Partial<UsageTotals> | null | undefined): void {
+    if (!usage) return;
+    const norm = normalizeUsage({
+      input_tokens: usage.input_tokens ?? 0,
+      cached_input_tokens: usage.cached_input_tokens ?? 0,
+      output_tokens: usage.output_tokens ?? 0,
+      reasoning_output_tokens: usage.reasoning_output_tokens ?? 0,
+    });
+    if (!norm) return;
+    this.hasUsage = true;
+    this.usageTotals.input_tokens += norm.input_tokens;
+    this.usageTotals.cached_input_tokens += norm.cached_input_tokens;
+    this.usageTotals.output_tokens += norm.output_tokens;
+    this.usageTotals.reasoning_output_tokens += norm.reasoning_output_tokens;
+  }
+
+  advancePhase(): void {
+    this.phaseIndex += 1;
+    this.phaseStartMono = performance.now();
+  }
+
+  finish(params: {
+    status: RunStatus;
+    sessionId?: string;
+    changedFiles?: string[];
+    summary?: string;
+    error?: string;
+  }): void {
+    if (this.finished) return;
+    this.finished = true;
+
+    const changedFiles = params.changedFiles ?? [];
+    const durationMs = Math.max(0, Math.round(performance.now() - this.startedMono));
+    const finishedAt = utcIsoNow();
+    const effectiveSummary = params.summary ?? '';
+    const derivedTitle = this.titleSource === 'explicit'
+      ? this.title
+      : (firstSentenceSummary(effectiveSummary, 60) || this.title);
+
+    const finishedRecord: Record<string, unknown> = {
+      schema_version: 2,
+      event: 'run.finished',
+      run_id: this.runId,
+      timestamp: this.startedAt,
+      finished_at: finishedAt,
+      duration_ms: durationMs,
+      status: params.status,
+      source: this.source,
+      backend: this.backend,
+      gateway_id: this.gatewayId,
+      protocol: this.protocol,
+      ...(this.responsibilityId ? { responsibility_id: this.responsibilityId } : {}),
+      title: derivedTitle,
+      title_source: this.titleSource,
+      prompt_preview: this.promptPreview,
+      cd: this.cd,
+      session_id: params.sessionId || this.parentSessionId,
+      conversation_id: this.conversationId,
+      parent_session_id: this.parentSessionId,
+      is_continuation: this.isContinuation,
+      mode: this.mode,
+      model: this.model,
+      reasoning_effort: this.reasoningEffort,
+      sandbox: this.sandbox,
+      changed_files: changedFiles,
+      changed_files_count: countChangedFiles(changedFiles),
+      summary: effectiveSummary,
+      error: params.error ?? '',
+      events_file: this.eventsFile,
+      ...(this.hasUsage ? { usage: this.usageTotals } : {}),
+    };
+
+    appendJsonlRecord(this.historyPath, finishedRecord);
+    this.appendEventRecord(finishedRecord);
+  }
+}

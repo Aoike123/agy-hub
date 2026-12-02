@@ -1,0 +1,863 @@
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { createAdapterStreamState, getBackendAdapter } from '../backends/index.js';
+import { loadRuntimeConfig } from './config.js';
+import { atomicWriteJson, atomicWriteText, readJsonSafe } from './fs-atomic.js';
+import { redactSecrets, resolveGatewaySecret, resolveRoute } from './gateways.js';
+import { captureGitSnapshot, diffGitSnapshots } from './git.js';
+import {
+  makeRunId,
+  readHistoryRuns,
+  RunStreamRecorder,
+} from './history.js';
+import {
+  assertSafeRunId,
+  getActiveDirPath,
+  getPendingDirPath,
+  getRunEventsFilePath,
+  resolveDataDir,
+  resolvePluginRoot,
+} from './paths.js';
+import { readQuotaGuard, writeQuotaGuard } from './quota-guard.js';
+import { findResponsibilityRule, loadResponsibilities, replaceAgentsManagedBlock } from './responsibilities.js';
+import { buildModernCliEnv, resolveBackendBinary } from './runtimes.js';
+import { killProcessTree } from './subprocess.js';
+import type {
+  BackendId,
+  GatewayProtocol,
+  ReasoningEffort,
+  ResponseMode,
+  RunStatus,
+  SandboxMode,
+} from './types.js';
+
+export const SUMMARY_MAX_CHARS = 1500;
+const QUOTA_ERROR_RE = /\b(?:usage\s+limit|rate\s+limit\s+reached|quota\s+exceeded)\b/i;
+
+export interface ExecuteRequest {
+  prompt: string;
+  cd: string;
+  backend?: string;
+  gateway?: string;
+  responsibility_id?: string;
+  sandbox?: SandboxMode | null;
+  session_id?: string;
+  skip_git_repo_check?: boolean;
+  return_all_messages?: boolean;
+  response_mode?: ResponseMode;
+  image?: string[];
+  model?: string;
+  reasoning_effort?: ReasoningEffort | null;
+  timeout_seconds?: number | null;
+  yolo?: boolean;
+  source?: string;
+  conversation_id?: string;
+  title?: string;
+  run_id?: string;
+}
+
+export interface ExecutionResult {
+  success: boolean;
+  run_id: string;
+  status: RunStatus | 'not_found';
+  backend?: BackendId;
+  gateway_id?: string;
+  protocol?: GatewayProtocol;
+  responsibility_id?: string;
+  SESSION_ID?: string;
+  agent_messages?: string;
+  truncated?: boolean;
+  changed_files?: string[];
+  duration_ms?: number;
+  elapsed_ms?: number;
+  latest_activity?: string;
+  error?: string;
+  events_file?: string;
+  model?: string;
+  reasoning_effort?: string;
+  mode?: string;
+  sandbox?: string;
+  source?: string;
+  title?: string;
+  title_source?: string;
+  overrides_applied?: string[];
+  all_messages?: string[];
+  cancelled?: boolean;
+  timed_out?: boolean;
+  quota_exhausted?: boolean;
+  resets_at?: string;
+}
+
+interface AsyncRunState {
+  promise: Promise<ExecutionResult>;
+  result: ExecutionResult | null;
+  recorder: RunStreamRecorder;
+}
+
+const MAX_FINISHED_ASYNC_RUNS = 64;
+const activeAsyncRuns = new Map<string, AsyncRunState>();
+const finishedAsyncQueue: string[] = [];
+
+function trackFinishedAsyncRun(runId: string): void {
+  finishedAsyncQueue.push(runId);
+  while (finishedAsyncQueue.length > MAX_FINISHED_ASYNC_RUNS) {
+    const oldest = finishedAsyncQueue.shift();
+    if (oldest) activeAsyncRuns.delete(oldest);
+  }
+}
+
+export function truncateSummaryText(text: string, responseMode: ResponseMode, eventsFile: string): {
+  text: string;
+  truncated: boolean;
+} {
+  if (responseMode === 'full' || text.length <= SUMMARY_MAX_CHARS) {
+    return { text, truncated: false };
+  }
+  const head = text.slice(0, SUMMARY_MAX_CHARS).trimEnd();
+  return {
+    text: `${head}\n\n... [truncated ${text.length - head.length} chars; full transcript saved to ${eventsFile}]`,
+    truncated: true,
+  };
+}
+
+export function resolveCallSource(source: string | undefined, prompt: string): string {
+  const cleaned = String(source || '').trim().toLowerCase();
+  if (cleaned === 'teamwork') return 'teamwork';
+  if (cleaned === 'codex' || cleaned === 'dsh' || cleaned === 'direct' || cleaned === 'delegate') {
+    return cleaned;
+  }
+  if (/\[teamwork\]|<!--\s*teamwork-source\s*-->/i.test(prompt) || (prompt.includes('## 契约与不变量') && prompt.includes('## 文件边界'))) {
+    return 'teamwork';
+  }
+  return 'delegate';
+}
+
+function writeResultExtras(recorder: RunStreamRecorder, extras: Record<string, unknown>): void {
+  const resultPath = recorder.eventsPath.replace(/\.jsonl$/, '.result.json');
+  atomicWriteJson(resultPath, extras);
+}
+
+function parseQuotaResetMs(message: string, nowMs = Date.now()): number {
+  const match = /\btry\s+again\s+at\s+([0-9T:+-]+(?:\s*UTC)?)/i.exec(message);
+  if (match && match[1]) {
+    const parsed = Date.parse(match[1].replace(' UTC', '+00:00'));
+    if (Number.isFinite(parsed) && parsed > nowMs) return parsed;
+  }
+  return nowMs + 3_600_000;
+}
+
+function isRunCancelled(dataDir: string, runId: string): boolean {
+  return existsSync(join(getActiveDirPath(dataDir), `${runId}.cancel`));
+}
+
+function registerActiveMarker(dataDir: string, runId: string, pid: number, startedAt: string): string {
+  const activeDir = getActiveDirPath(dataDir);
+  mkdirSync(activeDir, { recursive: true });
+  const markerPath = join(activeDir, `${runId}.json`);
+  atomicWriteJson(markerPath, { run_id: runId, pid, started_at: startedAt });
+  return markerPath;
+}
+
+function cleanupRunMarkers(dataDir: string, runId: string): void {
+  const activeDir = getActiveDirPath(dataDir);
+  rmSync(join(activeDir, `${runId}.json`), { force: true });
+  rmSync(join(activeDir, `${runId}.cancel`), { force: true });
+  rmSync(join(getPendingDirPath(dataDir), `${runId}.json`), { force: true });
+}
+
+function applyResponseMode(
+  result: ExecutionResult,
+  responseMode: ResponseMode,
+): ExecutionResult {
+  if (!result.agent_messages) return result;
+  const { text, truncated } = truncateSummaryText(
+    result.agent_messages,
+    responseMode,
+    result.events_file || `runs/${result.run_id}.jsonl`,
+  );
+  return {
+    ...result,
+    agent_messages: text,
+    ...(truncated ? { truncated: true } : {}),
+  };
+}
+
+function prepareRunSetup(
+  req: ExecuteRequest,
+  options: { dataDir?: string; pluginRoot?: string; env?: NodeJS.ProcessEnv } = {},
+) {
+  const env = options.env || process.env;
+  const dataDir = options.dataDir || resolveDataDir(env);
+  const pluginRoot = options.pluginRoot || resolvePluginRoot(env);
+  const config = loadRuntimeConfig({ dataDir, env });
+  const respConfig = loadResponsibilities(dataDir);
+  const responsibility = req.responsibility_id
+    ? findResponsibilityRule(respConfig, req.responsibility_id)
+    : undefined;
+
+  const availableBackends = new Set<BackendId>();
+  if (resolveBackendBinary('codex', { dataDir, pluginRoot, env }).found) availableBackends.add('codex');
+  if (resolveBackendBinary('dsh', { dataDir, pluginRoot, env }).found) availableBackends.add('dsh');
+
+  const route = resolveRoute({
+    dataDir,
+    requestedBackend: req.backend,
+    requestedGatewayId: req.gateway,
+    responsibility,
+    config,
+    availableBackends,
+  });
+
+  const effectiveSandbox: SandboxMode = req.sandbox ?? responsibility?.sandbox ?? config.default_sandbox;
+  const reportedSandbox = req.yolo ? 'danger-full-access' : effectiveSandbox;
+  const effectiveTimeout = req.timeout_seconds && req.timeout_seconds > 0
+    ? req.timeout_seconds
+    : config.timeout_seconds;
+
+  const requestedModel = String(req.model || '').trim();
+  const requestedEffort = req.reasoning_effort ?? undefined;
+  let effectiveModel = requestedModel || responsibility?.model || route.gateway.default_model || config.default_model;
+  let effectiveEffort: ReasoningEffort = requestedEffort !== undefined
+    ? requestedEffort
+    : (responsibility?.reasoning_effort || config.default_reasoning_effort);
+
+  const overridesApplied: string[] = [];
+  if (config.lock_model && config.default_model) {
+    effectiveModel = config.default_model;
+    if (requestedModel && requestedModel !== effectiveModel) overridesApplied.push('model');
+  }
+  if (config.lock_reasoning_effort && config.default_reasoning_effort) {
+    effectiveEffort = config.default_reasoning_effort;
+    if (requestedEffort !== undefined && requestedEffort !== effectiveEffort) {
+      overridesApplied.push('reasoning_effort');
+    }
+  }
+
+  return {
+    env,
+    dataDir,
+    pluginRoot,
+    config,
+    responsibility,
+    backend: route.backend,
+    gateway: route.gateway,
+    effectiveSandbox,
+    reportedSandbox,
+    effectiveTimeout,
+    effectiveModel,
+    effectiveEffort,
+    overridesApplied,
+  };
+}
+
+async function runProcessExecution(
+  req: ExecuteRequest,
+  options: { dataDir?: string; pluginRoot?: string; env?: NodeJS.ProcessEnv; background?: boolean } = {},
+): Promise<ExecutionResult> {
+  const env = options.env || process.env;
+  const dataDir = options.dataDir || resolveDataDir(env);
+  const pluginRoot = options.pluginRoot || resolvePluginRoot(env);
+  const responseMode: ResponseMode = req.response_mode === 'full' ? 'full' : 'summary';
+
+  const runId = req.run_id ? assertSafeRunId(req.run_id) : makeRunId();
+  const recorder = new RunStreamRecorder({ dataDir, runId });
+  if (req.run_id) {
+    recorder.openEvents(true);
+  }
+
+  const mode = process.platform === 'win32' ? 'windows' : 'posix';
+  const resolvedSource = resolveCallSource(req.source, req.prompt);
+  const conversationId = String(req.conversation_id || env.ANTIGRAVITY_CONVERSATION_ID || '').trim();
+  const cleanedSession = String(req.session_id || '').trim();
+  const cdStr = String(req.cd || '').trim();
+
+  let setup: ReturnType<typeof prepareRunSetup>;
+  try {
+    setup = prepareRunSetup(req, { dataDir, pluginRoot, env });
+  } catch (err) {
+    const errMsg = redactSecrets((err as Error).message, dataDir);
+    recorder.start({
+      prompt: req.prompt,
+      cd: cdStr,
+      source: resolvedSource,
+      backend: (req.backend === 'dsh' ? 'dsh' : 'codex'),
+      gatewayId: req.gateway || 'codex-native',
+      protocol: 'native-oauth',
+      responsibilityId: req.responsibility_id,
+      mode,
+      model: String(req.model || ''),
+      reasoningEffort: String(req.reasoning_effort || ''),
+      sandbox: req.sandbox || 'workspace-write',
+      parentSessionId: cleanedSession,
+      isContinuation: Boolean(cleanedSession),
+      conversationId,
+      title: req.title,
+    });
+    recorder.finish({ status: 'error', sessionId: cleanedSession, error: errMsg });
+    recorder.close();
+    return {
+      success: false,
+      run_id: recorder.runId,
+      status: 'error',
+      error: errMsg,
+      changed_files: [],
+      source: resolvedSource,
+      title: recorder.title,
+      title_source: recorder.titleSource,
+      events_file: recorder.eventsFile,
+    };
+  }
+
+  recorder.start({
+    prompt: req.prompt,
+    cd: cdStr,
+    source: resolvedSource,
+    backend: setup.backend,
+    gatewayId: setup.gateway.id,
+    protocol: setup.gateway.protocol,
+    responsibilityId: setup.responsibility?.id || req.responsibility_id,
+    mode,
+    model: setup.effectiveModel,
+    reasoningEffort: setup.effectiveEffort,
+    sandbox: setup.reportedSandbox,
+    parentSessionId: cleanedSession,
+    isContinuation: Boolean(cleanedSession),
+    conversationId,
+    title: req.title,
+  });
+
+  const makeFailure = (
+    error: string,
+    status: RunStatus = 'error',
+    extra: Partial<ExecutionResult> = {},
+  ): ExecutionResult => {
+    const safeError = redactSecrets(error, dataDir);
+    recorder.finish({
+      status,
+      sessionId: extra.SESSION_ID || cleanedSession,
+      changedFiles: extra.changed_files || [],
+      summary: extra.agent_messages || '',
+      error: safeError,
+    });
+    recorder.close();
+    cleanupRunMarkers(dataDir, recorder.runId);
+    return {
+      success: false,
+      run_id: recorder.runId,
+      status,
+      backend: setup.backend,
+      gateway_id: setup.gateway.id,
+      protocol: setup.gateway.protocol,
+      ...(setup.responsibility?.id ? { responsibility_id: setup.responsibility.id } : {}),
+      error: safeError,
+      changed_files: extra.changed_files || [],
+      duration_ms: Math.max(0, Math.round(performance.now() - recorder.startedMono)),
+      events_file: recorder.eventsFile,
+      model: setup.effectiveModel,
+      reasoning_effort: setup.effectiveEffort,
+      mode,
+      sandbox: setup.reportedSandbox,
+      source: resolvedSource,
+      title: recorder.title,
+      title_source: recorder.titleSource,
+      ...(setup.overridesApplied.length ? { overrides_applied: setup.overridesApplied } : {}),
+      ...extra,
+    };
+  };
+
+  if (!cdStr) {
+    return makeFailure('`cd` must be a non-empty directory path.');
+  }
+  if (!existsSync(cdStr) || !statSync(cdStr).isDirectory()) {
+    return makeFailure(`Workspace directory does not exist or is not a directory: ${cdStr}`);
+  }
+
+  if (setup.backend === 'codex' && setup.gateway.protocol === 'native-oauth') {
+    const guard = readQuotaGuard(dataDir);
+    if (guard) {
+      const resetIso = new Date(guard.resets_at).toISOString();
+      const local = new Date(guard.resets_at).toLocaleString();
+      return makeFailure(
+        `Codex 订阅额度已耗尽，预计 ${local} 重置；native-oauth 委派已暂停（可改用 DSH + 第三方网关）。`,
+        'error',
+        { quota_exhausted: true, resets_at: resetIso },
+      );
+    }
+  }
+
+  const binInfo = resolveBackendBinary(setup.backend, { dataDir, pluginRoot, env });
+  if (!binInfo.found || !binInfo.bin) {
+    return makeFailure(
+      `Executable for backend "${setup.backend}" not found. Open Agy Hub -> Settings -> Runtimes or run "node bin/run-node.cjs dist/cli.mjs runtime install ${setup.backend}".`,
+    );
+  }
+
+  const secret = resolveGatewaySecret(dataDir, setup.gateway, env);
+  if (setup.gateway.protocol !== 'native-oauth' && !secret) {
+    return makeFailure(
+      `Gateway "${setup.gateway.name}" (${setup.gateway.id}) has no API key configured.`,
+    );
+  }
+
+  const adapter = getBackendAdapter(setup.backend);
+  const baseEnv = buildModernCliEnv(env, pluginRoot);
+  const prepared = adapter.prepareIsolation({
+    dataDir,
+    gateway: setup.gateway,
+    secret,
+    model: setup.effectiveModel,
+    sandbox: setup.effectiveSandbox,
+    reasoningEffort: setup.effectiveEffort,
+    baseEnv,
+  });
+
+  const { args, stdinText } = adapter.buildCommand(
+    {
+      prompt: req.prompt,
+      cd: cdStr,
+      bin: binInfo.bin,
+      sandbox: setup.effectiveSandbox,
+      sessionId: cleanedSession,
+      model: setup.effectiveModel,
+      reasoningEffort: setup.effectiveEffort,
+      reasoningSummary: setup.config.reasoning_summary,
+      skipGitRepoCheck: req.skip_git_repo_check !== false,
+      yolo: Boolean(req.yolo),
+      image: req.image || [],
+      gateway: setup.gateway,
+      secret,
+    },
+    prepared,
+  );
+
+  const gitBefore = await captureGitSnapshot(cdStr);
+
+  const isBatch = process.platform === 'win32' && /\.(cmd|bat)$/i.test(binInfo.bin);
+  const spawnCmd = isBatch ? (prepared.env.ComSpec || 'cmd.exe') : binInfo.bin;
+  const spawnArgs = isBatch ? ['/d', '/c', binInfo.bin, ...args] : args;
+
+  const execPromise = (async (): Promise<ExecutionResult> => {
+    let timedOut = false;
+    let cancelled = false;
+    let spawnErr = '';
+    let exitCode: number | null = null;
+    let resolvedSessionId = cleanedSession;
+    const allMessages: string[] = [];
+    const errors: string[] = [];
+    const stderrLines: string[] = [];
+    const streamState = createAdapterStreamState();
+
+    await new Promise<void>((resolveChild) => {
+      let child;
+      try {
+        child = spawn(spawnCmd, spawnArgs, {
+          cwd: cdStr,
+          env: prepared.env,
+          windowsHide: true,
+          detached: process.platform !== 'win32',
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+      } catch (err) {
+        spawnErr = (err as Error).message;
+        resolveChild();
+        return;
+      }
+
+      if (child.pid) {
+        registerActiveMarker(dataDir, recorder.runId, child.pid, recorder.startedAt);
+      }
+
+      const cancelWatcher = setInterval(() => {
+        if (!cancelled && isRunCancelled(dataDir, recorder.runId)) {
+          cancelled = true;
+          killProcessTree(child.pid);
+        }
+      }, 250);
+      cancelWatcher.unref();
+
+      const timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        killProcessTree(child.pid);
+      }, setup.effectiveTimeout * 1000);
+      timeoutTimer.unref();
+
+      const rlOut = createInterface({ input: child.stdout!, crlfDelay: Infinity });
+      const rlErr = createInterface({ input: child.stderr!, crlfDelay: Infinity });
+
+      rlOut.on('line', (rawLine) => {
+        const safeLine = redactSecrets(rawLine, dataDir, prepared.secrets);
+        const parsed = adapter.parseStreamLine(safeLine, streamState);
+        if (parsed.sessionId) resolvedSessionId = parsed.sessionId;
+        if (parsed.usage) recorder.addUsage(parsed.usage);
+        for (const msg of parsed.finalMessages) {
+          allMessages.push(msg);
+        }
+        for (const errText of parsed.errors) {
+          errors.push(errText);
+        }
+        for (const ev of parsed.events) {
+          if (ev.advance_phase) {
+            recorder.advancePhase();
+          }
+          recorder.emitEvent({
+            kind: ev.kind,
+            title: ev.title,
+            text: ev.text ? redactSecrets(ev.text, dataDir, prepared.secrets) : '',
+            command: ev.command ? redactSecrets(ev.command, dataDir, prepared.secrets) : '',
+            exit_code: ev.exit_code ?? null,
+            duration_ms: ev.duration_ms ?? 0,
+            raw_type: ev.raw_type,
+          });
+        }
+      });
+
+      rlErr.on('line', (rawLine) => {
+        const safeLine = redactSecrets(rawLine, dataDir, prepared.secrets).trim();
+        if (safeLine) stderrLines.push(safeLine);
+      });
+
+      child.stdin?.on('error', () => {
+        // ignore EPIPE if child fails fast
+      });
+      child.stdin?.end(stdinText, 'utf8');
+
+      child.once('error', (err) => {
+        spawnErr = (err as Error).message;
+      });
+
+      child.once('close', (code) => {
+        clearInterval(cancelWatcher);
+        clearTimeout(timeoutTimer);
+        rlOut.close();
+        rlErr.close();
+        exitCode = code;
+        resolveChild();
+      });
+    });
+
+    if (isRunCancelled(dataDir, recorder.runId)) {
+      cancelled = true;
+    }
+
+    const gitAfter = await captureGitSnapshot(cdStr);
+    const changedFiles = diffGitSnapshots(gitBefore, gitAfter);
+    const combinedMessages = allMessages.join('\n\n').trim();
+    const combinedErrors = [...errors, ...(stderrLines.length ? [stderrLines.slice(-8).join('\n')] : [])]
+      .filter(Boolean)
+      .join('\n');
+
+    let status: RunStatus = 'completed';
+    let success = true;
+    let errorMsg = '';
+
+    if (spawnErr) {
+      status = 'error';
+      success = false;
+      errorMsg = spawnErr;
+    } else if (cancelled) {
+      status = 'cancelled';
+      success = false;
+      errorMsg = 'Run cancelled by user.';
+    } else if (timedOut) {
+      status = 'timeout';
+      success = false;
+      errorMsg = `Execution timed out after ${setup.effectiveTimeout}s.`;
+    } else if (exitCode !== 0 && !combinedMessages) {
+      status = 'error';
+      success = false;
+      errorMsg = combinedErrors || `${setup.backend} exited with code ${exitCode}`;
+    } else if (exitCode !== 0 && errors.length > 0) {
+      status = 'error';
+      success = false;
+      errorMsg = errors.join('\n');
+    }
+
+    // Auto-engage Codex native quota guard if native-oauth hit usage limit
+    if (
+      !success
+      && setup.backend === 'codex'
+      && setup.gateway.protocol === 'native-oauth'
+      && QUOTA_ERROR_RE.test(errorMsg)
+    ) {
+      const resetsAt = parseQuotaResetMs(errorMsg);
+      writeQuotaGuard(dataDir, {
+        schema_version: 1,
+        paused: true,
+        reason: 'quota_exhausted',
+        window: 'unknown',
+        resets_at: resetsAt,
+        paused_at: new Date().toISOString(),
+        source: 'mcp',
+        policy_applied: true,
+      });
+      replaceAgentsManagedBlock(
+        pluginRoot,
+        `> **Codex 订阅额度暂已耗尽**（预计 ${new Date(resetsAt).toLocaleString()} 重置）：\`codex-native\` 网关已自动暂停，请改用 **DSH + 第三方网关**。`,
+      );
+    }
+
+    const safeAgentMsg = redactSecrets(combinedMessages, dataDir, prepared.secrets);
+    const safeErrorMsg = redactSecrets(errorMsg, dataDir, prepared.secrets);
+
+    recorder.finish({
+      status,
+      sessionId: resolvedSessionId,
+      changedFiles,
+      summary: safeAgentMsg,
+      error: safeErrorMsg,
+    });
+    recorder.close();
+    cleanupRunMarkers(dataDir, recorder.runId);
+
+    const extras: Record<string, unknown> = {};
+    if (req.return_all_messages) {
+      extras.all_messages = allMessages.map((m) => redactSecrets(m, dataDir, prepared.secrets));
+    }
+    if (setup.overridesApplied.length) {
+      extras.overrides_applied = setup.overridesApplied;
+    }
+    if (Object.keys(extras).length > 0) {
+      writeResultExtras(recorder, extras);
+    }
+
+    const finalResult: ExecutionResult = {
+      success,
+      run_id: recorder.runId,
+      status,
+      backend: setup.backend,
+      gateway_id: setup.gateway.id,
+      protocol: setup.gateway.protocol,
+      ...(setup.responsibility?.id ? { responsibility_id: setup.responsibility.id } : {}),
+      SESSION_ID: resolvedSessionId,
+      agent_messages: safeAgentMsg,
+      changed_files: changedFiles,
+      duration_ms: Math.max(0, Math.round(performance.now() - recorder.startedMono)),
+      error: safeErrorMsg,
+      events_file: recorder.eventsFile,
+      model: setup.effectiveModel,
+      reasoning_effort: setup.effectiveEffort,
+      mode,
+      sandbox: setup.reportedSandbox,
+      source: resolvedSource,
+      title: recorder.title,
+      title_source: recorder.titleSource,
+      ...(req.return_all_messages ? { all_messages: extras.all_messages as string[] } : {}),
+      ...(setup.overridesApplied.length ? { overrides_applied: setup.overridesApplied } : {}),
+      ...(cancelled ? { cancelled: true } : {}),
+      ...(timedOut ? { timed_out: true } : {}),
+    };
+
+    return applyResponseMode(finalResult, responseMode);
+  })();
+
+  if (options.background) {
+    const state: AsyncRunState = {
+      promise: execPromise,
+      result: null,
+      recorder,
+    };
+    activeAsyncRuns.set(recorder.runId, state);
+    execPromise.then((res) => {
+      state.result = res;
+      trackFinishedAsyncRun(recorder.runId);
+    }).catch((err) => {
+      state.result = makeFailure((err as Error).message);
+      trackFinishedAsyncRun(recorder.runId);
+    });
+
+    return {
+      success: true,
+      run_id: recorder.runId,
+      status: 'running',
+      backend: setup.backend,
+      gateway_id: setup.gateway.id,
+      protocol: setup.gateway.protocol,
+      ...(setup.responsibility?.id ? { responsibility_id: setup.responsibility.id } : {}),
+      SESSION_ID: cleanedSession,
+      events_file: recorder.eventsFile,
+      model: setup.effectiveModel,
+      reasoning_effort: setup.effectiveEffort,
+      mode,
+      sandbox: setup.reportedSandbox,
+      source: resolvedSource,
+      title: recorder.title,
+      title_source: recorder.titleSource,
+      latest_activity: 'Started in background',
+    };
+  }
+
+  return execPromise;
+}
+
+export async function executeRun(
+  req: ExecuteRequest,
+  options: { dataDir?: string; pluginRoot?: string; env?: NodeJS.ProcessEnv } = {},
+): Promise<ExecutionResult> {
+  return runProcessExecution(req, { ...options, background: false });
+}
+
+export async function startRunBackground(
+  req: ExecuteRequest,
+  options: { dataDir?: string; pluginRoot?: string; env?: NodeJS.ProcessEnv } = {},
+): Promise<ExecutionResult> {
+  return runProcessExecution(req, { ...options, background: true });
+}
+
+function readLatestActivityLine(eventsPath: string): string {
+  try {
+    if (!existsSync(eventsPath)) return 'Starting...';
+    const raw = readFileSync(eventsPath, 'utf8');
+    const lines = raw.trim().split(/\r?\n/);
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      try {
+        const obj = JSON.parse(lines[i]) as Record<string, unknown>;
+        if (!obj || typeof obj.kind !== 'string') continue;
+        const kind = obj.kind;
+        if (kind === 'prompt') continue;
+        const detail = String(obj.command || obj.title || obj.text || '').replace(/\s+/g, ' ').trim();
+        return detail ? `[${kind}] ${detail.slice(0, 120)}` : `[${kind}]`;
+      } catch {
+        // ignore partial line
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return 'Running...';
+}
+
+export async function waitForRun(
+  runId: string,
+  waitSeconds = 120,
+  options: { dataDir?: string; env?: NodeJS.ProcessEnv; responseMode?: ResponseMode; pollIntervalMs?: number } = {},
+): Promise<ExecutionResult> {
+  const safeId = assertSafeRunId(runId);
+  const dataDir = options.dataDir || resolveDataDir(options.env);
+  const responseMode: ResponseMode = options.responseMode === 'full' ? 'full' : 'summary';
+  const clampedWaitMs = Math.max(100, Math.min(1800, Number(waitSeconds) || 120) * 1000);
+  const pollMs = Math.max(50, options.pollIntervalMs ?? 250);
+
+  const memState = activeAsyncRuns.get(safeId);
+  if (memState) {
+    if (memState.result) {
+      return applyResponseMode(memState.result, responseMode);
+    }
+    const raced = await Promise.race([
+      memState.promise,
+      new Promise<'timeout'>((resolveTimeout) => setTimeout(() => resolveTimeout('timeout'), clampedWaitMs)),
+    ]);
+    if (raced !== 'timeout') {
+      return applyResponseMode(raced, responseMode);
+    }
+    return {
+      success: true,
+      run_id: safeId,
+      status: 'running',
+      elapsed_ms: Math.max(0, Math.round(performance.now() - memState.recorder.startedMono)),
+      latest_activity: readLatestActivityLine(memState.recorder.eventsPath),
+      events_file: memState.recorder.eventsFile,
+    };
+  }
+
+  const deadline = Date.now() + clampedWaitMs;
+  const activePath = join(getActiveDirPath(dataDir), `${safeId}.json`);
+  const eventsPath = getRunEventsFilePath(dataDir, safeId);
+
+  while (true) {
+    const active = readJsonSafe<{ started_at?: string }>(activePath);
+    const record = readHistoryRuns(dataDir).find((r) => r.run_id === safeId);
+    if (record && (record.status === 'completed' || record.status === 'error' || record.status === 'cancelled' || record.status === 'timeout')) {
+      const extras = readJsonSafe<{ all_messages?: string[]; overrides_applied?: string[] }>(
+        eventsPath.replace(/\.jsonl$/, '.result.json'),
+      );
+      const res: ExecutionResult = {
+        success: record.status === 'completed',
+        run_id: safeId,
+        status: record.status,
+        backend: record.backend,
+        gateway_id: record.gateway_id,
+        protocol: record.protocol,
+        ...(record.responsibility_id ? { responsibility_id: record.responsibility_id } : {}),
+        SESSION_ID: record.session_id,
+        agent_messages: record.summary,
+        changed_files: record.changed_files,
+        duration_ms: record.duration_ms,
+        error: record.error,
+        events_file: record.events_file || `runs/${safeId}.jsonl`,
+        model: record.model,
+        reasoning_effort: record.reasoning_effort,
+        mode: record.mode,
+        sandbox: record.sandbox,
+        source: record.source,
+        title: record.title,
+        title_source: record.title_source,
+        ...(extras?.all_messages ? { all_messages: extras.all_messages } : {}),
+        ...(extras?.overrides_applied ? { overrides_applied: extras.overrides_applied } : {}),
+        ...(record.status === 'cancelled' ? { cancelled: true } : {}),
+        ...(record.status === 'timeout' ? { timed_out: true } : {}),
+      };
+      return applyResponseMode(res, responseMode);
+    }
+
+    if (!active && !record) {
+      return {
+        success: false,
+        run_id: safeId,
+        status: 'not_found',
+        error: `Run not found: ${safeId}`,
+      };
+    }
+
+    if (Date.now() >= deadline) {
+      const startedMs = Date.parse(active?.started_at || record?.timestamp || '') || Date.now();
+      return {
+        success: true,
+        run_id: safeId,
+        status: 'running',
+        elapsed_ms: Math.max(0, Date.now() - startedMs),
+        latest_activity: readLatestActivityLine(eventsPath),
+        events_file: `runs/${safeId}.jsonl`,
+      };
+    }
+
+    await new Promise((r) => setTimeout(r, pollMs));
+  }
+}
+
+export async function cancelRun(
+  dataDir: string,
+  runId: string,
+  killRunner?: (cmd: string, args: string[], opts: { timeoutMs: number }) => Promise<void> | void,
+): Promise<{ ok: boolean; cancelled?: boolean; error?: string; message?: string }> {
+  let safeId: string;
+  try {
+    safeId = assertSafeRunId(runId);
+  } catch (err) {
+    return { ok: false, error: 'invalid_run_id', message: (err as Error).message };
+  }
+  const activePath = join(getActiveDirPath(dataDir), `${safeId}.json`);
+  const activeExists = existsSync(activePath);
+  const activeMarker = readJsonSafe<{ pid?: number }>(activePath);
+  const pendingMarker = readJsonSafe<{ status?: string }>(join(getPendingDirPath(dataDir), `${safeId}.json`));
+  const pid = activeMarker?.pid;
+
+  if (activeExists && (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0)) {
+    return { ok: false, error: 'invalid_pid', message: 'Invalid active process id.' };
+  }
+
+  if (!pid && pendingMarker?.status !== 'running') {
+    return { ok: false, error: 'not_running', message: 'Run is not currently active.' };
+  }
+
+  atomicWriteText(join(getActiveDirPath(dataDir), `${safeId}.cancel`), new Date().toISOString());
+  if (pid && Number.isSafeInteger(pid)) {
+    if (killRunner && process.platform === 'win32') {
+      await killRunner('taskkill', ['/PID', String(pid), '/T', '/F'], { timeoutMs: 5000 });
+    } else {
+      killProcessTree(pid);
+    }
+  }
+  return { ok: true, cancelled: true };
+}

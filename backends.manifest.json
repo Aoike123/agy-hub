@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "backends": {
+    "dsh": {
+      "display_name": "DeepSeek Harness (Minimal Headless)",
+      "install_kind": "npm",
+      "package": "@deepseek-ai/dsh",
+      "extra_packages": ["@deepseek-ai/dsh-headless"],
+      "profile": "headless",
+      "exclude_profiles": ["web", "desktop"],
+      "npm_install_flags": ["--omit=optional", "--no-audit", "--no-fund"],
+      "dist_tag": "latest",
+      "upstream_check": {
+        "kind": "npm-dist-tags",
+        "packages": ["@deepseek-ai/dsh", "@deepseek-ai/dsh-headless"],
+        "github_repo": "deepseek-ai/deepseek-harness"
+      },
+      "bin_name": "dsh",
+      "supported_protocols": [
+        "openai-completions",
+        "openai-responses",
+        "anthropic-messages"
+      ]
+    },
+    "codex": {
+      "display_name": "OpenAI Codex CLI",
+      "install_kind": "npm",
+      "package": "@openai/codex",
+      "extra_packages": [],
+      "npm_install_flags": ["--no-audit", "--no-fund"],
+      "dist_tag": "latest",
+      "upstream_check": {
+        "kind": "npm-dist-tags",
+        "packages": ["@openai/codex"],
+        "github_repo": "openai/codex"
+      },
+      "bin_name": "codex",
+      "supported_protocols": [
+        "native-oauth",
+        "openai-responses"
+      ]
+    }
+  }
+}

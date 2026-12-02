@@ -1,0 +1,17 @@
+{
+  "agy-hub-path-guard": {
+    "enabled": false,
+    "PreToolUse": [
+      {
+        "matcher": "edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./bin/run-node.cjs ./dist/hooks/guard-paths.mjs",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

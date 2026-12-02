@@ -1,0 +1,164 @@
+import { esc } from '../api.js';
+import type { Translator } from '../i18n.js';
+import type { AppState, UpdateProgressResponse } from '../types.js';
+
+const SAFE_RELEASE_URL_RE = /^https:\/\/github\.com\/Aoike123\/agy-hub(?:\/|$)/;
+
+export function fmtUpdateBytes(bytes: unknown): string {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return '';
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${Math.round(bytes)} B`;
+}
+
+export function updateInstallCommand(): string {
+  const plat = typeof navigator !== 'undefined'
+    ? `${navigator.platform || ''} ${navigator.userAgent || ''}`
+    : '';
+  return /\bwin(?:dows|32|64|nt)\b/i.test(plat)
+    ? 'irm https://raw.githubusercontent.com/Aoike123/agy-hub/main/scripts/install.ps1 | iex'
+    : 'curl -fsSL https://raw.githubusercontent.com/Aoike123/agy-hub/main/scripts/install.sh | bash';
+}
+
+export function formatUpdateProgressText(
+  updateState: AppState['updateState'],
+  ver: string,
+  prog: UpdateProgressResponse | null,
+  t: Translator
+): string {
+  if (updateState === 'reloading') return t('updateReloading', ver);
+  const stage = prog && prog.stage ? String(prog.stage) : '';
+  if (stage === 'downloading') {
+    const loaded = typeof prog?.loaded === 'number' && Number.isFinite(prog.loaded) ? prog.loaded : 0;
+    const total = typeof prog?.total === 'number' && Number.isFinite(prog.total) && prog.total > 0 ? prog.total : null;
+    let detail = '';
+    if (total) {
+      detail = total >= 1024 * 1024
+        ? `${(loaded / (1024 * 1024)).toFixed(1)} / ${(total / (1024 * 1024)).toFixed(1)} MB`
+        : `${Math.round(loaded / 1024)} / ${Math.round(total / 1024)} KB`;
+    } else if (loaded > 0) {
+      detail = fmtUpdateBytes(loaded);
+    }
+    return t('updateStageDownloading', ver, detail);
+  }
+  if (stage === 'verifying') return t('updateStageVerifying');
+  if (stage === 'extracting') return t('updateStageExtracting');
+  if (stage === 'installing') {
+    const done = typeof prog?.files_done === 'number' && Number.isFinite(prog.files_done) ? prog.files_done : 0;
+    const total = typeof prog?.files_total === 'number' && Number.isFinite(prog.files_total) ? prog.files_total : 0;
+    return t('updateStageInstalling', done, total);
+  }
+  if (stage === 'restarting') return t('updateReloading', ver);
+  return t('updatingTo', ver);
+}
+
+export interface UpdateBannerRenderResult {
+  visible: boolean;
+  isErr: boolean;
+  isProgress: boolean;
+  html: string;
+  progressLabel?: string;
+  progressPct?: number | null;
+  progressPctText?: string;
+  progressDone?: boolean;
+}
+
+export function buildUpdateBannerState(state: AppState, t: Translator): UpdateBannerRenderResult {
+  const info = state.updateInfo;
+  const latest = info?.latest_version ? String(info.latest_version) : '';
+  const current = info?.current_version ? String(info.current_version) : '';
+  const rawUrl = String(info?.release_url || '');
+  const safeUrl = SAFE_RELEASE_URL_RE.test(rawUrl) ? rawUrl : '';
+  const linkHtml = safeUrl
+    ? `<a class="update-link" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">${esc(t('viewRelease'))}</a>`
+    : '';
+  const dismissBtn = `<button type="button" class="update-dismiss" data-dismiss-update data-testid="update-dismiss-btn" aria-label="${esc(t('dismissUpdate'))}" title="${esc(t('dismissUpdate'))}">&times;</button>`;
+  const isProgress = state.updateState === 'installing' || state.updateState === 'reloading';
+
+  if (isProgress) {
+    const ver = state.updatingVersion || latest;
+    const label = formatUpdateProgressText(state.updateState, ver, state.updateProgress, t);
+    const rawPct = state.updateState === 'reloading'
+      ? 100
+      : (state.updateProgress && typeof state.updateProgress.pct === 'number' && Number.isFinite(state.updateProgress.pct)
+        ? Math.max(0, Math.min(100, Math.round(state.updateProgress.pct)))
+        : null);
+    const isDone = state.updateState === 'reloading' || rawPct === 100;
+    const pctText = rawPct !== null ? `${rawPct}%` : t('updatingBtn');
+    const fillStyle = rawPct !== null ? ` style="width:${rawPct}%"` : '';
+    const fillCls = `update-progress-fill${rawPct === null ? ' is-indeterminate' : ''}${isDone ? ' is-done' : ''}`;
+    const ariaVal = rawPct !== null ? ` aria-valuenow="${rawPct}"` : '';
+    const html = [
+      `<div class="update-head"><span class="update-msg num"><span class="spin" aria-hidden="true"></span><span class="ellipsis" data-update-label>${esc(label)}</span></span>`,
+      `<span class="update-acts"><span class="update-pct num" data-update-pct>${esc(pctText)}</span></span></div>`,
+      `<div class="update-progress" data-update-progress role="progressbar" aria-valuemin="0" aria-valuemax="100"${ariaVal}>`,
+      `<div class="${fillCls}" data-update-fill${fillStyle}></div></div>`,
+    ].join('');
+    return {
+      visible: true,
+      isErr: false,
+      isProgress: true,
+      html,
+      progressLabel: label,
+      progressPct: rawPct,
+      progressPctText: pctText,
+      progressDone: isDone,
+    };
+  }
+
+  if (state.updateState === 'restart-needed') {
+    const ver = state.updatingVersion || latest;
+    return {
+      visible: true,
+      isErr: false,
+      isProgress: false,
+      html: `<span class="update-msg num"><span class="update-dot is-ok" aria-hidden="true"></span><span class="ellipsis">${esc(t('updateRestartNeeded', ver))}</span></span>`
+        + `<span class="update-acts"><button type="button" class="update-install-btn" data-reload-panel data-testid="update-reload-btn">${esc(t('updateReloadBtn'))}</button>${dismissBtn}</span>`,
+    };
+  }
+
+  if (state.updateState === 'error') {
+    const msgText = t('updateFailed', state.updateError);
+    return {
+      visible: true,
+      isErr: true,
+      isProgress: false,
+      html: `<span class="update-msg num" title="${esc(state.updateError || msgText)}"><span class="update-dot is-err" aria-hidden="true"></span><span class="ellipsis">${esc(msgText)}</span></span>`
+        + `<span class="update-acts"><button type="button" class="update-install-btn" data-install-update data-testid="update-retry-btn">${esc(t('updateRetry'))}</button>`
+        + `<button type="button" class="update-cmd-btn" data-copy-update data-testid="update-copy-cmd-btn">${esc(t('copyUpdateCmd'))}</button>${linkHtml}${dismissBtn}</span>`,
+    };
+  }
+
+  if (!info || !info.update_available || !latest || state.dismissedUpdateVersion === latest) {
+    const outdated = state.runtimes
+      ? (['codex', 'dsh'] as const).filter((id) => state.runtimes?.[id]?.update_available)
+      : [];
+    if (outdated.length > 0 && state.dismissedUpdateVersion !== 'cli-engines') {
+      const summary = outdated
+        .map((id) => {
+          const rt = state.runtimes![id];
+          return `${rt.display_name} (${rt.installed_version || '-'} -> ${rt.latest_version || 'latest'})`;
+        })
+        .join(' · ');
+      return {
+        visible: true,
+        isErr: false,
+        isProgress: false,
+        html: `<span class="update-msg num"><span class="update-dot" aria-hidden="true"></span><span class="ellipsis">${esc(t('runtimesBackendUpdateBanner', summary))}</span></span>`
+          + `<span class="update-acts"><button type="button" class="update-install-btn" data-action="rt-upgrade-all" data-testid="rt-banner-upgrade-btn">${esc(t('runtimesUpgradeAllBtn'))}</button><button type="button" class="update-dismiss" data-dismiss-runtime-update aria-label="${esc(t('dismissUpdate'))}" title="${esc(t('dismissUpdate'))}">&times;</button></span>`,
+      };
+    }
+    return { visible: false, isErr: false, isProgress: false, html: '' };
+  }
+
+  const primaryBtn = info.can_self_update !== false
+    ? `<button type="button" class="update-install-btn" data-install-update data-testid="update-install-btn">${esc(t('updateNow'))}</button>`
+    : `<button type="button" class="update-cmd-btn" data-copy-update data-testid="update-copy-cmd-btn">${esc(t('copyUpdateCmd'))}</button>`;
+  return {
+    visible: true,
+    isErr: false,
+    isProgress: false,
+    html: `<span class="update-msg num"><span class="update-dot" aria-hidden="true"></span><span class="ellipsis">${esc(t('updateAvailable', latest, current))}</span></span>`
+      + `<span class="update-acts">${primaryBtn}${linkHtml}${dismissBtn}</span>`,
+  };
+}

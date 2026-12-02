@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-package:
+    name: Node 24 · ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install dev dependencies
+        shell: bash
+        run: npm ci --no-audit --no-fund
+
+      - name: Typecheck TypeScript (core + sidecar + web + scripts)
+        shell: bash
+        run: npm run typecheck
+
+      - name: Build all targets
+        shell: bash
+        run: npm run build
+
+      - name: Run Node test suites
+        shell: bash
+        run: npm test
+
+      - name: Build release ZIP and verify checksums
+        shell: bash
+        run: npm run build:release
+
+      - name: Validate plugin manifests and zero runtime dependencies
+        shell: bash
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const assert = require('node:assert/strict');
+            const pj = JSON.parse(fs.readFileSync('plugin.json', 'utf8'));
+            const rp = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+            const sc = JSON.parse(fs.readFileSync('sidecars/agy-hub/sidecar.json', 'utf8'));
+            const sp = JSON.parse(fs.readFileSync('sidecars/agy-hub/package.json', 'utf8'));
+            const hk = JSON.parse(fs.readFileSync('hooks.json', 'utf8'));
+            assert.equal(pj.name, 'agy-hub');
+            assert.equal(pj.displayName, 'Agy Hub');
+            assert.equal(sc.display_name, 'Agy Hub');
+            assert.equal(sp.name, 'agy-hub-panel');
+            assert.equal(Object.keys(rp.dependencies || {}).length, 0);
+            assert.equal(Object.keys(sp.dependencies || {}).length, 0);
+            assert.equal(hk['agy-hub-path-guard'].enabled, false);
+          "
+
+      - name: Smoke-test guarded auto-push (--dry-run)
+        shell: bash
+        run: node bin/run-node.cjs scripts/dist/auto-push.mjs --dry-run
+
+      - name: Check Unix installer dry-run
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          bash -n scripts/install.sh
+          bash scripts/install.sh --dry-run
+          bash scripts/install.sh --dry-run v1.0.0
+
+      - name: Check Windows installer and sync dry-run
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          foreach ($f in @('scripts/install.ps1', 'scripts/sync-plugin.ps1')) {
+            $err = $null
+            [void][System.Management.Automation.PSParser]::Tokenize((Get-Content -Raw $f), [ref]$err)
+            if ($err.Count -ne 0) { throw "PSParser errors in ${f}: $($err.Count)" }
+          }
+          & ./scripts/install.ps1 -DryRun
+          & ./scripts/install.ps1 --dry-run 1.0.0
+          & ./scripts/sync-plugin.ps1 -DryRun

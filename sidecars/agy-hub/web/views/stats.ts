@@ -1,0 +1,1234 @@
+import { esc } from '../api.js';
+import {
+  fmtCompactTokens,
+  fmtDuration,
+  fmtEffortBreakdown,
+  fmtSourceName,
+  localeFor,
+  type Translator,
+} from '../i18n.js';
+import {
+  SCOPE_FILTERS,
+  STATS_WINDOWS,
+  type AppState,
+  type CodexQuota,
+  type DailyActivity,
+  type ModelCatalogEntry,
+  type QuotaCycle,
+  type QuotaLimit,
+  type QuotaSegment,
+  type StatsSummary,
+  type StatsWindow,
+} from '../types.js';
+
+const CHEV = '<svg class="chev" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 2.5L8 6l-3.5 3.5"/></svg>';
+
+const BAR_ROWS_MIN = 3;
+const BAR_ROWS_MAX = 12;
+const BAR_ASPECT_RATIO = 0.29;
+const BAR_COLS_MONTH = 10;
+const BAR_COLS_M3 = 14;
+const BAR_COLS_ALL_MIN = 24;
+const BAR_COLS_ALL_MAX = 52;
+const HEAT_ALL_MIN_WEEKS = 26;
+const HEAT_ALL_MAX_WEEKS = 52;
+const MODEL_VISIBLE = 4;
+
+// Luminous Google-tonal semantic stops matching Agy Lens quota meters.
+const QUOTA_COLOR_STOPS: ReadonlyArray<readonly [number, readonly [number, number, number]]> = [
+  [0.0, [242, 95, 92]],
+  [0.2, [245, 132, 52]],
+  [0.42, [249, 171, 0]],
+  [0.68, [70, 198, 126]],
+  [1.0, [56, 194, 124]],
+];
+
+const EFFORT_SHORT: Record<string, string> = {
+  none: 'None',
+  minimal: 'Min',
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'XHigh',
+  max: 'Max',
+  ultra: 'Ultra',
+};
+
+const PLAN_NAMES: Record<string, string> = {
+  prolite: 'ChatGPT Pro Lite',
+  plus: 'ChatGPT Plus',
+  pro: 'ChatGPT Pro',
+  team: 'ChatGPT Team',
+  enterprise: 'ChatGPT Enterprise',
+  free: 'ChatGPT Free',
+};
+
+export function computeSinceIso(win: StatsWindow): string {
+  if (win === 'all') return '';
+  const now = new Date();
+  if (win === 'today') {
+    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+    return start.toISOString();
+  }
+  const days = win === '7d' ? 7 : 30;
+  return new Date(now.getTime() - days * 86_400_000).toISOString();
+}
+
+function isNum(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v);
+}
+
+function num(v: unknown): number {
+  return isNum(v) ? v : 0;
+}
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+function parseDay(s: string): Date {
+  const [y, m, d] = String(s).split('-').map(Number);
+  return new Date(y, (m || 1) - 1, d || 1);
+}
+
+function dayKey(d: Date): string {
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+function makeHeatScale(values: number[]): (v: number) => number {
+  const nz = values.filter((v) => v > 0).sort((a, b) => a - b);
+  if (!nz.length) return () => 0;
+  const q = (p: number) => nz[Math.min(nz.length - 1, Math.floor(p * nz.length))];
+  const cuts = [q(0.25), q(0.5), q(0.75)];
+  return (v: number) => (v <= 0 ? 0 : v <= cuts[0] ? 1 : v <= cuts[1] ? 2 : v <= cuts[2] ? 3 : 4);
+}
+
+function fmtCost(v: number | null | undefined, partial = false): string {
+  if (!isNum(v)) return '';
+  return `${partial ? '≥' : ''}${fmtUsd(v)}`;
+}
+
+function fmtCycleDuration(ms: number | undefined, lang: AppState['lang']): string {
+  if (!isNum(ms) || ms <= 0) return '';
+  const hours = ms / 3_600_000;
+  if (hours < 48) {
+    const h = Math.max(1, Math.round(hours));
+    return lang === 'zh' ? `${h}小时` : `${h}h`;
+  }
+  const days = hours / 24;
+  const rounded = Math.round(days);
+  const val = Math.abs(days - rounded) <= 0.05 ? String(rounded) : days.toFixed(1).replace(/\.0$/, '');
+  return lang === 'zh' ? `${val}天` : `${val}d`;
+}
+
+export function cycleKeyOf(cy: QuotaCycle | null | undefined): string {
+  if (!cy) return '';
+  return `${cy.start_at}:${cy.resets_at}`;
+}
+
+export function findCycleByKey(q: CodexQuota | null, key: string): QuotaCycle | null {
+  if (!q || !key || !Array.isArray(q.cycles)) return null;
+  return q.cycles.find((c) => cycleKeyOf(c) === key) ?? null;
+}
+
+function findCurrentCycleKey(cycles: QuotaCycle[], current: QuotaLimit | null): string {
+  if (!current) return '';
+  const exact = cycles.find(
+    (c) => c.resets_at === current.resets_at && c.start_at === current.start_at && c.ended_at == null
+  );
+  if (exact) return cycleKeyOf(exact);
+  const openMatch = [...cycles]
+    .reverse()
+    .find((c) => c.resets_at === current.resets_at && c.ended_at == null && !c.early_reset);
+  if (openMatch) return cycleKeyOf(openMatch);
+  const fallback = [...cycles].reverse().find((c) => c.resets_at === current.resets_at);
+  return fallback ? cycleKeyOf(fallback) : '';
+}
+
+function isEarlyCycle(cy: QuotaCycle): boolean {
+  return Boolean(cy.early_reset) || cy.reset_reason === 'manual' || cy.reset_reason === 'early';
+}
+
+function formatSegSpan(startMs: number, endMs: number): string {
+  const a = isNum(startMs) ? new Date(startMs) : null;
+  const b = isNum(endMs) ? new Date(endMs) : null;
+  if (!a && !b) return '—';
+  const hm = (d: Date) => `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  const dm = (d: Date) => `${d.getMonth() + 1}/${d.getDate()}`;
+  if (!a && b) return `${dm(b)} ${hm(b)}`;
+  if (a && !b) return `${dm(a)} ${hm(a)}`;
+  if (!a || !b) return '—';
+  const sameDay = a.getFullYear() === b.getFullYear()
+    && a.getMonth() === b.getMonth()
+    && a.getDate() === b.getDate();
+  return sameDay ? `${dm(a)} ${hm(a)}–${hm(b)}` : `${dm(a)} ${hm(a)}–${dm(b)} ${hm(b)}`;
+}
+
+export function pickDefaultSegIndex(segments: QuotaSegment[] | undefined): number {
+  if (!Array.isArray(segments) || segments.length === 0) return -1;
+  let bestSurgeIdx = -1;
+  let bestSurgeRatio = -1;
+  let lastValuedIdx = -1;
+  for (let i = 0; i < segments.length; i += 1) {
+    const s = segments[i];
+    if (!s) continue;
+    if (s.kind === 'surge' && isNum(s.burn_ratio) && s.burn_ratio > bestSurgeRatio) {
+      bestSurgeRatio = s.burn_ratio;
+      bestSurgeIdx = i;
+    }
+    if (isNum(s.implied_weekly_usd) && s.implied_weekly_usd > 0) {
+      lastValuedIdx = i;
+    }
+  }
+  if (bestSurgeIdx >= 0) return bestSurgeIdx;
+  if (lastValuedIdx >= 0) return lastValuedIdx;
+  return segments.length - 1;
+}
+
+export function renderSegmentFootHtml(
+  seg: QuotaSegment | undefined,
+  totalSegs: number,
+  t: Translator,
+  _lang: AppState['lang'] = 'en'
+): string {
+  if (!seg) return `<span class="sf-empty">${esc(t('cycleDrillNoSegs'))}</span>`;
+  const span = formatSegSpan(seg.start_at, seg.end_at);
+  const usedStr = fmtPctNum(num(seg.used_delta) * 100);
+  if (seg.kind === 'external') {
+    return `<span class="sf-val is-ext"><span class="seg-foot-val">${esc(t('cycleDrillExternal'))}</span></span>`
+      + '<span class="sf-tag"></span>'
+      + `<span class="sf-span">${esc(span)}</span>`
+      + `<span class="sf-spend"><span class="sf-used">${esc(t('cycleDrillUsed', usedStr))}</span></span>`
+      + '<span class="sf-conc"></span>';
+  }
+  let valInner = '<span class="seg-foot-val dim">&mdash;</span>';
+  if (isNum(seg.implied_weekly_usd) && seg.implied_weekly_usd > 0) {
+    const ratioStr = isNum(seg.burn_ratio) ? seg.burn_ratio.toFixed(1).replace(/\.0$/, '') : '';
+    const badge = seg.kind === 'surge' && ratioStr
+      ? `<span class="seg-foot-surge">${esc(t('cycleDrillSurge', ratioStr))}</span>`
+      : '';
+    valInner = `<span class="seg-foot-val">${esc(fmtUsd(seg.implied_weekly_usd))}</span>${badge}`;
+  }
+  const tagText = seg.is_gap
+    ? t('cycleDrillGap')
+    : ((seg.one_sample || (totalSegs === 1 && !seg.low_confidence))
+      ? t('cycleDrillOneSample')
+      : (seg.low_confidence ? t('cycleDrillLowSample') : ''));
+  const spendStr = fmtCost(seg.cost_usd, Boolean(seg.cost_partial)) || fmtUsd(seg.cost_usd || 0);
+  const concText = seg.peak_concurrency > 0
+    ? t('cycleDrillConc', seg.peak_concurrency, seg.p90_concurrency || 0)
+    : '';
+  return `<span class="sf-val">${valInner}</span>`
+    + `<span class="sf-tag">${tagText ? `<span class="seg-foot-gap">${esc(tagText)}</span>` : ''}</span>`
+    + `<span class="sf-span">${esc(span)}</span>`
+    + `<span class="sf-spend"><span class="sf-cost">${esc(spendStr)}</span><span class="sf-sep" aria-hidden="true">·</span><span class="sf-used">${esc(t('cycleDrillUsed', usedStr))}</span></span>`
+    + `<span class="sf-conc">${concText ? esc(concText) : ''}</span>`;
+}
+
+export function renderDrillHeaderHtml(cy: QuotaCycle, poolRefVal: number, t: Translator): string {
+  const dateLabel = isNum(cy.start_at) ? shortDate(cy.start_at) : '—';
+  const refBase = (isNum(cy.segment_baseline_usd) && cy.segment_baseline_usd > 0 ? cy.segment_baseline_usd : 0)
+    || poolRefVal
+    || 0;
+  const compactUsd = (v: number) => (v >= 100 ? `$${Math.round(v).toLocaleString('en-US')}` : fmtUsd(v));
+  const navHtml = '<span class="wcy-drill-nav">'
+    + `<button type="button" class="cy-back-btn" data-cy-back>&larr; ${esc(t('cycleDrillBack'))}</button>`
+    + `<span class="cy-drill-title">${esc(t('cycleDrillTitle', dateLabel))}</span>`
+    + '</span>';
+  const statBits: string[] = [];
+  if (isNum(cy.capacity_usd) && cy.capacity_usd > 0) {
+    statBits.push(`<span>${esc(t('cycleDrillAvg', compactUsd(cy.capacity_usd)))}</span>`);
+  }
+  if (refBase > 0) {
+    statBits.push(`<span>${esc(t('cycleDrillBase', compactUsd(refBase)))}</span>`);
+  }
+  const statsHtml = statBits.length > 0
+    ? `<span class="wcy-drill-stats">${statBits.join('<span class="wcy-sep" aria-hidden="true">·</span>')}</span>`
+    : '';
+  return `<div class="wcy-head-drill num">${navHtml}${statsHtml}</div>`;
+}
+
+export function renderCycleDrillHtml(
+  cy: QuotaCycle,
+  poolRefVal = 0,
+  activeIdx = -1,
+  t: Translator,
+  lang: AppState['lang'] = 'en'
+): string {
+  const segs = Array.isArray(cy.segments) ? cy.segments : [];
+  if (segs.length === 0) {
+    return `<div class="seg-empty">${esc(t('cycleDrillNoSegs'))}</div>`;
+  }
+  const selIdx = activeIdx >= 0 && activeIdx < segs.length ? activeIdx : pickDefaultSegIndex(segs);
+  const baseVal = (isNum(cy.segment_baseline_usd) && cy.segment_baseline_usd > 0 ? cy.segment_baseline_usd : 0)
+    || poolRefVal
+    || 0;
+  let maxY = baseVal > 0 ? baseVal : 0;
+  for (const s of segs) {
+    if (s && isNum(s.implied_weekly_usd) && s.implied_weekly_usd > maxY) {
+      maxY = s.implied_weekly_usd;
+    }
+  }
+  const totalDelta = segs.reduce((acc, s) => acc + Math.max(0.005, num(s?.used_delta)), 0) || segs.length;
+  const refBottomPct = maxY > 0 && baseVal > 0 ? Math.max(2, Math.min(98, (baseVal / maxY) * 100)) : null;
+  const refLine = refBottomPct !== null
+    ? `<div class="seg-ref-line" style="bottom:${refBottomPct.toFixed(1)}%" aria-hidden="true"></div>`
+    : '';
+
+  const bars = segs.map((s, idx) => {
+    const flexW = Math.max(8, (Math.max(0.005, num(s.used_delta)) / totalDelta) * 100);
+    const hasVal = isNum(s.implied_weekly_usd) && s.implied_weekly_usd > 0 && maxY > 0;
+    const hPct = hasVal && s.implied_weekly_usd != null
+      ? Math.max(6, Math.min(100, (s.implied_weekly_usd / maxY) * 100))
+      : (s.kind === 'external' ? 100 : 12);
+    const cls = ['sbar'];
+    if (s.kind === 'external') cls.push('is-ext');
+    else if (s.kind === 'surge') cls.push('is-surge');
+    else if (s.kind === 'slow') cls.push('is-slow');
+    if (idx === selIdx) cls.push('is-active');
+    const ratioStr = s.kind === 'surge' && isNum(s.burn_ratio) ? s.burn_ratio.toFixed(1).replace(/\.0$/, '') : '';
+    const tagHtml = ratioStr && hPct >= 18 ? `<span class="sbar-tag">${esc(ratioStr)}×</span>` : '';
+    const tipParts = [formatSegSpan(s.start_at, s.end_at)];
+    if (s.kind === 'external') tipParts.push(t('cycleDrillExternal'));
+    else if (hasVal) tipParts.push(fmtUsd(s.implied_weekly_usd));
+    tipParts.push(t('cycleDrillUsed', fmtPctNum(num(s.used_delta) * 100)));
+    if (s.peak_concurrency > 0) tipParts.push(t('cycleDrillConc', s.peak_concurrency, s.p90_concurrency || 0));
+    return `<div class="${cls.join(' ')}" data-seg-idx="${idx}" tabindex="0" role="button" style="flex:${flexW.toFixed(2)} 1 0" aria-label="${esc(tipParts.join(' · '))}">`
+      + `<div class="sbar-fill" style="height:${hPct.toFixed(1)}%">${tagHtml}</div></div>`;
+  }).join('');
+
+  const fmtX = (ms: number) => {
+    if (!isNum(ms)) return '';
+    const d = new Date(ms);
+    return `${d.getMonth() + 1}/${d.getDate()} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  };
+  const xHtml = `<div class="seg-x"><span>${esc(fmtX(segs[0].start_at))}</span><span>${esc(fmtX(segs[segs.length - 1].end_at))}</span></div>`;
+  const yHtml = maxY > 0
+    ? `<div class="seg-y" aria-hidden="true"><span>${esc(fmtAxisUsd(maxY))}</span><span>${esc(fmtAxisUsd(maxY / 2))}</span><span>0</span></div>`
+    : '<div class="seg-y" aria-hidden="true"></div>';
+  const footHtml = `<div class="seg-foot num">${renderSegmentFootHtml(segs[selIdx], segs.length, t, lang)}</div>`;
+  return `<div class="seg-chart">${xHtml}${yHtml}<div class="seg-plot">${refLine}${bars}</div></div>${footHtml}`;
+}
+
+function toHexByte(n: number): string {
+  return Math.round(n).toString(16).padStart(2, '0');
+}
+
+function quotaColor(fraction: number): string {
+  const x = Math.min(1, Math.max(0, fraction));
+  for (let i = 1; i < QUOTA_COLOR_STOPS.length; i += 1) {
+    const [x0, c0] = QUOTA_COLOR_STOPS[i - 1];
+    const [x1, c1] = QUOTA_COLOR_STOPS[i];
+    if (x <= x1) {
+      const ratio = x1 > x0 ? (x - x0) / (x1 - x0) : 0;
+      const r = c0[0] + ratio * (c1[0] - c0[0]);
+      const g = c0[1] + ratio * (c1[1] - c0[1]);
+      const b = c0[2] + ratio * (c1[2] - c0[2]);
+      return `#${toHexByte(r)}${toHexByte(g)}${toHexByte(b)}`;
+    }
+  }
+  const last = QUOTA_COLOR_STOPS[QUOTA_COLOR_STOPS.length - 1][1];
+  return `#${toHexByte(last[0])}${toHexByte(last[1])}${toHexByte(last[2])}`;
+}
+
+function fmtUsd(v: number | null | undefined): string {
+  if (!isNum(v)) return '';
+  if (v > 0 && v < 0.01) return '<$0.01';
+  return `$${v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+function fmtAxisUsd(v: number): string {
+  if (!isNum(v) || v <= 0) return '0';
+  if (v >= 1000) return `$${(v / 1000).toFixed(1).replace(/\.0$/, '')}k`;
+  if (v >= 10) return `$${Math.round(v)}`;
+  return `$${v.toFixed(1).replace(/\.0$/, '')}`;
+}
+
+function fmtPctNum(p: number | null | undefined): string {
+  if (!isNum(p) || p <= 0) return '0%';
+  if (p < 0.1) return '<0.1%';
+  if (p >= 100) return `${Math.round(p)}%`;
+  const s = p.toFixed(1);
+  return `${s.endsWith('.0') ? s.slice(0, -2) : s}%`;
+}
+
+function fmtDeltaPct(p: number | null | undefined): string {
+  if (!isNum(p)) return '';
+  const r = Math.round(p * 10) / 10;
+  if (r === 0) return '0%';
+  const sign = r > 0 ? '+' : '-';
+  const abs = Math.abs(r);
+  if (abs >= 100) return `${sign}${Math.round(abs)}%`;
+  const s = abs.toFixed(1);
+  return `${sign}${s.endsWith('.0') ? s.slice(0, -2) : s}%`;
+}
+
+function deltaLevel(p: number | null | undefined): string {
+  if (!isNum(p)) return '';
+  if (p <= -10) return 'crit';
+  if (p < 0) return 'warn';
+  if (p > 0) return 'ok';
+  return '';
+}
+
+function limitLevel(remainingPct: number): string {
+  if (remainingPct <= 10) return 'crit';
+  if (remainingPct <= 30) return 'warn';
+  return '';
+}
+
+function shortDate(ms: number): string {
+  const d = new Date(ms);
+  return `${d.getMonth() + 1}/${d.getDate()}`;
+}
+
+function fmtClock(ms: number, lang: AppState['lang']): string {
+  return new Date(ms).toLocaleTimeString(localeFor(lang), {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+}
+
+function snapZero(v: number): number {
+  return Math.abs(v) < 1e-6 ? 0 : Math.max(0, v);
+}
+
+function formatEffortHint(levels: string[] | undefined): string {
+  if (!Array.isArray(levels) || levels.length === 0) return '';
+  const names = levels.map((lv) => EFFORT_SHORT[lv.toLowerCase()] || lv);
+  if (names.length <= 3) return names.join(' · ');
+  return `${names[0]} – ${names[names.length - 1]}`;
+}
+
+function renderRankRows(
+  entries: Array<{ label: string; count: number }>,
+  total: number,
+  emptyLabel: string
+): string {
+  if (entries.length === 0 || total <= 0) {
+    return `<p class="meta">${esc(emptyLabel)}</p>`;
+  }
+  return [
+    '<ul class="rank dist-list">',
+    ...entries.map((e) => {
+      const pct = Math.round((e.count / total) * 100);
+      const widthPct = Math.min(100, Math.max(2, pct));
+      return [
+        '<li class="rank-row">',
+        '  <div class="rh">',
+        `    <span class="ellipsis">${esc(e.label)}</span>`,
+        `    <span class="rv num"><b>${esc(e.count)}</b> · ${esc(pct)}%</span>`,
+        '  </div>',
+        `  <div class="hbar"><span class="dist-fill" style="width:${widthPct}%"></span></div>`,
+        '</li>',
+      ].join('\n');
+    }),
+    '</ul>',
+  ].join('\n');
+}
+
+function meterHtml(remainingPct: number, name: string): string {
+  const f = Math.min(1, Math.max(0, remainingPct / 100));
+  const on = f > 0 ? Math.max(1, Math.round(f * 20)) : 0;
+  const color = quotaColor(f);
+  let dots = '';
+  for (let i = 0; i < 20; i += 1) {
+    dots += i < on ? '<i class="on"></i>' : '<i></i>';
+  }
+  return `<div class="meter dot-row" style="--mc:${color}" role="progressbar" aria-label="${esc(name)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(remainingPct)}">${dots}</div>`;
+}
+
+function renderLimit(
+  w: QuotaLimit,
+  title: string,
+  showValuation: boolean,
+  t: Translator,
+  lang: AppState['lang']
+): string {
+  const left = Math.min(100, Math.max(0, w.remaining_percent));
+  const minutes = Math.ceil((w.resets_at - Date.now()) / 60_000);
+  const countdown = minutes <= 0
+    ? t('resetPassed')
+    : t('resetInFull', t('quotaTimeLeft', Math.floor(minutes / 1440), Math.floor(minutes / 60) % 24, minutes % 60));
+  const resetTitle = new Date(w.resets_at).toLocaleString(localeFor(lang));
+  const lvl = limitLevel(left);
+
+  let valuationHtml = '';
+  if (showValuation && (w.spend_usd != null || w.capacity_usd != null)) {
+    const leftTxt = w.spend_usd != null ? t('cycleSpent', fmtUsd(w.spend_usd)) : '';
+    const rightBase = w.capacity_usd != null ? t('weeklyEstValue', fmtUsd(w.capacity_usd)) : '';
+    const deltaVal = w.previous_change_pct ?? w.peak_change_pct;
+    const dStr = fmtDeltaPct(deltaVal);
+    const dLvl = deltaLevel(deltaVal);
+    const tipParts: string[] = [t(w.cost_partial ? 'partialCost' : 'cycleSpendTip')];
+    if (isNum(w.previous_change_pct)) tipParts.push(`${t('vsLast')} ${fmtDeltaPct(w.previous_change_pct)}`);
+    if (isNum(w.peak_change_pct)) tipParts.push(`${t('vsPeak')} ${fmtDeltaPct(w.peak_change_pct)}`);
+    const deltaHtml = dStr
+      ? `<span class="wdelta${dLvl ? ` ${dLvl}` : ''}" title="${esc(tipParts.join(' · '))}">${esc(dStr)}</span>`
+      : '';
+    valuationHtml = `<div class="wbudget-val num" title="${esc(tipParts.join(' · '))}">`
+      + `<span>${esc(leftTxt)}</span>`
+      + `<span>${esc(rightBase)}${deltaHtml}</span>`
+      + '</div>';
+  }
+
+  return `<div class="limit${lvl ? ` ${lvl}` : ''}">`
+    + '<div class="limit-head">'
+    + `<span>${esc(title)} · ${esc(t('usedPct', fmtPctNum(w.used_percent)))}</span>`
+    + `<span class="num" title="${esc(resetTitle)}">${esc(countdown)}</span>`
+    + '</div>'
+    + `<div class="limit-body">${meterHtml(left, title)}<div class="limit-pct num">${esc(fmtPctNum(left))}<span class="lbl">${esc(t('remaining'))}</span></div></div>`
+    + valuationHtml
+    + '</div>';
+}
+
+function renderModelChip(m: ModelCatalogEntry): string {
+  const hint = formatEffortHint(m.supported_reasoning_levels);
+  return `<span class="tag" title="${esc(m.slug)}">${esc(m.display_name || m.slug)}${hint ? `<span class="dim">${esc(hint)}</span>` : ''}</span>`;
+}
+
+function renderQuotaSection(q: CodexQuota, t: Translator, lang: AppState['lang']): string {
+  const plan = q.plan_type
+    ? (Object.hasOwn(PLAN_NAMES, q.plan_type) ? PLAN_NAMES[q.plan_type] : q.plan_type)
+    : '';
+  const hasVisibleCredit = q.credits?.unlimited
+    || (q.credits?.balance != null && Number(q.credits.balance) > 0);
+  const creditPart = hasVisibleCredit
+    ? (q.credits?.unlimited ? t('unlimited') : `${t('credits')} ${q.credits?.balance}`)
+    : '';
+  const metaBits = [
+    plan,
+    creditPart,
+    q.observed_at != null ? fmtClock(q.observed_at, lang) : '',
+  ].filter(Boolean);
+  const metaTip = q.observed_at != null
+    ? `${t('quotaAsOf')} · ${new Date(q.observed_at).toLocaleString(localeFor(lang))}`
+    : '';
+  const availCards = q.reset_credits && q.reset_credits.available_count > 0
+    ? q.reset_credits.available_count
+    : 0;
+  let resetCardHtml = '';
+  if (availCards > 0) {
+    const firstCard = q.reset_credits?.credits.find((c) => c.status === 'available')
+      ?? q.reset_credits?.credits[0];
+    const cardTitle = firstCard?.title || t('resetCardBadge', availCards);
+    const expiresStr = firstCard?.expires_at
+      ? new Date(firstCard.expires_at).toLocaleDateString(localeFor(lang))
+      : '';
+    const cardTip = t('resetCardTip', cardTitle, expiresStr);
+    resetCardHtml = `<span class="reset-card-pill" data-testid="reset-card-badge" title="${esc(cardTip)}">${esc(t('resetCardBadge', availCards))}</span>`;
+  }
+  const headRight = resetCardHtml || metaBits.length > 0
+    ? `<div class="stats-head-right">${resetCardHtml}${metaBits.length > 0 ? `<span class="meta num stats-head-meta" title="${esc(metaTip)}">${esc(metaBits.join(' · '))}</span>` : ''}</div>`
+    : '';
+
+  const limitsHtml = [
+    q.weekly ? renderLimit(q.weekly, t('weeklyLimit'), true, t, lang) : '',
+    q.five_hour ? renderLimit(q.five_hour, t('shortLimit'), false, t, lang) : '',
+  ].filter(Boolean).join('');
+
+  const models = Array.isArray(q.models_catalog) ? q.models_catalog : [];
+  const shownModels = models.slice(0, MODEL_VISIBLE);
+  const hiddenModels = models.slice(MODEL_VISIBLE);
+  const modelsHtml = models.length > 0
+    ? '<div class="quota-models">'
+      + `<div class="tags">${shownModels.map(renderModelChip).join('')}</div>`
+      + (hiddenModels.length > 0
+        ? `<details class="more"><summary>${CHEV}<span>${esc(t('moreModels', hiddenModels.length))}</span></summary><div class="tags">${hiddenModels.map(renderModelChip).join('')}</div></details>`
+        : '')
+      + '</div>'
+    : '';
+
+  return [
+    '<section class="stats-sec stats-sec-first pool">',
+    '  <div class="stats-sec-head">',
+    `    <div class="pool-label ellipsis">${esc(t('quotaTitle'))}</div>`,
+    headRight ? `    ${headRight}` : '',
+    '  </div>',
+    limitsHtml || `<p class="meta" style="margin-top:12px">${esc(t('noQuota'))}</p>`,
+    modelsHtml,
+    '</section>',
+  ].filter(Boolean).join('\n');
+}
+
+function cycleHeatLevel(val: number, maxVal: number): number {
+  if (!isNum(val) || val <= 0 || !isNum(maxVal) || maxVal <= 0) return 0;
+  const r = val / maxVal;
+  return r >= 0.85 ? 4 : r >= 0.6 ? 3 : r >= 0.35 ? 2 : 1;
+}
+
+function cycleBarRows(cols: number): number {
+  return Math.max(BAR_ROWS_MIN, Math.min(BAR_ROWS_MAX, Math.round(cols * BAR_ASPECT_RATIO)));
+}
+
+function cycleBarXAxis(cols: number, shown: QuotaCycle[], modeCls: string): string {
+  if (shown.length === 0) return '';
+  const startCol = cols - shown.length + 1;
+  let ticks = '';
+  if (cols <= 10) {
+    for (let i = 0; i < shown.length; i += 1) {
+      ticks += `<span class="ax c" style="grid-column:${startCol + i}">${esc(shortDate(shown[i].start_at))}</span>`;
+    }
+  } else if (cols <= 18) {
+    const rightCol = Math.max(1, cols - 1);
+    if (shown.length >= 2 && rightCol - startCol >= 3) {
+      ticks += `<span class="ax" style="grid-column:${startCol} / span 2">${esc(shortDate(shown[0].start_at))}</span>`;
+      if (rightCol - startCol >= 6) {
+        const step = Math.max(3, Math.ceil(shown.length / 3));
+        for (let i = step; i < shown.length - 1; i += step) {
+          const col = startCol + i;
+          if (col + 2 > rightCol - 1) break;
+          ticks += `<span class="ax" style="grid-column:${col} / span 2">${esc(shortDate(shown[i].start_at))}</span>`;
+        }
+      }
+    }
+    ticks += `<span class="ax r" style="grid-column:${rightCol} / span ${Math.min(2, cols)}">${esc(shortDate(shown[shown.length - 1].start_at))}</span>`;
+  } else {
+    const rightCol = Math.max(1, cols - 3);
+    if (shown.length >= 2 && rightCol - startCol >= 4) {
+      ticks += `<span class="ax" style="grid-column:${startCol} / span 4">${esc(shortDate(shown[0].start_at))}</span>`;
+      if (shown.length >= 12) {
+        const step = Math.max(6, Math.ceil(shown.length / 4));
+        for (let i = step; i < shown.length - 1; i += step) {
+          const col = startCol + i;
+          if (col + 4 > rightCol - 1) break;
+          ticks += `<span class="ax" style="grid-column:${col} / span 4">${esc(shortDate(shown[i].start_at))}</span>`;
+        }
+      }
+    }
+    ticks += `<span class="ax r" style="grid-column:${rightCol} / span ${Math.min(4, cols)}">${esc(shortDate(shown[shown.length - 1].start_at))}</span>`;
+  }
+  return ticks ? `<div class="cy-x${modeCls ? ` ${modeCls}` : ''}" style="--cols:${cols}">${ticks}</div>` : '';
+}
+
+function renderCycleQuotaStrip(
+  shown: QuotaCycle[],
+  current: QuotaLimit | null,
+  curKey: string,
+  t: Translator
+): string {
+  if (shown.length === 0) return '';
+  let count = 0;
+  let usedPct = 0;
+  let hasCurrent = false;
+  let currentRemPct = 0;
+  let closedCount = 0;
+  let closedUsedPct = 0;
+
+  for (const cy of shown) {
+    const isCurrent = Boolean(curKey && cycleKeyOf(cy) === curKey);
+    const u = Math.min(100, Math.max(0, isCurrent && current ? current.used_percent : cy.used_percent));
+    const r = Math.max(0, Math.min(100 - u, isCurrent && current ? current.remaining_percent : 100 - u));
+    count += 1;
+    usedPct += u;
+    if (isCurrent) {
+      hasCurrent = true;
+      currentRemPct += r;
+    } else {
+      closedCount += 1;
+      closedUsedPct += u;
+    }
+  }
+  if (count === 0) return '';
+
+  const totalPct = count * 100;
+  const used = snapZero(Math.min(totalPct, usedPct));
+  const curRem = hasCurrent ? snapZero(Math.min(totalPct - used, currentRemPct)) : null;
+  const pastUnused = snapZero(totalPct - used - (curRem ?? 0));
+  const closedUtilPct = closedCount > 0 ? snapZero((closedUsedPct / (closedCount * 100)) * 100) : null;
+
+  const usedStr = fmtPctNum(used);
+  const totalStr = fmtPctNum(totalPct);
+  const curStr = hasCurrent && curRem != null ? fmtPctNum(curRem) : '—';
+  const unusedStr = closedCount > 0 ? fmtPctNum(pastUnused) : '—';
+
+  const tipParts: string[] = [t('cycleQuotaTip', count, totalStr, usedStr)];
+  if (hasCurrent) tipParts.push(t('cycleQuotaTipCur', curStr));
+  if (closedCount > 0 && closedUtilPct != null) {
+    tipParts.push(t('cycleQuotaTipPast', unusedStr, closedCount, fmtPctNum(closedUtilPct)));
+  }
+  const unusedCls = closedCount > 0 && closedUtilPct != null
+    ? (closedUtilPct <= 60 ? ' is-warn' : (pastUnused < 5 ? ' is-ok' : ''))
+    : ' dim';
+  const unusedTitle = closedCount === 0 ? ` title="${esc(t('cycleQuotaNoPastTip'))}"` : '';
+  const usedW = Math.min(100, Math.max(0, (used / totalPct) * 100));
+  const curW = hasCurrent && curRem != null
+    ? Math.min(100 - usedW, Math.max(0, (curRem / totalPct) * 100))
+    : 0;
+
+  return `<div class="cy-quota num" title="${esc(tipParts.join(' · '))}">`
+    + '<div class="cy-q-grid">'
+    + `<div class="cy-q-item"><div class="cy-q-lbl">${esc(t('cycleQuotaUsedTotal'))}</div><div class="cy-q-val"><b>${esc(usedStr)}</b><span class="dim"> / ${esc(totalStr)}</span></div></div>`
+    + `<div class="cy-q-item"><div class="cy-q-lbl">${esc(t('currentLeft'))}</div><div class="cy-q-val${hasCurrent ? '' : ' dim'}"><b>${esc(curStr)}</b></div></div>`
+    + `<div class="cy-q-item"${unusedTitle}><div class="cy-q-lbl">${esc(t('pastUnused'))}</div><div class="cy-q-val${unusedCls}"><b>${esc(unusedStr)}</b></div></div>`
+    + '</div>'
+    + `<div class="cy-q-bar" aria-hidden="true">${usedW > 0 ? `<span class="cy-q-used" style="width:${usedW.toFixed(2)}%"></span>` : ''}${curW > 0 ? `<span class="cy-q-cur" style="width:${curW.toFixed(2)}%"></span>` : ''}</div>`
+    + '</div>';
+}
+
+function renderCyclesSection(
+  q: CodexQuota,
+  state: AppState,
+  t: Translator
+): string {
+  const range = state.cycleRange;
+  const lang = state.lang;
+  const now = new Date();
+  const start = range === '1m'
+    ? +new Date(now.getFullYear(), now.getMonth(), 1)
+    : range === '3m'
+      ? +new Date(now.getFullYear(), now.getMonth() - 3, now.getDate() + 1)
+      : -Infinity;
+  const current = q.weekly && q.weekly.resets_at > +now ? q.weekly : null;
+  const curKey = findCurrentCycleKey(q.cycles, current);
+  const cycles = q.cycles.filter((c) => (
+    cycleKeyOf(c) === curKey || ((c.ended_at ?? c.resets_at) > start && c.start_at <= +now)
+  ));
+  const shown = cycles.slice(-BAR_COLS_ALL_MAX);
+
+  const buttons = ([['1m', 'monthRange'], ['3m', 'quarterRange'], ['all', 'allRange']] as const)
+    .map(([r, key]) => `<button type="button" class="pill" data-cycle-range="${r}" aria-selected="${range === r}" aria-pressed="${range === r}">${esc(t(key))}</button>`)
+    .join('');
+
+  if (shown.length === 0) {
+    return `<section class="stats-sec wcycles" aria-label="${esc(t('cycleTitle'))}">`
+      + `<div class="stats-sec-head"><div class="pool-label">${esc(t('cycleTitle'))}</div><div class="period-bar">${buttons}</div></div>`
+      + `<p class="meta" style="margin-top:12px">${esc(t('noCycles'))}</p>`
+      + '</section>';
+  }
+
+  const cols = range === 'all'
+    ? Math.min(BAR_COLS_ALL_MAX, Math.max(BAR_COLS_ALL_MIN, shown.length))
+    : range === '3m'
+      ? Math.min(BAR_COLS_ALL_MAX, Math.max(BAR_COLS_M3, shown.length))
+      : Math.min(BAR_COLS_ALL_MAX, Math.max(BAR_COLS_MONTH, shown.length));
+  const rows = cycleBarRows(cols);
+  const modeCls = cols > 32 ? 'all dense' : cols >= 19 ? 'all' : cols >= 11 ? 'm3' : '';
+
+  let maxInRange = 0;
+  let totalVal = 0;
+  let valuedCount = 0;
+  let earlyCount = 0;
+  for (const cy of shown) {
+    if (isEarlyCycle(cy)) earlyCount += 1;
+    if (isNum(cy.capacity_usd) && cy.capacity_usd > 0) {
+      maxInRange = Math.max(maxInRange, cy.capacity_usd);
+      totalVal += cy.capacity_usd;
+      valuedCount += 1;
+    }
+  }
+  const allMax = q.cycles.reduce((m, cy) => (isNum(cy.capacity_usd) && cy.capacity_usd > 0 ? Math.max(m, cy.capacity_usd) : m), 0);
+  const maxVal = maxInRange > 0 ? maxInRange : allMax;
+
+  const isValued = (cy: QuotaCycle | null | undefined): cy is QuotaCycle => Boolean(cy && isNum(cy.capacity_usd) && cy.capacity_usd > 0);
+  const curInShown = curKey ? shown.find((c) => cycleKeyOf(c) === curKey) ?? null : null;
+  const refCy = isValued(curInShown)
+    ? curInShown
+    : isValued(current)
+      ? current
+      : ([...shown].reverse().find(isValued) ?? [...q.cycles].reverse().find(isValued) ?? null);
+  const refKey = refCy ? cycleKeyOf(refCy) : '';
+  const hasRef = Boolean(refCy && isNum(refCy.capacity_usd) && maxVal > 0);
+  const refRows = hasRef && refCy && isNum(refCy.capacity_usd)
+    ? Math.max(1, Math.min(rows, Math.round((refCy.capacity_usd / maxVal) * rows)))
+    : 0;
+
+  const emptyCells = '<span class="cell l0"></span>'.repeat(rows);
+  const ghostCols = Math.max(0, cols - shown.length);
+  let barsHtml = '';
+  for (let i = 0; i < ghostCols; i += 1) {
+    barsHtml += `<div class="cbar ghost" aria-hidden="true">${emptyCells}</div>`;
+  }
+
+  const loc = localeFor(lang);
+  for (let i = 0; i < shown.length; i += 1) {
+    const cy = shown[i];
+    const cKey = cycleKeyOf(cy);
+    const hasVal = isNum(cy.capacity_usd) && cy.capacity_usd > 0 && maxVal > 0;
+    const isCur = Boolean(curKey && cKey === curKey);
+    const isRefBar = Boolean(refKey && cKey === refKey);
+    const isEarly = isEarlyCycle(cy);
+    const litRows = hasVal && cy.capacity_usd != null
+      ? Math.max(1, Math.min(rows, Math.round((cy.capacity_usd / maxVal) * rows)))
+      : 0;
+    const lvl = hasVal && cy.capacity_usd != null ? cycleHeatLevel(cy.capacity_usd, maxVal) : 0;
+
+    let cells = '';
+    for (let r = rows - 1; r >= 0; r -= 1) {
+      if (hasVal && r < litRows) {
+        const isShrink = hasRef && !isRefBar && r >= refRows;
+        cells += `<span class="cell l${lvl}${isShrink ? ' diff-shrink' : ''}"></span>`;
+      } else if (hasVal && hasRef && !isRefBar && r < refRows) {
+        cells += '<span class="cell diff-grow"></span>';
+      } else {
+        cells += '<span class="cell l0"></span>';
+      }
+    }
+
+    const badge = isCur
+      ? t('currentValue')
+      : (cy.reset_reason === 'manual' ? t('cycleManualReset') : (isEarly ? t('cycleEarlyMark') : ''));
+    const endAt = cy.ended_at ?? cy.resets_at;
+    const durStr = fmtCycleDuration(cy.cycle_duration_ms, lang);
+    const tipParts = [
+      badge,
+      `${new Date(cy.start_at).toLocaleDateString(loc)} – ${new Date(endAt).toLocaleDateString(loc)}`,
+      durStr,
+      hasVal && cy.capacity_usd != null ? t('weeklyEstValue', fmtUsd(cy.capacity_usd)) : '',
+      cy.spend_usd != null ? t('cycleSpent', fmtUsd(cy.spend_usd)) : '',
+      t('usedPct', fmtPctNum(cy.used_percent)),
+      t('cycleDrillClickHint'),
+    ].filter(Boolean);
+    const tip = tipParts.join(' · ');
+    const colIdx = ghostCols + i;
+    const oxPct = `${(((colIdx + 0.5) / cols) * 100).toFixed(1)}%`;
+    barsHtml += `<div class="cbar cycle-column${isCur ? ' cur current' : ''}${isEarly ? ' is-early' : ''}${!hasVal ? ' unvalued' : ''}" data-cy-pool="codex" data-cy-key="${esc(cKey)}" data-cy-ox="${oxPct}"${cy.reset_reason ? ` data-reset-reason="${esc(cy.reset_reason)}"` : ''} role="button" tabindex="0" aria-label="${esc(tip)}" title="${esc(tip)}">${cells}</div>`;
+  }
+
+  const xHtml = cycleBarXAxis(cols, shown, modeCls);
+  const yHtml = maxVal > 0
+    ? `<div class="cy-y" aria-hidden="true"><span>${esc(fmtAxisUsd(maxVal))}</span><span>${esc(fmtAxisUsd(maxVal / 2))}</span><span>0</span></div>`
+    : '<div class="cy-y" aria-hidden="true"></div>';
+
+  const latest = shown[shown.length - 1];
+  const peakHtml = maxVal > 0 ? `<span>${esc(t('peakValue'))} ${esc(fmtUsd(maxVal))}</span>` : '';
+  const curValHtml = current && isNum(current.capacity_usd) && current.capacity_usd > 0
+    ? `<span class="wcy-cur-grp"><span class="wtag">${esc(t('currentValue'))}</span><span class="wcy-cur">${esc(fmtUsd(current.capacity_usd))}</span></span>`
+    : '';
+  const deltaVal = current?.previous_change_pct ?? latest?.previous_change_pct ?? current?.peak_change_pct ?? null;
+  const dStr = fmtDeltaPct(deltaVal);
+  const dLvl = deltaLevel(deltaVal);
+  const deltaHtml = dStr ? `<span class="wdelta${dLvl ? ` ${dLvl}` : ''}">${esc(dStr)}</span>` : '';
+  const joinedMeta = [peakHtml, curValHtml].filter(Boolean).join('<span class="wcy-sep" aria-hidden="true">·</span>');
+  const overMeta = joinedMeta || deltaHtml
+    ? `<div class="wcy-head-over">${joinedMeta}${deltaHtml}</div>`
+    : '';
+
+  const summary = range === 'all'
+    ? t('cycleAllResets', shown.length, earlyCount)
+    : range === '3m'
+      ? t('cycleInMonths', shown.length, 3, earlyCount)
+      : t('cycleInMonth', shown.length, earlyCount);
+  const summaryTip = valuedCount > 0
+    ? t('cycleSummaryTip', fmtUsd(totalVal), fmtUsd(totalVal / valuedCount))
+    : '';
+  const legHtml = '<span class="cy-leg">'
+    + `<span class="cy-leg-item"><span class="cell diff-shrink"></span><span>${esc(t('cycleLegShrink'))}</span></span>`
+    + `<span class="cy-leg-item"><span class="cell diff-grow"></span><span>${esc(t('cycleLegGrow'))}</span></span>`
+    + '</span>';
+  const footHtml = `<div class="heat-foot"><span class="num"${summaryTip ? ` title="${esc(summaryTip)}"` : ''}>${esc(summary)}</span>${legHtml}</div>`;
+  const quotaStripHtml = renderCycleQuotaStrip(shown, current, curKey, t);
+
+  const drillEntry = state.cycleDrill;
+  const drilledCy = drillEntry && drillEntry.cycleKey
+    ? (shown.find((c) => cycleKeyOf(c) === drillEntry.cycleKey)
+      ?? q.cycles.find((c) => cycleKeyOf(c) === drillEntry.cycleKey)
+      ?? null)
+    : null;
+  const isDrilled = Boolean(drilledCy);
+  const refVal = (refCy && isNum(refCy.capacity_usd) ? refCy.capacity_usd : 0) || maxVal || 0;
+  const oxStyle = drillEntry && drillEntry.ox ? ` style="--ox:${esc(drillEntry.ox)}"` : '';
+  const drillBody = isDrilled && drilledCy
+    ? renderCycleDrillHtml(drilledCy, refVal, drillEntry?.activeIdx ?? -1, t, lang)
+    : '';
+  const drillMeta = isDrilled && drilledCy
+    ? renderDrillHeaderHtml(drilledCy, refVal, t)
+    : '';
+  const metaHtml = overMeta || drillMeta
+    ? `<div class="wcy-pool-meta num">${overMeta}${drillMeta}</div>`
+    : '';
+
+  const overviewHtml = '<div class="cy-overview">'
+    + `<div class="cy-chart">${xHtml}${yHtml}<div class="cy-cols${modeCls ? ` ${modeCls}` : ''}" style="--cols:${cols};--rows:${rows}">${barsHtml}</div></div>`
+    + footHtml
+    + quotaStripHtml
+    + '</div>';
+  const stageHtml = `<div class="cy-stage" data-ref-val="${refVal}"${oxStyle}>${overviewHtml}<div class="cy-drill" aria-hidden="${!isDrilled}">${drillBody}</div></div>`;
+
+  return `<section class="stats-sec wcycles" aria-label="${esc(t('cycleTitle'))}">`
+    + `<div class="stats-sec-head"><div class="pool-label">${esc(t('cycleTitle'))}</div><div class="period-bar">${buttons}</div></div>`
+    + '<div class="wcycles-body">'
+    + `<div class="wcy-pool${isDrilled ? ' is-drill' : ''}" data-pool="codex" style="--heat-c:var(--c-tool)">`
+    + `<div class="wcy-pool-head"><div class="wcy-pool-title"><span class="mark" style="background:var(--heat-c)"></span><span>Codex</span></div>${metaHtml}</div>`
+    + stageHtml
+    + '</div>'
+    + '</div>'
+    + '</section>';
+}
+
+function resolveDailySeries(q: CodexQuota): DailyActivity[] {
+  if (Array.isArray(q.daily) && q.daily.length > 0) {
+    return q.daily;
+  }
+  const flat: DailyActivity[] = [];
+  for (const week of q.heatmap?.weeks ?? []) {
+    for (const day of week) {
+      if (day) flat.push({ date: day.date, tokens: day.tokens, calls: day.calls });
+    }
+  }
+  flat.sort((a, b) => a.date.localeCompare(b.date));
+  return flat;
+}
+
+function renderHeatFooter(summary: string, t: Translator): string {
+  const scaleHtml = `<span class="scale"><span class="t">${esc(t('less'))}</span>${[0, 1, 2, 3, 4].map((l) => `<span class="cell l${l}"></span>`).join('')}<span class="t">${esc(t('more'))}</span></span>`;
+  return `<div class="heat-foot"><span class="num">${esc(summary)}</span>${scaleHtml}</div>`;
+}
+
+function renderHeatmapToday(q: CodexQuota, daily: DailyActivity[], t: Translator, lang: AppState['lang']): string {
+  const loc = localeFor(lang);
+  const hours = Array.isArray(q.hourly_today) && q.hourly_today.length > 0 ? q.hourly_today : null;
+  if (!hours) {
+    const last = daily[daily.length - 1];
+    if (!last) return '';
+    const active = num(last.tokens) > 0 || num(last.calls) > 0;
+    const tip = t('dayTip', last.date, num(last.tokens).toLocaleString(loc), num(last.calls).toLocaleString(loc));
+    return `<div class="heat-d7 activity-grid" data-activity-mode="today" style="grid-template-columns:1fr"><div class="d7-item today"><span class="cell l${active ? 4 : 0}" data-date="${esc(last.date)}" style="height:28px;aspect-ratio:auto" title="${esc(tip)}" aria-label="${esc(tip)}"></span></div></div>`
+      + renderHeatFooter(t('activeToday', active), t);
+  }
+  const byH = new Map(hours.map((h) => [num(h.hour), h]));
+  const vals: number[] = [];
+  for (let h = 0; h < 24; h += 1) vals.push(num(byH.get(h)?.tokens));
+  const level = makeHeatScale(vals);
+  let html = '<span class="ax" style="grid-row:1;grid-column:2 / span 2">00</span>'
+    + '<span class="ax" style="grid-row:1;grid-column:8 / span 2">06</span>'
+    + '<span class="ax r" style="grid-row:1;grid-column:12 / span 2">11</span>'
+    + `<span class="ax row-lbl" style="grid-row:2;grid-column:1">${esc(t('am'))}</span>`
+    + `<span class="ax row-lbl" style="grid-row:3;grid-column:1">${esc(t('pm'))}</span>`;
+  let active = 0;
+  for (let h = 0; h < 24; h += 1) {
+    const e = byH.get(h) || { hour: h, tokens: 0, calls: 0 };
+    if (num(e.tokens) > 0 || num(e.calls) > 0) active += 1;
+    const r = h < 12 ? 2 : 3;
+    const c = (h % 12) + 2;
+    const h1 = pad2(h);
+    const h2 = pad2(h + 1);
+    const tip = t('hourTip', h1, h2, num(e.tokens).toLocaleString(loc), num(e.calls).toLocaleString(loc));
+    html += `<span class="cell l${level(num(e.tokens))}" data-hour="${h}" style="grid-row:${r};grid-column:${c}" title="${esc(tip)}" aria-label="${esc(tip)}"></span>`;
+  }
+  html += '<span class="ax" style="grid-row:4;grid-column:2 / span 2">12</span>'
+    + '<span class="ax" style="grid-row:4;grid-column:8 / span 2">18</span>'
+    + '<span class="ax r" style="grid-row:4;grid-column:12 / span 2">23</span>';
+  return `<div class="heat heat-hours activity-grid" data-activity-mode="today">${html}</div>`
+    + renderHeatFooter(t('activeHours', active), t);
+}
+
+function renderHeatmapD7(daily: DailyActivity[], t: Translator, lang: AppState['lang']): string {
+  const loc = localeFor(lang);
+  const slice = daily.slice(-7);
+  if (slice.length === 0) return '';
+  const level = makeHeatScale(slice.map((d) => num(d.tokens)));
+  const wd = t('weekdaysShort').split(' ');
+  let active = 0;
+  const tiles = slice.map((e, i) => {
+    const dt = parseDay(e.date);
+    const isToday = i === slice.length - 1;
+    if (num(e.tokens) > 0 || num(e.calls) > 0) active += 1;
+    const w = Number.isNaN(dt.getTime()) ? '' : (wd[dt.getDay()] ?? '');
+    const dayNum = Number.isNaN(dt.getTime()) ? '' : String(dt.getDate());
+    const tip = t('dayTip', `${e.date} ${w}`.trim(), num(e.tokens).toLocaleString(loc), num(e.calls).toLocaleString(loc));
+    return `<div class="d7-item${isToday ? ' today' : ''}" title="${esc(tip)}">`
+      + `<span class="cell l${level(num(e.tokens))}" data-date="${esc(e.date)}" aria-label="${esc(tip)}"></span>`
+      + `<span class="d7-lbl">${esc(w)}<b>${esc(dayNum)}</b></span>`
+      + '</div>';
+  }).join('');
+  return `<div class="heat-d7 activity-grid" data-activity-mode="7d">${tiles}</div>`
+    + renderHeatFooter(t('activeDaysOf', active, slice.length), t);
+}
+
+function renderHeatmapD30(q: CodexQuota, daily: DailyActivity[], t: Translator, lang: AppState['lang']): string {
+  const loc = localeFor(lang);
+  const wd = t('weekdaysShort').split(' ');
+  if (daily.length === 0 && q.heatmap.weeks.length > 0) {
+    const heatHeaders = wd
+      .map((d, c) => `<span class="ax wd" style="grid-row:1;grid-column:${c + 2}">${esc(d)}</span>`)
+      .join('');
+    const heatRows = q.heatmap.weeks.map((week, wIdx) => {
+      const dates = week.flatMap((day) => (day ? [day.date] : [])).sort();
+      const wkLbl = dates[0] ? shortDate(+new Date(`${dates[0]}T12:00:00`)) : '';
+      const cells = week.map((day, cIdx) => {
+        const style = `grid-row:${wIdx + 2};grid-column:${cIdx + 2}`;
+        if (!day) return `<span class="cell future heat-blank" style="${style}"></span>`;
+        const tip = t('dayTip', day.date, day.tokens.toLocaleString(loc), day.calls.toLocaleString(loc));
+        return `<span class="cell l${day.level}" style="${style}" data-date="${esc(day.date)}" title="${esc(tip)}" aria-label="${esc(tip)}"></span>`;
+      }).join('');
+      return `<span class="ax wk" style="grid-row:${wIdx + 2};grid-column:1">${esc(wkLbl)}</span>${cells}`;
+    }).join('');
+    return `<div class="heat heat-d30 activity-grid" data-activity-mode="30d">${heatHeaders}${heatRows}</div>`
+      + renderHeatFooter(t('activeDaysOf', q.heatmap.active_days, 30), t);
+  }
+  if (daily.length === 0) return '';
+
+  const byDay = new Map(daily.map((d) => [d.date, d]));
+  const end = parseDay(daily[daily.length - 1].date);
+  if (Number.isNaN(end.getTime())) return '';
+  const minDay = new Date(end.getFullYear(), end.getMonth(), end.getDate() - 29);
+  const start = new Date(minDay.getFullYear(), minDay.getMonth(), minDay.getDate() - minDay.getDay());
+  const endSat = new Date(end.getFullYear(), end.getMonth(), end.getDate() + (6 - end.getDay()));
+  const totalDays = Math.round((endSat.getTime() - start.getTime()) / 86_400_000) + 1;
+  const weeks = Math.round(totalDays / 7);
+  const inRange: number[] = [];
+  for (let i = 0; i < totalDays; i += 1) {
+    const d = new Date(start.getFullYear(), start.getMonth(), start.getDate() + i);
+    if (d >= minDay && d <= end) inRange.push(num(byDay.get(dayKey(d))?.tokens));
+  }
+  const level = makeHeatScale(inRange);
+  let html = '';
+  for (let c = 0; c < 7; c += 1) {
+    html += `<span class="ax wd" style="grid-row:1;grid-column:${c + 2}">${esc(wd[c] ?? '')}</span>`;
+  }
+  let active = 0;
+  for (let w = 0; w < weeks; w += 1) {
+    const wkDay = new Date(start.getFullYear(), start.getMonth(), start.getDate() + w * 7);
+    const lblDay = wkDay < minDay ? minDay : wkDay;
+    const wkLbl = `${lblDay.getMonth() + 1}/${lblDay.getDate()}`;
+    html += `<span class="ax wk" style="grid-row:${w + 2};grid-column:1">${esc(wkLbl)}</span>`;
+    for (let c = 0; c < 7; c += 1) {
+      const d = new Date(start.getFullYear(), start.getMonth(), start.getDate() + w * 7 + c);
+      const style = `grid-row:${w + 2};grid-column:${c + 2}`;
+      if (d < minDay || d > end) {
+        html += `<span class="cell future heat-blank" style="${style}"></span>`;
+        continue;
+      }
+      const dk = dayKey(d);
+      const e = byDay.get(dk) || { date: dk, tokens: 0, calls: 0 };
+      if (num(e.tokens) > 0 || num(e.calls) > 0) active += 1;
+      const tip = t('dayTip', `${dk} ${wd[d.getDay()] ?? ''}`.trim(), num(e.tokens).toLocaleString(loc), num(e.calls).toLocaleString(loc));
+      html += `<span class="cell l${level(num(e.tokens))}" data-date="${esc(dk)}" style="${style}" title="${esc(tip)}" aria-label="${esc(tip)}"></span>`;
+    }
+  }
+  return `<div class="heat heat-d30 activity-grid" data-activity-mode="30d">${html}</div>`
+    + renderHeatFooter(t('activeDaysOf', active, 30), t);
+}
+
+function renderHeatmapAll(daily: DailyActivity[], t: Translator, lang: AppState['lang']): string {
+  if (daily.length === 0) return '';
+  const loc = localeFor(lang);
+  const byDay = new Map(daily.map((d) => [d.date, d]));
+  const end = parseDay(daily[daily.length - 1].date);
+  if (Number.isNaN(end.getTime())) return '';
+  const firstActive = daily.find((d) => num(d.tokens) > 0 || num(d.calls) > 0);
+  let need = 0;
+  if (firstActive) {
+    const fa = parseDay(firstActive.date);
+    const endSun = new Date(end.getFullYear(), end.getMonth(), end.getDate() - end.getDay());
+    const firstSun = new Date(fa.getFullYear(), fa.getMonth(), fa.getDate() - fa.getDay());
+    need = Math.round((endSun.getTime() - firstSun.getTime()) / (7 * 86_400_000)) + 1;
+  }
+  const weeks = Math.min(HEAT_ALL_MAX_WEEKS, Math.max(HEAT_ALL_MIN_WEEKS, need));
+  const start = new Date(end.getFullYear(), end.getMonth(), end.getDate() - end.getDay() - 7 * (weeks - 1));
+  const days: Date[] = [];
+  for (let i = 0; i < weeks * 7; i += 1) {
+    days.push(new Date(start.getFullYear(), start.getMonth(), start.getDate() + i));
+  }
+  const level = makeHeatScale(days.filter((d) => d <= end).map((d) => num(byDay.get(dayKey(d))?.tokens)));
+  const wd = t('weekdaysShort').split(' ');
+  let html = '';
+  let lastLabelCol = -9;
+  const minGap = weeks > 36 ? 6 : 3;
+  for (let w = 0; w < weeks; w += 1) {
+    const first = days[w * 7];
+    const monthStart = days.slice(w * 7, w * 7 + 7).find((d) => d.getDate() === 1);
+    if ((w === 0 || monthStart) && w - lastLabelCol >= minGap && w <= weeks - 3) {
+      const m = (monthStart || first).toLocaleDateString(loc, { month: 'short' });
+      html += `<span class="ax" style="grid-row:1;grid-column:${w + 2} / span 4">${esc(m)}</span>`;
+      lastLabelCol = w;
+    }
+  }
+  for (const r of [1, 3, 5]) {
+    html += `<span class="ax" style="grid-row:${r + 2};grid-column:1">${esc(wd[r] ?? '')}</span>`;
+  }
+  let active = 0;
+  days.forEach((d, i) => {
+    const style = `grid-row:${(i % 7) + 2};grid-column:${Math.floor(i / 7) + 2}`;
+    if (d > end) {
+      html += `<span class="cell future heat-blank" style="${style}"></span>`;
+      return;
+    }
+    const dk = dayKey(d);
+    const e = byDay.get(dk) || { date: dk, tokens: 0, calls: 0 };
+    if (num(e.tokens) > 0 || num(e.calls) > 0) active += 1;
+    const tip = t('dayTip', `${dk} ${wd[d.getDay()] ?? ''}`.trim(), num(e.tokens).toLocaleString(loc), num(e.calls).toLocaleString(loc));
+    html += `<span class="cell l${level(num(e.tokens))}" data-date="${esc(dk)}" style="${style}" title="${esc(tip)}" aria-label="${esc(tip)}"></span>`;
+  });
+  const cls = weeks > 32 ? 'heat heat-all dense activity-grid' : 'heat heat-all activity-grid';
+  return `<div class="${cls}" data-activity-mode="all" style="grid-template-columns:auto repeat(${weeks}, minmax(0, 1fr))">${html}</div>`
+    + renderHeatFooter(t('activeDaysInWeeks', active, weeks), t);
+}
+
+function renderActivityBody(q: CodexQuota, win: StatsWindow, t: Translator, lang: AppState['lang']): string {
+  const daily = resolveDailySeries(q);
+  if (win === 'today') return renderHeatmapToday(q, daily, t, lang);
+  if (win === '7d') return renderHeatmapD7(daily, t, lang);
+  if (win === '30d') return renderHeatmapD30(q, daily, t, lang);
+  return renderHeatmapAll(daily, t, lang);
+}
+
+function renderAccountUsageSection(
+  q: CodexQuota,
+  state: AppState,
+  winBtns: string,
+  t: Translator
+): string {
+  const o = q.overview[state.statsWindow];
+  const loc = localeFor(state.lang);
+  const uncachedIn = Math.max(0, o.input_tokens - o.cached_input_tokens);
+  const costVal = o.spend_usd != null ? `≈${fmtUsd(o.spend_usd)}` : '—';
+  const costTip = t(o.spend_usd === null ? 'unknownCost' : o.cost_partial ? 'partialCost' : 'cycleSpendTip');
+  const weekPctStr = o.weekly_percent == null ? '—' : `≈ ${fmtPctNum(o.weekly_percent)}`;
+  const syncLabel = q.live_synced ? t('liveSynced') : t('localSynced');
+  const weekSub = o.weekly_percent != null
+    ? `<div class="hero-stat-sub ellipsis">Codex · ${esc(syncLabel)}</div>`
+    : '';
+  const activityHtml = renderActivityBody(q, state.statsWindow, t, state.lang);
+
+  return [
+    `<section class="stats-sec usage-overview-sec" aria-label="${esc(t('accountUsage'))}">`,
+    '  <div class="stats-sec-head">',
+    `    <div class="pool-label">${esc(t('accountUsage'))}</div>`,
+    `    <div class="period-bar" role="tablist">${winBtns}</div>`,
+    '  </div>',
+    '  <div class="hero">',
+    `    <div class="fig num" title="${esc(o.total_tokens.toLocaleString(loc))}"><span data-testid="account-tokens">${esc(fmtCompactTokens(o.total_tokens))}</span><span class="unit">tokens</span></div>`,
+    `    <div class="sub num">${esc(t('exclCache'))} · ${esc(t('convsCount', o.sessions.toLocaleString(loc)))}</div>`,
+    '  </div>',
+    '  <div class="hero-stats account-kpis">',
+    `    <div><div class="lbl">${esc(t('inputUsage'))}</div><div class="v num" title="${esc(uncachedIn.toLocaleString(loc))}">${esc(fmtCompactTokens(uncachedIn))}</div></div>`,
+    `    <div><div class="lbl">${esc(t('outputUsage'))}</div><div class="v num" title="${esc(o.output_tokens.toLocaleString(loc))}">${esc(fmtCompactTokens(o.output_tokens))}</div></div>`,
+    `    <div><div class="lbl">${esc(t('cacheReads'))}</div><div class="v num" title="${esc(o.cached_input_tokens.toLocaleString(loc))}">${esc(fmtCompactTokens(o.cached_input_tokens))}</div></div>`,
+    `    <div><div class="lbl">${esc(t('callsLabel'))}</div><div class="v num">${esc(o.calls.toLocaleString(loc))}</div></div>`,
+    `    <div title="${esc(costTip)}"><div class="lbl">${esc(t('spend'))}</div><div class="v num">${esc(costVal)}</div></div>`,
+    `    <div title="${esc(t('weekShareTip'))}"><div class="lbl">${esc(t('weekShare'))}</div><div class="v num"><span class="quota-share-val">${esc(weekPctStr)}</span></div>${weekSub}</div>`,
+    '  </div>',
+    activityHtml ? [
+      '  <div class="stats-sub-block">',
+      `    <h3 class="stats-sub-title">${esc(t('heatTitle'))}</h3>`,
+      `    ${activityHtml}`,
+      '  </div>',
+    ].join('\n') : '',
+    '</section>',
+  ].filter(Boolean).join('\n');
+}
+
+export function renderStatsPane(state: AppState, t: Translator): string {
+  const stats: StatsSummary | null = state.tabStats ?? state.stats;
+  const winLabels: Record<StatsWindow, string> = {
+    today: t('windowToday'),
+    '7d': t('window7d'),
+    '30d': t('window30d'),
+    all: t('windowAll'),
+  };
+  const winBtns = STATS_WINDOWS.map((w) => (
+    `<button type="button" class="pill" data-stats-window="${esc(w)}" data-testid="stats-window-${esc(w)}" aria-selected="${state.statsWindow === w}">${esc(winLabels[w])}</button>`
+  )).join('');
+
+  const scopeLabels: Record<string, string> = {
+    conversation: t('scopeConversation'),
+    workspace: t('scopeWorkspace'),
+    all: t('scopeAll'),
+  };
+  const scopeBtns = SCOPE_FILTERS.map((sc) => (
+    `<button type="button" class="pill" data-scope="${esc(sc)}" data-testid="stats-scope-${esc(sc)}" aria-selected="${state.scopeFilter === sc}">${esc(scopeLabels[sc] || sc)}</button>`
+  )).join('');
+
+  const totalCalls = stats?.total_calls ?? 0;
+  const okCount = stats?.success_count ?? 0;
+  const errCount = stats?.error_count ?? 0;
+  const cancelledCount = stats?.cancelled_count ?? 0;
+  const finishedDenom = okCount + errCount;
+  const successRate = finishedDenom > 0 ? `${((okCount / finishedDenom) * 100).toFixed(1)}%` : '—';
+  const okRatio = finishedDenom > 0 ? Math.round((okCount / finishedDenom) * 100) : 0;
+  const avgDur = fmtDuration(stats?.avg_duration_ms ?? 0, state.lang);
+
+  const usage = stats?.usage_totals;
+  const totalTokens = usage
+    ? (usage.input_tokens || 0) + (usage.output_tokens || 0)
+    : 0;
+  const cacheRateRaw = typeof stats?.cache_hit_rate === 'number'
+    ? stats.cache_hit_rate
+    : (usage && usage.input_tokens > 0 ? usage.cached_input_tokens / usage.input_tokens : 0);
+  const cacheHitStr = usage && usage.input_tokens > 0
+    ? `${(cacheRateRaw * 100).toFixed(1)}%`
+    : '—';
+
+  const sourceEntries = Object.entries(stats?.by_source || {})
+    .filter(([, count]) => count > 0)
+    .sort((a, b) => b[1] - a[1])
+    .map(([src, count]) => ({ label: fmtSourceName(src, state.lang), count }));
+
+  const backendEntries = Object.entries(stats?.by_backend || {})
+    .filter(([, v]) => v > 0)
+    .sort((a, b) => b[1] - a[1])
+    .map(([k, v]) => ({ label: k === 'dsh' ? 'Minimal DSH' : k === 'codex' ? 'Codex CLI' : k, count: v }));
+
+  const gatewayEntries = Object.entries(stats?.by_gateway || {})
+    .filter(([, v]) => v > 0)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 6)
+    .map(([k, v]) => ({ label: k, count: v }));
+
+  const effortMap = stats?.by_effort || {};
+  const effortEntries = Object.entries(effortMap)
+    .filter(([, v]) => v > 0)
+    .sort((a, b) => b[1] - a[1])
+    .map(([k, v]) => ({ label: fmtEffortBreakdown(k === 'auto' ? '' : k, state.lang), count: v }));
+
+  const modelMap = stats?.by_model || {};
+  const modelEntries = Object.entries(modelMap)
+    .filter(([, v]) => v > 0)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 6)
+    .map(([k, v]) => ({ label: k || t('modelDefault'), count: v }));
+
+  const hasQuota = Boolean(state.quota);
+
+  return [
+    state.quotaFailed ? `<p class="meta">${esc(t('quotaFailed'))}</p>` : '',
+    state.quota ? [
+      renderQuotaSection(state.quota, t, state.lang),
+      renderAccountUsageSection(state.quota, state, winBtns, t),
+      renderCyclesSection(state.quota, state, t),
+    ].join('\n') : (!state.quotaFailed ? `<p class="meta">${esc(t('quotaLoading'))}</p>` : ''),
+    `<section class="stats-sec${hasQuota ? '' : ' stats-sec-first'} stats-local-sec" aria-label="${esc(t('localRuns'))}">`,
+    '  <div class="stats-sec-head">',
+    `    <div class="pool-label">${esc(t('localRuns'))}</div>`,
+    `    <div class="period-bar" role="group" aria-label="${esc(t('activeScopeLabel'))}">${scopeBtns}</div>`,
+    '  </div>',
+    hasQuota
+      ? `  <div class="stats-sec-sub num">${esc(t('windowTag', winLabels[state.statsWindow]))}</div>`
+      : `  <div class="period-bar stats-local-win" role="tablist">${winBtns}</div>`,
+    totalCalls === 0
+      ? `<p class="empty">${esc(t('noStats'))}</p>`
+      : [
+          '  <div class="hero-stats local-kpis">',
+          `    <div><div class="lbl">${esc(t('statTotal'))}</div><div class="v num" data-testid="stats-total">${esc(totalCalls)}</div></div>`,
+          `    <div><div class="lbl">${esc(t('statSuccessRate'))}</div><div class="v num" data-testid="stats-success-rate">${esc(successRate)}</div></div>`,
+          `    <div><div class="lbl">${esc(t('statAvg'))}</div><div class="v num">${esc(avgDur)}</div></div>`,
+          `    <div><div class="lbl">${esc(t('statTotalTokens'))}</div><div class="v num" data-testid="stats-tokens">${esc(totalTokens > 0 ? fmtCompactTokens(totalTokens) : '—')}</div></div>`,
+          `    <div><div class="lbl">${esc(t('statCacheHit'))}</div><div class="v num" data-testid="stats-cache-hit">${esc(cacheHitStr)}</div></div>`,
+          `    <div><div class="lbl">${esc(t('statOkErr'))}</div><div class="v num">${esc(`${errCount} / ${cancelledCount}`)}</div></div>`,
+          '  </div>',
+          finishedDenom > 0
+            ? `  <div class="rate-track" title="${esc(successRate)}"><div class="rate-fill-ok" style="width:${okRatio}%"></div></div>`
+            : '',
+          '  <div class="stats-sub-block">',
+          `    <h3 class="stats-sub-title">${esc(t('distSource'))}</h3>`,
+          renderRankRows(sourceEntries, totalCalls, t('noStats')),
+          '  </div>',
+          backendEntries.length > 0
+            ? `  <div class="stats-sub-block"><h3 class="stats-sub-title">${esc(t('distBackend'))}</h3>${renderRankRows(backendEntries, totalCalls, t('noStats'))}</div>`
+            : '',
+          gatewayEntries.length > 0
+            ? `  <div class="stats-sub-block"><h3 class="stats-sub-title">${esc(t('distGateway'))}</h3>${renderRankRows(gatewayEntries, totalCalls, t('noStats'))}</div>`
+            : '',
+          effortEntries.length > 0
+            ? `  <div class="stats-sub-block"><h3 class="stats-sub-title">${esc(t('distEffort'))}</h3>${renderRankRows(effortEntries, totalCalls, t('noStats'))}</div>`
+            : '',
+          modelEntries.length > 0
+            ? `  <div class="stats-sub-block"><h3 class="stats-sub-title">${esc(t('distModel'))}</h3>${renderRankRows(modelEntries, totalCalls, t('noStats'))}</div>`
+            : '',
+        ].filter(Boolean).join('\n'),
+    '</section>',
+  ].filter(Boolean).join('\n');
+}

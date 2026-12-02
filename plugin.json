@@ -1,0 +1,22 @@
+{
+  "name": "agy-hub",
+  "displayName": "Agy Hub",
+  "version": "1.0.0",
+  "description": "Zero-dependency TypeScript multi-engine subagent hub for Antigravity: customizable Responsibility Matrix, universal API gateway isolation, OpenAI Codex CLI + Minimal DSH Headless CLI with automatic upstream update detection, zero-poll wait wakeup, and Sidecar live dashboard.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "Aoike123",
+    "url": "https://github.com/Aoike123/agy-hub"
+  },
+  "homepage": "https://github.com/Aoike123/agy-hub",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Aoike123/agy-hub"
+  },
+  "suggestedPrompts": [
+    "/delegate 帮我定位当前报错的根因并修复，跑完相关测试",
+    "/dsh 使用已配置的第三方网关对当前 git diff 做一次只读深度 Code Review",
+    "/codex 对核心算法或复杂状态机模块做深度分析与边界补测",
+    "使用 /teamwork 按职责矩阵拆解本次功能开发，并将合适任务自动路由给子代理引擎"
+  ]
+}

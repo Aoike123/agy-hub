@@ -1,0 +1,89 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Verify, package & publish release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install dev dependencies
+        shell: bash
+        run: npm ci --no-audit --no-fund
+
+      - name: Typecheck, build & test TypeScript
+        shell: bash
+        run: |
+          npm run typecheck
+          npm run build
+          npm test
+
+      - name: Validate tag matches plugin.json version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          node -e "
+            const fs = require('node:fs');
+            const assert = require('node:assert/strict');
+            const pj = JSON.parse(fs.readFileSync('plugin.json', 'utf8'));
+            assert.equal(pj.version, process.argv[1], 'Git tag version must match plugin.json version');
+          " "$VER"
+
+      - name: Build release ZIP and checksums
+        shell: bash
+        run: |
+          npm run build:release
+          (cd release && sha256sum -c SHA256SUMS.txt)
+
+      - name: Prepare release notes
+        shell: bash
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const out = [
+              "## Quick Install",
+              "",
+              "**Windows (PowerShell):**",
+              "```powershell",
+              "irm https://raw.githubusercontent.com/Aoike123/agy-hub/main/scripts/install.ps1 | iex",
+              "```",
+              "",
+              "**macOS / Linux:**",
+              "```bash",
+              "curl -fsSL https://raw.githubusercontent.com/Aoike123/agy-hub/main/scripts/install.sh | bash",
+              "```",
+              ""
+            ];
+            fs.writeFileSync(process.env.RUNNER_TEMP + "/release-notes.md", out.join("\n"), "utf8");
+          '
+
+      - name: Upload release assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          NOTES="${RUNNER_TEMP}/release-notes.md"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release/* --clobber
+          elif [ -s "$NOTES" ]; then
+            gh release create "$TAG" release/* --title "${TAG} — Agy Hub (agy-hub)" --notes-file "$NOTES"
+          else
+            gh release create "$TAG" release/* --title "${TAG} — Agy Hub (agy-hub)" --generate-notes
+          fi

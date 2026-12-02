@@ -1,0 +1,783 @@
+export type SandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access';
+export type RunStatus = 'running' | 'completed' | 'error' | 'timeout' | 'cancelled';
+export type BackendId = 'codex' | 'dsh';
+export type BackendSelection = BackendId | 'auto' | '';
+export type GatewayProtocol = 'native-oauth' | 'openai-responses' | 'openai-completions' | 'anthropic-messages';
+export type GatewayAuthType = 'native' | 'secret' | 'env';
+export type DelegationModel = 'flash_lite' | 'flash' | 'inherit';
+export type WaitMode = 'native_wait' | 'mcp_wait';
+export type ResponsibilityPreset = 'balanced' | 'max-offload' | 'conservative' | 'dual-engine' | 'custom';
+export type ResponsibilityOwner = 'antigravity' | 'subagent';
+export type CallSource = 'delegate' | 'codex' | 'dsh' | 'direct' | 'teamwork' | string;
+export type HostMode = 'windows' | 'posix' | string;
+export type Lang = 'en' | 'zh';
+export type SourceFilter = '' | 'delegate' | 'codex' | 'dsh' | 'teamwork' | 'direct';
+export type ScopeFilter = 'conversation' | 'workspace' | 'all';
+export type StatsWindow = 'today' | '7d' | '30d' | 'all';
+export type MobilePane = 'master' | 'detail';
+export type ActiveTab = 'live' | 'roles' | 'stats' | 'settings';
+export type FollowupAction = 'resume' | 'review' | 'retry';
+export type DelegationPreference = 'conservative' | 'balanced' | 'aggressive';
+
+export const LANGS: readonly Lang[] = ['en', 'zh'] as const;
+export const ACTIVE_TABS: readonly ActiveTab[] = ['live', 'roles', 'stats', 'settings'] as const;
+export const SCOPE_FILTERS: readonly ScopeFilter[] = ['conversation', 'workspace', 'all'] as const;
+export const STATS_WINDOWS: readonly StatsWindow[] = ['today', '7d', '30d', 'all'] as const;
+export const BACKEND_IDS: readonly BackendId[] = ['dsh', 'codex'] as const;
+export const GATEWAY_PROTOCOLS: readonly GatewayProtocol[] = [
+  'native-oauth',
+  'openai-responses',
+  'openai-completions',
+  'anthropic-messages',
+] as const;
+export const DELEGATION_PREFERENCES: readonly DelegationPreference[] = [
+  'conservative',
+  'balanced',
+  'aggressive',
+] as const;
+export const SANDBOX_MODES: readonly SandboxMode[] = [
+  'read-only',
+  'workspace-write',
+  'danger-full-access',
+] as const;
+export const REASONING_EFFORT_VALUES = [
+  '',
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+  'ultra',
+] as const;
+export type ReasoningEffort = typeof REASONING_EFFORT_VALUES[number];
+export const TIMEOUT_PRESETS: readonly number[] = [300, 600, 1200, 1800] as const;
+
+export interface QuotaSegment {
+  start_at: number;
+  end_at: number;
+  used_delta: number;
+  cost_usd: number;
+  calls: number;
+  cost_partial: boolean;
+  implied_weekly_usd: number | null;
+  burn_ratio: number | null;
+  kind: 'normal' | 'surge' | 'slow' | 'external' | 'unvalued';
+  is_gap: boolean;
+  one_sample: boolean;
+  low_confidence: boolean;
+  peak_concurrency: number;
+  p90_concurrency: number;
+  top_model: string | null;
+}
+
+export interface QuotaResetCredit {
+  id: string;
+  reset_type: string;
+  status: string;
+  title: string;
+  description: string | null;
+  granted_at: number | null;
+  expires_at: number | null;
+  redeemed_at: number | null;
+}
+
+export interface QuotaResetCredits {
+  available_count: number;
+  credits: QuotaResetCredit[];
+}
+
+export interface HourlyActivity {
+  hour: number;
+  tokens: number;
+  calls: number;
+}
+
+export interface DailyActivity {
+  date: string;
+  tokens: number;
+  calls: number;
+}
+
+export interface CycleDrillState {
+  cycleKey: string;
+  ox: string;
+  activeIdx: number;
+}
+
+export interface QuotaCycle {
+  cost_partial: boolean;
+  start_at: number;
+  resets_at: number;
+  ended_at?: number | null;
+  cycle_duration_ms?: number;
+  early_reset?: boolean;
+  reset_reason?: 'scheduled' | 'manual' | 'early' | null;
+  used_percent: number;
+  spend_usd: number | null;
+  capacity_usd: number | null;
+  previous_change_pct: number | null;
+  peak_change_pct: number | null;
+  segment_baseline_usd?: number | null;
+  segments?: QuotaSegment[];
+}
+
+export interface QuotaLimit extends QuotaCycle {
+  window_minutes: number;
+  remaining_percent: number;
+  reset_in_seconds: number;
+}
+
+export interface QuotaOverview extends UsageTotals {
+  cost_partial: boolean;
+  total_tokens: number;
+  sessions: number;
+  calls: number;
+  spend_usd: number | null;
+  weekly_percent: number | null;
+}
+
+export interface ActivityDay {
+  date: string;
+  tokens: number;
+  calls: number;
+  level: number;
+}
+
+export interface CodexQuota {
+  observed_at: number | null;
+  plan_type: string | null;
+  credits: { balance: string | null; unlimited: boolean; has_credits: boolean } | null;
+  reset_credits?: QuotaResetCredits | null;
+  live_synced?: boolean;
+  weekly: QuotaLimit | null;
+  five_hour: QuotaLimit | null;
+  cycles: QuotaCycle[];
+  overview: Record<'today' | '7d' | '30d' | 'all', QuotaOverview>;
+  heatmap: { weeks: (ActivityDay | null)[][]; active_days: number };
+  hourly_today?: HourlyActivity[];
+  daily?: DailyActivity[];
+  models_catalog: ModelCatalogEntry[];
+}
+
+export interface UsageTotals {
+  input_tokens: number;
+  cached_input_tokens: number;
+  output_tokens: number;
+  reasoning_output_tokens: number;
+}
+
+export interface DoctorCliInfo {
+  found: boolean;
+  bin: string;
+  version: string;
+}
+
+export interface DoctorAuthInfo {
+  authenticated: boolean;
+  status_text: string;
+}
+
+export interface DoctorDefaultsInfo {
+  backend?: BackendSelection;
+  gateway_id?: string;
+  model: string;
+  reasoning_effort: string;
+  sandbox: string;
+  timeout_seconds: number;
+  delegation_preference?: DelegationPreference;
+  delegation_model?: DelegationModel;
+  wait_mode?: WaitMode;
+  lock_model?: boolean;
+  lock_reasoning_effort?: boolean;
+}
+
+export interface DoctorHookInfo {
+  name: string;
+  enabled: boolean;
+  config_path: string;
+  guard_dirs?: string[];
+}
+
+export interface ModelCatalogEntry {
+  slug: string;
+  display_name: string;
+  description?: string;
+  default_reasoning_level?: string;
+  supported_reasoning_levels: string[];
+}
+
+export interface QuotaGuardState {
+  schema_version?: number;
+  paused: boolean;
+  reason?: string;
+  window: string;
+  resets_at: number;
+  paused_at: string;
+  source: string;
+  policy_applied?: boolean;
+}
+
+export interface MaskedGatewayProfile {
+  id: string;
+  name: string;
+  protocol: GatewayProtocol;
+  base_url: string;
+  auth_type: GatewayAuthType;
+  secret_ref: string;
+  default_model: string;
+  models: string[];
+  extra_headers: Record<string, string>;
+  preferred_backend: BackendSelection;
+  enabled: boolean;
+  has_secret: boolean;
+  secret_masked: string;
+}
+
+export interface ResponsibilityRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  priority: number;
+  match_description: string;
+  path_globs: string[];
+  owner: ResponsibilityOwner;
+  backend: BackendSelection;
+  gateway_id: string;
+  model: string;
+  sandbox: SandboxMode;
+  reasoning_effort: string;
+  strict_guard: boolean;
+  notes: string;
+}
+
+export interface ResponsibilityConfig {
+  schema_version: number;
+  preset: ResponsibilityPreset;
+  default_delegation_model: DelegationModel;
+  default_wait_mode: WaitMode;
+  fallback_owner: ResponsibilityOwner;
+  rules: ResponsibilityRule[];
+  updated_at: string;
+}
+
+export interface PackageVersionStatus {
+  name: string;
+  installed_version: string | null;
+  latest_version: string | null;
+  update_available: boolean;
+  error?: string;
+}
+
+export interface RuntimeBackendInfo {
+  id: BackendId;
+  display_name: string;
+  found: boolean;
+  source: 'env' | 'managed' | 'host' | 'missing';
+  bin: string;
+  installed_version: string | null;
+  latest_version: string | null;
+  update_available: boolean;
+  packages: PackageVersionStatus[];
+  supported_protocols: GatewayProtocol[];
+  checked_at: string | null;
+  release_url?: string | null;
+  error?: string | null;
+}
+
+export interface RuntimeInstallProgress {
+  active: boolean;
+  backend: BackendId | 'all' | null;
+  stage: 'idle' | 'cleaning' | 'installing' | 'verifying' | 'done' | 'error';
+  message: string;
+  pct: number;
+  error?: string;
+  updated_at: number;
+}
+
+export interface BackendDoctorInfo {
+  id: BackendId;
+  display_name: string;
+  found: boolean;
+  source: 'env' | 'managed' | 'host' | 'missing';
+  bin: string;
+  version: string;
+  latest_version: string | null;
+  update_available: boolean;
+  authenticated: boolean;
+  auth_text: string;
+  supported_protocols: GatewayProtocol[];
+}
+
+export interface DoctorReport {
+  models_catalog?: ModelCatalogEntry[];
+  ok: boolean;
+  checked_at: string;
+  latency_ms: number;
+  mode: HostMode;
+  backends?: Record<BackendId, BackendDoctorInfo>;
+  codex_cli: DoctorCliInfo;
+  dsh_cli?: DoctorCliInfo;
+  auth: DoctorAuthInfo;
+  active_gateway?: MaskedGatewayProfile | null;
+  gateways_count?: number;
+  responsibilities_count?: number;
+  defaults: DoctorDefaultsInfo;
+  hook: DoctorHookInfo;
+  data_dir: string;
+  issues: string[];
+  quota_guard?: QuotaGuardState | null;
+}
+
+export interface RuntimeConfig {
+  schema_version: number;
+  default_backend?: BackendSelection;
+  default_gateway_id?: string;
+  default_model: string;
+  default_reasoning_effort: string;
+  default_sandbox: string;
+  timeout_seconds: number;
+  updated_at: string;
+  delegation_preference?: DelegationPreference;
+  delegation_model?: DelegationModel;
+  wait_mode?: WaitMode;
+  hook_enabled?: boolean;
+  lock_model?: boolean;
+  lock_reasoning_effort?: boolean;
+  guard_dirs?: string[];
+}
+
+export interface ConfigPatch {
+  default_backend?: BackendSelection;
+  default_gateway_id?: string;
+  delegation_preference?: DelegationPreference;
+  delegation_model?: DelegationModel;
+  wait_mode?: WaitMode;
+  reasoning_effort?: string;
+  default_reasoning_effort?: string;
+  default_model?: string;
+  default_sandbox?: string;
+  timeout_seconds?: number;
+  hook_enabled?: boolean;
+  lock_model?: boolean;
+  lock_reasoning_effort?: boolean;
+  guard_dirs?: string[];
+}
+
+export interface HistoryRecord {
+  schema_version: number;
+  event: string;
+  run_id: string;
+  timestamp: string;
+  finished_at: string;
+  duration_ms: number;
+  status: RunStatus;
+  source: CallSource;
+  backend?: BackendId;
+  gateway_id?: string;
+  protocol?: GatewayProtocol;
+  responsibility_id?: string;
+  title: string;
+  prompt_preview: string;
+  cd: string;
+  conversation_id?: string;
+  session_id: string;
+  parent_session_id: string;
+  is_continuation: boolean;
+  mode: string;
+  model: string;
+  reasoning_effort: string;
+  sandbox: string;
+  changed_files: string[];
+  changed_files_count: number;
+  summary: string;
+  summary_preview?: string;
+  summary_truncated?: boolean;
+  error: string;
+  events_file: string;
+  usage?: UsageTotals | null;
+}
+
+export interface StreamEvent {
+  seq: number;
+  ts: string;
+  kind: string;
+  phase_id?: string;
+  duration_ms?: number;
+  title?: string;
+  text?: string;
+  command?: string;
+  exit_code?: number | null;
+  raw_type?: string;
+  [key: string]: unknown;
+}
+
+export interface WorkedBlock {
+  id: string;
+  phase_id: string;
+  label: string;
+  duration_ms: number;
+  start_seq: number;
+  end_seq: number;
+  event_count: number;
+  events: StreamEvent[];
+}
+
+export interface SessionTurnNode {
+  run_id: string;
+  timestamp: string;
+  finished_at: string;
+  duration_ms: number;
+  status: RunStatus;
+  source: CallSource;
+  backend?: BackendId;
+  gateway_id?: string;
+  protocol?: GatewayProtocol;
+  responsibility_id?: string;
+  title: string;
+  prompt_preview: string;
+  cd?: string;
+  conversation_id?: string;
+  session_id: string;
+  parent_session_id: string;
+  is_continuation: boolean;
+  mode: string;
+  model: string;
+  reasoning_effort: string;
+  sandbox: string;
+  changed_files: string[];
+  changed_files_count: number;
+  summary: string;
+  summary_preview?: string;
+  summary_truncated?: boolean;
+  error: string;
+  events_file: string;
+  usage?: UsageTotals | null;
+}
+
+export interface SessionTreeNode {
+  session_key: string;
+  session_id: string;
+  title: string;
+  source: CallSource;
+  backend?: BackendId;
+  gateway_id?: string;
+  status: RunStatus;
+  latest_timestamp: string;
+  total_duration_ms: number;
+  turn_count: number;
+  latest_run_id: string;
+  changed_files_count: number;
+  cd?: string;
+  conversation_ids?: string[];
+  usage_totals?: UsageTotals | null;
+  runs: SessionTurnNode[];
+}
+
+export interface StatsRecentRun {
+  run_id: string;
+  timestamp: string;
+  duration_ms: number;
+  source: CallSource;
+  backend?: BackendId;
+  gateway_id?: string;
+  status: RunStatus;
+  session_id: string;
+  changed_files: string[];
+  changed_files_count: number;
+  title: string;
+}
+
+export interface StatsSummary {
+  total_calls: number;
+  by_source: {
+    codex: number;
+    teamwork: number;
+    [key: string]: number;
+  };
+  by_backend?: Record<string, number>;
+  by_gateway?: Record<string, number>;
+  by_responsibility?: Record<string, number>;
+  success_count: number;
+  error_count: number;
+  cancelled_count?: number;
+  avg_duration_ms: number;
+  usage_totals?: UsageTotals;
+  cache_hit_rate?: number;
+  by_effort?: Record<string, number>;
+  by_model?: Record<string, number>;
+  recent_runs: StatsRecentRun[];
+}
+
+export interface AntigravityConversationInfo {
+  conversation_id: string;
+  title: string;
+  parent_conversation_id: string;
+  root_conversation_id: string;
+  project_name: string;
+  is_subagent: boolean;
+}
+
+export interface RunsApiResponse {
+  sessions: SessionTreeNode[];
+  stats: StatsSummary;
+  data_dir: string;
+  active_count?: number;
+  conversations?: Record<string, AntigravityConversationInfo>;
+  version?: string;
+  unchanged?: boolean;
+}
+
+export type UpdateUiState = 'idle' | 'installing' | 'reloading' | 'restart-needed' | 'error';
+
+export interface UpdateStatusResponse {
+  current_version: string;
+  latest_version: string | null;
+  update_available: boolean;
+  release_url: string;
+  published_at: string | null;
+  notes_summary: string | null;
+  checked_at: string | null;
+  source: string | null;
+  stale: boolean;
+  install_mode?: string;
+  can_self_update?: boolean;
+  disabled?: boolean;
+  error?: string;
+  message?: string;
+}
+
+export interface UpdateProgressResponse {
+  active: boolean;
+  stage: string;
+  version?: string | null;
+  loaded?: number;
+  total?: number | null;
+  files_done?: number;
+  files_total?: number;
+  pct: number | null;
+  error?: string;
+}
+
+export interface UpdateInstallResponse {
+  ok: boolean;
+  updated?: boolean;
+  previous_version?: string;
+  version?: string;
+  restarting?: boolean;
+  install_mode?: string;
+  can_self_update?: boolean;
+  error?: string;
+  message?: string;
+}
+
+export interface RunDetailResponse {
+  ok: boolean;
+  run?: HistoryRecord;
+  events: StreamEvent[];
+  next_seq: number;
+  worked_blocks: WorkedBlock[];
+  worked_blocks_omitted?: boolean;
+  error?: string;
+  message?: string;
+}
+
+export interface ConfigApiResponse {
+  ok: boolean;
+  config?: RuntimeConfig;
+  doctor?: DoctorReport;
+  error?: string;
+  message?: string;
+}
+
+export interface RunFileEntry {
+  status: string;
+  path: string;
+  added: number | null;
+  deleted: number | null;
+  binary: boolean;
+}
+
+export interface RunFilesResponse {
+  ok: boolean;
+  cd?: string;
+  files?: RunFileEntry[];
+  note?: string;
+  error?: string;
+  message?: string;
+}
+
+export interface RunDiffResponse {
+  ok: boolean;
+  file?: string;
+  status?: string;
+  diff?: string;
+  truncated?: boolean;
+  untracked?: boolean;
+  error?: string;
+  message?: string;
+}
+
+export interface CancelRunResponse {
+  ok: boolean;
+  cancelled?: boolean;
+  error?: string;
+  message?: string;
+}
+
+export interface FollowupResponse {
+  ok: boolean;
+  started: boolean;
+  run_id: string;
+  delivered: boolean;
+  message_text: string;
+  error?: string;
+  message?: string;
+}
+
+export interface CachedRunDetail {
+  run?: HistoryRecord;
+  events: StreamEvent[];
+  seenSeqs: Set<number>;
+  nextSeq: number;
+  workedBlocks: WorkedBlock[];
+  workedSig: string;
+  error?: string;
+}
+
+export interface CachedRunFiles {
+  loading: boolean;
+  ok: boolean;
+  cd?: string;
+  files: RunFileEntry[];
+  note?: string;
+  error?: string;
+  message?: string;
+}
+
+export interface CachedFileDiff {
+  loading: boolean;
+  ok: boolean;
+  diff: string;
+  truncated: boolean;
+  untracked: boolean;
+  error?: string;
+}
+
+export interface QueuedFollowup {
+  sessionKey: string;
+  runId: string;
+  note: string;
+  model: string;
+  effort: string;
+  sandbox?: string;
+  queuedAt: string;
+}
+
+export interface AppState {
+  lang: Lang;
+  activeTab: ActiveTab;
+  doctor: DoctorReport | null;
+  doctorLoading: boolean;
+  doctorError: string;
+  sessions: SessionTreeNode[];
+  stats: StatsSummary | null;
+  tabStats: StatsSummary | null;
+  quota: CodexQuota | null;
+  quotaFailed: boolean;
+  quotaResuming: boolean;
+  cycleRange: '1m' | '3m' | 'all';
+  cycleDrill: CycleDrillState | null;
+  tabStatsLoading: boolean;
+  statsWindow: StatsWindow;
+  dataDir: string;
+  runsVersion: string;
+  activeCount: number;
+  conversationId: string;
+  conversations: Record<string, AntigravityConversationInfo>;
+  workspaceUris: string[];
+  scopeFilter: ScopeFilter;
+  scopeManual: boolean;
+  sourceFilter: SourceFilter;
+  onlyErrors: boolean;
+  searchQuery: string;
+  imeComposing: boolean;
+  selectedRunId: string;
+  stickToBottom: boolean;
+  hasNewBelow: boolean;
+  fullView: boolean;
+  mobilePane: MobilePane;
+  reviewDrawerOpen: boolean;
+  reviewFilter: string;
+  collapsedSessions: Set<string>;
+  collapsedConvGroups: Set<string>;
+  collapsedProjectGroups: Set<string>;
+  expandedShowAllSessions: Set<string>;
+  expandedPrompts: Set<string>;
+  openKeys: Set<string>;
+  closedKeys: Set<string>;
+  detailCache: Map<string, CachedRunDetail>;
+  filesCache: Map<string, CachedRunFiles>;
+  diffCache: Map<string, CachedFileDiff>;
+  expandedDiffFiles: Set<string>;
+  configSaving: boolean;
+  configNoteKey: '' | 'saving' | 'saved' | 'switchedNextCall';
+  configNoteRaw: string;
+  configNoteErr: boolean;
+  quickMenu: '' | 'model' | 'effort' | 'followup-model' | 'followup-effort' | 'followup-sandbox';
+  settingsTimeoutCustomOpen: boolean;
+  settingsTimeoutDraft: string | null;
+  guardDirDraft: string;
+  cancelConfirmRunId: string;
+  cancellingRunId: string;
+  followupAction: FollowupAction;
+  followupDraft: string;
+  followupModel: string;
+  followupEffort: string;
+  followupSandbox: string;
+  followupSending: boolean;
+  followupNote: string;
+  followupNoteErr: boolean;
+  followupQueue: QueuedFollowup[];
+  copiedKey: string;
+  updateInfo: UpdateStatusResponse | null;
+  updateState: UpdateUiState;
+  updateError: string;
+  updatingVersion: string;
+  updatePreviousVersion: string;
+  updateProgress: UpdateProgressResponse | null;
+  dismissedUpdateVersion: string;
+  responsibilities: ResponsibilityConfig | null;
+  respPreview: string;
+  respPreviewOpen: boolean;
+  respSaving: boolean;
+  respNote: string;
+  respNoteErr: boolean;
+  respEditingRule: ResponsibilityRule | null;
+  respIsNewRule: boolean;
+  gateways: MaskedGatewayProfile[];
+  defaultGatewayId: string;
+  gatewayEditing: (Partial<MaskedGatewayProfile> & { api_key?: string; isNew?: boolean }) | null;
+  gatewayNote: string;
+  gatewayNoteErr: boolean;
+  gatewayTestingId: string;
+  gatewayTestResult: { gateway_id: string; ok: boolean; latency_ms: number; models: string[]; error: string } | null;
+  runtimes: Record<BackendId, RuntimeBackendInfo> | null;
+  runtimesRegistry: string;
+  runtimesProgress: RuntimeInstallProgress | null;
+  runtimesChecking: boolean;
+  runtimesNote: string;
+  runtimesNoteErr: boolean;
+  directComposerOpen: boolean;
+  directPrompt: string;
+  directCd: string;
+  directBackend: BackendSelection;
+  directGatewayId: string;
+  directModel: string;
+  directEffort: string;
+  directSandbox: SandboxMode;
+  directSending: boolean;
+  directNote: string;
+  directNoteErr: boolean;
+}

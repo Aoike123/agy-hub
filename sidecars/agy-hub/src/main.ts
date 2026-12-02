@@ -1,0 +1,940 @@
+import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { extname, join, posix, resolve } from 'node:path';
+import {
+  readCodexQuota,
+  type CodexQuota,
+} from '../../../dist/core/codex-quota.js';
+import {
+  DEFAULT_RUNTIME_CONFIG,
+  loadRuntimeConfig,
+  updateRuntimeConfig,
+} from '../../../dist/core/config.js';
+import { invalidateDoctorCache, readCodexModelsCatalog, runDoctor } from '../../../dist/core/doctor.js';
+import {
+  deleteGatewayProfile,
+  listMaskedGateways,
+  saveGatewayProfile,
+  setDefaultGateway,
+  testGateway,
+} from '../../../dist/core/gateways.js';
+import { runDiff, runFiles } from '../../../dist/core/git.js';
+import {
+  applyLiveness,
+  buildSessionTree,
+  computeStats,
+  computeWorkedBlocks,
+  getRunDetail,
+  readHistoryRuns,
+  readRunEvents,
+} from '../../../dist/core/history.js';
+import { migrateFromLegacyAgyCodex } from '../../../dist/core/migration.js';
+import {
+  assertSafeRunId,
+  getUpdateCacheFilePath,
+  resolveDataDir,
+  resolvePluginRoot,
+} from '../../../dist/core/paths.js';
+import { readQuotaGuard, resumeQuotaGuard, syncQuotaGuard, type QuotaSnapshot } from '../../../dist/core/quota-guard.js';
+import {
+  applyResponsibilityPreset,
+  compileAgentsRoutingBlock,
+  loadResponsibilities,
+  saveResponsibilities,
+} from '../../../dist/core/responsibilities.js';
+import { checkAllRuntimesStatus } from '../../../dist/core/runtime-updater.js';
+import { installOrUpgradeBackend, removeManagedBackend } from '../../../dist/core/runtimes.js';
+import { decodeProcessOutput } from '../../../dist/core/subprocess.js';
+import {
+  BACKEND_IDS,
+  type BackendId,
+  type ConfigPatch,
+  type HistoryRecord,
+  type ResponsibilityPreset,
+  type RuntimeInstallProgress,
+} from '../../../dist/core/types.js';
+import {
+  cancelRun,
+  followup,
+  readPendingRun,
+  readRunsSnapshot,
+  readRunsWithPending,
+  startDirectRun,
+  type DirectLauncher,
+} from './actions.js';
+import { resolveAntigravityConversations, resolveAntigravityDir } from './antigravity.js';
+import {
+  checkForUpdate,
+  compareSemver,
+  detectInstallMode,
+  extractZipEntries,
+  installReleaseUpdate,
+  isAllowedUpdateUrl,
+  parseGithubRelease,
+  parseManifestRelease,
+  parseSemver,
+  parseSha256Sums,
+  readCurrentVersion,
+  readUpdateMeta,
+  sanitizeReleaseUrl,
+  type UpdateInstallResult,
+  type UpdateProgress,
+  type UpdateStatusPayload,
+} from './updater.js';
+import {
+  bundleWebApp,
+  computeWebJsStamp,
+  resolveWebModule,
+  tokenizeJs,
+  transformEsModule,
+} from './web-bundle.js';
+import { fileURLToPath } from 'node:url';
+import { dirname } from 'node:path';
+
+export {
+  buildSessionTree,
+  bundleWebApp,
+  checkForUpdate,
+  compareSemver,
+  computeStats,
+  computeWebJsStamp,
+  computeWorkedBlocks,
+  decodeProcessOutput,
+  detectInstallMode,
+  extractZipEntries,
+  getRunDetail,
+  installReleaseUpdate,
+  invalidateDoctorCache,
+  isAllowedUpdateUrl,
+  parseGithubRelease,
+  parseManifestRelease,
+  parseSemver,
+  parseSha256Sums,
+  readCodexModelsCatalog,
+  readCurrentVersion,
+  readHistoryRuns,
+  readRunEvents,
+  readUpdateMeta,
+  resolveAntigravityConversations,
+  resolveAntigravityDir,
+  resolveDataDir,
+  resolvePluginRoot,
+  resolveWebModule,
+  runDoctor,
+  sanitizeReleaseUrl,
+  tokenizeJs,
+  transformEsModule,
+  updateRuntimeConfig,
+};
+
+export function resolveSidecarRoot(moduleUrl: string = import.meta.url): string {
+  const here = dirname(fileURLToPath(moduleUrl));
+  const base = here.split(/[\\/]/).pop()?.toLowerCase() || '';
+  if (base === 'dist' || base === 'src') {
+    return resolve(here, '..');
+  }
+  return here;
+}
+
+export const SIDECAR_ROOT = resolveSidecarRoot(import.meta.url);
+export const PLUGIN_ROOT = resolvePluginRoot(SIDECAR_ROOT);
+export const WEB_DIR = join(SIDECAR_ROOT, 'web');
+export const WEB_JS_DIR = join(SIDECAR_ROOT, 'dist', 'web');
+
+export function truthy(val: unknown): boolean {
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'number') return val !== 0;
+  if (typeof val === 'string') {
+    const s = val.trim().toLowerCase();
+    return s === '1' || s === 'true' || s === 'yes' || s === 'on';
+  }
+  return false;
+}
+
+export const NO_CACHE_HEADERS: Record<string, string> = {
+  'Cache-Control': 'no-store, no-cache, must-revalidate',
+  Pragma: 'no-cache',
+};
+
+export const STATIC_HEADERS: Record<string, string> = {
+  ...NO_CACHE_HEADERS,
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type',
+};
+
+function fileStamp(filePath: string): string {
+  try {
+    const s = statSync(filePath);
+    return s.isFile() ? `${s.mtimeMs}-${s.size}` : '-';
+  } catch {
+    return '-';
+  }
+}
+
+function directoryFileStamps(dir: string): string[][] {
+  try {
+    return readdirSync(dir).sort().map((name) => [name, fileStamp(join(dir, name))]);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw err;
+  }
+}
+
+export function stampAssetUrls(html: string, stamps: Record<string, string | undefined>): string {
+  let out = String(html);
+  for (const [asset, raw] of Object.entries(stamps || {})) {
+    if (!raw || raw === '-') continue;
+    const v = encodeURIComponent(String(raw));
+    const escaped = asset.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`((?:^|\\s)(?:href|src)=)(["'])((?:\\.?\\/)?${escaped})(?:\\?[^"']*)?\\2`, 'g');
+    out = out.replace(re, (_, attr: string, quote: string, p: string) => `${attr}${quote}${p}?v=${v}${quote}`);
+  }
+  return out;
+}
+
+export function stripAppModuleType(html: string): string {
+  return String(html).replace(/<script\b([^>]*)>/gi, (tag: string, attrs: string) => {
+    if (!/\bsrc\s*=\s*(?:"[^"]*\bapp\.js(?:\?[^"]*)?"|'[^']*\bapp\.js(?:\?[^"]*)?')/i.test(attrs)) {
+      return tag;
+    }
+    const cleaned = attrs.replace(/\s+\btype\s*=\s*(?:"module"|'module'|module\b)/gi, '');
+    return `<script${cleaned}>`;
+  });
+}
+
+export function renderIndexHtml(webDir: string = WEB_DIR, webJsDir: string = WEB_JS_DIR): string {
+  const html = stripAppModuleType(readFileSync(join(webDir, 'index.html'), 'utf8'));
+  return stampAssetUrls(html, {
+    'styles.css': fileStamp(join(webDir, 'styles.css')),
+    'app.js': computeWebJsStamp(webJsDir),
+  });
+}
+
+let webBundleCache: { webDir: string; stamp: string; code: string } | null = null;
+
+export function getBundledAppJs(webJsDir: string = WEB_JS_DIR): string {
+  const resolvedDir = resolve(webJsDir);
+  const stamp = computeWebJsStamp(resolvedDir);
+  if (stamp !== '-' && webBundleCache && webBundleCache.webDir === resolvedDir && webBundleCache.stamp === stamp) {
+    return webBundleCache.code;
+  }
+  const code = bundleWebApp(resolvedDir, 'app.js');
+  if (stamp !== '-') {
+    webBundleCache = { webDir: resolvedDir, stamp, code };
+  }
+  return code;
+}
+
+const MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.svg': 'image/svg+xml',
+};
+
+export function collectWebRoutes(dir: string, prefix = ''): Array<[string, string, string]> {
+  const routes: Array<[string, string, string]> = [];
+  if (!existsSync(dir)) return routes;
+  for (const ent of readdirSync(dir, { withFileTypes: true })) {
+    const abs = join(dir, ent.name);
+    const rel = prefix ? posix.join(prefix, ent.name) : ent.name;
+    if (ent.isDirectory()) {
+      routes.push(...collectWebRoutes(abs, rel));
+    } else if (ent.isFile()) {
+      const mime = MIME_TYPES[extname(ent.name).toLowerCase()];
+      if (mime) routes.push([`/${rel}`, abs, mime]);
+    }
+  }
+  return routes;
+}
+
+function mergePayload(data: Record<string, unknown>, ctx?: { body?: unknown }): Record<string, unknown> {
+  if (ctx?.body && typeof ctx.body === 'object' && !Array.isArray(ctx.body)) {
+    return { ...data, ...(ctx.body as Record<string, unknown>) };
+  }
+  return data || {};
+}
+
+export async function startSidecarApp(launcher?: DirectLauncher) {
+  try {
+    migrateFromLegacyAgyCodex({ pluginRoot: PLUGIN_ROOT });
+  } catch (err) {
+    console.error('Migration check failed:', err);
+  }
+
+  const { Response, SidecarApp } = await import('sidecar_sdk');
+  const app = new SidecarApp();
+
+  const jsonResponse = (payload: unknown, status = 200) =>
+    new Response(JSON.stringify(payload), {
+      status,
+      contentType: 'application/json; charset=utf-8',
+      headers: NO_CACHE_HEADERS,
+    });
+
+  const staticRoutes: Array<[string, string, string]> = [
+    ['/', join(WEB_DIR, 'index.html'), 'text/html; charset=utf-8'],
+    ['/app.js', join(WEB_JS_DIR, 'app.js'), 'application/javascript; charset=utf-8'],
+    ...collectWebRoutes(WEB_DIR),
+  ];
+
+  const logoPath = join(PLUGIN_ROOT, 'assets', 'logo.svg');
+  app.page('/logo.svg', () => {
+    try {
+      const svg = readFileSync(logoPath, 'utf8');
+      return new Response(svg, {
+        status: 200,
+        contentType: 'image/svg+xml; charset=utf-8',
+        headers: NO_CACHE_HEADERS,
+      });
+    } catch {
+      return new Response('Not found', { status: 404, contentType: 'text/plain; charset=utf-8' });
+    }
+  });
+
+  for (const [routePath, absPath, contentType] of staticRoutes) {
+    app.page(routePath, () => {
+      try {
+        let body: string;
+        if (routePath === '/' || routePath === '/index.html') {
+          body = renderIndexHtml(WEB_DIR, WEB_JS_DIR);
+        } else if (routePath === '/app.js') {
+          body = getBundledAppJs(WEB_JS_DIR);
+        } else {
+          body = readFileSync(absPath, 'utf8');
+        }
+        return new Response(body, {
+          contentType,
+          headers: STATIC_HEADERS,
+        });
+      } catch {
+        return new Response('Not found', { status: 404, headers: STATIC_HEADERS });
+      }
+    });
+  }
+
+  app.api('/api/doctor', async (data) => {
+    try {
+      return await runDoctor({
+        dataDir: resolveDataDir(),
+        pluginRoot: PLUGIN_ROOT,
+        forceRefresh: truthy(data?.refresh),
+      });
+    } catch (err) {
+      let guard = null;
+      try { guard = readQuotaGuard(resolveDataDir()); } catch { /* ignore */ }
+      return jsonResponse(
+        {
+          ok: false,
+          checked_at: new Date().toISOString(),
+          latency_ms: 0,
+          mode: process.platform === 'win32' ? 'windows' : 'posix',
+          codex_cli: { found: false, bin: '', version: '' },
+          dsh_cli: { found: false, bin: '', version: '' },
+          auth: { authenticated: false, status_text: '' },
+          defaults: {
+            backend: DEFAULT_RUNTIME_CONFIG.default_backend,
+            gateway_id: DEFAULT_RUNTIME_CONFIG.default_gateway_id,
+            model: DEFAULT_RUNTIME_CONFIG.default_model,
+            reasoning_effort: DEFAULT_RUNTIME_CONFIG.default_reasoning_effort,
+            sandbox: DEFAULT_RUNTIME_CONFIG.default_sandbox,
+            timeout_seconds: DEFAULT_RUNTIME_CONFIG.timeout_seconds,
+            delegation_model: DEFAULT_RUNTIME_CONFIG.delegation_model,
+            wait_mode: DEFAULT_RUNTIME_CONFIG.wait_mode,
+            lock_model: DEFAULT_RUNTIME_CONFIG.lock_model,
+            lock_reasoning_effort: DEFAULT_RUNTIME_CONFIG.lock_reasoning_effort,
+          },
+          hook: { name: 'agy-hub-path-guard', enabled: false, config_path: '', guard_dirs: DEFAULT_RUNTIME_CONFIG.guard_dirs },
+          data_dir: resolveDataDir(),
+          quota_guard: guard,
+          issues: [(err as Error).message],
+          error: 'failed',
+          message: (err as Error).message,
+        },
+        500,
+      );
+    }
+  }, 'GET');
+
+  // --- Responsibilities API ---
+  app.api('/api/responsibilities', async () => {
+    const dataDir = resolveDataDir();
+    const config = loadResponsibilities(dataDir);
+    return jsonResponse({ ok: true, config, compiled_preview: compileAgentsRoutingBlock(config) });
+  }, 'GET');
+
+  app.api('/api/responsibilities/preview', async () => {
+    const dataDir = resolveDataDir();
+    const config = loadResponsibilities(dataDir);
+    return jsonResponse({ ok: true, compiled_preview: compileAgentsRoutingBlock(config) });
+  }, 'GET');
+
+  app.api('/api/responsibilities/save', async (data, ctx) => {
+    try {
+      const payload = mergePayload(data, ctx);
+      const dataDir = resolveDataDir();
+      const saved = saveResponsibilities(dataDir, PLUGIN_ROOT, payload.config ?? payload);
+      invalidateDoctorCache();
+      return jsonResponse({ ok: true, config: saved, compiled_preview: compileAgentsRoutingBlock(saved) });
+    } catch (err) {
+      return jsonResponse({ ok: false, error: 'invalid_responsibilities', message: (err as Error).message }, 400);
+    }
+  }, 'POST');
+
+  app.api('/api/responsibilities/preset', async (data, ctx) => {
+    try {
+      const payload = mergePayload(data, ctx);
+      const preset = String(payload.preset || '').trim().toLowerCase() as Exclude<ResponsibilityPreset, 'custom'>;
+      if (!['balanced', 'max-offload', 'conservative', 'dual-engine'].includes(preset)) {
+        return jsonResponse({ ok: false, error: 'invalid_preset', message: `Unsupported preset: ${preset}` }, 400);
+      }
+      const dataDir = resolveDataDir();
+      const saved = applyResponsibilityPreset(dataDir, PLUGIN_ROOT, preset);
+      invalidateDoctorCache();
+      return jsonResponse({ ok: true, config: saved, compiled_preview: compileAgentsRoutingBlock(saved) });
+    } catch (err) {
+      return jsonResponse({ ok: false, error: 'failed', message: (err as Error).message }, 400);
+    }
+  }, 'POST');
+
+  // --- Gateways API ---
+  app.api('/api/gateways', async () => {
+    const dataDir = resolveDataDir();
+    return jsonResponse({ ok: true, ...listMaskedGateways(dataDir) });
+  }, 'GET');
+
+  app.api('/api/gateways/save', async (data, ctx) => {
+    try {
+      const payload = mergePayload(data, ctx);
+      const dataDir = resolveDataDir();
+      const res = saveGatewayProfile(dataDir, payload);
+      invalidateDoctorCache();
+      return jsonResponse({ ok: true, ...listMaskedGateways(dataDir), saved: res.gateway });
+    } catch (err) {
+      return jsonResponse({ ok: false, error: 'invalid_gateway', message: (err as Error).message }, 400);
+    }
+  }, 'POST');
+
+  app.api('/api/gateways/delete', async (data, ctx) => {
+    try {
+      const payload = mergePayload(data, ctx);
+      const id = String(payload.id || '').trim();
+      const dataDir = resolveDataDir();
+      deleteGatewayProfile(dataDir, id);
+      invalidateDoctorCache();
+      return jsonResponse({ ok: true, ...listMaskedGateways(dataDir) });
+    } catch (err) {
+      return jsonResponse({ ok: false, error: 'invalid_gateway', message: (err as Error).message }, 400);
+    }
+  }, 'POST');
+
+  app.api('/api/gateways/default', async (data, ctx) => {
+    try {
+      const payload = mergePayload(data, ctx);
+      const id = String(payload.id || '').trim();
+      const dataDir = resolveDataDir();
+      setDefaultGateway(dataDir, id);
+      updateRuntimeConfig({ default_gateway_id: id }, { dataDir, pluginRoot: PLUGIN_ROOT });
+      invalidateDoctorCache();
+      return jsonResponse({ ok: true, ...listMaskedGateways(dataDir) });
+    } catch (err) {
+      return jsonResponse({ ok: false, error: 'invalid_gateway', message: (err as Error).message }, 400);
+    }
+  }, 'POST');
+
+  app.api('/api/gateways/test', async (data, ctx) => {
+    const payload = mergePayload(data, ctx);
+    const id = String(payload.id || '').trim();
+    const res = await testGateway(resolveDataDir(), id);
+    return jsonResponse(res, res.ok ? 200 : 200);
+  }, 'POST');
+
+  // --- Runtimes & Upstream Watcher API ---
+  let runtimeProgress: RuntimeInstallProgress = {
+    active: false,
+    backend: null,
+    stage: 'idle',
+    message: '',
+    pct: 0,
+    updated_at: 0,
+  };
+  let runtimeOpInFlight: Promise<unknown> | null = null;
+
+  app.api('/api/runtimes', async (data) => {
+    const status = await checkAllRuntimesStatus({
+      dataDir: resolveDataDir(),
+      pluginRoot: PLUGIN_ROOT,
+      force: truthy(data?.refresh),
+    });
+    return jsonResponse({ ok: true, ...status, progress: runtimeProgress });
+  }, 'GET');
+
+  app.api('/api/runtimes/check', async () => {
+    const status = await checkAllRuntimesStatus({
+      dataDir: resolveDataDir(),
+      pluginRoot: PLUGIN_ROOT,
+      force: true,
+    });
+    invalidateDoctorCache();
+    return jsonResponse({ ok: true, ...status });
+  }, 'POST');
+
+  app.api('/api/runtimes/progress', async () => jsonResponse(runtimeProgress), 'GET');
+
+  const runRuntimeInstall = async (backends: BackendId[]) => {
+    if (runtimeOpInFlight) return runtimeOpInFlight;
+    const dataDir = resolveDataDir();
+    runtimeOpInFlight = (async () => {
+      const results = [];
+      for (const b of backends) {
+        const res = await installOrUpgradeBackend(b, {
+          dataDir,
+          pluginRoot: PLUGIN_ROOT,
+          onProgress: (p) => { runtimeProgress = p; },
+        });
+        results.push(res);
+      }
+      invalidateDoctorCache();
+      const status = await checkAllRuntimesStatus({ dataDir, pluginRoot: PLUGIN_ROOT, force: true });
+      runtimeProgress = {
+        active: false,
+        backend: backends.length > 1 ? 'all' : backends[0],
+        stage: results.every((r) => r.ok) ? 'done' : 'error',
+        message: results.every((r) => r.ok) ? 'Ready' : (results.find((r) => !r.ok)?.error || 'Install failed'),
+        pct: results.every((r) => r.ok) ? 100 : 0,
+        ...(results.some((r) => !r.ok) ? { error: results.find((r) => !r.ok)?.error } : {}),
+        updated_at: Date.now(),
+      };
+      return { ok: results.every((r) => r.ok), results, ...status };
+    })().finally(() => {
+      runtimeOpInFlight = null;
+    });
+    return runtimeOpInFlight;
+  };
+
+  app.api('/api/runtimes/install', async (data, ctx) => {
+    const payload = mergePayload(data, ctx);
+    const backend = String(payload.backend || '').trim().toLowerCase() as BackendId;
+    if (!BACKEND_IDS.includes(backend)) {
+      return jsonResponse({ ok: false, error: 'invalid_backend', message: `Unsupported backend: ${backend}` }, 400);
+    }
+    const res = await runRuntimeInstall([backend]);
+    return jsonResponse(res);
+  }, 'POST');
+
+  app.api('/api/runtimes/upgrade', async (data, ctx) => {
+    const payload = mergePayload(data, ctx);
+    const backend = String(payload.backend || '').trim().toLowerCase() as BackendId;
+    if (!BACKEND_IDS.includes(backend)) {
+      return jsonResponse({ ok: false, error: 'invalid_backend', message: `Unsupported backend: ${backend}` }, 400);
+    }
+    const res = await runRuntimeInstall([backend]);
+    return jsonResponse(res);
+  }, 'POST');
+
+  app.api('/api/runtimes/upgrade-all', async () => {
+    const dataDir = resolveDataDir();
+    const cur = await checkAllRuntimesStatus({ dataDir, pluginRoot: PLUGIN_ROOT, force: false });
+    const targets = BACKEND_IDS.filter((id) => cur.backends[id].update_available || cur.backends[id].source === 'managed');
+    const res = await runRuntimeInstall(targets.length ? targets : [...BACKEND_IDS]);
+    return jsonResponse(res);
+  }, 'POST');
+
+  app.api('/api/runtimes/remove', async (data, ctx) => {
+    const payload = mergePayload(data, ctx);
+    const backend = String(payload.backend || '').trim().toLowerCase() as BackendId;
+    if (!BACKEND_IDS.includes(backend)) {
+      return jsonResponse({ ok: false, error: 'invalid_backend', message: `Unsupported backend: ${backend}` }, 400);
+    }
+    const dataDir = resolveDataDir();
+    const removed = removeManagedBackend(backend, { dataDir });
+    invalidateDoctorCache();
+    const status = await checkAllRuntimesStatus({ dataDir, pluginRoot: PLUGIN_ROOT, force: false });
+    return jsonResponse({ ok: true, removed, ...status });
+  }, 'POST');
+
+  // --- Quota, Stats, Runs & Direct Actions ---
+  const configFor = (dataDir: string) => loadRuntimeConfig({ dataDir });
+  const liveRuns = (dataDir: string) => applyLiveness(readRunsWithPending(dataDir), dataDir, configFor(dataDir).timeout_seconds);
+
+  const quotaDataDir = resolveDataDir();
+  let cachedQuota: QuotaSnapshot | null = null;
+  let resumedAt = -Infinity;
+  app.api('/api/quota', async (data) => {
+    const forceRefresh = truthy(data?.refresh);
+    const quota = await readCodexQuota(Date.now(), { dataDir: quotaDataDir, pluginRoot: PLUGIN_ROOT, forceRefresh });
+    if (quota.observed_at !== null && quota.observed_at > resumedAt
+      && quota.observed_at >= (cachedQuota?.observed_at ?? -Infinity)) {
+      const { five_hour, weekly, credits, observed_at } = quota;
+      cachedQuota = { five_hour, weekly, credits, observed_at };
+    }
+    syncQuotaGuard(quotaDataDir, PLUGIN_ROOT, cachedQuota);
+    invalidateDoctorCache();
+    return quota as unknown as CodexQuota;
+  }, 'GET');
+
+  app.api('/api/quota/guard/resume', () => {
+    const resumed = resumeQuotaGuard(quotaDataDir, PLUGIN_ROOT);
+    if (resumed) {
+      cachedQuota = null;
+      resumedAt = Date.now();
+    }
+    invalidateDoctorCache();
+    return { ok: true, resumed, quota_guard: null };
+  }, 'POST');
+
+  app.api('/api/stats', async (data) => {
+    try {
+      return computeStats(liveRuns(resolveDataDir()), data);
+    } catch (err) {
+      return jsonResponse(
+        {
+          ...computeStats([]),
+          error: 'failed',
+          message: (err as Error).message,
+        },
+        500,
+      );
+    }
+  }, 'GET');
+
+  app.api('/api/runs', async (data) => {
+    try {
+      const dataDir = resolveDataDir();
+      const pending = directoryFileStamps(join(dataDir, 'pending'));
+      const active = directoryFileStamps(join(dataDir, 'active'));
+      const snapshot = readRunsSnapshot(dataDir);
+      const runs = applyLiveness(snapshot.runs, dataDir, configFor(dataDir).timeout_seconds);
+      const runningIds = runs.filter((run) => run.status === 'running').map((run) => run.run_id);
+      const limit = data?.limit !== undefined ? Number(data.limit) : 100;
+      const lite = truthy(data?.lite);
+      const queryCid = typeof data?.conversationId === 'string' ? data.conversationId.trim() : '';
+      const cfgCid = typeof app.config?.conversationId === 'string' ? app.config.conversationId.trim() : '';
+      const agyDir = resolveAntigravityDir(dataDir);
+      const db = agyDir && join(agyDir, 'conversation_summaries.db');
+      const inputs = [
+        dataDir, snapshot.stamp, pending, active, limit, lite, queryCid, cfgCid,
+        fileStamp(join(dataDir, 'conversations.json')), db && fileStamp(db), db && fileStamp(db + '-wal'),
+        runningIds, runningIds.length ? Math.floor(Date.now() / 15000) : null,
+      ];
+      const versionWithTitleCache = () => createHash('sha256')
+        .update(JSON.stringify([...inputs, fileStamp(join(dataDir, 'conversation-cache.json'))])).digest('base64url');
+      if (typeof data?.since === 'string') {
+        const version = versionWithTitleCache();
+        if (data.since === version) return jsonResponse({ unchanged: true, version });
+      }
+      const sessions = buildSessionTree(runs, limit, lite);
+      const stats = computeStats(runs, { limit: 20 });
+      const convIds = new Set<string>();
+      for (const run of runs) {
+        if (run.conversation_id) convIds.add(run.conversation_id);
+      }
+      for (const sess of sessions) {
+        for (const cid of sess.conversation_ids || []) {
+          if (cid) convIds.add(cid);
+        }
+      }
+      if (queryCid) convIds.add(queryCid);
+      if (cfgCid) convIds.add(cfgCid);
+      const conversations = await resolveAntigravityConversations(convIds, {
+        dataDir,
+        getMetadata: typeof app.getConversationMetadata === 'function'
+          ? (cid) => app.getConversationMetadata(cid)
+          : null,
+      });
+      return {
+        version: versionWithTitleCache(),
+        sessions,
+        stats,
+        active_count: runningIds.length,
+        data_dir: dataDir,
+        conversations,
+      };
+    } catch (err) {
+      return jsonResponse(
+        {
+          sessions: [],
+          active_count: 0,
+          stats: computeStats([]),
+          data_dir: resolveDataDir(),
+          conversations: {},
+          error: 'failed',
+          message: (err as Error).message,
+        },
+        500,
+      );
+    }
+  }, 'GET');
+
+  app.api('/api/runs/detail', async (data) => {
+    const lite = truthy(data?.lite);
+    try {
+      const id = typeof data?.id === 'string' ? data.id.trim() : '';
+      const dataDir = resolveDataDir();
+      const pending = readPendingRun(dataDir, id);
+      let detail = getRunDetail(dataDir, id, data?.after ?? 0, { lite });
+      if (!detail.run && pending) {
+        detail = { ok: true, run: pending, events: detail.events, next_seq: detail.next_seq, worked_blocks: detail.worked_blocks };
+        if (lite) detail.worked_blocks_omitted = true;
+      }
+      if (!detail.ok) {
+        return jsonResponse(detail, detail.error === 'invalid_run_id' ? 400 : 404);
+      }
+      if (detail.run) [detail.run] = applyLiveness([detail.run], dataDir, configFor(dataDir).timeout_seconds);
+      return jsonResponse(detail, 200);
+    } catch (err) {
+      return jsonResponse(
+        {
+          ok: false,
+          events: [],
+          next_seq: 0,
+          worked_blocks: [],
+          ...(lite && { worked_blocks_omitted: true }),
+          error: 'failed',
+          message: (err as Error).message,
+        },
+        500,
+      );
+    }
+  }, 'GET');
+
+  const failure = (status: number, error: string, message: string) => jsonResponse({ ok: false, error, message }, status);
+  const withId = async (raw: unknown, handler: (id: string, dataDir: string) => Promise<unknown>) => {
+    let id;
+    try {
+      id = assertSafeRunId(typeof raw === 'string' ? raw : '');
+    } catch (err) {
+      return failure(400, 'invalid_run_id', (err as Error).message);
+    }
+    try {
+      return await handler(id, resolveDataDir());
+    } catch (err) {
+      return failure(500, 'failed', (err as Error).message);
+    }
+  };
+  const withRun = (raw: unknown, handler: (run: HistoryRecord, dataDir: string) => Promise<unknown>) =>
+    withId(raw, async (id, dataDir) => {
+      const run = readRunsWithPending(dataDir).find((item) => item.run_id === id);
+      return run ? handler(run, dataDir) : failure(404, 'not_found', `Run not found: ${id}`);
+    });
+
+  app.api('/api/runs/cancel', (data, ctx) => {
+    const body = ctx?.body;
+    const id = body && typeof body === 'object' && 'id' in body ? body.id : data?.id;
+    return withId(id, async (runId, dataDir) => {
+      const result = await cancelRun(dataDir, runId);
+      return jsonResponse(result, result.ok ? 200 : result.error === 'not_running' ? 404 : 400);
+    });
+  }, 'POST');
+
+  app.api('/api/runs/files', (data) => withRun(data?.id, runFiles), 'GET');
+  app.api('/api/runs/diff', (data) => withRun(data?.id, async (run) => {
+    const result = await runDiff(run, data.file);
+    return jsonResponse(result, !result.ok && result.error === 'invalid_file' ? 400 : 200);
+  }), 'GET');
+
+  app.api('/api/action/followup', (data, ctx) => {
+    const payload = mergePayload(data, ctx);
+    return withRun(payload.run_id, async (run, dir) => {
+      const result = await followup(PLUGIN_ROOT, dir, run, payload, launcher);
+      return jsonResponse(result, result.ok ? 200 : 400);
+    });
+  }, 'POST');
+
+  app.api('/api/action/direct', async (data, ctx) => {
+    try {
+      const payload = mergePayload(data, ctx);
+      const result = await startDirectRun(PLUGIN_ROOT, resolveDataDir(), payload, launcher);
+      return jsonResponse(result, result.ok ? 200 : 400);
+    } catch (err) {
+      return jsonResponse({ ok: false, error: 'failed', message: (err as Error).message }, 500);
+    }
+  }, 'POST');
+
+  app.api('/api/config', async (data, ctx) => {
+    if (
+      ctx?.body !== undefined
+      && ctx.body !== null
+      && (typeof ctx.body !== 'object' || Array.isArray(ctx.body))
+    ) {
+      return jsonResponse({ ok: false, error: 'invalid_config', message: 'Config update body must be a JSON object' }, 400);
+    }
+
+    const payload = mergePayload(data, ctx);
+    const dataDir = resolveDataDir();
+    let config;
+    try {
+      config = updateRuntimeConfig(payload as ConfigPatch, { dataDir, pluginRoot: PLUGIN_ROOT });
+    } catch (err) {
+      return jsonResponse({ ok: false, error: 'invalid_config', message: (err as Error).message }, 400);
+    }
+
+    try {
+      invalidateDoctorCache();
+      const doctor = await runDoctor({ dataDir, pluginRoot: PLUGIN_ROOT });
+      return jsonResponse({ ok: true, config, doctor }, 200);
+    } catch (err) {
+      return jsonResponse({ ok: false, error: 'failed', message: (err as Error).message }, 500);
+    }
+  }, 'POST');
+
+  // --- Plugin Self-Update API ---
+  let updateInFlight: Promise<UpdateStatusPayload> | null = null;
+  let updateInstallInFlight: Promise<UpdateInstallResult> | null = null;
+  let updateInstallProgress: UpdateProgress | null = null;
+
+  async function updateStatus({ refresh = false }: { refresh?: boolean } = {}): Promise<UpdateStatusPayload> {
+    const dataDir = resolveDataDir();
+    const updateCachePath = getUpdateCacheFilePath(dataDir);
+    const currentVersion = readCurrentVersion(PLUGIN_ROOT);
+    const mode = detectInstallMode(PLUGIN_ROOT);
+    const noCheck = truthy(process.env.AGY_HUB_NO_UPDATE_CHECK || process.env.AGY_CODEX_NO_UPDATE_CHECK);
+    if (!refresh) {
+      const meta = readUpdateMeta(updateCachePath, currentVersion);
+      if (!meta.stale || noCheck) {
+        return noCheck ? { ...meta, ...mode, disabled: true } : { ...meta, ...mode };
+      }
+    }
+    if (!updateInFlight) {
+      updateInFlight = checkForUpdate({
+        updateCachePath,
+        currentVersion,
+        force: Boolean(refresh),
+      })
+        .then((res) => ({ ...res, ...mode }))
+        .finally(() => {
+          updateInFlight = null;
+        });
+    }
+    return updateInFlight;
+  }
+
+  async function installUpdate(targetVersion: string | null = null): Promise<UpdateInstallResult> {
+    const dataDir = resolveDataDir();
+    const updateCachePath = getUpdateCacheFilePath(dataDir);
+    const currentVersion = readCurrentVersion(PLUGIN_ROOT);
+    const mode = detectInstallMode(PLUGIN_ROOT);
+    if (!mode.can_self_update) {
+      return {
+        ok: false,
+        error: 'unsupported',
+        message: `Self-update is unavailable (${mode.install_mode})`,
+        ...mode,
+      };
+    }
+    if (!updateInstallInFlight) {
+      updateInstallProgress = {
+        active: true,
+        stage: 'checking',
+        version: targetVersion ? String(targetVersion).replace(/^v/i, '') : null,
+        loaded: 0,
+        total: null,
+        files_done: 0,
+        files_total: 0,
+        pct: 2,
+        updated_at: Date.now(),
+      };
+      updateInstallInFlight = installReleaseUpdate({
+        rootDir: PLUGIN_ROOT,
+        dataDir,
+        updateCachePath,
+        currentVersion,
+        targetVersion,
+        onProgress: (p) => {
+          updateInstallProgress = { active: true, ...p, updated_at: Date.now() };
+        },
+      })
+        .then((res) => {
+          updateInstallProgress = {
+            ...(updateInstallProgress || { pct: 100 }),
+            active: Boolean(res && res.ok && res.updated && res.restarting),
+            stage: res && res.updated ? 'restarting' : 'done',
+            version: (res && res.version) || (updateInstallProgress && updateInstallProgress.version) || null,
+            pct: 100,
+            updated_at: Date.now(),
+          };
+          return res;
+        })
+        .catch((err) => {
+          updateInstallProgress = {
+            ...(updateInstallProgress || { pct: 0 }),
+            active: false,
+            stage: 'error',
+            error: err instanceof Error ? err.message : String(err),
+            updated_at: Date.now(),
+          };
+          throw err;
+        })
+        .finally(() => {
+          updateInstallInFlight = null;
+        });
+    }
+    return updateInstallInFlight;
+  }
+
+  app.api('/api/update', async (data) => {
+    try {
+      return await updateStatus({ refresh: truthy(data?.refresh) });
+    } catch (err) {
+      return {
+        ...readUpdateMeta(getUpdateCacheFilePath(resolveDataDir()), readCurrentVersion(PLUGIN_ROOT)),
+        ...detectInstallMode(PLUGIN_ROOT),
+        error: 'failed',
+        message: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }, 'GET');
+
+  app.api('/api/update/progress', async () => (
+    updateInstallProgress || { active: false, stage: 'idle', pct: 0 }
+  ), 'GET');
+
+  app.api('/api/update/install', async (data) => {
+    try {
+      const targetVer = typeof data?.version === 'string' && data.version.trim() ? data.version.trim() : null;
+      const res = await installUpdate(targetVer);
+      if (res && res.ok && res.updated && res.restarting) {
+        setTimeout(() => {
+          process.exit(0);
+        }, 300);
+      }
+      return res;
+    } catch (err) {
+      return {
+        ok: false,
+        error: 'install_failed',
+        message: err instanceof Error ? err.message : String(err),
+        ...detectInstallMode(PLUGIN_ROOT),
+      };
+    }
+  }, 'POST');
+
+  const reconcileQuota = () => {
+    try {
+      syncQuotaGuard(quotaDataDir, PLUGIN_ROOT, cachedQuota);
+    } catch (err) {
+      console.error('Could not synchronize quota guard:', err);
+    }
+  };
+  reconcileQuota();
+  const timer = setInterval(reconcileQuota, 60_000).unref();
+  const close = app.close.bind(app);
+  app.close = async () => {
+    clearInterval(timer);
+    await close();
+  };
+  try {
+    const server = await app.run();
+    if (server instanceof EventEmitter) server.once('close', () => clearInterval(timer));
+  } catch (err) {
+    clearInterval(timer);
+    throw err;
+  }
+}
+
+if (!truthy(process.env.AGY_HUB_NO_SERVER || process.env.AGY_CODEX_NO_SERVER)) {
+  await startSidecarApp();
+}

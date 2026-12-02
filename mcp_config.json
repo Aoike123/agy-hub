@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "agy-hub": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/bin/run-node.cjs",
+        "${PLUGIN_ROOT}/dist/mcp/server.mjs"
+      ],
+      "env": {
+        "AGY_HUB_DEFAULT_SANDBOX": "workspace-write",
+        "AGY_HUB_TIMEOUT_SECONDS": "600"
+      }
+    }
+  }
+}

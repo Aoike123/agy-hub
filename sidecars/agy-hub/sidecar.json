@@ -1,0 +1,18 @@
+{
+  "command": "node",
+  "args": ["dist/main.mjs"],
+  "restart_policy": "always",
+  "display_name": "Agy Hub",
+  "description": "Multi-engine subagent hub for Antigravity: Responsibility Matrix, universal API gateways, Minimal DSH + Codex CLI upstream management, and live stream dashboard.",
+  "has_web_ui": true,
+  "ui_config": {
+    "display_name": "Agy Hub",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "Agy Hub"
+      }
+    ]
+  }
+}
