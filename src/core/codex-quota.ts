@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { createReadStream, existsSync } from 'node:fs';
+import { createReadStream, existsSync, readFileSync } from 'node:fs';
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -9,7 +9,7 @@ import type { Readable } from 'node:stream';
 import { isDeepStrictEqual } from 'node:util';
 import * as zlib from 'node:zlib';
 import { readCodexModelsCatalog } from './doctor.js';
-import { getCodexModelsCachePath, resolveCodexHome } from './paths.js';
+import { getCodexModelsCachePath, resolveCodexHome, resolveHostCodexHome } from './paths.js';
 import { buildBackendSpawnSpec, resolveBackendBinary } from './runtimes.js';
 import type { ModelCatalogEntry, UsageTotals } from './types.js';
 
@@ -133,6 +133,51 @@ export interface ReadCodexQuotaOptions {
   forceRefresh?: boolean;
   skipLive?: boolean;
   liveSnapshot?: LiveCodexRateLimits | null;
+  hostCodexHome?: string;
+}
+
+function readAuthAccountId(codexHome: string): string {
+  try {
+    const authPath = join(codexHome, 'auth.json');
+    if (!existsSync(authPath)) return '';
+    const auth = record(JSON.parse(readFileSync(authPath, 'utf8')));
+    const tokens = record(auth.tokens);
+    const direct = tokens.account_id ?? auth.account_id;
+    if (typeof direct === 'string' && direct.trim()) {
+      return direct.trim();
+    }
+    const idToken = typeof tokens.id_token === 'string' ? tokens.id_token : '';
+    const parts = idToken.split('.');
+    if (parts.length >= 2 && parts[1]) {
+      const payloadJson = Buffer.from(parts[1], 'base64url').toString('utf8');
+      const payload = record(JSON.parse(payloadJson));
+      const openaiAuth = record(payload['https://api.openai.com/auth']);
+      const claimId = openaiAuth.chatgpt_account_id;
+      if (typeof claimId === 'string' && claimId.trim()) {
+        return claimId.trim();
+      }
+    }
+  } catch {
+    // Missing or unreadable auth.json
+  }
+  return '';
+}
+
+export function resolveQuotaSessionDirs(
+  home: string,
+  env: NodeJS.ProcessEnv = process.env,
+  hostCodexHomeOverride?: string,
+): { dirs: string[]; accountId: string } {
+  const resolvedHome = resolve(home);
+  const accountId = readAuthAccountId(resolvedHome);
+  const dirs = [join(resolvedHome, 'sessions')];
+  if (!env.CODEX_HOME?.trim() && env.AGY_HUB_DISABLE_HOST_CODEX_SCAN !== '1' && accountId) {
+    const hostHome = resolve(hostCodexHomeOverride || resolveHostCodexHome());
+    if (hostHome.toLowerCase() !== resolvedHome.toLowerCase() && readAuthAccountId(hostHome) === accountId) {
+      dirs.push(join(hostHome, 'sessions'));
+    }
+  }
+  return { dirs, accountId };
 }
 
 const prices: Record<string, readonly [number, number, number]> = {
@@ -950,15 +995,20 @@ function summarize(
 
 const memoryFiles = new Map<string, RolloutFiles>();
 const scans = new Map<string, Promise<RolloutFiles>>();
-function readSessionFiles(dir: string): Promise<RolloutFiles> {
-  let pending = scans.get(dir);
+function readSessionFiles(dirs: string[]): Promise<RolloutFiles> {
+  const key = JSON.stringify(dirs);
+  let pending = scans.get(key);
   if (!pending) {
     const found: RolloutFiles = new Map();
-    pending = scan(dir, memoryFiles.get(dir) ?? new Map(), found).then(() => {
-      memoryFiles.set(dir, found);
+    const prev = memoryFiles.get(key) ?? new Map();
+    pending = (async () => {
+      for (const dir of dirs) {
+        await scan(dir, prev, found);
+      }
+      memoryFiles.set(key, found);
       return found;
-    }).finally(() => scans.delete(dir));
-    scans.set(dir, pending);
+    })().finally(() => scans.delete(key));
+    scans.set(key, pending);
   }
   return pending;
 }
@@ -966,6 +1016,7 @@ function readSessionFiles(dir: string): Promise<RolloutFiles> {
 const USAGE_LEDGER_VERSION = 2;
 
 type UsageLedger = {
+  accountId: string;
   byId: RolloutFiles;
   byPath: RolloutFiles;
   dirty: boolean;
@@ -986,13 +1037,14 @@ function validSample(value: unknown): value is Sample {
 }
 
 async function loadUsageLedger(path: string): Promise<UsageLedger> {
-  const ledger: UsageLedger = { byId: new Map(), byPath: new Map(), dirty: false, migrating: false, pending: Promise.resolve() };
+  const ledger: UsageLedger = { accountId: '', byId: new Map(), byPath: new Map(), dirty: false, migrating: false, pending: Promise.resolve() };
   try {
     const raw = record(JSON.parse(await readFile(path, 'utf8')));
     const version = raw.version;
     if ((version !== 1 && version !== USAGE_LEDGER_VERSION) || !raw.rollouts || typeof raw.rollouts !== 'object' || Array.isArray(raw.rollouts)) {
       throw new SyntaxError('Invalid usage ledger');
     }
+    ledger.accountId = typeof raw.account_id === 'string' ? raw.account_id.trim() : '';
     const migrating = version < USAGE_LEDGER_VERSION;
     for (const [id, value] of Object.entries(raw.rollouts)) {
       const row = record(value);
@@ -1011,6 +1063,7 @@ async function loadUsageLedger(path: string): Promise<UsageLedger> {
     }
   } catch (error) {
     if (error instanceof SyntaxError) {
+      ledger.accountId = '';
       ledger.byId.clear();
       ledger.byPath.clear();
       ledger.dirty = true;
@@ -1026,9 +1079,20 @@ function preferRollout(candidate: FileCache, current: FileCache): boolean {
   return candidate.mtimeMs > current.mtimeMs;
 }
 
-async function scanUsageLedger(ledger: UsageLedger, path: string, dir: string, now: number): Promise<RolloutFiles> {
+async function scanUsageLedger(ledger: UsageLedger, path: string, dirs: string[], now: number, accountId: string): Promise<RolloutFiles> {
+  if (accountId && ledger.accountId && ledger.accountId !== accountId) {
+    ledger.byId.clear();
+    ledger.byPath.clear();
+    ledger.accountId = accountId;
+    ledger.dirty = true;
+  } else if (accountId && !ledger.accountId) {
+    ledger.accountId = accountId;
+    ledger.dirty = true;
+  }
   const found: RolloutFiles = new Map();
-  await scan(dir, ledger.byPath, found);
+  for (const dir of dirs) {
+    await scan(dir, ledger.byPath, found);
+  }
   const next = new Map(ledger.byId);
   const cutoff = now - 400 * DAY;
   for (const [id, previous] of next) {
@@ -1056,7 +1120,11 @@ async function scanUsageLedger(ledger: UsageLedger, path: string, dir: string, n
   if (ledger.dirty) {
     const rollouts = Object.fromEntries(Array.from(next, ([id, { path: p, size, mtimeMs, firstTime, samples }]) =>
       [id, { path: p, size, mtimeMs, firstTime, samples }]));
-    await writeLedgerJson(path, { version: USAGE_LEDGER_VERSION, rollouts });
+    await writeLedgerJson(path, {
+      version: USAGE_LEDGER_VERSION,
+      ...(ledger.accountId ? { account_id: ledger.accountId } : {}),
+      rollouts,
+    });
     ledger.dirty = false;
     ledger.migrating = false;
   }
@@ -1064,7 +1132,7 @@ async function scanUsageLedger(ledger: UsageLedger, path: string, dir: string, n
 }
 
 const usageLedgers = new Map<string, Promise<UsageLedger>>();
-async function readUsageLedger(dataDir: string, dir: string, now: number): Promise<RolloutFiles> {
+async function readUsageLedger(dataDir: string, dirs: string[], now: number, accountId: string): Promise<RolloutFiles> {
   const path = resolve(dataDir, 'usage-ledger.json');
   let loading = usageLedgers.get(path);
   if (!loading) {
@@ -1072,7 +1140,7 @@ async function readUsageLedger(dataDir: string, dir: string, now: number): Promi
     usageLedgers.set(path, loading);
   }
   const ledger = await loading;
-  const pending = ledger.pending.then(() => scanUsageLedger(ledger, path, dir, now));
+  const pending = ledger.pending.then(() => scanUsageLedger(ledger, path, dirs, now, accountId));
   ledger.pending = pending.then(() => {}, () => {});
   return pending;
 }
@@ -1082,8 +1150,8 @@ export async function readCodexQuota(now = Date.now(), options: ReadCodexQuotaOp
     ? options.liveSnapshot
     : (options.skipLive ? null : readLiveCodexRateLimits(options));
   const home = resolveCodexHome(process.env, options.dataDir);
-  const dir = join(home, 'sessions');
-  const rollouts = options.dataDir ? readUsageLedger(options.dataDir, dir, now) : readSessionFiles(dir);
+  const { dirs, accountId } = resolveQuotaSessionDirs(home, process.env, options.hostCodexHome);
+  const rollouts = options.dataDir ? readUsageLedger(options.dataDir, dirs, now, accountId) : readSessionFiles(dirs);
   const [found, live] = await Promise.all([rollouts, liveQuery]);
   const snapshots = options.dataDir ? await readLedger(options.dataDir, live) : [];
   if (live && !snapshots.some((s) => s.observed_at === live.observed_at && isDeepStrictEqual(s, live))) {

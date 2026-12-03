@@ -230,3 +230,62 @@ test('custom responsibility templates persist across saves, edits, and preset sw
   assert.equal(switched.custom_templates.length, 1);
   assert.equal(loadResponsibilities(dir).custom_templates[0].rules.some((r) => r.id === 'extra-dsh'), true);
 });
+
+test('codex quota merges host sessions for the same account, isolates different accounts, and resets on switch', async (t) => {
+  const { readCodexQuota } = await import('../dist/core/codex-quota.js');
+  const prevCodexHome = process.env.CODEX_HOME;
+  const prevDisableScan = process.env.AGY_HUB_DISABLE_HOST_CODEX_SCAN;
+  delete process.env.CODEX_HOME;
+  delete process.env.AGY_HUB_DISABLE_HOST_CODEX_SCAN;
+  t.after(() => {
+    if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome;
+    if (prevDisableScan === undefined) delete process.env.AGY_HUB_DISABLE_HOST_CODEX_SCAN;
+    else process.env.AGY_HUB_DISABLE_HOST_CODEX_SCAN = prevDisableScan;
+  });
+
+  const root = fixture(t);
+  const dataDir = join(root, 'data');
+  const pluginCodex = join(dataDir, 'homes', 'codex');
+  const hostCodex = join(root, 'host-codex');
+  mkdirSync(join(pluginCodex, 'sessions'), { recursive: true });
+  mkdirSync(join(hostCodex, 'sessions'), { recursive: true });
+
+  const writeRollout = (baseDir, file, sessionId, ts, usedPercent) => {
+    const resetsAt = Math.floor((Date.parse('2026-12-09T00:00:00.000Z')) / 1000);
+    const lines = [
+      JSON.stringify({ timestamp: ts, type: 'session_meta', payload: { id: sessionId } }),
+      JSON.stringify({ timestamp: ts, type: 'turn_context', payload: { model: 'gpt-6.2-astra' } }),
+      JSON.stringify({
+        timestamp: ts,
+        type: 'event_msg',
+        payload: {
+          type: 'token_count',
+          info: { total_token_usage: { input_tokens: 1_000_000, cached_input_tokens: 0, output_tokens: 0, reasoning_output_tokens: 0 } },
+          rate_limits: { limit_id: 'codex', plan_type: 'prolite', secondary: { window_minutes: 10080, used_percent: usedPercent, resets_at: resetsAt } },
+        },
+      }),
+    ];
+    writeFileSync(join(baseDir, 'sessions', file), lines.join('\n') + '\n');
+  };
+
+  writeFileSync(join(pluginCodex, 'auth.json'), JSON.stringify({ tokens: { account_id: 'acct-shared' } }));
+  writeFileSync(join(hostCodex, 'auth.json'), JSON.stringify({ tokens: { account_id: 'acct-shared' } }));
+  writeRollout(pluginCodex, 'p1.jsonl', 'sess-plugin', '2026-12-02T10:00:00.000Z', 2);
+  writeRollout(hostCodex, 'h1.jsonl', 'sess-host', '2026-12-02T11:00:00.000Z', 4);
+  // Duplicate session ID across both dirs must only count once
+  writeRollout(hostCodex, 'dup.jsonl', 'sess-plugin', '2026-12-02T10:00:00.000Z', 2);
+
+  const now = Date.parse('2026-12-03T01:00:00.000Z');
+  const merged = await readCodexQuota(now, { dataDir, skipLive: true, hostCodexHome: hostCodex });
+  assert.equal(merged.cycles.length, 1);
+  assert.equal(merged.cycles[0].spend_usd, 16);
+  assert.equal(merged.cycles[0].capacity_usd, 400);
+
+  // Switching plugin to a different account clears stale ledger rollouts and excludes host sessions
+  writeFileSync(join(pluginCodex, 'auth.json'), JSON.stringify({ tokens: { account_id: 'acct-other' } }));
+  const isolated = await readCodexQuota(now, { dataDir, skipLive: true, hostCodexHome: hostCodex });
+  assert.equal(isolated.cycles.length, 1);
+  assert.equal(isolated.cycles[0].spend_usd, 8);
+  assert.equal(isolated.cycles[0].capacity_usd, 400);
+});

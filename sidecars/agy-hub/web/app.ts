@@ -484,13 +484,15 @@ async function boot(): Promise<void> {
       '  <aside class="master-pane">',
       `    <div id="region-bar">${renderTopBar(state, t)}</div>`,
       '    <div id="region-update-banner" class="update-banner" role="status" data-testid="update-banner" hidden></div>',
-      `    <div id="region-strip"${state.activeTab === 'engines' ? '' : ' hidden'}>${renderStatusStrip(state, t)}</div>`,
       `    <div class="pane" id="pane-live" role="tabpanel" aria-labelledby="tab-live"${state.activeTab === 'live' ? '' : ' hidden'}>`,
       '      <div id="region-quota-banner" class="update-banner is-err" role="status" data-testid="quota-guard-banner" hidden></div>',
       `      <div id="region-filters">${renderLiveFilters(state, t)}</div>`,
       `      <div id="region-session-list">${renderSessionTree(state, t)}</div>`,
       '    </div>',
-      `    <div class="pane" id="pane-engines" role="tabpanel" aria-labelledby="tab-engines" data-testid="engines-pane"${state.activeTab === 'engines' ? '' : ' hidden'}>${renderEnginesPane(state, t)}</div>`,
+      `    <div class="pane" id="pane-engines" role="tabpanel" aria-labelledby="tab-engines" data-testid="engines-pane"${state.activeTab === 'engines' ? '' : ' hidden'}>`,
+      `      <div id="region-strip">${renderStatusStrip(state, t)}</div>`,
+      `      <div id="region-engines-body">${renderEnginesPane(state, t)}</div>`,
+      '    </div>',
       `    <div class="pane" id="pane-config" role="tabpanel" aria-labelledby="tab-config" data-testid="config-pane"${state.activeTab === 'config' ? '' : ' hidden'}>${renderConfigPane(state, t)}</div>`,
       `    <div class="pane" id="pane-stats" role="tabpanel" aria-labelledby="tab-stats" data-testid="stats-pane"${state.activeTab === 'stats' ? '' : ' hidden'}>${renderStatsPane(state, t)}</div>`,
       `    <div id="region-live-footer">${renderLiveFooter(state, t)}</div>`,
@@ -887,7 +889,6 @@ async function boot(): Promise<void> {
     const barHtml = renderTopBar(state, t);
     patchRegion(getElById('region-bar'), barHtml, `${state.activeTab}:${state.doctorLoading}:${state.activeCount}:${state.lang}`);
 
-    stripEl.hidden = state.activeTab !== 'engines';
     if (!forceInteractive && isFocusedWithin(stripEl)) {
       deferredStripPatch = true;
     } else {
@@ -922,13 +923,14 @@ async function boot(): Promise<void> {
     const liveFootHtml = renderLiveFooter(state, t);
     patchRegion(getElById('region-live-footer'), liveFootHtml, liveFootHtml);
 
-    if (state.activeTab === 'engines' && paneEngines) {
-      if (!forceInteractive && isFocusedWithin(paneEngines)) {
+    const enginesBody = getElById('region-engines-body');
+    if (state.activeTab === 'engines' && enginesBody) {
+      if (!forceInteractive && isFocusedWithin(enginesBody)) {
         deferredEnginesPatch = true;
       } else {
         deferredEnginesPatch = false;
         const enginesHtml = renderEnginesPane(state, t);
-        patchRegion(paneEngines, enginesHtml, enginesHtml);
+        patchRegion(enginesBody, enginesHtml, enginesHtml);
       }
     }
 

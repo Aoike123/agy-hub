@@ -157,8 +157,11 @@ export function renderStatusStrip(state: AppState, t: Translator): string {
   return [
     '<section class="conc-band" data-testid="controls-panel">',
     '  <div class="conc-band-head">',
-    `    <button type="button" class="strip-status-btn${alertText ? ' is-alert' : ''}" data-action="${actionAttr}" data-testid="doctor-badge" data-status="${esc(statusAttr)}" data-quota-paused="${quotaPaused}"${alertText && issueCount > 0 ? ` aria-expanded="${state.stripIssuesOpen}"` : ''}><span class="conc-dot ${dotCls}" aria-hidden="true"></span><span class="num">${esc(statusLabel)}</span>${alertText && issueCount > 0 ? `<span class="strip-chev${state.stripIssuesOpen ? ' is-open' : ''}">${CHEV_DOWN_SVG}</span>` : ''}</button>`,
-    totalLive > 0 ? `<div class="conc-inline-pills">${liveChips}</div>` : '',
+    `    <h2 class="conc-title">${esc(t('enginesTitle'))}</h2>`,
+    '    <div class="conc-band-right">',
+    totalLive > 0 ? `      <div class="conc-inline-pills">${liveChips}</div>` : '',
+    `      <button type="button" class="strip-status-btn${alertText ? ' is-alert' : ''}" data-action="${actionAttr}" data-testid="doctor-badge" data-status="${esc(statusAttr)}" data-quota-paused="${quotaPaused}"${alertText && issueCount > 0 ? ` aria-expanded="${state.stripIssuesOpen}"` : ''}><span class="conc-dot ${dotCls}" aria-hidden="true"></span><span class="num">${esc(statusLabel)}</span>${alertText && issueCount > 0 ? `<span class="strip-chev${state.stripIssuesOpen ? ' is-open' : ''}">${CHEV_DOWN_SVG}</span>` : ''}</button>`,
+    '    </div>',
     '  </div>',
     issuesPanelHtml,
     '</section>',

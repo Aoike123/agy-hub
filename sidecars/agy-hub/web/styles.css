@@ -541,6 +541,11 @@ button:disabled { opacity: .52; cursor: default; transform: none; }
   margin-top: 16px;
   padding-top: 14px;
 }
+.pane > .pane-sec:first-child {
+  border-top: 0;
+  margin-top: 0;
+  padding-top: 0;
+}
 
 h2 {
   font-size: 12px;
@@ -984,7 +989,7 @@ h2 .hint {
 }
 .stats-sec-first {
   border-top: 0;
-  padding-top: 4px;
+  padding-top: 0;
 }
 .stats-sec-head {
   display: flex;
@@ -3543,7 +3548,7 @@ details[open] > summary .chev { transform: rotate(90deg); }
 }
 
 .conc-band {
-  padding: 9px 14px;
+  padding: 0 0 10px;
   background: transparent;
   border-bottom: 1px solid var(--line);
   flex: none;
@@ -3555,6 +3560,16 @@ details[open] > summary .chev { transform: rotate(90deg); }
   gap: 8px;
   font-size: 12px;
   color: var(--dim);
+}
+.conc-title {
+  margin: 0;
+}
+.conc-band-right {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 .strip-status-btn {
   display: inline-flex;
@@ -3598,7 +3613,7 @@ details[open] > summary .chev { transform: rotate(90deg); }
 
 /* Engines tab */
 .eng-sec {
-  padding: 13px 14px;
+  padding: 14px 0;
   border-bottom: 1px solid var(--line);
 }
 .eng-head {
@@ -4721,7 +4736,7 @@ select, option {
   gap: 7px;
 }
 .stats-eng-bar {
-  padding: 10px 14px 2px;
+  padding: 0 0 12px;
 }
 /* Dot-matrix volume meters */
 .vol-list {
