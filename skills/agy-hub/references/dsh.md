@@ -1,11 +1,12 @@
-# DSH 引擎与多服务商模型调度规范
+# DSH Engine & Multi-Provider Dispatch Guidelines
 
-1. **适用能力**：DSH 以精简无头模式依托本机标准 Node.js（>= 20）运行，原生承载侧栏「DSH 引擎 -> 内置服务商接入」中配置的 DeepSeek、Anthropic 及 OpenAI 兼容服务商与开放模型。
-2. **调用参数**：
-   - 指定 `backend="dsh"` 即可走默认网关与默认模型；若规则标注「自动选模」或需挑选特定开放模型，可先调 `delegate_doctor` 查看 `models_catalog` 中用户已勾选开放的模型再传入 `model`（也可按需显式传 `gateway`）。
-   - 若用户已在分工规则中写定模型或思考深度，底座会自动按面板配置执行。
-3. **权限与续改**：
-   - 源码调研 / 风险排查 / 只读 Code Review 传 `sandbox="read-only"`；
-   - 编码 / 修复 / 局部验收闭环传 `sandbox="workspace-write"`；
-   - 追问与返工传入 `SESSION_ID`。
-4. **等待与错误处理**：主控调用 `delegate_start`，后台执行一次 `wait_command`，收到 `task_id` 后等待宿主退出通知。供应商因策略拒绝时停止，不重试、不改派。保留明确指定的引擎与职责。
+1. **Capabilities**: DSH runs in minimal headless mode under standard Node.js (>= 20), serving DeepSeek, Anthropic, and OpenAI-compatible providers configured under `Engines -> DSH -> Providers`.
+2. **Parameters**:
+   - Pass `backend="dsh"` to use the default gateway and model; when auto-selecting or targeting a specific model, check enabled models in `delegate_doctor`'s `models_catalog` and pass `model` (plus `gateway` if needed).
+   - Model and reasoning effort pinned in Responsibility Matrix rules are applied automatically.
+   - Write `PROMPT` in concise English engineering style (append `Reply in Chinese.` for Chinese conversations).
+3. **Permissions & Follow-ups**:
+   - `sandbox="read-only"` for codebase scanning, risk inspection, and read-only code review;
+   - `sandbox="workspace-write"` for implementation, fixes, and local verification;
+   - Pass `SESSION_ID` for follow-ups and rework.
+4. **Waiting & Error Handling**: Call `delegate_start`, run `wait_command` once in background, and wait for the exit notification. If a benign local engineering task is declined by an upstream policy filter, clarify technical scope and narrow target files (at most 2 attempts); stop and report if still declined (read-only tasks may fall back locally to the main assistant). Honor explicit engine and role assignments.

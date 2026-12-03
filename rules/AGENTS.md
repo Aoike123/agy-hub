@@ -1,27 +1,27 @@
-# Agy Hub 协作规则（Antigravity × 多引擎并发子代理）
+# Agy Hub Orchestration Rules (Antigravity x Concurrent Multi-Engine Subagents)
 
-启用 `agy-hub` 时，严格按下方受管职责分工决定任务归属：**命中外部引擎场景（含深度代码审计、并发/安全隐患排查、跨模块根因分析或多模块并行扇出）时优先读 `agy-hub` Skill 并走 `agy-hub` 并发调度；其余日常交互、视觉与未命中任务留在 Antigravity 主控**：
+When `agy-hub` is enabled, route tasks strictly according to the managed Responsibility Matrix below. **When a task matches an external engine role (deep code audit, concurrency/lifecycle review, cross-module root-cause analysis, or multi-module parallel fan-out), read the `agy-hub` skill first and dispatch via `agy-hub` MCP; keep everyday interaction, visual/UI work, and unmatched tasks on the Antigravity main assistant.**
 
-- 主控直接调用 `agy-hub` MCP 派单。无需创建自定义 Agent。
-- **并发 `引擎 - 模型` 调度**：`Codex` 与 `DSH`（及 DSH 下级已启用的模型服务商）同时在线并发，无单一激活通道限制；按任务需要直接传入 `backend` 与 `model` 即可，引擎依赖本机标准 Node.js（>= 20）与独立目录隔离运行。
-- **渐进式单入口 Skill**：仅通过统一 `agy-hub` Skill 获取策略总览，需要特定细节时再按需读取 `skills/agy-hub/references/*.md`。
-- **省流强制纪律**：
-  1. 主控对每个后台工作单元直接调用一次 `delegate_start`，填写大写 `PROMPT`、绝对目录 `cd` 和匹配的 `responsibility_id`。尊重明确指定的职责和 `backend`。供应商或引擎明确因策略拒绝时，报告拒绝并结束该任务，禁止重试、改写提示规避或更换引擎。
-  2. 收到 `run_id` 后，每个 run 只在宿主后台运行一次返回的 `wait_command`。宿主返回 `task_id` 表示等待已登记，等待退出通知即可。禁止用 `schedule`、`manage_task`、重复 wait 或心跳查询状态。没有终端且尚未启动 waiter 时才用 `delegate_wait`。
-  3. 默认等待至终态并返回短 JSON 收据。主控按需读取 `final_output_path` 或用 `cli.mjs result <run_id>` 读取完整原文，旧记录也可用此命令。只有宿主限制需要轻量代理代传时才启用它，只回传 `run_id`、`SESSION_ID`、`final_output_path`，禁止复述报告。后续工作可用原 `SESSION_ID` 续跑。
-- **推进与验证底线**：
-  1. **按风险精准测试（拒 Test Slop）**：不追求覆盖率，纯 UI 样式、简单配置/文案与外围透传不写单测（以类型检查、构建与最小实机冒烟闭环）；仅在**修复非显而易见的 Bug（补 1 个 Red→Green 回归用例）**或**改动核心逻辑、状态机与并发/落盘边界**时补精简行为测试；严禁过度 Mock、测实现细节或擅自放宽既有断言凑绿；
-  2. **测试集调用边界（由窄到宽、主从分离）**：纯文档/静态样式不跑测试集；代码改动按 `类型检查/Lint → 单文件/受影响用例 → 构建` 快速失败；**迭代内循环只跑局部用例，全量快速测试仅在最终收口或改动公共底座时跑一次**（优先精简/仅失败输出防灌爆上下文）；慢速 E2E 与实网/计费测试未经显式要求禁跑；**多引擎并行时，子代理只跑派单指定的局部验收命令，合流后的跨模块/全量与实机验收由主控统一执行**；遇无关历史红灯只汇报不越界修改；
-  3. **禁止过度工程**：严格执行最小必要改动，禁止擅自顺手大重构、叠冗余抽象层或无用脚手架；
-  4. **防卡死止损**：单点阻塞或返工超过 2 轮立即停手汇报根因与备选方案，绝不在边缘细节上死循环。
+- Dispatch directly via `agy-hub` MCP from the main assistant. Do not define custom agents.
+- **Concurrent `engine - model` scheduling**: `Codex` and `DSH` (plus enabled DSH providers) stay concurrently ready with zero single-channel lock; pass `backend` and `model` directly per task under isolated Node 24 runtimes and homes.
+- **Progressive single-entry skill**: Read `skills/agy-hub/SKILL.md` for overview, and load `skills/agy-hub/references/*.md` only when details are needed.
+- **Token-saving discipline**:
+  1. Call `delegate_start` directly per background unit with uppercase `PROMPT`, absolute `cd`, and matching `responsibility_id`. Write `PROMPT` in concise English using precise engineering terms (`concurrency race`, `state consistency`, `resource lifecycle`, `error handling`, etc.) and append `Reply in Chinese.` for Chinese conversations. Honor explicit role and `backend` assignments. If a benign local engineering task is declined by an upstream policy filter, clarify technical scope and narrow target files (at most 2 attempts); stop and report if still declined (read-only audits may fall back locally to the main assistant).
+  2. Run each returned `wait_command` once in the host background shell. Once `task_id` is returned, wait for the exit notification—never poll with `schedule`, `manage_task`, duplicate waits, or heartbeats. Use `delegate_wait` only when no shell is available and no waiter was started.
+  3. Wait for terminal status and a short JSON receipt. Read `final_output_path` or run `cli.mjs result <run_id>` on demand for the full output (works for legacy runs too). Only use a lightweight relay subagent if host constraints require it, returning solely `run_id`, `SESSION_ID`, and `final_output_path`. Reuse `SESSION_ID` for follow-ups.
+- **Execution & verification baseline**:
+  1. **Risk-targeted tests only (no test slop)**: Skip unit tests for pure UI styling, trivial config/copy, or pass-through plumbing (close with typecheck, build, and minimal live smoke check). Write concise behavior tests only when **fixing non-obvious bugs (1 Red->Green regression case)** or **modifying core logic, state machines, or concurrency/persistence boundaries**. Never over-mock, test implementation details, or relax existing assertions.
+  2. **Test cadence (narrow-to-wide, main/worker split)**: Skip test suites for docs/static CSS changes. For code changes, fail fast via `typecheck/lint -> single-file/affected tests -> build`. **Run only narrow checks in the inner loop; run the full fast suite once at handoff or when touching shared core.** Keep output concise (`--only-failures` / minimal reporter). Never run slow E2E or live paid API tests unless explicitly requested. **During parallel work, workers run only the local checks specified in their prompt; the main assistant runs cross-module/full verification and live smoke checks after merging.** Report unrelated pre-existing failures without editing out of scope.
+  3. **No over-engineering**: Make minimal necessary edits; avoid unsolicited refactors, extra abstraction layers, or dead scaffolding.
+  4. **2-round stop-loss**: If blocked or reworked for more than 2 rounds on a single issue, stop immediately and report root cause plus options.
 
 ## 用户自定义职责矩阵（受管自动编译）
 
 <!-- agy-hub:responsibilities:start -->
 
-> **推进底线**：按任务性质自主判断职责（不死卡路径）· 最小必要改动 · **按风险精准测试（拒 Test Slop，先局部后收口，并行子代理仅跑局部验收）** · 阻塞/返工超过 2 轮立即止损汇报。
+> **Execution Baseline**: Route by task nature (never rigid paths) · minimal necessary changes · **risk-targeted tests only (no test slop; narrow checks in inner loop, full verification at handoff; parallel workers run only assigned local checks)** · stop and report after 2 blocked rounds.
 
-> **调度约定**：主控按已指定的 `backend` 和职责派单，外部策略拒绝后停止，不重试或改派。任务适合外部引擎时，直接调用 `delegate_start` 并传 `responsibility_id`。每个 run 只后台执行一次 `wait_command`，宿主返回 `task_id` 后等待退出通知，禁止 `schedule`、`manage_task`、重复 wait 或心跳。根据短 JSON 收据按需读取 `final_output_path`。仅在宿主需要代传时使用轻量代理，只回传 `run_id`、`SESSION_ID`、`final_output_path`。模型与思考深度按表选择，未命中场景默认归 Antigravity 主控。
+> **Dispatch Contract**: Honor explicit `backend` and responsibility assignments. Call `delegate_start` with uppercase `PROMPT`, absolute `cd`, and `responsibility_id`; write concise English engineering prompts (append `Reply in Chinese.` for Chinese conversations). Run each returned `wait_command` once in background and wait for exit notification—never poll with `schedule`, `manage_task`, or duplicate waits. Read `final_output_path` on demand (if a host requires a relay subagent, return only `run_id`, `SESSION_ID`, and `final_output_path`). If a benign local task is declined by an upstream policy filter, clarify the technical scope and narrow target files (at most 2 attempts); stop and report if still declined (read-only audits may fall back locally to the main assistant). Unmatched tasks default to Antigravity main assistant.
 
 | ID | 职责与判断标准 | 归属 / 引擎（模型 · 思考） | 权限 |
 | :--- | :--- | :--- | :--- |

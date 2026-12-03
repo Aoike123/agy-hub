@@ -381,7 +381,7 @@ function buildRecoveryHint(
   if (isProviderPolicyRefusal(msg)) {
     return {
       retryable: false,
-      recovery_hint: 'The provider declined this request under its content policy. Report the provider response to the caller.',
+      recovery_hint: 'The provider declined this request under its content policy. For benign local engineering tasks, clarify the technical scope and narrow target files (at most 2 attempts) or complete read-only inspection locally; stop and report if still declined.',
     };
   }
   if (ctx.status === 'timeout' || /\btimed\s*out\b/i.test(msg)) {

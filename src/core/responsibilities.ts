@@ -598,16 +598,16 @@ export function compileAgentsRoutingBlock(config: ResponsibilityConfig, _dataDir
   const usagePriority: UsagePriority = config.usage_priority && ALLOWED_USAGE_PRIORITIES.has(config.usage_priority)
     ? config.usage_priority
     : 'matrix';
-  const baselineCallout = '> **推进底线**：按任务性质自主判断职责（不死卡路径）· 最小必要改动 · **按风险精准测试（拒 Test Slop，先局部后收口，并行子代理仅跑局部验收）** · 阻塞/返工超过 2 轮立即止损汇报。';
+  const baselineCallout = '> **Execution Baseline**: Route by task nature (never rigid paths) · minimal necessary changes · **risk-targeted tests only (no test slop; narrow checks in inner loop, full verification at handoff; parallel workers run only assigned local checks)** · stop and report after 2 blocked rounds.';
   const priorityCallout = usagePriority === 'antigravity'
-    ? '> **临时算力优先级：Antigravity 主控**。当本次调用及所选职责均未指定引擎时，常规开发、改造与排查优先由主控完成。'
+    ? '> **Temporary Usage Priority: Antigravity Main Assistant**. When neither the call nor matched rule specifies an engine, prefer handling routine development, edits, and debugging in the main assistant.'
     : usagePriority === 'codex'
-      ? '> **临时算力优先级：Codex**。当本次调用及所选职责均未指定引擎时，后台、重构、排查与审查任务优先走 `codex`。'
+      ? '> **Temporary Usage Priority: Codex**. When neither the call nor matched rule specifies an engine, prefer routing backend, refactoring, debugging, and review tasks to `codex`.'
       : usagePriority === 'dsh'
-        ? '> **临时算力优先级：DSH**。当本次调用及所选职责均未指定引擎时，后台、调研与常规改造任务优先走 `dsh`。'
+        ? '> **Temporary Usage Priority: DSH**. When neither the call nor matched rule specifies an engine, prefer routing background, research, and routine implementation tasks to `dsh`.'
         : '';
-  const fallbackLabel = config.fallback_owner === 'subagent' ? '并发引擎子代理' : 'Antigravity 主控';
-  const dispatchCallout = `> **调度约定**：主控按已指定的 \`backend\` 和职责派单，外部策略拒绝后停止，不重试或改派。任务适合外部引擎时，直接调用 \`delegate_start\` 并传 \`responsibility_id\`。每个 run 只后台执行一次 \`wait_command\`，宿主返回 \`task_id\` 后等待退出通知，禁止 \`schedule\`、\`manage_task\`、重复 wait 或心跳。根据短 JSON 收据按需读取 \`final_output_path\`。仅在宿主需要代传时使用轻量代理，只回传 \`run_id\`、\`SESSION_ID\`、\`final_output_path\`。模型与思考深度按表选择，未命中场景默认归 ${fallbackLabel}。`;
+  const fallbackLabel = config.fallback_owner === 'subagent' ? 'concurrent engine subagent' : 'Antigravity main assistant';
+  const dispatchCallout = `> **Dispatch Contract**: Honor explicit \`backend\` and responsibility assignments. Call \`delegate_start\` with uppercase \`PROMPT\`, absolute \`cd\`, and \`responsibility_id\`; write concise English engineering prompts (append \`Reply in Chinese.\` for Chinese conversations). Run each returned \`wait_command\` once in background and wait for exit notification—never poll with \`schedule\`, \`manage_task\`, or duplicate waits. Read \`final_output_path\` on demand (if a host requires a relay subagent, return only \`run_id\`, \`SESSION_ID\`, and \`final_output_path\`). If a benign local task is declined by an upstream policy filter, clarify the technical scope and narrow target files (at most 2 attempts); stop and report if still declined (read-only audits may fall back locally to the main assistant). Unmatched tasks default to ${fallbackLabel}.`;
   const hasAnyGlobs = activeRules.some((r) => r.path_globs.length > 0);
   const lines = [
     baselineCallout,

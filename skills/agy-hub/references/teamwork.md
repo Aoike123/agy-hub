@@ -1,6 +1,6 @@
-# 多引擎并发协同与 Worktree 隔离规范
+# Multi-Engine Parallel Collaboration & Worktree Isolation
 
-1. **遵循动态分工矩阵**：拆解前先核对 `rules/AGENTS.md` 中的受管分工规则；前端 UI 样式、浏览器实机验收与合流收口留在主控，后端/核心逻辑、定向回归用例、源码梳理与异构 Review 可交由多个引擎并发执行。
-2. **并发派单**：主控按指定引擎和职责为各工作单元分别调用 `delegate_start`，每个 run 在宿主后台登记一次 `wait_command`。收到 `task_id` 后处理其他工作，等待宿主退出通知。各单元按短收据交付，主控按需读取 `final_output_path`。
-3. **Git Worktree 与局部验证隔离**：并行写代码时，每个并行子代理必须分配独立的 Git Worktree 绝对路径作为 `cd`，设置 `source="teamwork"` 与对应的 `responsibility_id`；Worktree 仅隔离文件系统，不隔离本机端口与共享状态，因此**并行子代理只跑派单指定的局部类型检查与单文件/受影响用例，严禁并发拉起全量集成、占端口服务或慢速 E2E**。
-4. **返工与主控合流收口**：每个分支任务完成后核对 `changed_files` 未越界且未弱化既有断言；局部验收未过时带原 `SESSION_ID` 原地续改（超 2 轮即止损）；全部并行分支合流后，由**主控统一执行一次**构建、受影响/全量快速测试与必要的实机验收。
+1. **Follow the Responsibility Matrix**: Review `rules/AGENTS.md` before splitting work. Keep UI styling, live browser verification, and final integration in the main assistant; fan out backend/core modules, targeted regression tests, codebase scans, and cross-reviews to concurrent engines.
+2. **Parallel Dispatch**: Call `delegate_start` per work unit with concise English engineering `PROMPT`s (append `Reply in Chinese.` for Chinese conversations), honoring explicit engine and role assignments, and register one background `wait_command` per run. Continue other work or wait for exit notifications, and read `final_output_path` on demand.
+3. **Git Worktree & Test Scope Isolation**: For parallel code edits, assign each worker an isolated Git worktree absolute path as `cd` with `source="teamwork"` and matching `responsibility_id`. Worktrees isolate files only—not local ports or shared state—so **parallel workers must run only the local typecheck and single-file/affected tests specified in their prompt, never full integration suites, port-binding servers, or slow E2E**.
+4. **Rework & Main-Assistant Handoff**: Verify each branch's `changed_files` stay within bounds without weakening existing assertions. Pass `SESSION_ID` to fix local failures in place (stop after 2 failed rounds). Once all branches merge, run **one** unified build, affected/full fast suite, and live verification in the main assistant.
