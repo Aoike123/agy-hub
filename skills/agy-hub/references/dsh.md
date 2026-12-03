@@ -9,4 +9,4 @@
    - `sandbox="read-only"` for codebase scanning, risk inspection, and read-only code review;
    - `sandbox="workspace-write"` for implementation, fixes, and local verification;
    - Pass `SESSION_ID` for follow-ups and rework.
-4. **Waiting & Error Handling**: Call `delegate_start`, run `wait_command` once in background, and wait for the exit notification. If a benign local engineering task is declined by an upstream policy filter, clarify technical scope and narrow target files (at most 2 attempts); stop and report if still declined (read-only tasks may fall back locally to the main assistant). Honor explicit engine and role assignments.
+4. **Waiting & Error Handling**: Call `delegate_start`, run `wait_command` once in background, and wait for the exit notification. If a benign local engineering task is declined by an upstream policy filter, clarify technical scope and narrow target files (at most 2 attempts); pause and report if still declined (read-only tasks may fall back locally to the main assistant). Honor explicit engine and role assignments.
