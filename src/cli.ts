@@ -7,8 +7,8 @@ import { assertSafeRunId, getPendingDirPath, resolveDataDir, resolvePluginRoot }
 import { executeRun, waitForRun } from './core/runner.js';
 import { checkAllRuntimesStatus } from './core/runtime-updater.js';
 import { installOrUpgradeBackend, removeManagedBackend } from './core/runtimes.js';
-import { ALLOWED_REASONING_EFFORTS, ALLOWED_SANDBOXES } from './core/config.js';
-import { BACKEND_IDS, type BackendId, type ReasoningEffort, type SandboxMode } from './core/types.js';
+import { ALLOWED_DSH_SESSION_MODES, ALLOWED_REASONING_EFFORTS, ALLOWED_SANDBOXES } from './core/config.js';
+import { BACKEND_IDS, type BackendId, type DshSessionMode, type ReasoningEffort, type SandboxMode } from './core/types.js';
 
 function readStdinUtf8(): Promise<string> {
   return new Promise((resolvePromise, rejectPromise) => {
@@ -116,8 +116,12 @@ async function cmdWorker(): Promise<number> {
   const sandbox = typeof request.sandbox === 'string' && request.sandbox.trim()
     ? request.sandbox.trim()
     : undefined;
+  const dshSessionMode = typeof request.dsh_session_mode === 'string' && request.dsh_session_mode.trim()
+    ? request.dsh_session_mode.trim().toLowerCase()
+    : undefined;
   if (effort && !ALLOWED_REASONING_EFFORTS.has(effort)) throw new Error('Invalid reasoning_effort');
   if (sandbox && !ALLOWED_SANDBOXES.has(sandbox)) throw new Error('Invalid sandbox');
+  if (dshSessionMode && !ALLOWED_DSH_SESSION_MODES.has(dshSessionMode)) throw new Error('Invalid dsh_session_mode');
 
   const dataDir = resolveDataDir();
   const result = await executeRun({
@@ -126,6 +130,7 @@ async function cmdWorker(): Promise<number> {
     cd: String(request.cd),
     backend: typeof request.backend === 'string' ? request.backend : undefined,
     gateway: typeof request.gateway_id === 'string' ? request.gateway_id : undefined,
+    dsh_session_mode: (dshSessionMode as DshSessionMode) || null,
     responsibility_id: typeof request.responsibility_id === 'string' ? request.responsibility_id : undefined,
     session_id: typeof request.session_id === 'string' ? request.session_id : '',
     model: typeof request.model === 'string' ? request.model : '',

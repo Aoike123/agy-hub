@@ -261,3 +261,104 @@ test('doctor reports readiness using enabled gateways and enabled engines', asyn
   assert.equal(disabled.ok, false);
   assert.equal(disabled.backends.dsh.authenticated, false);
 });
+
+test('dshAdapter prepares compact, standard, and ptc patches and formats new tool calls', async t => {
+  const { dshAdapter } = await import('../dist/backends/dsh.js');
+  const { createAdapterStreamState } = await import('../dist/backends/base.js');
+  const dataDir = tempDir(t);
+  const baseInput = {
+    dataDir,
+    gateway: { id: 'ds', name: 'DeepSeek', protocol: 'openai-completions', base_url: 'http://localhost', models: ['deepseek-chat'] },
+    secret: 'fixture-key',
+    model: 'deepseek-chat',
+    sandbox: 'workspace-write',
+    reasoningEffort: 'medium',
+    baseEnv: {},
+  };
+
+  const compactYaml = fs.readFileSync(dshAdapter.prepareIsolation({ ...baseInput, dshSessionMode: 'compact' }).patchFilePath, 'utf8');
+  assert.match(compactYaml, /thresholdChars:\s*6000/);
+  assert.match(compactYaml, /maxInlineTokens:\s*8000/);
+  assert.match(compactYaml, /- id: tool-subagent\n\s+disabled: true/);
+  assert.match(compactYaml, /- id: tool-web\n\s+disabled: true/);
+  assert.match(compactYaml, /- id: tool-todo\n\s+disabled: true/);
+  assert.match(compactYaml, /- id: ptc-runtime\n\s+disabled: true/);
+  assert.match(compactYaml, /- id: plan-mode\n\s+disabled: true/);
+  assert.match(compactYaml, /- id: user-questions\n\s+disabled: true/);
+  assert.match(compactYaml, /- id: tool-executor-native\n\s+disabled: false/);
+  assert.match(compactYaml, /- id: tool-executor-ptc\n\s+disabled: true/);
+
+  const standardYaml = fs.readFileSync(dshAdapter.prepareIsolation({ ...baseInput, dshSessionMode: 'standard' }).patchFilePath, 'utf8');
+  assert.doesNotMatch(standardYaml, /thresholdChars:\s*6000/);
+  assert.doesNotMatch(standardYaml, /- id: tool-subagent\b/);
+  assert.doesNotMatch(standardYaml, /- id: tool-web\b/);
+  assert.doesNotMatch(standardYaml, /- id: tool-todo\b/);
+  assert.doesNotMatch(standardYaml, /- id: tool-workflow\b/);
+  assert.match(standardYaml, /- id: plan-mode\n\s+disabled: true/);
+  assert.match(standardYaml, /- id: user-questions\n\s+disabled: true/);
+  assert.match(standardYaml, /- id: session-telemetry-otel\n\s+disabled: true/);
+  assert.match(standardYaml, /- id: tool-executor-native\n\s+disabled: false/);
+  assert.match(standardYaml, /- id: tool-executor-ptc\n\s+disabled: true/);
+
+  const ptcYaml = fs.readFileSync(dshAdapter.prepareIsolation({ ...baseInput, dshSessionMode: 'ptc' }).patchFilePath, 'utf8');
+  assert.match(ptcYaml, /- id: tool-executor-native\n\s+disabled: true/);
+  assert.match(ptcYaml, /- id: workflow-ptc\n\s+disabled: true/);
+  assert.match(ptcYaml, /- id: tool-workflow\n\s+disabled: true/);
+  assert.match(ptcYaml, /- id: tool-executor-ptc\n\s+disabled: false/);
+  assert.match(ptcYaml, /- id: ptc-runtime\n\s+disabled: false/);
+
+  const dshBin = path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-hub', 'runtimes', 'dsh', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js');
+  if (fs.existsSync(dshBin)) {
+    for (const mode of ['compact', 'standard', 'ptc']) {
+      const iso = dshAdapter.prepareIsolation({ ...baseInput, dshSessionMode: mode });
+      fs.writeFileSync(path.join(iso.isolatedHomeDir, 'cordis.patch.yml'), [
+        '- id: tool-executor-native',
+        '  disabled: true',
+        '- id: tool-executor-ptc',
+        '  disabled: false',
+        '- id: ptc-runtime',
+        '  disabled: true',
+      ].join('\n') + '\n');
+      const dumped = spawnSync(process.execPath, [dshBin, '--profile', 'headless', '--patch', iso.patchFilePath, '--dump-config'], {
+        env: { ...iso.env, DSH_TELEMETRY_DISABLED: '1' },
+        encoding: 'utf8',
+        timeout: 10000,
+        windowsHide: true,
+      });
+      assert.equal(dumped.status, 0, dumped.stderr);
+      const activeIds = new Set();
+      let curId = '';
+      let curDisabled = false;
+      for (const line of dumped.stdout.split(/\r?\n/)) {
+        const mId = line.match(/^\s*-?\s*id:\s*(\S+)/);
+        if (mId) {
+          if (curId && !curDisabled) activeIds.add(curId);
+          curId = mId[1];
+          curDisabled = false;
+        } else if (/^\s*disabled:\s*true\b/.test(line)) {
+          curDisabled = true;
+        }
+      }
+      if (curId && !curDisabled) activeIds.add(curId);
+      const activeExecutors = ['tool-executor-native', 'tool-executor-ptc'].filter(id => activeIds.has(id));
+      assert.deepEqual(activeExecutors, mode === 'ptc' ? ['tool-executor-ptc'] : ['tool-executor-native']);
+      if (mode === 'ptc') assert.equal(activeIds.has('ptc-runtime'), true);
+      assert.equal(activeIds.has('plan-mode'), false);
+      assert.equal(activeIds.has('user-questions'), false);
+      assert.equal(activeIds.has('session-telemetry-otel'), false);
+    }
+  }
+
+  const state = createAdapterStreamState();
+  const ptcCall = dshAdapter.parseStreamLine(JSON.stringify({
+    type: 'tool_call', callId: 'p1', tool: 'run_code', input: { description: 'Summarize errors' },
+  }), state);
+  assert.equal(ptcCall.events[0].title, 'PTC');
+  assert.equal(ptcCall.events[0].command, 'run_code: Summarize errors');
+
+  const subCall = dshAdapter.parseStreamLine(JSON.stringify({
+    type: 'tool_call', callId: 's1', tool: 'subagent', input: { agent_preset: 'standard', task: 'Audit module' },
+  }), state);
+  assert.equal(subCall.events[0].title, 'Subagent');
+  assert.equal(subCall.events[0].command, 'subagent standard');
+});

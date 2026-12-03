@@ -10,12 +10,14 @@ import {
 } from './paths.js';
 import {
   BACKEND_IDS,
+  DSH_SESSION_MODES,
   REASONING_EFFORT_VALUES,
   SANDBOX_MODES,
   type BackendId,
   type BackendSelection,
   type ConfigPatch,
   type DelegationModel,
+  type DshSessionMode,
   type ModelParamConfig,
   type ParamPriority,
   type ReasoningEffort,
@@ -32,6 +34,7 @@ export const ALLOWED_REASONING_SUMMARIES = new Set<string>(['auto', 'concise', '
 export const ALLOWED_DELEGATION_MODELS = new Set<string>(['flash_lite', 'flash', 'inherit']);
 export const ALLOWED_WAIT_MODES = new Set<string>(['native_wait', 'mcp_wait']);
 export const ALLOWED_PARAM_PRIORITIES = new Set<string>(['panel', 'role', 'call']);
+export const ALLOWED_DSH_SESSION_MODES = new Set<string>(DSH_SESSION_MODES);
 
 export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = {
   schema_version: 2,
@@ -50,6 +53,7 @@ export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = {
   param_priority: 'panel',
   auto_update_engines: true,
   engine_enabled: { dsh: true, codex: true },
+  dsh_session_mode: 'compact',
   model_params: {},
   updated_at: '',
 };
@@ -297,6 +301,13 @@ export function loadRuntimeConfig(options: LoadConfigOptions = {}): RuntimeConfi
     ? (rawPriority as ParamPriority)
     : DEFAULT_RUNTIME_CONFIG.param_priority;
 
+  const rawDshMode = typeof stored.dsh_session_mode === 'string'
+    ? stored.dsh_session_mode.trim().toLowerCase()
+    : ((env.AGY_HUB_DSH_SESSION_MODE || '').trim().toLowerCase());
+  const dsh_session_mode: DshSessionMode = ALLOWED_DSH_SESSION_MODES.has(rawDshMode)
+    ? (rawDshMode as DshSessionMode)
+    : DEFAULT_RUNTIME_CONFIG.dsh_session_mode;
+
   return {
     schema_version: 2,
     default_backend,
@@ -314,6 +325,7 @@ export function loadRuntimeConfig(options: LoadConfigOptions = {}): RuntimeConfi
     param_priority,
     auto_update_engines: parseBool(stored.auto_update_engines, parseBool(env.AGY_HUB_AUTO_UPDATE_ENGINES, true)),
     engine_enabled: normalizeEngineEnabled(stored.engine_enabled),
+    dsh_session_mode,
     model_params: normalizeModelParams(stored.model_params),
     updated_at: typeof stored.updated_at === 'string' ? stored.updated_at : '',
   };
@@ -477,6 +489,13 @@ function applyConfigPatch(
       }
     }
     next.engine_enabled = merged;
+  }
+  if (patch.dsh_session_mode !== undefined) {
+    const val = String(patch.dsh_session_mode).trim().toLowerCase();
+    if (!ALLOWED_DSH_SESSION_MODES.has(val)) {
+      throw new Error(`Unsupported dsh_session_mode: ${patch.dsh_session_mode}`);
+    }
+    next.dsh_session_mode = val as DshSessionMode;
   }
   if (patch.model_params && typeof patch.model_params === 'object') {
     const merged: Record<string, ModelParamConfig> = { ...next.model_params };

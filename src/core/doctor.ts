@@ -27,8 +27,10 @@ import type {
 
 const DOCTOR_CACHE_TTL_MS = 10_000;
 let cachedDoctor: { key: string; at: number; report: DoctorReport } | null = null;
+let doctorCacheEpoch = 0;
 
 export function invalidateDoctorCache(): void {
+  doctorCacheEpoch += 1;
   cachedDoctor = null;
 }
 
@@ -37,6 +39,7 @@ export function patchCachedDoctor(
   pluginRoot: string,
   patch: { config?: RuntimeConfig; responsibilities?: ResponsibilityConfig },
 ): DoctorReport | null {
+  doctorCacheEpoch += 1;
   const key = `${dataDir}|${pluginRoot}`;
   if (!cachedDoctor || cachedDoctor.key !== key) return null;
   let report = cachedDoctor.report;
@@ -63,6 +66,7 @@ export function patchCachedDoctor(
         param_priority: patch.config.param_priority,
         auto_update_engines: patch.config.auto_update_engines,
         engine_enabled: patch.config.engine_enabled,
+        dsh_session_mode: patch.config.dsh_session_mode,
         model_params: patch.config.model_params,
       },
     };
@@ -253,6 +257,7 @@ export async function runDoctor(options: {
   }
 
   const started = performance.now();
+  const startEpoch = doctorCacheEpoch;
   const config = loadRuntimeConfig({ dataDir, env });
   const hookState = readHooksState(pluginRoot);
   const respConfig = loadResponsibilities(dataDir);
@@ -425,6 +430,7 @@ export async function runDoctor(options: {
       param_priority: config.param_priority,
       auto_update_engines: config.auto_update_engines,
       engine_enabled: config.engine_enabled,
+      dsh_session_mode: config.dsh_session_mode,
       model_params: config.model_params,
     },
     hook: {
@@ -437,6 +443,29 @@ export async function runDoctor(options: {
     issues,
   };
 
-  cachedDoctor = { key: cacheKey, at: Date.now(), report };
+  if (doctorCacheEpoch === startEpoch) {
+    cachedDoctor = { key: cacheKey, at: Date.now(), report };
+  } else {
+    const latestCfg = loadRuntimeConfig({ dataDir, env });
+    const latestResp = loadResponsibilities(dataDir);
+    report.defaults = {
+      ...report.defaults,
+      backend: latestCfg.default_backend,
+      gateway_id: latestCfg.default_gateway_id || report.defaults.gateway_id,
+      model: latestCfg.default_model,
+      reasoning_effort: latestCfg.default_reasoning_effort,
+      sandbox: latestCfg.default_sandbox,
+      timeout_seconds: latestCfg.timeout_seconds,
+      lock_model: latestCfg.lock_model,
+      lock_reasoning_effort: latestCfg.lock_reasoning_effort,
+      delegation_model: latestResp.default_delegation_model || latestCfg.delegation_model,
+      wait_mode: latestResp.default_wait_mode || latestCfg.wait_mode,
+      param_priority: latestCfg.param_priority,
+      auto_update_engines: latestCfg.auto_update_engines,
+      engine_enabled: latestCfg.engine_enabled,
+      dsh_session_mode: latestCfg.dsh_session_mode,
+      model_params: latestCfg.model_params,
+    };
+  }
   return report;
 }

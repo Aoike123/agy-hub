@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createAdapterStreamState, getBackendAdapter } from '../backends/index.js';
-import { loadRuntimeConfig } from './config.js';
+import { ALLOWED_DSH_SESSION_MODES, loadRuntimeConfig } from './config.js';
 import { atomicWriteJson, atomicWriteText, readJsonSafe } from './fs-atomic.js';
 import { redactSecrets, resolveGatewaySecret, resolveRoute } from './gateways.js';
 import { captureGitSnapshot, diffGitSnapshots } from './git.js';
@@ -32,6 +32,7 @@ import { drainAfterExit, killProcessTree } from './subprocess.js';
 import { buildWaitCommand } from './wait-command.js';
 import type {
   BackendId,
+  DshSessionMode,
   GatewayProtocol,
   ReasoningEffort,
   ResponseMode,
@@ -48,6 +49,7 @@ export interface ExecuteRequest {
   cd: string;
   backend?: string;
   gateway?: string;
+  dsh_session_mode?: DshSessionMode | null;
   responsibility_id?: string;
   sandbox?: SandboxMode | null;
   session_id?: string;
@@ -72,6 +74,7 @@ export interface ExecutionResult {
   backend?: BackendId;
   gateway_id?: string;
   protocol?: GatewayProtocol;
+  dsh_session_mode?: DshSessionMode;
   responsibility_id?: string;
   SESSION_ID?: string;
   agent_messages?: string;
@@ -239,6 +242,25 @@ function inferRuleEffortFallback(
   return (sameSandbox || candidates[0]).reasoning_effort || '';
 }
 
+function resolveContinuationDshMode(dataDir: string, sessionId: string): DshSessionMode | undefined {
+  if (!sessionId) return undefined;
+  let runs: ReturnType<typeof readHistoryRuns>;
+  try {
+    runs = readHistoryRuns(dataDir);
+  } catch {
+    return undefined;
+  }
+  const origin = runs.find(
+    (r) => r.backend === 'dsh' && r.session_id === sessionId && !r.is_continuation,
+  );
+  if (origin) return origin.dsh_session_mode || 'compact';
+  const nonFailed = runs.find(
+    (r) => r.backend === 'dsh' && r.session_id === sessionId && (r.status === 'completed' || r.status === 'running'),
+  );
+  if (nonFailed) return nonFailed.dsh_session_mode || 'compact';
+  return undefined;
+}
+
 export function prepareRunSetup(
   req: ExecuteRequest,
   options: { dataDir?: string; pluginRoot?: string; env?: NodeJS.ProcessEnv } = {},
@@ -328,6 +350,25 @@ export function prepareRunSetup(
     overridesApplied.push('reasoning_effort');
   }
 
+  let effectiveDshSessionMode: DshSessionMode | undefined;
+  if (route.backend === 'dsh') {
+    const cleanedSid = String(req.session_id || '').trim();
+    const lockedMode = cleanedSid ? resolveContinuationDshMode(dataDir, cleanedSid) : undefined;
+    const reqDshMode = typeof req.dsh_session_mode === 'string'
+      ? req.dsh_session_mode.trim().toLowerCase()
+      : '';
+    if (lockedMode) {
+      effectiveDshSessionMode = lockedMode;
+      if (reqDshMode && ALLOWED_DSH_SESSION_MODES.has(reqDshMode) && reqDshMode !== lockedMode) {
+        overridesApplied.push('dsh_session_mode');
+      }
+    } else if (reqDshMode && ALLOWED_DSH_SESSION_MODES.has(reqDshMode)) {
+      effectiveDshSessionMode = reqDshMode as DshSessionMode;
+    } else {
+      effectiveDshSessionMode = config.dsh_session_mode || 'compact';
+    }
+  }
+
   return {
     env,
     dataDir,
@@ -341,6 +382,7 @@ export function prepareRunSetup(
     effectiveTimeout,
     effectiveModel,
     effectiveEffort,
+    effectiveDshSessionMode,
     overridesApplied,
   };
 }
@@ -454,6 +496,7 @@ async function prepareBackendProcess(req: ExecuteRequest, setup: ReturnType<type
     model: setup.effectiveModel,
     sandbox: setup.reportedSandbox,
     reasoningEffort: setup.effectiveEffort,
+    dshSessionMode: setup.effectiveDshSessionMode,
     baseEnv,
   });
 
@@ -563,6 +606,7 @@ async function runProcessExecution(
     backend: setup.backend,
     gatewayId: setup.gateway.id,
     protocol: setup.gateway.protocol,
+    dshSessionMode: setup.effectiveDshSessionMode,
     responsibilityId: setup.responsibility?.id || req.responsibility_id,
     mode,
     model: setup.effectiveModel,
@@ -621,6 +665,7 @@ async function runProcessExecution(
       backend: setup.backend,
       gateway_id: setup.gateway.id,
       protocol: setup.gateway.protocol,
+      ...(setup.effectiveDshSessionMode ? { dsh_session_mode: setup.effectiveDshSessionMode } : {}),
       ...(setup.responsibility?.id ? { responsibility_id: setup.responsibility.id } : {}),
       error: safeError,
       retryable: hintInfo.retryable,
@@ -942,6 +987,7 @@ async function runProcessExecution(
       backend: setup.backend,
       gateway_id: setup.gateway.id,
       protocol: setup.gateway.protocol,
+      ...(setup.effectiveDshSessionMode ? { dsh_session_mode: setup.effectiveDshSessionMode } : {}),
       ...(setup.responsibility?.id ? { responsibility_id: setup.responsibility.id } : {}),
       SESSION_ID: resolvedSessionId,
       agent_messages: safeAgentMsg,
@@ -992,6 +1038,7 @@ async function runProcessExecution(
       backend: setup.backend,
       gateway_id: setup.gateway.id,
       protocol: setup.gateway.protocol,
+      ...(setup.effectiveDshSessionMode ? { dsh_session_mode: setup.effectiveDshSessionMode } : {}),
       ...(setup.responsibility?.id ? { responsibility_id: setup.responsibility.id } : {}),
       SESSION_ID: cleanedSession,
       events_file: recorder.eventsFile,

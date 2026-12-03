@@ -1,5 +1,6 @@
 import type {
   BackendId,
+  DshSessionMode,
   GatewayProfile,
   GatewayProtocol,
   ReasoningEffort,
@@ -77,6 +78,7 @@ export interface BackendAdapter {
     model: string;
     sandbox: SandboxMode;
     reasoningEffort: ReasoningEffort;
+    dshSessionMode?: DshSessionMode;
     baseEnv: NodeJS.ProcessEnv;
   }): PreparedIsolation;
 

@@ -29,8 +29,10 @@ export type ResponsibilityOwner = 'antigravity' | 'subagent';
 export type RunStatus = 'running' | 'completed' | 'error' | 'timeout' | 'cancelled';
 export type ResponseMode = 'summary' | 'full';
 export type HostMode = 'windows' | 'posix';
+export type DshSessionMode = 'compact' | 'standard' | 'ptc';
 
 export const BACKEND_IDS: readonly BackendId[] = ['dsh', 'codex'] as const;
+export const DSH_SESSION_MODES: readonly DshSessionMode[] = ['compact', 'standard', 'ptc'] as const;
 export const GATEWAY_PROTOCOLS: readonly GatewayProtocol[] = [
   'native-oauth',
   'openai-responses',
@@ -146,6 +148,7 @@ export interface RuntimeConfig {
   param_priority: ParamPriority;
   auto_update_engines: boolean;
   engine_enabled: Record<BackendId, boolean>;
+  dsh_session_mode: DshSessionMode;
   model_params: Record<string, ModelParamConfig>;
   updated_at: string;
 }
@@ -168,6 +171,7 @@ export interface ConfigPatch {
   param_priority?: ParamPriority;
   auto_update_engines?: boolean;
   engine_enabled?: Partial<Record<BackendId, boolean>>;
+  dsh_session_mode?: DshSessionMode;
   model_params?: Record<string, ModelParamConfig | null>;
 }
 
@@ -217,6 +221,7 @@ export interface HistoryRecord {
   backend: BackendId;
   gateway_id: string;
   protocol: GatewayProtocol;
+  dsh_session_mode?: DshSessionMode;
   responsibility_id?: string;
   title: string;
   title_source?: string;
@@ -244,6 +249,7 @@ export interface DirectRequest {
   cd: string;
   backend?: BackendSelection;
   gateway_id?: string;
+  dsh_session_mode?: DshSessionMode;
   responsibility_id?: string;
   session_id: string;
   model: string;
@@ -373,6 +379,7 @@ export interface DoctorReport {
     param_priority?: ParamPriority;
     auto_update_engines?: boolean;
     engine_enabled?: Record<BackendId, boolean>;
+    dsh_session_mode?: DshSessionMode;
     model_params?: Record<string, ModelParamConfig>;
   };
   hook: {

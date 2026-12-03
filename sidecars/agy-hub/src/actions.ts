@@ -177,6 +177,7 @@ async function dispatchDirectRun(request: DirectRequest, pluginRoot: string, dat
     setup = prepareRunSetup({
       ...request,
       gateway: request.gateway_id,
+      dsh_session_mode: request.dsh_session_mode || null,
       sandbox: request.sandbox as SandboxMode || null,
       reasoning_effort: request.reasoning_effort as ReasoningEffort || null,
     }, { pluginRoot, dataDir });
@@ -197,6 +198,9 @@ async function dispatchDirectRun(request: DirectRequest, pluginRoot: string, dat
     backend: setup?.backend || (request.backend === 'dsh' ? 'dsh' : 'codex'),
     gateway_id: setup?.gateway.id || request.gateway_id || '',
     protocol: setup?.gateway.protocol || (request.backend === 'dsh' ? 'openai-completions' : 'native-oauth'),
+    ...(setup?.effectiveDshSessionMode
+      ? { dsh_session_mode: setup.effectiveDshSessionMode }
+      : (request.dsh_session_mode ? { dsh_session_mode: request.dsh_session_mode } : {})),
     responsibility_id: request.responsibility_id || undefined,
     title: request.title || prompt.slice(0, 60),
     model: setup?.effectiveModel ?? request.model,
@@ -278,6 +282,9 @@ export async function followup(
     cd: run.cd,
     backend: effectiveBackend,
     gateway_id: effectiveGateway,
+    ...(action !== 'retry' && effectiveBackend === 'dsh' && run.dsh_session_mode
+      ? { dsh_session_mode: run.dsh_session_mode }
+      : {}),
     responsibility_id: run.responsibility_id || '',
     session_id: action === 'retry' ? '' : run.session_id,
     sandbox: action === 'review' ? 'read-only' : fields.sandbox || run.sandbox || '',

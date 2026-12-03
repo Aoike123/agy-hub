@@ -1,14 +1,16 @@
 import { esc } from '../api.js';
 import { type Translator } from '../i18n.js';
 import { CROSS_SVG, REFRESH_SVG } from '../icons.js';
-import type {
-  AppState,
-  BackendId,
-  DshProviderDraft,
-  GatewayProtocol,
-  MaskedGatewayProfile,
-  ProviderTemplateId,
-  RuntimeBackendInfo,
+import {
+  DSH_SESSION_MODES,
+  type AppState,
+  type BackendId,
+  type DshProviderDraft,
+  type DshSessionMode,
+  type GatewayProtocol,
+  type MaskedGatewayProfile,
+  type ProviderTemplateId,
+  type RuntimeBackendInfo,
 } from '../types.js';
 
 export const PROVIDER_TEMPLATES: Record<ProviderTemplateId, { labelKey: 'dshTplDeepSeek' | 'dshTplAnthropic' | 'dshTplOpenAi' | 'dshTplCustom'; protocol: GatewayProtocol; base_url: string; default_name: string }> = {
@@ -188,6 +190,18 @@ export function renderEnginesPane(state: AppState, t: Translator): string {
     ? dshProviders.map((gw) => renderDshProviderRow(gw, state, t)).join('\n')
     : `<p class="meta" style="padding:8px 0;">${esc(t('dshNoProviders'))}</p>`;
 
+  const rawDshMode = overview?.dsh_session_mode ?? state.doctor?.defaults?.dsh_session_mode;
+  const dshMode: DshSessionMode = rawDshMode === 'standard' || rawDshMode === 'ptc' ? rawDshMode : 'compact';
+  const dshModeMeta: Record<DshSessionMode, { labelKey: 'dshModeCompact' | 'dshModeStandard' | 'dshModePtc'; descKey: 'dshModeCompactDesc' | 'dshModeStandardDesc' | 'dshModePtcDesc' }> = {
+    compact: { labelKey: 'dshModeCompact', descKey: 'dshModeCompactDesc' },
+    standard: { labelKey: 'dshModeStandard', descKey: 'dshModeStandardDesc' },
+    ptc: { labelKey: 'dshModePtc', descKey: 'dshModePtcDesc' },
+  };
+  const dshModeBtnsHtml = DSH_SESSION_MODES.map((m) => (
+    `<button type="button" class="seg-btn" data-action="set-dsh-session-mode" data-mode="${m}" data-testid="dsh-mode-${m}" aria-selected="${dshMode === m}">${esc(t(dshModeMeta[m].labelKey))}</button>`
+  )).join('');
+  const dshModeDesc = t(dshModeMeta[dshMode].descKey);
+
   const noticeText = state.enginesNote || state.runtimesNote;
   const noticeErr = state.enginesNote ? state.enginesNoteErr : state.runtimesNoteErr;
   const noteHtml = noticeText
@@ -276,6 +290,13 @@ export function renderEnginesPane(state: AppState, t: Translator): string {
     '      </div>',
     '    </div>',
     renderEngineProgress('dsh', state, t),
+    '    <div class="dsh-mode-row" data-testid="dsh-session-mode-row">',
+    '      <div class="dsh-mode-top">',
+    `        <span class="dsh-mode-lbl">${esc(t('dshSessionModeLbl'))}</span>`,
+    `        <div class="seg seg-3 dsh-mode-seg" role="group" aria-label="${esc(t('dshSessionModeLbl'))}">${dshModeBtnsHtml}</div>`,
+    '      </div>',
+    `      <p class="dsh-mode-desc" data-testid="dsh-session-mode-desc">${esc(dshModeDesc)}</p>`,
+    '    </div>',
     '    <div class="dsh-sub-head">',
     `      <span>${esc(t('dshProvidersTitle'))} <span class="num">(${dshProviders.length})</span></span>`,
     `      <button type="button" class="btn-xs" data-action="dsh-add-provider" data-testid="gw-add-btn">${esc(t('dshAddProviderBtn'))}</button>`,

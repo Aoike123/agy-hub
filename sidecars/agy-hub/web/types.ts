@@ -33,12 +33,14 @@ export type ParamPriority = 'panel' | 'role' | 'call';
 export type ProviderTemplateId = 'deepseek' | 'anthropic' | 'openai-compat' | 'custom';
 export type FollowupAction = 'resume' | 'review' | 'retry';
 export type DelegationPreference = 'conservative' | 'balanced' | 'aggressive';
+export type DshSessionMode = 'compact' | 'standard' | 'ptc';
 
 export const LANGS: readonly Lang[] = ['en', 'zh'] as const;
 export const ACTIVE_TABS: readonly ActiveTab[] = ['live', 'engines', 'config', 'stats'] as const;
 export const SCOPE_FILTERS: readonly ScopeFilter[] = ['conversation', 'workspace', 'all'] as const;
 export const STATS_WINDOWS: readonly StatsWindow[] = ['today', '7d', '30d', 'all'] as const;
 export const BACKEND_IDS: readonly BackendId[] = ['dsh', 'codex'] as const;
+export const DSH_SESSION_MODES: readonly DshSessionMode[] = ['compact', 'standard', 'ptc'] as const;
 export const GATEWAY_PROTOCOLS: readonly GatewayProtocol[] = [
   'native-oauth',
   'openai-responses',
@@ -210,6 +212,7 @@ export interface DoctorDefaultsInfo {
   param_priority?: ParamPriority;
   auto_update_engines?: boolean;
   engine_enabled?: Record<BackendId, boolean>;
+  dsh_session_mode?: DshSessionMode;
 }
 
 export interface DoctorHookInfo {
@@ -382,6 +385,7 @@ export interface RuntimeConfig {
   param_priority?: ParamPriority;
   auto_update_engines?: boolean;
   engine_enabled?: Partial<Record<BackendId, boolean>>;
+  dsh_session_mode?: DshSessionMode;
 }
 
 export interface ConfigPatch {
@@ -402,6 +406,7 @@ export interface ConfigPatch {
   param_priority?: ParamPriority;
   auto_update_engines?: boolean;
   engine_enabled?: Partial<Record<BackendId, boolean>>;
+  dsh_session_mode?: DshSessionMode;
 }
 
 export interface EngineModelSlot {
@@ -446,6 +451,7 @@ export interface EnginesOverviewPayload {
   host_codex_login_available: boolean;
   auto_update_engines: boolean;
   engine_enabled: Record<BackendId, boolean>;
+  dsh_session_mode?: DshSessionMode;
 }
 
 export interface DshProviderDraft {
@@ -480,6 +486,7 @@ export interface HistoryRecord {
   backend?: BackendId;
   gateway_id?: string;
   protocol?: GatewayProtocol;
+  dsh_session_mode?: DshSessionMode;
   responsibility_id?: string;
   title: string;
   prompt_preview: string;
@@ -537,6 +544,7 @@ export interface SessionTurnNode {
   backend?: BackendId;
   gateway_id?: string;
   protocol?: GatewayProtocol;
+  dsh_session_mode?: DshSessionMode;
   responsibility_id?: string;
   title: string;
   prompt_preview: string;

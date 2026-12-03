@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { atomicWriteText } from '../core/fs-atomic.js';
 import { getIsolatedHomeDir } from '../core/paths.js';
-import type { GatewayProtocol } from '../core/types.js';
+import type { DshSessionMode, GatewayProtocol } from '../core/types.js';
 import type {
   AdapterExecutionInput,
   AdapterStreamState,
@@ -184,6 +184,55 @@ function formatDshToolCall(
     }
   }
 
+  if (toolKey === 'run_code') {
+    const desc = strField(inputObj, ['description', 'desc']);
+    const clippedDesc = desc.length > 120 ? `${desc.slice(0, 120)}…` : desc;
+    return {
+      kind: 'command',
+      title: 'PTC',
+      command: clippedDesc ? `run_code: ${clippedDesc}` : 'run_code',
+    };
+  }
+
+  if (toolKey === 'subagent' || toolKey === 'subagent_fork') {
+    const target = strField(inputObj, ['agent_preset', 'name', 'task', 'prompt', 'description']);
+    const clipped = target.length > 120 ? `${target.slice(0, 120)}…` : target;
+    return {
+      kind: 'command',
+      title: 'Subagent',
+      command: clipped ? `${toolKey} ${clipped}` : toolKey,
+    };
+  }
+
+  if (toolKey === 'web_search' || toolKey === 'web_fetch') {
+    const target = strField(inputObj, ['query', 'url', 'q']);
+    const clipped = target.length > 120 ? `${target.slice(0, 120)}…` : target;
+    return {
+      kind: 'command',
+      title: 'Web',
+      command: clipped ? `${toolKey} ${clipped}` : toolKey,
+    };
+  }
+
+  if (toolKey === 'skill') {
+    const name = strField(inputObj, ['name', 'skill', 'id']);
+    return {
+      kind: 'command',
+      title: 'Skill',
+      command: name ? `skill ${name}` : 'skill',
+    };
+  }
+
+  if (toolKey === 'workflow') {
+    const desc = strField(inputObj, ['description', 'name', 'task']);
+    const clipped = desc.length > 120 ? `${desc.slice(0, 120)}…` : desc;
+    return {
+      kind: 'command',
+      title: 'Workflow',
+      command: clipped ? `workflow ${clipped}` : 'workflow',
+    };
+  }
+
   const summaryArg = directCmd || strField(inputObj, [
     'command', 'query', 'url', 'pattern', 'file_path', 'path', 'description', 'name', 'id',
   ]);
@@ -213,7 +262,7 @@ function mapProtocolToDshApi(protocol: GatewayProtocol): string {
   return 'openai-completions';
 }
 
-const HEADLESS_DISABLED_PLUGIN_IDS = [
+const HEADLESS_ALWAYS_DISABLED_PLUGIN_IDS = [
   'session-title-llm',
   'session-telemetry-otel',
   'llm-deepseek',
@@ -221,6 +270,15 @@ const HEADLESS_DISABLED_PLUGIN_IDS = [
   'plugin-package-inventory-deepseek',
   'session-log-deepseek',
   'plan-mode',
+  'command-feedback',
+  'command-compact',
+  'user-questions',
+  'remote-access',
+  'typert-gateway',
+  'typert-loader',
+] as const;
+
+const COMPACT_ONLY_DISABLED_PLUGIN_IDS = [
   'tool-agent-team',
   'agent-team',
   'tool-subagent',
@@ -246,13 +304,12 @@ const HEADLESS_DISABLED_PLUGIN_IDS = [
   'skill-filesystem',
   'tool-todo',
   'tool-jobs',
-  'command-feedback',
-  'command-compact',
-  'user-questions',
   'mcp-resources',
-  'remote-access',
-  'typert-gateway',
-  'typert-loader',
+] as const;
+
+const PTC_ONLY_DISABLED_PLUGIN_IDS = [
+  'workflow-ptc',
+  'tool-workflow',
 ] as const;
 
 function cleanupLegacyBrokenConfig(isolatedHomeDir: string): void {
@@ -288,9 +345,12 @@ export const dshAdapter: BackendAdapter = {
     'anthropic-messages',
   ]),
 
-  prepareIsolation({ dataDir, gateway, secret, model, reasoningEffort, sandbox, baseEnv }): PreparedIsolation {
+  prepareIsolation({ dataDir, gateway, secret, model, reasoningEffort, sandbox, dshSessionMode, baseEnv }): PreparedIsolation {
     const env: NodeJS.ProcessEnv = { ...baseEnv };
     const secrets: string[] = [];
+    const sessionMode: DshSessionMode = dshSessionMode === 'standard' || dshSessionMode === 'ptc'
+      ? dshSessionMode
+      : 'compact';
 
     const isolatedHomeDir = getIsolatedHomeDir(dataDir, 'dsh', gateway.id);
     mkdirSync(isolatedHomeDir, { recursive: true });
@@ -310,8 +370,28 @@ export const dshAdapter: BackendAdapter = {
     const headerEntries = Object.entries(gateway.extra_headers || {}).filter(([k]) => k.trim().length > 0);
     const tapUrl = new URL('./dsh-stream-tap.js', import.meta.url);
     const hasTap = existsSync(fileURLToPath(tapUrl));
+    const disabledIds: string[] = [
+      ...HEADLESS_ALWAYS_DISABLED_PLUGIN_IDS,
+      ...(sessionMode === 'compact' ? COMPACT_ONLY_DISABLED_PLUGIN_IDS : []),
+      ...(sessionMode === 'ptc' ? PTC_ONLY_DISABLED_PLUGIN_IDS : []),
+    ];
+    const executorPinLines: string[] = sessionMode === 'ptc'
+      ? [
+          '- id: tool-executor-native',
+          '  disabled: true',
+          '- id: tool-executor-ptc',
+          '  disabled: false',
+          '- id: ptc-runtime',
+          '  disabled: false',
+        ]
+      : [
+          '- id: tool-executor-native',
+          '  disabled: false',
+          '- id: tool-executor-ptc',
+          '  disabled: true',
+        ];
     const patchLines: string[] = [
-      '# Auto-generated by Agy Hub — Cordis overlay patch for Minimal DSH Headless',
+      `# Auto-generated by Agy Hub — Cordis overlay patch for DSH Headless (${sessionMode})`,
       '- id: llm-pi-ai',
       '  config:',
       '    providers:',
@@ -343,15 +423,20 @@ export const dshAdapter: BackendAdapter = {
       `    provider: ${yamlQuote(gateway.id)}`,
       `    model: ${yamlQuote(effectiveModel)}`,
       ...(dshEffort ? [`    reasoningEffort: ${yamlQuote(dshEffort)}`] : []),
-      '- id: tool-result-pruner',
-      '  config:',
-      '    thresholdChars: 6000',
-      '    headChars: 3000',
-      '    tailChars: 1000',
-      '- id: spill-policy',
-      '  config:',
-      '    maxInlineTokens: 8000',
-      ...HEADLESS_DISABLED_PLUGIN_IDS.flatMap((id) => [`- id: ${id}`, '  disabled: true']),
+      ...(sessionMode === 'compact'
+        ? [
+            '- id: tool-result-pruner',
+            '  config:',
+            '    thresholdChars: 6000',
+            '    headChars: 3000',
+            '    tailChars: 1000',
+            '- id: spill-policy',
+            '  config:',
+            '    maxInlineTokens: 8000',
+          ]
+        : []),
+      ...disabledIds.flatMap((id) => [`- id: ${id}`, '  disabled: true']),
+      ...executorPinLines,
       ...(hasTap
         ? [
             '- insert:',

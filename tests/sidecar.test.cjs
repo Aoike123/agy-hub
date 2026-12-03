@@ -156,3 +156,90 @@ test('self-update retains the backup when restoring a previous file fails', asyn
   const backup = readdirSync(dataDir).find((name) => name.startsWith('.update-backup-'));
   assert.equal(readFileSync(join(dataDir, backup, 'mcp_config.json'), 'utf8'), 'original settings');
 });
+
+test('sidecar API and Engines pane manage and render dsh_session_mode', async (t) => {
+  const dir = tempDir(t);
+  setEnv(t, {
+    AGY_HUB_NO_SERVER: '1', AGY_HUB_DISABLE_UPSTREAM_CHECK: '1',
+    AGY_HUB_PLUGIN_ROOT: dir, AGY_HUB_DATA_DIR: dir, DSH_HOME: join(dir, 'dsh'),
+  });
+  const { startSidecarApp } = await import('../sidecars/agy-hub/dist/main.js');
+  const { followup } = await import('../sidecars/agy-hub/dist/actions.js');
+  const { renderEnginesPane } = await import('../sidecars/agy-hub/dist/web/views/engines.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+
+  const routes = new Map();
+  let app;
+  class SidecarApp {
+    constructor() { app = this; }
+    api(path, handler) { routes.set(path, handler); }
+    page() {}
+    async run() {}
+    async close() {}
+  }
+  class Response {
+    constructor(body, { status = 200 } = {}) { this.body = JSON.parse(body); this.status = status; }
+  }
+  await startSidecarApp(undefined, { SidecarApp, Response });
+  t.after(() => app.close());
+
+  const badResp = await routes.get('/api/engines/model-params')({}, { body: { dsh_session_mode: 'bogus' } });
+  assert.equal(badResp.status, 400);
+
+  const okResp = await routes.get('/api/engines/model-params')({}, { body: { dsh_session_mode: 'ptc' } });
+  assert.equal(okResp.status, 200);
+  assert.equal(okResp.body.config.dsh_session_mode, 'ptc');
+
+  const cfgResp = await routes.get('/api/config')({}, { body: { dsh_session_mode: 'standard' } });
+  assert.equal(cfgResp.status, 200);
+  assert.equal(cfgResp.body.config.dsh_session_mode, 'standard');
+
+  const okRespBack = await routes.get('/api/engines/model-params')({}, { body: { dsh_session_mode: 'ptc' } });
+  assert.equal(okRespBack.status, 200);
+
+  const overviewResp = await routes.get('/api/engines/overview')({}, {});
+  assert.equal(overviewResp.status, 200);
+  assert.equal(overviewResp.body.dsh_session_mode, 'ptc');
+
+  // Verify concurrent runDoctor does not backfill stale dsh_session_mode into cache
+  const { runDoctor, invalidateDoctorCache } = await import('../dist/core/doctor.js');
+  const { updateRuntimeConfig } = await import('../dist/core/config.js');
+  invalidateDoctorCache();
+  updateRuntimeConfig({ dsh_session_mode: 'compact' }, { dataDir: dir, pluginRoot: dir });
+  const inFlight = runDoctor({ dataDir: dir, pluginRoot: dir, skipAuthProbe: true });
+  await routes.get('/api/config')({}, { body: { dsh_session_mode: 'ptc' } });
+  const inFlightRes = await inFlight;
+  assert.equal(inFlightRes.defaults.dsh_session_mode, 'ptc');
+  const cachedRes = await runDoctor({ dataDir: dir, pluginRoot: dir, skipAuthProbe: true });
+  assert.equal(cachedRes.defaults.dsh_session_mode, 'ptc');
+
+  const html = renderEnginesPane({
+    gateways: [],
+    enginesOverview: {
+      ok: true,
+      checked_at: '',
+      registry: '',
+      backends: { codex: { id: 'codex', found: true, installed_version: '1.0.0' }, dsh: { id: 'dsh', found: true, installed_version: '0.2.2' } },
+      gateways: [],
+      engine_models: [],
+      running_counts: { total: 0, by_engine: { codex: 0, dsh: 0 }, by_gateway: {}, by_model: {} },
+      host_codex_login_available: false,
+      auto_update_engines: true,
+      engine_enabled: { codex: true, dsh: true },
+      dsh_session_mode: 'ptc',
+    },
+  }, createTranslator('zh'));
+  assert.match(html, /data-testid="dsh-mode-compact"[^>]*aria-selected="false"/);
+  assert.match(html, /data-testid="dsh-mode-standard"[^>]*aria-selected="false"/);
+  assert.match(html, /data-testid="dsh-mode-ptc"[^>]*aria-selected="true"/);
+
+  const captured = [];
+  const run = {
+    run_id: 'r1', cd: dir, backend: 'dsh', gateway_id: 'ds', session_id: 'sess-1',
+    dsh_session_mode: 'standard', model: 'deepseek-chat', reasoning_effort: '', sandbox: 'workspace-write',
+  };
+  await followup(dir, dir, run, { action: 'resume', note: 'next' }, async (req) => { captured.push(req); });
+  await followup(dir, dir, run, { action: 'retry' }, async (req) => { captured.push(req); });
+  assert.equal(captured[0].dsh_session_mode, 'standard');
+  assert.equal(captured[1].dsh_session_mode, undefined);
+});

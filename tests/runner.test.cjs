@@ -432,3 +432,49 @@ test('DSH stream tap emits live thinking_delta and text_delta and dshAdapter map
   assert.equal(codexMsgDelta.events[0].title, 'Drafting response');
   assert.equal(codexMsgDelta.events[0].raw_type, 'item.updated');
 });
+
+test('dsh_session_mode persists in config and locks continuations to original session mode', async t => {
+  const { root, options } = fixture(t);
+  const { loadRuntimeConfig, updateRuntimeConfig } = await import('../dist/core/config.js');
+  const { prepareRunSetup } = await runner;
+
+  fs.mkdirSync(options.dataDir, { recursive: true });
+  fs.writeFileSync(path.join(options.dataDir, 'gateways.json'), JSON.stringify({
+    default_gateway_id: 'ds',
+    gateways: [{
+      id: 'ds', name: 'DeepSeek', protocol: 'openai-completions', enabled: true,
+      base_url: 'http://localhost', auth_type: 'env', secret_ref: 'AGY_DSH_KEY', default_model: 'deepseek-chat', models: ['deepseek-chat'],
+    }],
+  }));
+
+  assert.equal(loadRuntimeConfig({ dataDir: options.dataDir, env: {} }).dsh_session_mode, 'compact');
+  assert.equal(loadRuntimeConfig({ dataDir: options.dataDir, env: { AGY_HUB_DSH_SESSION_MODE: 'standard' } }).dsh_session_mode, 'standard');
+  assert.throws(() => updateRuntimeConfig({ dsh_session_mode: 'invalid' }, { dataDir: options.dataDir, pluginRoot: root }), /Unsupported dsh_session_mode/);
+
+  const updated = updateRuntimeConfig({ dsh_session_mode: 'ptc' }, { dataDir: options.dataDir, pluginRoot: root });
+  assert.equal(updated.dsh_session_mode, 'ptc');
+  assert.equal(loadRuntimeConfig({ dataDir: options.dataDir, env: {} }).dsh_session_mode, 'ptc');
+
+  fs.writeFileSync(path.join(options.dataDir, 'history.jsonl'), [
+    JSON.stringify({ run_id: 'r-std', event: 'run.finished', status: 'completed', backend: 'dsh', session_id: 'sess-std', dsh_session_mode: 'standard' }),
+    JSON.stringify({ run_id: 'r-legacy', event: 'run.finished', status: 'completed', backend: 'dsh', session_id: 'sess-legacy' }),
+    JSON.stringify({ run_id: 'r-failed-cont', event: 'run.finished', status: 'error', is_continuation: true, backend: 'dsh', session_id: 'sess-legacy', parent_session_id: 'sess-legacy', dsh_session_mode: 'ptc' }),
+    JSON.stringify({ run_id: 'r-failed-only', event: 'run.finished', status: 'error', is_continuation: true, backend: 'dsh', session_id: 'sess-failed-only', parent_session_id: 'sess-failed-only', dsh_session_mode: 'standard' }),
+  ].join('\n') + '\n');
+
+  const freshSetup = prepareRunSetup({ cd: root, backend: 'dsh', gateway: 'ds', prompt: 'new task' }, options);
+  assert.equal(freshSetup.effectiveDshSessionMode, 'ptc');
+
+  const resumeStd = prepareRunSetup({ cd: root, backend: 'dsh', gateway: 'ds', session_id: 'sess-std', prompt: 'continue' }, options);
+  assert.equal(resumeStd.effectiveDshSessionMode, 'standard');
+
+  const resumeConflicting = prepareRunSetup({ cd: root, backend: 'dsh', gateway: 'ds', session_id: 'sess-std', dsh_session_mode: 'ptc', prompt: 'override' }, options);
+  assert.equal(resumeConflicting.effectiveDshSessionMode, 'standard');
+  assert.ok(resumeConflicting.overridesApplied.includes('dsh_session_mode'));
+
+  const resumeLegacy = prepareRunSetup({ cd: root, backend: 'dsh', gateway: 'ds', session_id: 'sess-legacy', prompt: 'continue legacy' }, options);
+  assert.equal(resumeLegacy.effectiveDshSessionMode, 'compact');
+
+  const resumeFailedOnly = prepareRunSetup({ cd: root, backend: 'dsh', gateway: 'ds', session_id: 'sess-failed-only', prompt: 'retry failed' }, options);
+  assert.equal(resumeFailedOnly.effectiveDshSessionMode, 'ptc');
+});

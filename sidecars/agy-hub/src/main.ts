@@ -396,6 +396,7 @@ export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof im
             param_priority: DEFAULT_RUNTIME_CONFIG.param_priority,
             auto_update_engines: DEFAULT_RUNTIME_CONFIG.auto_update_engines,
             engine_enabled: DEFAULT_RUNTIME_CONFIG.engine_enabled,
+            dsh_session_mode: DEFAULT_RUNTIME_CONFIG.dsh_session_mode,
             model_params: DEFAULT_RUNTIME_CONFIG.model_params,
           },
           hook: { name: 'agy-hub-path-guard', enabled: false, config_path: '', guard_dirs: DEFAULT_RUNTIME_CONFIG.guard_dirs },
@@ -626,6 +627,12 @@ export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof im
       if (typeof payload.auto_update_engines === 'boolean') {
         patch.auto_update_engines = payload.auto_update_engines;
       }
+      if (payload.dsh_session_mode !== undefined) {
+        if (typeof payload.dsh_session_mode !== 'string') {
+          return jsonResponse({ ok: false, error: 'invalid_config', message: 'dsh_session_mode must be a string' }, 400);
+        }
+        patch.dsh_session_mode = payload.dsh_session_mode.trim().toLowerCase() as ConfigPatch['dsh_session_mode'];
+      }
       const config = updateRuntimeConfig(patch, { dataDir, pluginRoot: PLUGIN_ROOT });
       invalidateDoctorCache();
       return jsonResponse({ ok: true, config });
@@ -636,12 +643,12 @@ export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof im
 
   app.api('/api/engines/overview', async (data) => {
     const dataDir = resolveDataDir();
-    const config = loadRuntimeConfig({ dataDir });
     const rt = await checkAllRuntimesStatus({
       dataDir,
       pluginRoot: PLUGIN_ROOT,
       force: truthy(data?.refresh),
     });
+    const config = loadRuntimeConfig({ dataDir });
     const gw = listMaskedGateways(dataDir);
     const codexCatalog = readCodexModelsCatalog(getCodexModelsCachePath(process.env, dataDir));
     const engineModels = listAvailableEngineModels(dataDir, config, {
@@ -685,6 +692,7 @@ export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof im
       host_codex_login_available: hasHostCodexLogin(),
       auto_update_engines: config.auto_update_engines,
       engine_enabled: config.engine_enabled,
+      dsh_session_mode: config.dsh_session_mode,
       node_runtime: {
         major: nodeInfo.major,
         is_builtin: nodeInfo.isElectron,

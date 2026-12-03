@@ -23,6 +23,7 @@ import {
 } from './paths.js';
 import type {
   BackendId,
+  DshSessionMode,
   GatewayProtocol,
   HistoryRecord,
   ResponseMode,
@@ -55,6 +56,7 @@ export interface SessionTurnNode {
   backend: BackendId;
   gateway_id: string;
   protocol: GatewayProtocol;
+  dsh_session_mode?: DshSessionMode;
   responsibility_id?: string;
   title: string;
   title_source: string;
@@ -301,6 +303,12 @@ function normalizeProtocol(raw: unknown): GatewayProtocol {
   return 'native-oauth';
 }
 
+function normalizeDshSessionMode(raw: unknown): DshSessionMode | undefined {
+  const s = normalizeString(raw).trim().toLowerCase();
+  if (s === 'compact' || s === 'standard' || s === 'ptc') return s;
+  return undefined;
+}
+
 function normalizeHistoryRecord(raw: Record<string, unknown>): HistoryRecord {
   const changedFiles = normalizeStringArray(raw.changed_files);
   const parsedCount = countChangedFiles(changedFiles);
@@ -309,6 +317,7 @@ function normalizeHistoryRecord(raw: Record<string, unknown>): HistoryRecord {
     typeof raw.duration_ms === 'number' && Number.isFinite(raw.duration_ms) && raw.duration_ms >= 0
       ? raw.duration_ms
       : 0;
+  const dshSessionMode = normalizeDshSessionMode(raw.dsh_session_mode);
 
   return {
     schema_version: typeof raw.schema_version === 'number' ? raw.schema_version : 1,
@@ -323,6 +332,7 @@ function normalizeHistoryRecord(raw: Record<string, unknown>): HistoryRecord {
     backend: normalizeBackend(raw.backend),
     gateway_id: normalizeString(raw.gateway_id, 'codex-native').trim() || 'codex-native',
     protocol: normalizeProtocol(raw.protocol),
+    ...(dshSessionMode ? { dsh_session_mode: dshSessionMode } : {}),
     responsibility_id: normalizeString(raw.responsibility_id, '').trim() || undefined,
     title: normalizeString(raw.title),
     title_source: normalizeString(raw.title_source).trim(),
@@ -371,6 +381,7 @@ function mergeHistoryRecords(prev: HistoryRecord, next: HistoryRecord): HistoryR
     backend: next.backend || prev.backend,
     gateway_id: pickNonEmpty(prev.gateway_id, next.gateway_id),
     protocol: next.protocol || prev.protocol,
+    ...(next.dsh_session_mode ?? prev.dsh_session_mode ? { dsh_session_mode: next.dsh_session_mode ?? prev.dsh_session_mode } : {}),
     responsibility_id: pickNonEmpty(prev.responsibility_id || '', next.responsibility_id || '') || undefined,
     title: pickNonEmpty(prev.title, next.title),
     title_source: pickNonEmpty(prev.title_source ?? '', next.title_source ?? ''),
@@ -590,6 +601,7 @@ export function buildSessionTree(runs: HistoryRecord[], limit: number = 100, lit
       backend: r.backend,
       gateway_id: r.gateway_id,
       protocol: r.protocol,
+      ...(r.dsh_session_mode ? { dsh_session_mode: r.dsh_session_mode } : {}),
       responsibility_id: r.responsibility_id,
       title: displayTitle(r),
       title_source: r.title_source || '',
@@ -1131,6 +1143,7 @@ export class RunStreamRecorder {
   backend: BackendId = 'codex';
   gatewayId = 'codex-native';
   protocol: GatewayProtocol = 'native-oauth';
+  dshSessionMode?: DshSessionMode;
   responsibilityId = '';
   title = 'Delegate run';
   titleSource = 'prompt';
@@ -1185,6 +1198,7 @@ export class RunStreamRecorder {
     backend: BackendId;
     gatewayId: string;
     protocol: GatewayProtocol;
+    dshSessionMode?: DshSessionMode;
     responsibilityId?: string;
     mode: 'windows' | 'posix';
     model: string;
@@ -1206,6 +1220,7 @@ export class RunStreamRecorder {
     this.backend = params.backend;
     this.gatewayId = params.gatewayId;
     this.protocol = params.protocol;
+    this.dshSessionMode = params.dshSessionMode;
     this.responsibilityId = params.responsibilityId || '';
     const explicitTitle = (params.title || '').trim().slice(0, 80);
     this.title = explicitTitle || derivePromptTitle(params.prompt) || 'Delegate run';
@@ -1233,6 +1248,7 @@ export class RunStreamRecorder {
       backend: this.backend,
       gateway_id: this.gatewayId,
       protocol: this.protocol,
+      ...(this.dshSessionMode ? { dsh_session_mode: this.dshSessionMode } : {}),
       ...(this.responsibilityId ? { responsibility_id: this.responsibilityId } : {}),
       title: this.title,
       title_source: this.titleSource,
@@ -1349,6 +1365,7 @@ export class RunStreamRecorder {
       backend: this.backend,
       gateway_id: this.gatewayId,
       protocol: this.protocol,
+      ...(this.dshSessionMode ? { dsh_session_mode: this.dshSessionMode } : {}),
       ...(this.responsibilityId ? { responsibility_id: this.responsibilityId } : {}),
       title: derivedTitle,
       title_source: this.titleSource,

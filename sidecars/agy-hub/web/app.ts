@@ -61,6 +61,7 @@ import {
   type CustomResponsibilityTemplate,
   type DelegationModel,
   type DshProviderDraft,
+  type DshSessionMode,
   type FollowupAction,
   type GatewayProtocol,
   type HistoryRecord,
@@ -393,6 +394,8 @@ async function boot(): Promise<void> {
   let runsInFlight = false;
   let runsSeq = 0;
   let doctorSeq = 0;
+  let enginesOverviewSeq = 0;
+  let dshModeSeq = 0;
   let statsSeq = 0;
   let deferredConfigPatch = false;
   let deferredStripPatch = false;
@@ -1435,9 +1438,11 @@ async function boot(): Promise<void> {
   }
 
   async function loadEnginesOverview(): Promise<void> {
+    const seq = ++enginesOverviewSeq;
     state.enginesLoading = true;
     try {
       const res = await fetchEnginesOverviewApi();
+      if (seq !== enginesOverviewSeq) return;
       if (res?.ok) {
         state.enginesOverview = res;
         if (res.backends) {
@@ -1459,7 +1464,9 @@ async function boot(): Promise<void> {
     } catch {
       // Ignore transient error
     } finally {
-      state.enginesLoading = false;
+      if (seq === enginesOverviewSeq) {
+        state.enginesLoading = false;
+      }
     }
   }
 
@@ -2195,6 +2202,7 @@ async function boot(): Promise<void> {
           ...(patch.lock_reasoning_effort !== undefined ? { lock_reasoning_effort: patch.lock_reasoning_effort } : {}),
           ...(patch.param_priority !== undefined ? { param_priority: patch.param_priority } : {}),
           ...(patch.auto_update_engines !== undefined ? { auto_update_engines: patch.auto_update_engines } : {}),
+          ...(patch.dsh_session_mode !== undefined ? { dsh_session_mode: patch.dsh_session_mode } : {}),
           ...(mergedEngineEnabled !== undefined ? { engine_enabled: mergedEngineEnabled } : {}),
         },
       };
@@ -2235,11 +2243,16 @@ async function boot(): Promise<void> {
               param_priority: res.config.param_priority,
               auto_update_engines: res.config.auto_update_engines,
               engine_enabled: syncedEngineEnabled,
+              dsh_session_mode: res.config.dsh_session_mode ?? state.doctor.defaults.dsh_session_mode,
             },
           };
         }
-        if (mergedEngineEnabled && state.enginesOverview) {
-          state.enginesOverview = { ...state.enginesOverview, engine_enabled: mergedEngineEnabled };
+        if (state.enginesOverview && (mergedEngineEnabled || res.config?.dsh_session_mode)) {
+          state.enginesOverview = {
+            ...state.enginesOverview,
+            ...(mergedEngineEnabled ? { engine_enabled: mergedEngineEnabled } : {}),
+            ...(res.config?.dsh_session_mode ? { dsh_session_mode: res.config.dsh_session_mode } : {}),
+          };
           void loadEnginesOverview().then(() => render());
         }
         state.settingsTimeoutDraft = null;
@@ -3487,6 +3500,52 @@ async function boot(): Promise<void> {
             state.enginesNoteErr = true;
           })
           .finally(() => render(true));
+        return;
+      }
+
+      const dshModeBtn = target.closest('[data-action="set-dsh-session-mode"]') as HTMLElement | null;
+      if (dshModeBtn && dshModeBtn.dataset.mode) {
+        const mode = dshModeBtn.dataset.mode as DshSessionMode;
+        if (mode !== 'compact' && mode !== 'standard' && mode !== 'ptc') return;
+        const rawCur = state.enginesOverview?.dsh_session_mode ?? state.doctor?.defaults?.dsh_session_mode;
+        const curMode: DshSessionMode = rawCur === 'standard' || rawCur === 'ptc' ? rawCur : 'compact';
+        if (mode === curMode) return;
+        const seq = ++dshModeSeq;
+        enginesOverviewSeq += 1;
+        doctorSeq += 1;
+        const prevMode = curMode;
+        if (state.enginesOverview) {
+          state.enginesOverview = { ...state.enginesOverview, dsh_session_mode: mode };
+        }
+        if (state.doctor?.defaults) {
+          state.doctor = { ...state.doctor, defaults: { ...state.doctor.defaults, dsh_session_mode: mode } };
+        }
+        state.enginesNote = '';
+        state.enginesNoteErr = false;
+        render(true);
+        void saveEngineSettingsApi({ dsh_session_mode: mode })
+          .then(async (res) => {
+            if (seq !== dshModeSeq) return;
+            if (!res?.ok) throw new Error(res?.message || 'Update failed');
+            state.enginesNote = t('switchedNextCall');
+            state.enginesNoteErr = false;
+            await Promise.all([loadEnginesOverview(), loadDoctor(true)]);
+          })
+          .catch((err) => {
+            if (seq !== dshModeSeq) return;
+            if (state.enginesOverview) {
+              state.enginesOverview = { ...state.enginesOverview, dsh_session_mode: prevMode };
+            }
+            if (state.doctor?.defaults) {
+              state.doctor = { ...state.doctor, defaults: { ...state.doctor.defaults, dsh_session_mode: prevMode } };
+            }
+            state.enginesNote = err instanceof Error ? err.message : String(err);
+            state.enginesNoteErr = true;
+            void Promise.all([loadEnginesOverview(), loadDoctor(true)]).then(() => render(true));
+          })
+          .finally(() => {
+            if (seq === dshModeSeq) render(true);
+          });
         return;
       }
 
