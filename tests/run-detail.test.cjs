@@ -416,7 +416,9 @@ test('planCrossEngineTransfer detects non-portable options and renders migration
   assert.equal(toDshCompat.migration, null);
 });
 
-test('shimmer-text marks active sessions tab, running titles, and active reasoning/tool indicators', async () => {
+test('shimmer-text marks scoped sessions tab, running titles, and active reasoning/tool indicators', async () => {
+  const { readFileSync } = require('node:fs');
+  const { join } = require('node:path');
   const { renderTopBar } = await import('../sidecars/agy-hub/dist/web/views/controls.js');
   const { renderSessionTree } = await import('../sidecars/agy-hub/dist/web/views/run-tree.js');
   const { buildDetailStreamItems, renderDetailHeader } = await import('../sidecars/agy-hub/dist/web/views/run-detail.js');
@@ -424,9 +426,47 @@ test('shimmer-text marks active sessions tab, running titles, and active reasoni
   const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
   const t = createTranslator('zh');
 
-  const topIdle = renderTopBar({ activeTab: 'engines', activeCount: 0, doctorLoading: false, lang: 'zh' }, t);
+  const css = readFileSync(join(__dirname, '../sidecars/agy-hub/web/styles.css'), 'utf8');
+  assert.match(css, /\.shimmer-text\s*\{[\s\S]*background-color:\s*var\(--shimmer-base\)/);
+  assert.match(css, /@keyframes\s+text-shimmer\s*\{[\s\S]*0%\s*\{\s*background-position:\s*100%\s+0;\s*\}[\s\S]*100%\s*\{\s*background-position:\s*0%\s+0;\s*\}/);
+
+  const otherRunningSess = {
+    session_key: 'session:codex:sid-other',
+    latest_run_id: 'r-other',
+    status: 'running',
+    title: 'Other conv job',
+    latest_timestamp: '2026-12-03T06:00:00Z',
+    conversation_ids: ['conv-other'],
+    runs: [{ run_id: 'r-other', conversation_id: 'conv-other', status: 'running', duration_ms: 0 }],
+  };
+
+  const topIdle = renderTopBar({ activeTab: 'engines', activeCount: 0, sessions: [], scopeFilter: 'all', doctorLoading: false, lang: 'zh' }, t);
   assert.doesNotMatch(topIdle, /shimmer-text/);
-  const topBusy = renderTopBar({ activeTab: 'engines', activeCount: 2, doctorLoading: false, lang: 'zh' }, t);
+
+  const topOtherScope = renderTopBar({
+    activeTab: 'live',
+    activeCount: 1,
+    scopeFilter: 'conversation',
+    conversationId: 'conv-current',
+    workspaceUris: [],
+    conversations: {},
+    sessions: [otherRunningSess],
+    doctorLoading: false,
+    lang: 'zh',
+  }, t);
+  assert.doesNotMatch(topOtherScope, /shimmer-text/);
+
+  const topBusy = renderTopBar({
+    activeTab: 'engines',
+    activeCount: 2,
+    scopeFilter: 'all',
+    conversationId: 'conv-current',
+    workspaceUris: [],
+    conversations: {},
+    sessions: [otherRunningSess],
+    doctorLoading: false,
+    lang: 'zh',
+  }, t);
   assert.match(topBusy, /<span class="tab-label shimmer-text">会话<\/span>/);
   assert.doesNotMatch(topBusy, /tab-count|\(2\)/);
 
@@ -508,4 +548,26 @@ test('shimmer-text marks active sessions tab, running titles, and active reasoni
   assert.match(streamHtml, /class="mono ellipsis shimmer-text">read styles\.css<\/code>/);
   assert.match(streamHtml, /class="live-ind-label shimmer-text"/);
   assert.doesNotMatch(streamHtml, /stream-dot|ring-pulse/);
+
+  const milestoneState = {
+    ...baseTreeState,
+    detailCache: new Map([
+      ['r-run', {
+        run: runningRun,
+        events: [
+          { seq: 1, kind: 'prompt', phase_id: '', text: 'Audit' },
+          { seq: 2, kind: 'step', phase_id: 'p1', title: 'Reasoning', raw_type: 'item.completed:reasoning', text: '**Testing a single write**' },
+          { seq: 3, kind: 'step', phase_id: 'p2', title: 'Reasoning', raw_type: 'item.updated', text: '**Checking workbook lock**' },
+        ],
+        workedBlocks: computeWorkedBlocks([
+          { seq: 1, kind: 'prompt', phase_id: '', text: 'Audit' },
+          { seq: 2, kind: 'step', phase_id: 'p1', title: 'Reasoning', raw_type: 'item.completed:reasoning', text: '**Testing a single write**' },
+          { seq: 3, kind: 'step', phase_id: 'p2', title: 'Reasoning', raw_type: 'item.updated', text: '**Checking workbook lock**' },
+        ]),
+      }],
+    ]),
+  };
+  const milestoneHtml = buildDetailStreamItems(milestoneState, t).items.map((i) => i.html).join('\n');
+  assert.match(milestoneHtml, /<div class="work-thought reasoning-block"[^>]*>\s*<div class="work-thought-row"><span class="work-thought-text">Testing a single write<\/span><\/div>/);
+  assert.match(milestoneHtml, /<div class="work-thought reasoning-block is-streaming"[^>]*>\s*<div class="work-thought-row"><span class="work-thought-text shimmer-text">Checking workbook lock<\/span><\/div>/);
 });

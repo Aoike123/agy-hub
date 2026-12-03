@@ -18,15 +18,32 @@ import {
   TIMEOUT_PRESETS,
   type AppState,
 } from '../types.js';
+import { sessionMatchesScope } from '../scope.js';
 import { renderRolesPane } from './responsibilities.js';
 import { renderIssueActionBtns } from './status-strip.js';
+
+export function hasScopedActiveSessions(
+  state: Pick<AppState, 'sessions' | 'scopeFilter' | 'conversationId' | 'workspaceUris' | 'conversations'>,
+): boolean {
+  const sessions = Array.isArray(state.sessions) ? state.sessions : [];
+  return sessions.some((sess) => (
+    (sess.status === 'running' || (sess.runs || []).some((r) => r.status === 'running'))
+    && sessionMatchesScope(
+      sess,
+      state.scopeFilter || 'all',
+      state.conversationId || '',
+      state.workspaceUris || [],
+      state.conversations,
+    )
+  ));
+}
 
 export function renderTopBar(state: AppState, t: Translator): string {
   const isLive = state.activeTab === 'live';
   const isEngines = state.activeTab === 'engines';
   const isConfig = state.activeTab === 'config';
   const isStats = state.activeTab === 'stats';
-  const hasActive = state.activeCount > 0;
+  const hasActive = hasScopedActiveSessions(state);
   return [
     '<header class="bar">',
     '  <nav class="tabs" role="tablist">',

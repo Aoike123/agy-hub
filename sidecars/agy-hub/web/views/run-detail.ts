@@ -229,11 +229,12 @@ function renderReasoning(
   const parsed = parseReasoningText(rawText);
   const isStreaming = ev.raw_type === 'item.updated' && isRunning;
   if (parsed.mode === 'milestones') {
-    const rows = parsed.titles.map((title, idx) => (
-      `  <div class="work-thought-row">${SPARK_SVG}<span class="work-thought-text">${esc(title)}</span>${idx === 0 ? duration : ''}</div>`
-    )).join('\n');
+    const rows = parsed.titles.map((title, idx) => {
+      const shimmerCls = isStreaming && idx === parsed.titles.length - 1 ? ' shimmer-text' : '';
+      return `  <div class="work-thought-row"><span class="work-thought-text${shimmerCls}">${esc(title)}</span>${idx === 0 ? duration : ''}</div>`;
+    }).join('\n');
     const html = [
-      `<div class="work-thought reasoning-block" data-item-key="${ev.seq}" data-testid="reasoning-block">`,
+      `<div class="work-thought reasoning-block${isStreaming ? ' is-streaming' : ''}" data-item-key="${ev.seq}" data-testid="reasoning-block">`,
       rows,
       '</div>',
     ].join('\n');
@@ -243,7 +244,7 @@ function renderReasoning(
   const autoOpen = isRunning && isLatest;
   const html = [
     `<details class="work-sub reasoning-block${isStreaming ? ' is-streaming' : ''}" data-item-key="${ev.seq}" ${detailsAttrs(key, state, autoOpen)} data-testid="reasoning-block">`,
-    `  <summary class="work-sub-summary">${CHEV_SVG}${SPARK_SVG}<span class="work-sub-title${isStreaming ? ' shimmer-text' : ''}">${esc(summaryLabel)}</span>${duration}</summary>`,
+    `  <summary class="work-sub-summary">${CHEV_SVG}<span class="work-sub-title${isStreaming ? ' shimmer-text' : ''}">${esc(summaryLabel)}</span>${duration}</summary>`,
     parsed.body ? `  <div class="work-sub-body md-body${isRunning ? ' is-live-scroll' : ''}">${formatMessageMarkdownHtml(parsed.body, t('copyCmd'))}</div>` : '',
     '</details>',
   ].filter(Boolean).join('\n');

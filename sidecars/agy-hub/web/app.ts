@@ -87,6 +87,7 @@ import {
 } from './types.js';
 import { CHEV_DOWN_SVG } from './icons.js';
 import {
+  hasScopedActiveSessions,
   renderConfigPane,
   renderLiveFooter,
   renderLiveFilters,
@@ -892,8 +893,9 @@ async function boot(): Promise<void> {
       state.mobilePane === 'detail' ? 'mobile-detail' : '',
     ].filter(Boolean).join(' ');
 
+    const tabHasActive = hasScopedActiveSessions(state);
     const barHtml = renderTopBar(state, t);
-    patchRegion(getElById('region-bar'), barHtml, `${state.activeTab}:${state.doctorLoading}:${state.activeCount}:${state.lang}`);
+    patchRegion(getElById('region-bar'), barHtml, `${state.activeTab}:${state.doctorLoading}:${tabHasActive ? '1' : '0'}:${state.lang}`);
 
     if (!forceInteractive && isFocusedWithin(stripEl)) {
       deferredStripPatch = true;
