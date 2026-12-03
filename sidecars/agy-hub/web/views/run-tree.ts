@@ -353,6 +353,7 @@ function renderSessionItemHtml(
     : '';
   const subInnerHtml = [prefixText ? esc(prefixText) : '', agoHtml].filter(Boolean).join(' · ');
 
+  const isRunning = sess.status === 'running' || Boolean(runningTurn);
   const rowCls = [
     'session-row',
     isActive ? 'is-active' : '',
@@ -363,7 +364,7 @@ function renderSessionItemHtml(
     `  <div class="${rowCls}" role="button" tabindex="0" data-run-id="${esc(targetRunId)}" data-session-row="${esc(sess.session_key)}">`,
     '    <div class="session-main">',
     `      ${renderStatusDot(sess.status, state.lang)}`,
-    `      <span class="row-title ellipsis">${esc(sess.title || shortSid || targetRunId)}</span>`,
+    `      <span class="row-title ellipsis${isRunning ? ' shimmer-text' : ''}">${esc(sess.title || shortSid || targetRunId)}</span>`,
     `      <span class="row-dur">${durHtml}</span>`,
     stopBtnHtml,
     '    </div>',

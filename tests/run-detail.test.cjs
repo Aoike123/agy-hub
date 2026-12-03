@@ -260,3 +260,244 @@ test('responsibility rule editor displays and binds match_description field', as
   const html = renderConfigPane(state, createTranslator('zh'));
   assert.match(html, /data-testid="resp-rule-desc">除前端视觉界面以外的所有逻辑开发<\/textarea>/);
 });
+
+test('collectRuleEffortChoices reflects real per-engine and per-model supported reasoning levels', async () => {
+  const { collectRuleEffortChoices } = await import('../sidecars/agy-hub/dist/web/views/responsibilities.js');
+
+  const state = {
+    doctor: {
+      ok: true,
+      mode: 'windows',
+      defaults: { model: 'gpt-6.2-astra' },
+      models_catalog: [
+        { slug: 'gpt-6.2-astra', display_name: 'GPT-6.2-Astra', supported_reasoning_levels: ['low', 'medium', 'high', 'ultra'] },
+        { slug: 'gpt-6.2-sol', display_name: 'GPT-6.2-Sol', supported_reasoning_levels: ['low', 'medium', 'high'] },
+      ],
+      issues: [],
+    },
+  };
+  const baseRule = {
+    id: 'r1',
+    name: 'Logic',
+    enabled: true,
+    priority: 10,
+    match_description: 'Logic tasks',
+    path_globs: [],
+    owner: 'subagent',
+    backend: 'codex',
+    gateway_id: '',
+    model: 'gpt-6.2-astra',
+    sandbox: 'workspace-write',
+    reasoning_effort: 'high',
+    strict_guard: false,
+    notes: '',
+  };
+
+  const astraInfo = collectRuleEffortChoices(baseRule, state);
+  assert.deepEqual(astraInfo.choices, ['', 'low', 'medium', 'high', 'ultra']);
+  assert.equal(astraInfo.currentUnsupported, false);
+
+  const solMaxInfo = collectRuleEffortChoices({ ...baseRule, model: 'gpt-6.2-sol', reasoning_effort: 'max' }, state);
+  assert.deepEqual(solMaxInfo.supported, ['low', 'medium', 'high']);
+  assert.deepEqual(solMaxInfo.choices, ['', 'low', 'medium', 'high', 'max']);
+  assert.equal(solMaxInfo.currentUnsupported, true);
+  assert.equal(solMaxInfo.suggestedEffort, 'high');
+
+  const dshUltraInfo = collectRuleEffortChoices({ ...baseRule, backend: 'dsh', model: 'step-5', reasoning_effort: 'ultra' }, state);
+  assert.deepEqual(dshUltraInfo.supported, ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+  assert.equal(dshUltraInfo.currentUnsupported, true);
+  assert.equal(dshUltraInfo.suggestedEffort, 'max');
+
+  const agyInfo = collectRuleEffortChoices({ ...baseRule, owner: 'antigravity', backend: '', model: '' }, state);
+  assert.deepEqual(agyInfo.choices, []);
+  assert.equal(agyInfo.currentUnsupported, false);
+});
+
+test('planCrossEngineTransfer detects non-portable options and renders migration draft in target lane', async () => {
+  const { planCrossEngineTransfer, renderRolesPane } = await import('../sidecars/agy-hub/dist/web/views/responsibilities.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+  const t = createTranslator('zh');
+
+  const doctor = {
+    ok: true,
+    mode: 'windows',
+    defaults: { model: 'gpt-6.2-astra', timeout_seconds: 600, auto_update_engines: true },
+    models_catalog: [
+      { slug: 'gpt-6.2-astra', display_name: 'GPT-6.2-Astra', supported_reasoning_levels: ['low', 'medium', 'high', 'ultra'] },
+      { slug: 'gpt-6.2-sol', display_name: 'GPT-6.2-Sol', supported_reasoning_levels: ['low', 'medium', 'high'] },
+    ],
+    issues: [],
+  };
+
+  const codexUltraRule = {
+    id: 'logic-rule',
+    name: '非视觉逻辑',
+    enabled: true,
+    priority: 20,
+    match_description: '逻辑实现',
+    path_globs: [],
+    owner: 'subagent',
+    backend: 'codex',
+    gateway_id: '',
+    model: 'gpt-6.2-astra',
+    sandbox: 'workspace-write',
+    reasoning_effort: 'ultra',
+    strict_guard: false,
+    notes: '',
+  };
+
+  // Codex (gpt-6.2-astra + ultra) -> DSH default should report incompatible model & effort
+  const toDsh = planCrossEngineTransfer(codexUltraRule, 'subagent|dsh||', { doctor, lang: 'zh' });
+  assert.ok(toDsh.migration);
+  assert.equal(toDsh.migration.fromLane, 'codex');
+  assert.equal(toDsh.migration.toLane, 'dsh');
+  assert.deepEqual(toDsh.migration.issues.map((i) => i.kind), ['model', 'effort']);
+  assert.equal(toDsh.migration.issues[1].suggestedValue, 'max');
+  assert.equal(toDsh.nextRule.reasoning_effort, 'ultra');
+
+  // Verify draft renders inside DSH lane with migration banner and unsupported effort fix button
+  const rolesHtml = renderRolesPane({
+    lang: 'zh',
+    doctor,
+    gateways: [],
+    enginesOverview: { engine_models: [] },
+    openHubMenu: '',
+    respSaving: false,
+    respIsNewRule: false,
+    respQuickAddLane: null,
+    respQuickAddTarget: '',
+    respTemplateCreating: false,
+    respTemplateRenamingId: '',
+    respEditingRule: toDsh.nextRule,
+    respMigration: toDsh.migration,
+    responsibilities: {
+      schema_version: 1,
+      preset: 'custom',
+      usage_priority: 'matrix',
+      default_delegation_model: 'flash_lite',
+      default_wait_mode: 'native_wait',
+      fallback_owner: 'antigravity',
+      rules: [codexUltraRule],
+      updated_at: '2026-12-03T00:00:00Z',
+    },
+  }, t);
+  const dshSection = rolesHtml.slice(rolesHtml.indexOf('data-testid="lane-dsh"'), rolesHtml.indexOf('data-testid="lane-auto"'));
+  assert.match(dshSection, /data-testid="resp-migration-banner"/);
+  assert.match(dshSection, /data-testid="resp-effort-warn"/);
+  assert.match(dshSection, /data-effort="max"[^>]*data-testid="resp-effort-fix"/);
+  assert.match(dshSection, /data-action="edit-rule-effort" data-effort="ultra"[^>]*data-unsupported="true"/);
+
+  // DSH (step-5 + max) -> Codex Sol should report effort downgrade without model reset
+  const dshMaxRule = { ...codexUltraRule, backend: 'dsh', gateway_id: 'wb', model: 'step-5', reasoning_effort: 'max' };
+  const toCodexSol = planCrossEngineTransfer(dshMaxRule, 'subagent|codex||gpt-6.2-sol', { doctor, lang: 'zh' });
+  assert.ok(toCodexSol.migration);
+  assert.deepEqual(toCodexSol.migration.issues.map((i) => i.kind), ['effort']);
+  assert.equal(toCodexSol.migration.issues[0].suggestedValue, 'high');
+
+  // Codex read-only rule -> Antigravity should report model, effort, sandbox
+  const codexReadonlyRule = { ...codexUltraRule, sandbox: 'read-only', reasoning_effort: 'high' };
+  const toAgy = planCrossEngineTransfer(codexReadonlyRule, 'antigravity', { doctor, lang: 'zh' });
+  assert.ok(toAgy.migration);
+  assert.deepEqual(toAgy.migration.issues.map((i) => i.kind), ['model', 'effort', 'sandbox']);
+  assert.equal(toAgy.nextRule.model, '');
+  assert.equal(toAgy.nextRule.reasoning_effort, '');
+  assert.equal(toAgy.nextRule.sandbox, 'workspace-write');
+
+  // Compatible move: Codex default model + high effort -> DSH
+  const compatRule = { ...codexUltraRule, model: '', reasoning_effort: 'high' };
+  const toDshCompat = planCrossEngineTransfer(compatRule, 'subagent|dsh||', { doctor, lang: 'zh' });
+  assert.equal(toDshCompat.migration, null);
+});
+
+test('shimmer-text marks active sessions tab, running titles, and active reasoning/tool indicators', async () => {
+  const { renderTopBar } = await import('../sidecars/agy-hub/dist/web/views/controls.js');
+  const { renderSessionTree } = await import('../sidecars/agy-hub/dist/web/views/run-tree.js');
+  const { buildDetailStreamItems, renderDetailHeader } = await import('../sidecars/agy-hub/dist/web/views/run-detail.js');
+  const { computeWorkedBlocks } = await import('../sidecars/agy-hub/dist/web/worked-blocks.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+  const t = createTranslator('zh');
+
+  const topIdle = renderTopBar({ activeTab: 'engines', activeCount: 0, doctorLoading: false, lang: 'zh' }, t);
+  assert.doesNotMatch(topIdle, /shimmer-text/);
+  const topBusy = renderTopBar({ activeTab: 'engines', activeCount: 2, doctorLoading: false, lang: 'zh' }, t);
+  assert.match(topBusy, /<span class="tab-label shimmer-text">会话<\/span>/);
+
+  const runningRun = {
+    run_id: 'r-run', timestamp: '2026-12-03T06:00:00Z', status: 'running', duration_ms: 0,
+    session_id: 'sid-run', title: 'Implementing shimmer', prompt_preview: 'Implementing shimmer', error: '',
+    backend: 'codex', model: 'gpt-6.2-astra',
+  };
+  const doneRun = {
+    run_id: 'r-done', timestamp: '2026-12-03T05:00:00Z', status: 'completed', duration_ms: 4000,
+    session_id: 'sid-done', title: 'Finished job', prompt_preview: 'Finished job', error: '',
+    backend: 'codex', model: 'gpt-6.2-astra',
+  };
+  const events = [
+    { seq: 1, kind: 'prompt', phase_id: '', text: 'Implementing shimmer' },
+    { seq: 2, kind: 'step', phase_id: 'p1', title: 'Reasoning', raw_type: 'item.updated', text: 'Analyzing CSS...' },
+    { seq: 3, kind: 'command', phase_id: 'p1', title: 'read', raw_type: 'tool_call', command: '{"file_path":"styles.css"}' },
+    { seq: 4, kind: 'command', phase_id: 'p1', title: 'grep', raw_type: 'tool_call', command: '{"pattern":"tab"}' },
+  ];
+  const baseTreeState = {
+    lang: 'zh',
+    activeTab: 'live',
+    selectedRunId: 'r-run',
+    gateways: [],
+    conversations: {},
+    conversationId: '',
+    workspaceUris: [],
+    scopeFilter: 'all',
+    sourceFilter: '',
+    onlyErrors: false,
+    searchQuery: '',
+    expandedPrompts: new Set(),
+    collapsedConvGroups: new Set(),
+    collapsedProjectGroups: new Set(),
+    collapsedSessions: new Set(),
+    openKeys: new Set(),
+    closedKeys: new Set(),
+    sessions: [
+      {
+        session_key: 'session:codex:sid-run',
+        latest_run_id: 'r-run',
+        status: 'running',
+        title: 'Implementing shimmer',
+        latest_timestamp: '2026-12-03T06:00:00Z',
+        backend: 'codex',
+        changed_files_count: 0,
+        runs: [runningRun],
+      },
+      {
+        session_key: 'session:codex:sid-done',
+        latest_run_id: 'r-done',
+        status: 'completed',
+        title: 'Finished job',
+        latest_timestamp: '2026-12-03T05:00:00Z',
+        backend: 'codex',
+        changed_files_count: 0,
+        runs: [doneRun],
+      },
+    ],
+    detailCache: new Map([
+      ['r-run', { run: runningRun, events, workedBlocks: computeWorkedBlocks(events) }],
+      ['r-done', { run: doneRun, events: [], workedBlocks: [] }],
+    ]),
+  };
+
+  const treeHtml = renderSessionTree(baseTreeState, t);
+  assert.match(treeHtml, /class="row-title ellipsis shimmer-text">Implementing shimmer<\/span>/);
+  assert.match(treeHtml, /class="row-title ellipsis">Finished job<\/span>/);
+
+  const headerRunning = renderDetailHeader(baseTreeState, t);
+  assert.match(headerRunning, /class="detail-bar-title ellipsis shimmer-text">Implementing shimmer<\/span>/);
+  const headerDone = renderDetailHeader({ ...baseTreeState, selectedRunId: 'r-done' }, t);
+  assert.match(headerDone, /class="detail-bar-title ellipsis">Finished job<\/span>/);
+
+  const streamHtml = buildDetailStreamItems(baseTreeState, t).items.map((i) => i.html).join('\n');
+  assert.match(streamHtml, /class="worked-summary"[^>]*>.*<span class="shimmer-text">/s);
+  assert.match(streamHtml, /class="work-sub-title shimmer-text"/);
+  assert.match(streamHtml, /class="work-tool-group-title">.*<span class="ellipsis shimmer-text">/s);
+  assert.match(streamHtml, /class="mono ellipsis shimmer-text">read styles\.css<\/code>/);
+  assert.match(streamHtml, /class="live-ind-label shimmer-text"/);
+  assert.doesNotMatch(streamHtml, /stream-dot|ring-pulse/);
+});

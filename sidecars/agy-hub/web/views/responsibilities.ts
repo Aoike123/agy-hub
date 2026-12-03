@@ -5,6 +5,8 @@ import {
   type AppState,
   type ResponsibilityConfig,
   type ResponsibilityRule,
+  type RuleMigrationIssue,
+  type RuleMigrationNotice,
   type SwimlaneId,
   type UsagePriority,
 } from '../types.js';
@@ -155,7 +157,152 @@ function collectNestedTreeSlots(state: AppState, rules: ResponsibilityRule[]): {
   return { codexModels, dshModels };
 }
 
-const CORE_EFFORT_CHOICES = ['', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+const EFFORT_ORDER = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
+const DSH_SUPPORTED_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+const CODEX_FALLBACK_EFFORTS = ['low', 'medium', 'high', 'xhigh'] as const;
+
+function sortOrderedEfforts(levels: Iterable<string>): string[] {
+  const seen = new Set<string>();
+  for (const raw of levels) {
+    const norm = String(raw || '').trim().toLowerCase();
+    if (norm && EFFORT_ORDER.includes(norm as typeof EFFORT_ORDER[number])) {
+      seen.add(norm);
+    }
+  }
+  return EFFORT_ORDER.filter((lv) => seen.has(lv));
+}
+
+function collectCodexCatalogUnion(state: AppState): string[] {
+  const catalog = state.doctor?.models_catalog || [];
+  const union = sortOrderedEfforts(catalog.flatMap((m) => m.supported_reasoning_levels || []));
+  return union.length > 0 ? union : [...CODEX_FALLBACK_EFFORTS];
+}
+
+export function pickNearestEffort(current: string, supported: readonly string[]): string {
+  if (!supported.length) return '';
+  const norm = String(current || '').trim().toLowerCase();
+  if (supported.includes(norm)) return norm;
+  const curIdx = EFFORT_ORDER.indexOf(norm as typeof EFFORT_ORDER[number]);
+  if (curIdx < 0) return supported.includes('medium') ? 'medium' : supported[0];
+  let best = supported[0];
+  let bestDist = Infinity;
+  let bestIdx: number = EFFORT_ORDER.length;
+  for (const candidate of supported) {
+    const idx = EFFORT_ORDER.indexOf(candidate as typeof EFFORT_ORDER[number]);
+    const dist = idx < 0 ? EFFORT_ORDER.length : Math.abs(idx - curIdx);
+    if (dist < bestDist || (dist === bestDist && idx < bestIdx)) {
+      best = candidate;
+      bestDist = dist;
+      bestIdx = idx < 0 ? EFFORT_ORDER.length : idx;
+    }
+  }
+  return best;
+}
+
+export function collectRuleEffortChoices(
+  rule: ResponsibilityRule,
+  state: Pick<AppState, 'doctor'>,
+): {
+  supported: string[];
+  choices: string[];
+  currentUnsupported: boolean;
+  suggestedEffort: string;
+} {
+  if (rule.owner !== 'subagent') {
+    return { supported: [], choices: [], currentUnsupported: false, suggestedEffort: '' };
+  }
+
+  let supported: string[];
+  if (rule.backend === 'codex') {
+    const catalog = state.doctor?.models_catalog || [];
+    const targetSlug = String(rule.model || state.doctor?.defaults?.model || '').trim().toLowerCase();
+    const matched = targetSlug
+      ? catalog.find((m) => (
+          m.slug.toLowerCase() === targetSlug
+          || String(m.display_name || '').toLowerCase() === targetSlug
+        ))
+      : undefined;
+    const matchedLevels = matched?.supported_reasoning_levels?.length
+      ? sortOrderedEfforts(matched.supported_reasoning_levels)
+      : [];
+    if (matchedLevels.length > 0) {
+      supported = matchedLevels;
+    } else if (!String(rule.model || '').trim() && catalog.some((m) => (m.supported_reasoning_levels || []).length > 0)) {
+      supported = collectCodexCatalogUnion(state as AppState);
+    } else {
+      supported = [...CODEX_FALLBACK_EFFORTS];
+    }
+  } else if (rule.backend === 'dsh') {
+    supported = [...DSH_SUPPORTED_EFFORTS];
+  } else {
+    const codexUnion = new Set(collectCodexCatalogUnion(state as AppState));
+    const inter = DSH_SUPPORTED_EFFORTS.filter((lv) => codexUnion.has(lv));
+    supported = inter.length > 0 ? [...inter] : ['low', 'medium', 'high', 'xhigh'];
+  }
+
+  const current = String(rule.reasoning_effort || '').trim().toLowerCase();
+  const currentUnsupported = Boolean(current) && !supported.includes(current);
+  const choices = ['', ...supported, ...(currentUnsupported ? [current] : [])];
+  const suggestedEffort = currentUnsupported ? pickNearestEffort(current, supported) : current;
+  return { supported, choices, currentUnsupported, suggestedEffort };
+}
+
+export function planCrossEngineTransfer(
+  originalRule: ResponsibilityRule,
+  targetStr: string,
+  state: Pick<AppState, 'doctor' | 'lang'>,
+): { nextRule: ResponsibilityRule; migration: RuleMigrationNotice | null } {
+  const original: ResponsibilityRule = { ...originalRule, path_globs: [...originalRule.path_globs] };
+  const fromLane = ruleToLane(original);
+  const nextBase = applyTargetToRule(original, targetStr);
+  const toLane = ruleToLane(nextBase);
+  const issues: RuleMigrationIssue[] = [];
+
+  if (toLane === 'antigravity' && fromLane !== 'antigravity') {
+    if (original.model || original.gateway_id) {
+      issues.push({ kind: 'model', fromLabel: original.model || original.gateway_id });
+    }
+    if (original.reasoning_effort) {
+      issues.push({
+        kind: 'effort',
+        fromLabel: fmtEffort(original.reasoning_effort, state.lang),
+        suggestedValue: '',
+        suggestedLabel: fmtEffort('', state.lang),
+      });
+      nextBase.reasoning_effort = '';
+    }
+    if (original.sandbox === 'read-only') {
+      issues.push({ kind: 'sandbox', fromLabel: 'read-only' });
+      nextBase.sandbox = 'workspace-write';
+    }
+  } else {
+    if (fromLane !== toLane && (original.model || original.gateway_id) && !nextBase.model) {
+      issues.push({ kind: 'model', fromLabel: original.model || original.gateway_id });
+    }
+    const effortInfo = collectRuleEffortChoices(nextBase, state);
+    if (effortInfo.currentUnsupported) {
+      issues.push({
+        kind: 'effort',
+        fromLabel: fmtEffort(original.reasoning_effort, state.lang),
+        suggestedValue: effortInfo.suggestedEffort,
+        suggestedLabel: fmtEffort(effortInfo.suggestedEffort, state.lang),
+      });
+      nextBase.reasoning_effort = original.reasoning_effort;
+    }
+  }
+
+  return {
+    nextRule: nextBase,
+    migration: issues.length > 0 ? { fromLane, toLane, originalRule: original, issues } : null,
+  };
+}
+
+function laneTitleForId(lane: SwimlaneId, t: Translator): string {
+  if (lane === 'antigravity') return t('laneAgyTitle');
+  if (lane === 'codex') return t('laneCodexTitle');
+  if (lane === 'dsh') return t('laneDshTitle');
+  return t('laneAutoTitle');
+}
 
 function formatEditorModelLabel(rule: ResponsibilityRule, state: AppState, t: Translator): string {
   if (rule.owner !== 'subagent' || (rule.backend !== 'codex' && rule.backend !== 'dsh')) return '';
@@ -169,6 +316,36 @@ function formatEditorModelLabel(rule: ResponsibilityRule, state: AppState, t: Tr
   return t('laneDefaultModel');
 }
 
+function renderMigrationBanner(
+  migration: RuleMigrationNotice,
+  effortUnsupported: boolean,
+  isSubagent: boolean,
+  t: Translator,
+): string {
+  if (migration.issues.length === 0) return '';
+  const hasEffortFix = isSubagent
+    && effortUnsupported
+    && migration.issues.some((it) => it.kind === 'effort' && it.suggestedValue !== undefined);
+  const itemsHtml = migration.issues.map((it) => {
+    if (it.kind === 'model') return `<li>${esc(t('respMigrationModel', it.fromLabel))}</li>`;
+    if (it.kind === 'effort') return `<li>${esc(t('respMigrationEffort', it.fromLabel, it.suggestedLabel || ''))}</li>`;
+    return `<li>${esc(t('respMigrationSandbox'))}</li>`;
+  }).join('');
+
+  return [
+    '<div class="lane-migration-banner" data-testid="resp-migration-banner">',
+    `  <div class="lane-migration-head">${esc(t('respMigrationTitle', laneTitleForId(migration.fromLane, t), laneTitleForId(migration.toLane, t), migration.issues.length))}</div>`,
+    `  <ul class="lane-migration-list">${itemsHtml}</ul>`,
+    '  <div class="lane-migration-acts">',
+    hasEffortFix
+      ? `    <button type="button" class="btn-xs btn-primary" data-action="resp-migration-apply-suggested" data-testid="resp-migration-apply">${esc(t('respMigrationApplySuggested'))}</button>`
+      : '',
+    `    <button type="button" class="btn-xs" data-action="resp-cancel-edit" data-testid="resp-migration-revert">${esc(t('respMigrationRevert'))}</button>`,
+    '  </div>',
+    '</div>',
+  ].filter(Boolean).join('\n');
+}
+
 function renderRuleEditor(
   rule: ResponsibilityRule,
   slots: { codexModels: TreeSlotOption[]; dshModels: TreeSlotOption[] },
@@ -176,18 +353,14 @@ function renderRuleEditor(
   t: Translator,
   canDelete = true,
 ): string {
-  const effortChoices: string[] = [...CORE_EFFORT_CHOICES];
-  if (rule.reasoning_effort && !effortChoices.includes(rule.reasoning_effort)) {
-    effortChoices.push(rule.reasoning_effort);
-  }
+  const effortInfo = collectRuleEffortChoices(rule, state);
+  const effortChoices = effortInfo.choices;
+  const activeEffort = String(rule.reasoning_effort || '').trim().toLowerCase();
   const hasModelSelector = rule.owner === 'subagent' && (rule.backend === 'codex' || rule.backend === 'dsh');
-  const laneTitle = rule.owner === 'antigravity'
-    ? t('laneAgyTitle')
-    : rule.backend === 'codex'
-      ? t('laneCodexTitle')
-      : rule.backend === 'dsh'
-        ? t('laneDshTitle')
-        : t('laneAutoTitle');
+  const laneTitle = laneTitleForId(ruleToLane(rule), t);
+  const migrationBannerHtml = state.respMigration && state.respMigration.originalRule.id === rule.id
+    ? renderMigrationBanner(state.respMigration, effortInfo.currentUnsupported, rule.owner === 'subagent', t)
+    : '';
   const routeMenuOpen = hasModelSelector && state.openHubMenu === 'edit-route';
   const modelLabel = hasModelSelector ? formatEditorModelLabel(rule, state, t) : '';
   const routeDotCls = rule.owner === 'antigravity'
@@ -205,6 +378,7 @@ function renderRuleEditor(
 
   return [
     `<form id="resp-rule-form" class="lane-editor" data-testid="resp-rule-form">`,
+    migrationBannerHtml,
     '  <div class="lane-editor-head">',
     hasModelSelector
       ? `    <span class="lane-editor-lbl">${esc(t('rolesRuleModel'))}</span>`
@@ -237,16 +411,23 @@ function renderRuleEditor(
       `    <span class="lane-editor-lbl">${esc(t('rolesRuleEffort'))}</span>`,
       `    <input type="hidden" name="reasoning_effort" value="${esc(rule.reasoning_effort)}">`,
       '    <div class="effort-pill-grid" role="group" data-testid="resp-rule-effort">',
-      ...effortChoices.map((ef) => (
-        `      <button type="button" class="effort-pill" data-action="edit-rule-effort" data-effort="${esc(ef)}" aria-selected="${rule.reasoning_effort === ef}">${esc(fmtEffort(ef, state.lang))}</button>`
-      )),
+      ...effortChoices.map((ef) => {
+        const isUnsup = Boolean(ef) && effortInfo.currentUnsupported && ef === activeEffort;
+        return `      <button type="button" class="effort-pill${isUnsup ? ' is-unsupported' : ''}" data-action="edit-rule-effort" data-effort="${esc(ef)}" aria-selected="${activeEffort === ef}"${isUnsup ? ' data-unsupported="true"' : ''}>${esc(fmtEffort(ef, state.lang))}</button>`;
+      }),
       '    </div>',
+      effortInfo.currentUnsupported ? [
+        '    <div class="lane-effort-warn" data-testid="resp-effort-warn">',
+        `      <span>${esc(t('respEffortUnsupportedHint', fmtEffort(activeEffort, state.lang), fmtEffort(effortInfo.suggestedEffort, state.lang)))}</span>`,
+        `      <button type="button" class="btn-xs" data-action="fix-rule-effort" data-effort="${esc(effortInfo.suggestedEffort)}" data-testid="resp-effort-fix">${esc(t('respEffortFixBtn', fmtEffort(effortInfo.suggestedEffort, state.lang)))}</button>`,
+        '    </div>',
+      ].join('\n') : '',
       '  </div>',
       '  <label class="lane-editor-check">',
       `    <input type="checkbox" name="read_only" data-action="edit-rule-readonly" data-testid="resp-rule-readonly"${rule.sandbox === 'read-only' ? ' checked' : ''}>`,
       `    <span>${esc(t('rolesRuleReadOnly'))}</span>`,
       '  </label>',
-    ].join('\n') : '',
+    ].filter(Boolean).join('\n') : '',
     '  <div class="lane-editor-acts">',
     `    ${wrappedEditorDelete}`,
     '    <div class="lane-editor-acts-r">',
@@ -424,7 +605,10 @@ export function renderRolesPane(state: AppState, t: Translator): string {
     return `<section class="settings-sec" data-testid="roles-pane"><p class="meta">${esc(t('doctorLoading'))}</p></section>`;
   }
 
-  const rules = [...cfg.rules].sort((a, b) => a.priority - b.priority);
+  const baseRules = state.respEditingRule && !state.respIsNewRule
+    ? cfg.rules.map((r) => (r.id === state.respEditingRule!.id ? state.respEditingRule! : r))
+    : cfg.rules;
+  const rules = [...baseRules].sort((a, b) => a.priority - b.priority);
   const slots = collectNestedTreeSlots(state, rules);
 
   const agyRules = rules.filter((r) => r.owner === 'antigravity');

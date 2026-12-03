@@ -274,6 +274,20 @@ export interface ResponsibilityRule {
   notes: string;
 }
 
+export interface RuleMigrationIssue {
+  kind: 'model' | 'effort' | 'sandbox';
+  fromLabel: string;
+  suggestedValue?: string;
+  suggestedLabel?: string;
+}
+
+export interface RuleMigrationNotice {
+  fromLane: SwimlaneId;
+  toLane: SwimlaneId;
+  originalRule: ResponsibilityRule;
+  issues: RuleMigrationIssue[];
+}
+
 export interface CustomResponsibilityTemplate {
   id: string;
   name: string;
@@ -873,6 +887,7 @@ export interface AppState {
   respNoteErr: boolean;
   respEditingRule: ResponsibilityRule | null;
   respIsNewRule: boolean;
+  respMigration: RuleMigrationNotice | null;
   respQuickAddLane: SwimlaneId | null;
   respQuickAddTarget: string;
   respTemplateCreating: boolean;

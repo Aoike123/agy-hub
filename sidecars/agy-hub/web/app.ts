@@ -44,6 +44,7 @@ import {
   createTranslator,
   detectDefaultLang,
   fmtDuration,
+  fmtEffort,
   fmtRelativeTime,
   localeFor,
   normalizeLang,
@@ -107,10 +108,11 @@ import {
 } from './views/run-detail.js';
 import { getFilteredSessions, renderSessionTree } from './views/run-tree.js';
 import {
-  applyLaneToRule,
   applyTargetToRule,
   collectReadyModelSlots,
+  collectRuleEffortChoices,
   decodeRouteTarget,
+  planCrossEngineTransfer,
 } from './views/responsibilities.js';
 import {
   computeSinceIso,
@@ -329,6 +331,7 @@ async function boot(): Promise<void> {
     respNoteErr: false,
     respEditingRule: null,
     respIsNewRule: false,
+    respMigration: null,
     respQuickAddLane: null,
     respQuickAddTarget: '',
     respTemplateCreating: false,
@@ -1646,6 +1649,40 @@ async function boot(): Promise<void> {
     showRespToast(t('laneAgyKeepOne'), true);
   }
 
+  function clearResolvedMigrationEffort(): void {
+    if (!state.respEditingRule || !state.respMigration) return;
+    if (!collectRuleEffortChoices(state.respEditingRule, state).currentUnsupported) {
+      state.respMigration = {
+        ...state.respMigration,
+        issues: state.respMigration.issues.filter((it) => it.kind !== 'effort'),
+      };
+    }
+  }
+
+  function handleRuleRouteTransfer(rid: string, targetStr: string): void {
+    if (!state.responsibilities) return;
+    const original = state.responsibilities.rules.find((r) => r.id === rid);
+    if (!original) return;
+    state.openHubMenu = '';
+    const { nextRule, migration } = planCrossEngineTransfer(original, targetStr, state);
+    const previewRules = state.responsibilities.rules.map((r) => (r.id === rid ? nextRule : r));
+    if (!hasEnabledInLane(previewRules, 'antigravity')) {
+      showAgyKeepOneError();
+      return;
+    }
+    if (migration) {
+      state.respEditingRule = nextRule;
+      state.respIsNewRule = false;
+      state.respMigration = migration;
+      state.respQuickAddTarget = '';
+      state.respQuickAddLane = null;
+      render(true);
+      return;
+    }
+    const { usage_priority, customNote } = resolveGuardedPriority(previewRules, state.responsibilities.usage_priority);
+    void saveResponsibilitiesObject(buildMutatedResponsibilities(state.responsibilities, { usage_priority, rules: previewRules }), { customNote });
+  }
+
   function buildMutatedResponsibilities(
     base: ResponsibilityConfig,
     patch: Partial<ResponsibilityConfig>,
@@ -1694,6 +1731,7 @@ async function boot(): Promise<void> {
     state.responsibilities = nextCfg;
     state.respEditingRule = null;
     state.respIsNewRule = false;
+    state.respMigration = null;
     showRespToast('', false, 0);
     render(true);
     try {
@@ -3224,16 +3262,7 @@ async function boot(): Promise<void> {
       if (hubMoveBtn && hubMoveBtn.dataset.ruleId && state.responsibilities) {
         const rid = hubMoveBtn.dataset.ruleId;
         const targetStr = hubMoveBtn.dataset.target || 'antigravity';
-        state.openHubMenu = '';
-        const nextRules = state.responsibilities.rules.map((r) => (
-          r.id === rid ? applyTargetToRule(r, targetStr) : r
-        ));
-        if (!hasEnabledInLane(nextRules, 'antigravity')) {
-          showAgyKeepOneError();
-          return;
-        }
-        const { usage_priority, customNote } = resolveGuardedPriority(nextRules, state.responsibilities.usage_priority);
-        void saveResponsibilitiesObject(buildMutatedResponsibilities(state.responsibilities, { usage_priority, rules: nextRules }), { customNote });
+        handleRuleRouteTransfer(rid, targetStr);
         return;
       }
 
@@ -3246,6 +3275,7 @@ async function boot(): Promise<void> {
           && nextRouted.owner === 'subagent'
           && nextRouted.backend === state.respEditingRule.backend) {
           state.respEditingRule = applyTargetToRule(state.respEditingRule, targetStr);
+          clearResolvedMigrationEffort();
         }
         state.openHubMenu = '';
         render(true);
@@ -3256,6 +3286,27 @@ async function boot(): Promise<void> {
       if (editEffortBtn && state.respEditingRule) {
         syncEditingRuleDraftFromDom();
         state.respEditingRule.reasoning_effort = editEffortBtn.dataset.effort ?? '';
+        clearResolvedMigrationEffort();
+        render(true);
+        return;
+      }
+
+      const fixEffortBtn = target.closest('[data-action="fix-rule-effort"]') as HTMLElement | null;
+      if (fixEffortBtn && state.respEditingRule) {
+        syncEditingRuleDraftFromDom();
+        state.respEditingRule.reasoning_effort = fixEffortBtn.dataset.effort ?? '';
+        clearResolvedMigrationEffort();
+        render(true);
+        return;
+      }
+
+      if (target.closest('[data-action="resp-migration-apply-suggested"]') && state.respEditingRule && state.respMigration) {
+        syncEditingRuleDraftFromDom();
+        const effortIssue = state.respMigration.issues.find((it) => it.kind === 'effort');
+        if (effortIssue && effortIssue.suggestedValue !== undefined) {
+          state.respEditingRule.reasoning_effort = effortIssue.suggestedValue;
+        }
+        clearResolvedMigrationEffort();
         render(true);
         return;
       }
@@ -3364,6 +3415,7 @@ async function boot(): Promise<void> {
               state.responsibilities = res.config;
               state.respPreview = res.compiled_preview || '';
               state.respEditingRule = null;
+              state.respMigration = null;
               showRespToast(t('rolesSavedNote'), false);
             }
           })
@@ -3385,6 +3437,7 @@ async function boot(): Promise<void> {
           state.respQuickAddLane = null;
           state.respEditingRule = null;
           state.respIsNewRule = false;
+          state.respMigration = null;
           state.openHubMenu = '';
           render(true);
           if (state.respQuickAddTarget) {
@@ -3405,6 +3458,7 @@ async function boot(): Promise<void> {
         const rules = state.responsibilities?.rules || [];
         const maxPri = rules.reduce((m, r) => Math.max(m, r.priority || 0), 0);
         state.respIsNewRule = true;
+        state.respMigration = null;
         state.respQuickAddLane = null;
         state.respEditingRule = {
           id: `rule-${Date.now()}`,
@@ -3431,6 +3485,7 @@ async function boot(): Promise<void> {
         const found = state.responsibilities.rules.find((r) => r.id === editRuleBtn.dataset.ruleId);
         if (found) {
           state.respIsNewRule = false;
+          state.respMigration = null;
           state.respQuickAddLane = null;
           state.respQuickAddTarget = '';
           state.openHubMenu = '';
@@ -3447,6 +3502,7 @@ async function boot(): Promise<void> {
       if (target.closest('[data-action="resp-cancel-edit"]')) {
         state.respEditingRule = null;
         state.respIsNewRule = false;
+        state.respMigration = null;
         state.openHubMenu = '';
         render(true);
         return;
@@ -3929,6 +3985,7 @@ async function boot(): Promise<void> {
               state.responsibilities = res.config;
               state.respPreview = res.compiled_preview || '';
               state.respEditingRule = null;
+              state.respMigration = null;
               showRespToast(t('rolesSavedNote'), false);
             }
           })
@@ -3945,10 +4002,7 @@ async function boot(): Promise<void> {
       if (target.matches?.('[data-action="lane-move"]') && state.responsibilities) {
         const rid = target.getAttribute('data-rule-id') || '';
         const nextLane = (target as HTMLSelectElement).value as SwimlaneId;
-        const nextRules = state.responsibilities.rules.map((r) => (
-          r.id === rid ? applyLaneToRule(r, nextLane) : r
-        ));
-        void saveResponsibilitiesObject(buildMutatedResponsibilities(state.responsibilities, { rules: nextRules }));
+        handleRuleRouteTransfer(rid, nextLane === 'antigravity' ? 'antigravity' : `subagent|${nextLane}||`);
         return;
       }
 
@@ -4110,6 +4164,17 @@ async function boot(): Promise<void> {
           strict_guard: false,
           notes: String(fd.get('notes') || '').trim(),
         };
+        let adjustedEffortNote: string | undefined;
+        if (updatedRule.owner === 'antigravity') {
+          updatedRule.reasoning_effort = '';
+          updatedRule.sandbox = 'workspace-write';
+        } else {
+          const effortInfo = collectRuleEffortChoices(updatedRule, state);
+          if (effortInfo.currentUnsupported) {
+            updatedRule.reasoning_effort = effortInfo.suggestedEffort;
+            adjustedEffortNote = t('respEffortAutoAdjusted', fmtEffort(effortInfo.suggestedEffort, state.lang));
+          }
+        }
         state.openHubMenu = '';
         const existingIdx = state.responsibilities.rules.findIndex((r) => r.id === updatedRule.id);
         const nextRules = existingIdx >= 0
@@ -4120,7 +4185,10 @@ async function boot(): Promise<void> {
           return;
         }
         const { usage_priority, customNote } = resolveGuardedPriority(nextRules, state.responsibilities.usage_priority);
-        void saveResponsibilitiesObject(buildMutatedResponsibilities(state.responsibilities, { usage_priority, rules: nextRules }), { customNote });
+        void saveResponsibilitiesObject(
+          buildMutatedResponsibilities(state.responsibilities, { usage_priority, rules: nextRules }),
+          { customNote: customNote || adjustedEffortNote },
+        );
         return;
       }
       if (form.id === 'dsh-provider-form' && state.dshProviderDraft) {
@@ -4232,15 +4300,7 @@ async function boot(): Promise<void> {
       const rid = dragRuleId;
       dragRuleId = '';
       if (!targetStr) return;
-      const nextRules = state.responsibilities.rules.map((r) => (
-        r.id === rid ? applyTargetToRule(r, targetStr) : r
-      ));
-      if (!hasEnabledInLane(nextRules, 'antigravity')) {
-        showAgyKeepOneError();
-        return;
-      }
-      const { usage_priority, customNote } = resolveGuardedPriority(nextRules, state.responsibilities.usage_priority);
-      void saveResponsibilitiesObject(buildMutatedResponsibilities(state.responsibilities, { usage_priority, rules: nextRules }), { customNote });
+      handleRuleRouteTransfer(rid, targetStr);
     });
 
     root.addEventListener('scroll', (ev: Event) => {
@@ -4375,6 +4435,7 @@ async function boot(): Promise<void> {
           } else {
             state.respEditingRule = null;
             state.respIsNewRule = false;
+            state.respMigration = null;
           }
           render(true);
           return;

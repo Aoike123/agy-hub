@@ -24,6 +24,8 @@
   --crit: color-mix(in srgb, #e5484d 86%, var(--fg));
   --mono: ui-monospace, "Cascadia Mono", "SF Mono", Menlo, Consolas, monospace;
   --ease: cubic-bezier(.22, 1, .36, 1);
+  --shimmer-base: color-mix(in srgb, var(--fg) 54%, var(--dim));
+  --shimmer-peak: #ffffff;
 }
 
 @media (prefers-color-scheme: light) {
@@ -43,6 +45,8 @@
     --ok: color-mix(in srgb, #137333 92%, var(--fg));
     --warn: color-mix(in srgb, #b06000 92%, var(--fg));
     --crit: color-mix(in srgb, #c5221f 92%, var(--fg));
+    --shimmer-base: color-mix(in srgb, var(--fg) 42%, var(--dim));
+    --shimmer-peak: var(--fg);
   }
 }
 
@@ -3632,6 +3636,31 @@ details[open] > summary .chev { transform: rotate(90deg); }
 }
 .diff-line.is-meta { color: var(--dim); }
 
+.tab-label {
+  display: inline-block;
+}
+.shimmer-text {
+  color: var(--shimmer-base);
+  background-image: linear-gradient(
+    110deg,
+    var(--shimmer-base) 0%,
+    var(--shimmer-base) 36%,
+    var(--shimmer-peak) 50%,
+    var(--shimmer-base) 64%,
+    var(--shimmer-base) 100%
+  );
+  background-size: 240% 100%;
+  background-position: 120% 0;
+  background-repeat: no-repeat;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  animation: text-shimmer 2.1s linear infinite;
+}
+@keyframes text-shimmer {
+  0% { background-position: 120% 0; }
+  100% { background-position: -120% 0; }
+}
 @keyframes spin { to { transform: rotate(360deg); } }
 @keyframes pulse {
   0%, 100% { transform: scale(.85); opacity: .7; }
@@ -3639,6 +3668,12 @@ details[open] > summary .chev { transform: rotate(90deg); }
 }
 @media (prefers-reduced-motion: reduce) {
   .icon-btn.busy svg, .ring-pulse::after, .live.running { animation: none; }
+  .shimmer-text {
+    animation: none;
+    background-image: none;
+    -webkit-text-fill-color: currentColor;
+    color: var(--fg);
+  }
   .chev, .switch-track, .switch-track::after { transition: none; }
   button:active { transform: none; }
 }
@@ -4830,6 +4865,55 @@ select, option {
   border-color: color-mix(in srgb, var(--accent) 60%, transparent);
   color: var(--fg);
   font-weight: 500;
+}
+.effort-pill.is-unsupported {
+  border-color: color-mix(in srgb, var(--warn) 65%, transparent);
+  background: color-mix(in srgb, var(--warn) 16%, transparent);
+  color: var(--warn);
+}
+.lane-effort-warn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 4px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--warn) 38%, transparent);
+  background: color-mix(in srgb, var(--warn) 10%, transparent);
+  color: var(--warn);
+  font-size: 11px;
+  line-height: 1.4;
+}
+.lane-migration-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--warn) 48%, transparent);
+  background: color-mix(in srgb, var(--warn) 10%, transparent);
+}
+.lane-migration-head {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--warn);
+}
+.lane-migration-list {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--fg);
+}
+.lane-migration-acts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-top: 2px;
 }
 .lane-editor-check {
   display: inline-flex;

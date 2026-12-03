@@ -241,10 +241,9 @@ function renderReasoning(
   }
   const summaryLabel = parsed.heading || (isStreaming ? t('thinkingStreaming') : snippetFromReasoning(parsed.body) || t('thinkingLabel'));
   const autoOpen = isRunning && isLatest;
-  const liveDot = isStreaming ? '<span class="stream-dot" aria-hidden="true"></span>' : '';
   const html = [
     `<details class="work-sub reasoning-block${isStreaming ? ' is-streaming' : ''}" data-item-key="${ev.seq}" ${detailsAttrs(key, state, autoOpen)} data-testid="reasoning-block">`,
-    `  <summary class="work-sub-summary">${CHEV_SVG}${SPARK_SVG}${liveDot}<span class="work-sub-title">${esc(summaryLabel)}</span>${duration}</summary>`,
+    `  <summary class="work-sub-summary">${CHEV_SVG}${SPARK_SVG}<span class="work-sub-title${isStreaming ? ' shimmer-text' : ''}">${esc(summaryLabel)}</span>${duration}</summary>`,
     parsed.body ? `  <div class="work-sub-body md-body${isRunning ? ' is-live-scroll' : ''}">${formatMessageMarkdownHtml(parsed.body, t('copyCmd'))}</div>` : '',
     '</details>',
   ].filter(Boolean).join('\n');
@@ -500,6 +499,7 @@ function renderCompactToolItem(
   const cmdKey = `cmd:${runId}:${item.seq}`;
   const desc = describeToolEvent(item.command, item.title, t);
   const exitCode = item.exit_code;
+  const isToolActive = exitCode === null && isRunning;
   const statusCls = exitCode === null ? 'is-run' : exitCode === 0 ? 'is-ok' : 'is-err';
   const statusBadge = exitCode !== null
     ? `<span class="exit-pill ${statusCls}" data-testid="cmd-status">${esc(exitCode === 0 ? t('cmdSucceeded') : t('cmdFailed'))}</span>`
@@ -518,7 +518,7 @@ function renderCompactToolItem(
   return [
     `<details class="work-cmd is-compact" data-item-key="${item.seq}" data-testid="merged-command" ${cmdDetailsAttrs(cmdKey, state)}>`,
     '  <summary class="work-cmd-head">',
-    `    <span class="work-cmd-title" title="${esc(desc.copyText || item.command)}">${CHEV_SVG}<span class="tool-cat-pill is-${desc.category}">${esc(desc.badge)}</span><code class="mono ellipsis">${esc(desc.label)}</code></span>`,
+    `    <span class="work-cmd-title" title="${esc(desc.copyText || item.command)}">${CHEV_SVG}<span class="tool-cat-pill is-${desc.category}">${esc(desc.badge)}</span><code class="mono ellipsis${isToolActive ? ' shimmer-text' : ''}">${esc(desc.label)}</code></span>`,
     `    <span class="work-cmd-meta">${durBadge}${statusBadge}${copyBtn}</span>`,
     '  </summary>',
     bodyHtml,
@@ -578,7 +578,7 @@ function renderToolGroup(
   return [
     `<details class="work-tool-group" data-item-key="tg:${group[0].seq}" data-testid="tool-group" ${detailsAttrs(groupKey, state, failedCount > 0)}>`,
     '  <summary class="work-tool-group-head">',
-    `    <span class="work-tool-group-title">${CHEV_SVG}${TERMINAL_SVG}<span class="ellipsis">${esc(summaryText)}</span></span>`,
+    `    <span class="work-tool-group-title">${CHEV_SVG}${TERMINAL_SVG}<span class="ellipsis${isGroupActive ? ' shimmer-text' : ''}">${esc(summaryText)}</span></span>`,
     `    <span class="work-cmd-meta">${durBadge}${statusBadge}</span>`,
     '  </summary>',
     `  <div class="work-tool-group-list">${inner}</div>`,
@@ -657,7 +657,7 @@ function renderWorkedBlock(
   const innerItems = chunks.join('\n');
   const html = [
     `<details class="worked-block" ${detailsAttrs(key, state, isRunning)} data-testid="worked-block">`,
-    `  <summary class="worked-summary">${CHEV_SVG}<span>${esc(label)}</span></summary>`,
+    `  <summary class="worked-summary">${CHEV_SVG}<span${isRunning ? ' class="shimmer-text"' : ''}>${esc(label)}</span></summary>`,
     `  <div class="worked-body">${innerItems}</div>`,
     '</details>',
   ].join('\n');
@@ -1191,13 +1191,13 @@ export function buildDetailStreamItems(state: AppState, t: Translator): {
       items.push({
         key: `live-indicator:${turnRun.run_id}`,
         sig: `cmd:${pendingCmd}:${state.lang}`,
-        html: `<div class="stream-live-indicator" data-testid="live-indicator"><span class="ring-pulse" aria-hidden="true"></span><span class="live-ind-label">${esc(t('runningCmdLive'))}</span><code class="mono ellipsis">${esc(pendingCmd)}</code><span class="dim live-ind-dur">${liveDurSpan(turnRun, 0, state.lang)}</span></div>`,
+        html: `<div class="stream-live-indicator" data-testid="live-indicator"><span class="live-ind-label shimmer-text">${esc(t('runningCmdLive'))}</span><code class="mono ellipsis shimmer-text">${esc(pendingCmd)}</code><span class="dim live-ind-dur">${liveDurSpan(turnRun, 0, state.lang)}</span></div>`,
       });
     } else {
       items.push({
         key: `live-indicator:${turnRun.run_id}`,
         sig: `thinking:${state.lang}`,
-        html: `<div class="stream-live-indicator" data-testid="live-indicator"><span class="ring-pulse" aria-hidden="true"></span><span class="live-ind-label">${esc(t('thinkingLive'))}</span><span class="dim live-ind-dur">${liveDurSpan(turnRun, 0, state.lang)}</span></div>`,
+        html: `<div class="stream-live-indicator" data-testid="live-indicator"><span class="live-ind-label shimmer-text">${esc(t('thinkingLive'))}</span><span class="dim live-ind-dur">${liveDurSpan(turnRun, 0, state.lang)}</span></div>`,
       });
     }
   }
@@ -1280,7 +1280,7 @@ export function renderDetailHeader(state: AppState, t: Translator): string {
 
   return [
     `  <button type="button" class="icon-btn back-btn" data-action="back-master" data-testid="back-sessions-btn" aria-label="${esc(t('backSessionsLabel'))}" title="${esc(t('backSessionsLabel'))}">${CHEV_LEFT_SVG}</button>`,
-    `  <span class="detail-bar-title ellipsis">${esc(runTitle)}</span>`,
+    `  <span class="detail-bar-title ellipsis${status === 'running' ? ' shimmer-text' : ''}">${esc(runTitle)}</span>`,
     `  <span class="detail-bar-status"><span class="${statusLiveCls}" aria-hidden="true"></span><span>${esc(fmtRunStatus(status, state.lang))}</span></span>`,
   ].join('\n');
 }
