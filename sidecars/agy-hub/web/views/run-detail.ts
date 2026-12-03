@@ -832,16 +832,18 @@ function renderSingleEvent(
     const expanded = state.expandedPrompts.has(promptKey) || state.expandedPrompts.has(runId);
     const key = `ev:${runId}:prompt:${ev.seq}`;
     const sig = `${rawText.length}:${expanded ? '1' : '0'}:${state.lang}`;
+    const interactiveAttrs = isLong
+      ? ` tabindex="0" role="button" data-action="expand-prompt" data-run-id="${esc(promptKey)}" data-testid="prompt-bubble" aria-expanded="${expanded}"`
+      : '';
     const html = [
       `<div class="stream-prompt${isLong ? (expanded ? ' is-expanded' : ' is-collapsible') : ''}" data-testid="stream-prompt">`,
-      `  <div class="stream-prompt-body${isLong && !expanded ? ' is-clamped' : ''}">`,
-      `    <div class="stream-prompt-text md-body">${formatMessageMarkdownHtml(rawText, t('copyCmd'))}</div>`,
+      `  <div class="stream-prompt-bubble"${interactiveAttrs}>`,
+      `    <div class="stream-prompt-body${isLong && !expanded ? ' is-clamped' : ''}">`,
+      `      <div class="stream-prompt-text md-body">${formatMessageMarkdownHtml(rawText, t('copyCmd'))}</div>`,
+      '    </div>',
       '  </div>',
-      isLong
-        ? `  <div class="stream-prompt-foot"><button type="button" class="prompt-toggle-btn" data-action="toggle-prompt" data-run-id="${esc(promptKey)}" data-testid="toggle-prompt-btn" aria-expanded="${expanded}"><span>${esc(expanded ? t('collapsePrompt') : t('expandPrompt'))}</span>${CHEV_DOWN_SVG}</button></div>`
-        : '',
       '</div>',
-    ].filter(Boolean).join('\n');
+    ].join('\n');
     return { key, sig, html };
   }
 
@@ -896,6 +898,72 @@ function extractTokenUsageLine(run: HistoryRecord, events: StreamEvent[], state:
   return '';
 }
 
+function renderTurnChangesCard(turnRun: HistoryRecord, state: AppState, t: Translator): ReconcileItem | null {
+  const changedCount = turnRun.changed_files_count || (turnRun.changed_files?.length ?? 0);
+  if (changedCount <= 0) return null;
+
+  const cachedFiles = state.filesCache?.get(turnRun.run_id);
+  let addedSum = 0;
+  let deletedSum = 0;
+  let hasStats = false;
+  const rows: Array<{ path: string; added: number | null; deleted: number | null }> = [];
+
+  if (cachedFiles && cachedFiles.ok && cachedFiles.files.length > 0) {
+    for (const f of cachedFiles.files) {
+      if (typeof f.added === 'number') {
+        addedSum += f.added;
+        hasStats = true;
+      }
+      if (typeof f.deleted === 'number') {
+        deletedSum += f.deleted;
+        hasStats = true;
+      }
+      rows.push({ path: f.path, added: f.added ?? null, deleted: f.deleted ?? null });
+    }
+  } else {
+    for (const raw of turnRun.changed_files || []) {
+      const trimmed = String(raw || '').trim();
+      if (!trimmed || /^\.\.\.\s+\(\+\d+\s+more\)$/.test(trimmed)) continue;
+      const m = /^[AMDRC?]{1,2}\s+(.+)$/.exec(trimmed);
+      rows.push({ path: m ? m[1] : trimmed, added: null, deleted: null });
+    }
+  }
+
+  const diffHtml = hasStats
+    ? `<span class="turn-changes-diff num"><span class="diff-stat-add">+${addedSum}</span><span class="diff-stat-del">-${deletedSum}</span></span>`
+    : '';
+  const listHtml = rows.length > 0
+    ? [
+        '  <div class="turn-changes-list">',
+        ...rows.map((r) => {
+          const short = shortenFilePath(r.path) || r.path;
+          const rowStats = (r.added !== null || r.deleted !== null)
+            ? `<span class="turn-changes-diff num">${r.added !== null ? `<span class="diff-stat-add">+${r.added}</span>` : ''}${r.deleted !== null ? `<span class="diff-stat-del">-${r.deleted}</span>` : ''}</span>`
+            : '';
+          return `    <div class="turn-change-row" title="${esc(r.path)}"><span class="turn-change-name ellipsis mono">${esc(short)}</span>${rowStats}</div>`;
+        }),
+        '  </div>',
+      ].join('\n')
+    : '';
+
+  const chgKey = `chg:${turnRun.run_id}`;
+  const html = [
+    `<details class="turn-changes-card" ${detailsAttrs(chgKey, state, false)} data-testid="turn-changes-card">`,
+    '  <summary class="turn-changes-head">',
+    `    <span class="turn-changes-summary num" data-testid="files-changed-count"><span>${esc(t('filesChanged', changedCount))}</span>${diffHtml}${CHEV_SVG}</span>`,
+    `    <button type="button" class="review-btn" data-action="open-drawer" data-run-id="${esc(turnRun.run_id)}" data-testid="review-btn">${FILE_SVG}<span>${esc(t('review'))}</span></button>`,
+    '  </summary>',
+    listHtml,
+    '</details>',
+  ].filter(Boolean).join('\n');
+
+  return {
+    key: chgKey,
+    sig: `${changedCount}:${hasStats ? `${addedSum}:${deletedSum}` : ''}:${rows.length}:${state.lang}`,
+    html,
+  };
+}
+
 function appendTurnStreamItems(
   items: ReconcileItem[],
   turnRun: HistoryRecord,
@@ -911,7 +979,7 @@ function appendTurnStreamItems(
     items.push({
       key: `fb:${turnRun.run_id}:prompt`,
       sig: `${turnRun.prompt_preview}:${state.lang}`,
-      html: `<div class="stream-prompt" data-testid="stream-prompt"><div class="stream-prompt-body"><div class="stream-prompt-text md-body">${formatMessageMarkdownHtml(turnRun.prompt_preview, t('copyCmd'))}</div></div></div>`,
+      html: `<div class="stream-prompt" data-testid="stream-prompt"><div class="stream-prompt-bubble"><div class="stream-prompt-body"><div class="stream-prompt-text md-body">${formatMessageMarkdownHtml(turnRun.prompt_preview, t('copyCmd'))}</div></div></div></div>`,
     });
   }
 
@@ -1007,6 +1075,10 @@ function appendTurnStreamItems(
       sig: `warn:${turnCached.error}`,
       html: renderStreamBanner('warn', 'detail-load-error', turnCached.error),
     });
+  }
+  const changesCard = renderTurnChangesCard(turnRun, state, t);
+  if (changesCard) {
+    items.push(changesCard);
   }
 }
 
@@ -1201,7 +1273,7 @@ export function renderDirectFooter(state: AppState, t: Translator): string {
   return [
     noteHtml,
     '<div class="composer" data-testid="direct-composer-box">',
-    `  <textarea id="direct-prompt-input" class="composer-input" rows="3" data-testid="direct-prompt-input" placeholder="${esc(t('directPromptPh'))}"${busyAttr}>${esc(state.directPrompt)}</textarea>`,
+    `  <textarea id="direct-prompt-input" class="composer-input" rows="2" data-testid="direct-prompt-input" placeholder="${esc(t('directPromptPh'))}"${busyAttr}>${esc(state.directPrompt)}</textarea>`,
     '  <div class="composer-bar">',
     '    <div class="composer-tools">',
     '      <div class="quick-field">',
@@ -1230,7 +1302,7 @@ export function renderDirectFooter(state: AppState, t: Translator): string {
     '      </div>',
     '    </div>',
     '    <div class="composer-acts">',
-    `      <button type="button" class="composer-send" data-action="send-direct-submit" data-testid="send-direct-btn" title="${esc(t('sendHint'))}"${sendDisabledAttr}>${SEND_SVG}<span>${esc(state.directSending ? t('directLaunchingBtn') : t('directLaunchBtn'))}</span></button>`,
+    `      <button type="button" class="composer-send is-icon" data-action="send-direct-submit" data-testid="send-direct-btn" aria-label="${esc(state.directSending ? t('directLaunchingBtn') : t('directLaunchBtn'))}" title="${esc(t('sendHint'))}"${sendDisabledAttr}>${SEND_SVG}</button>`,
     '    </div>',
     '  </div>',
     '</div>',
@@ -1442,31 +1514,6 @@ export function renderDetailFooter(state: AppState, t: Translator): string {
   if (!state.selectedRunId || !run) return '';
 
   const sess = findSelectedSession(state);
-  const reviewRun = getReviewRunRecord(state) ?? run;
-  const changedCount = reviewRun.changed_files_count || (reviewRun.changed_files ? reviewRun.changed_files.length : 0);
-  const canReview = changedCount > 0 || (reviewRun.changed_files && reviewRun.changed_files.length > 0);
-  const cachedFiles = state.filesCache.get(reviewRun.run_id);
-
-  let diffNums = '';
-  if (cachedFiles && cachedFiles.ok && cachedFiles.files.length > 0) {
-    let addedSum = 0;
-    let deletedSum = 0;
-    let hasStats = false;
-    for (const f of cachedFiles.files) {
-      if (typeof f.added === 'number') {
-        addedSum += f.added;
-        hasStats = true;
-      }
-      if (typeof f.deleted === 'number') {
-        deletedSum += f.deleted;
-        hasStats = true;
-      }
-    }
-    if (hasStats) {
-      diffNums = ` <span class="diff-stat-add">+${addedSum}</span> <span class="diff-stat-del">-${deletedSum}</span>`;
-    }
-  }
-
   const isRunning = run.status === 'running';
   const hasSid = Boolean(run.session_id || sess?.session_id);
   const isFailure = run.status === 'error' || run.status === 'timeout' || run.status === 'cancelled';
@@ -1546,9 +1593,12 @@ export function renderDetailFooter(state: AppState, t: Translator): string {
       ].join('')
     : `<button type="button" class="composer-stop" data-action="request-cancel-run" data-run-id="${esc(run.run_id)}" data-testid="cancel-run-btn">${STOP_SVG}<span>${esc(t('stopRun'))}</span></button>`;
   const queueBtnHtml = `<button type="button" class="composer-send" data-action="send-followup-submit" data-testid="queue-followup-btn" aria-label="${esc(t('queueBtn'))}" title="${esc(t('sendHint'))}"${busyAttr}>${SEND_SVG}<span>${esc(t('queueBtn'))}</span></button>`;
+  const retryActHtml = (isFailure || !hasSid)
+    ? `<button type="button" class="btn-xs" data-action="followup-retry" data-testid="followup-retry-btn" aria-pressed="${action === 'retry'}"${retryDisabledAttr}>${esc(t('retryBtn'))}</button>`
+    : '';
   const composerActHtml = isRunning
     ? `${queueBtnHtml}${stopOrConfirmHtml}`
-    : `<button type="button" class="composer-send" data-action="send-followup-submit" data-testid="send-followup-btn" aria-label="${esc(t('sendBtn'))}" title="${esc(t('sendHint'))}"${busyAttr}>${SEND_SVG}<span>${esc(state.followupSending ? t('sendingBtn') : t('sendBtn'))}</span></button>`;
+    : `${retryActHtml}<button type="button" class="composer-send is-icon" data-action="send-followup-submit" data-testid="send-followup-btn" aria-label="${esc(state.followupSending ? t('sendingBtn') : t('sendBtn'))}" title="${esc(t('sendHint'))}"${busyAttr}>${SEND_SVG}</button>`;
 
   const sessionKey = sess?.session_key || '';
   const sessionRunIds = new Set<string>([run.run_id, ...(sess?.runs || []).map((r) => r.run_id)]);
@@ -1575,7 +1625,7 @@ export function renderDetailFooter(state: AppState, t: Translator): string {
   const composerHtml = [
     '<div class="composer" data-testid="followup-box">',
     queueHtml,
-    `  <textarea id="followup-input" class="composer-input" rows="3" data-testid="followup-input" placeholder="${esc(composerPlaceholder)}"${busyAttr}>${esc(state.followupDraft)}</textarea>`,
+    `  <textarea id="followup-input" class="composer-input" rows="2" data-testid="followup-input" placeholder="${esc(composerPlaceholder)}"${busyAttr}>${esc(state.followupDraft)}</textarea>`,
     '  <div class="composer-bar">',
     '    <div class="composer-tools">',
     '      <div class="quick-field">',
@@ -1612,15 +1662,6 @@ export function renderDetailFooter(state: AppState, t: Translator): string {
 
   return [
     noteHtml,
-    '<div class="detail-foot-row">',
-    `  <span class="foot-summary num" data-testid="files-changed-count">${esc(changedCount > 0 ? t('filesChanged', changedCount) : t('noChanges'))}${diffNums}</span>`,
-    '  <div class="foot-actions">',
-    `    <button type="button" class="review-btn" data-action="open-drawer" data-testid="review-btn"${canReview ? '' : ' disabled'}>${esc(t('review'))}</button>`,
-    isFailure || !hasSid
-      ? `<button type="button" class="btn-xs" data-action="followup-retry" data-testid="followup-retry-btn" aria-pressed="${action === 'retry'}"${retryDisabledAttr}>${esc(t('retryBtn'))}</button>`
-      : '',
-    '  </div>',
-    '</div>',
     composerHtml,
   ].filter(Boolean).join('\n');
 }

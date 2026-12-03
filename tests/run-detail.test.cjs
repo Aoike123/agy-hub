@@ -659,8 +659,8 @@ test('auto-collapse keeps only active worked-block and active tool-group open, a
   assert.match(afterReplyHtml, /<details class="worked-block" data-key="wb:auto-collapse:2" data-testid="worked-block">/);
 });
 
-test('detail stream removes response label and renders structured prompt toggle and warning/error callouts', async () => {
-  const { buildDetailStreamItems, renderDetailHeader } = await import('../sidecars/agy-hub/dist/web/views/run-detail.js');
+test('detail stream removes response label, uses clickable prompt capsule, renders turn changes card inline, and removes detail-foot-row', async () => {
+  const { buildDetailStreamItems, renderDetailHeader, renderDetailFooter } = await import('../sidecars/agy-hub/dist/web/views/run-detail.js');
   const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
 
   const longPrompt = 'Line 1\nLine 2\nLine 3\nLine 4 with details.';
@@ -673,6 +673,8 @@ test('detail stream removes response label and renders structured prompt toggle 
       session_id: 'sid-callouts',
       title: 'Callouts',
       prompt_preview: longPrompt,
+      changed_files_count: 2,
+      changed_files: ['M src/core/codex-quota.ts', 'M tests/storage.test.cjs'],
       summary: withSummaryFallback ? 'Fallback summary reply.' : '',
       error: 'Execution failed cleanly.',
     };
@@ -688,6 +690,14 @@ test('detail stream removes response label and renders structured prompt toggle 
       expandedPrompts: expanded ? new Set(['callouts:1']) : new Set(),
       openKeys: new Set(),
       closedKeys: new Set(),
+      filesCache: new Map([['callouts', {
+        ok: true,
+        files: [
+          { path: 'src/core/codex-quota.ts', status: 'M', added: 91, deleted: 0, binary: false },
+          { path: 'tests/storage.test.cjs', status: 'M', added: 0, deleted: 58, binary: false },
+        ],
+      }]]),
+      followupQueue: [],
       sessions: [{ session_key: 'session:codex:sid-callouts', latest_run_id: 'callouts', runs: [run] }],
       detailCache: new Map([['callouts', { run, events, workedBlocks: [] }]]),
     };
@@ -698,16 +708,23 @@ test('detail stream removes response label and renders structured prompt toggle 
   const headerHtml = renderDetailHeader(collapsedState, t);
   assert.match(headerHtml, /<span title="Callouts" class="detail-bar-title ellipsis">Callouts<\/span>/);
 
+  const footerHtml = renderDetailFooter(collapsedState, t);
+  assert.doesNotMatch(footerHtml, /detail-foot-row/);
+
   const collapsedHtml = buildDetailStreamItems(collapsedState, t).items.map((i) => i.html).join('\n');
   assert.doesNotMatch(collapsedHtml, /detail-title/);
   assert.doesNotMatch(collapsedHtml, /stream-lbl|引擎回复|Assistant/);
+  assert.doesNotMatch(collapsedHtml, /toggle-prompt-btn|stream-prompt-foot/);
   assert.match(collapsedHtml, /<div class="stream-prompt-body is-clamped">/);
-  assert.match(collapsedHtml, /data-testid="toggle-prompt-btn" aria-expanded="false"/);
+  assert.match(collapsedHtml, /data-action="expand-prompt" data-run-id="callouts:1" data-testid="prompt-bubble" aria-expanded="false"/);
+  assert.match(collapsedHtml, /data-testid="turn-changes-card"/);
+  assert.match(collapsedHtml, /data-testid="files-changed-count">[^<]*<span>改动 2 个文件<\/span><span class="turn-changes-diff num"><span class="diff-stat-add">\+91<\/span><span class="diff-stat-del">-58<\/span>/);
+  assert.match(collapsedHtml, /data-action="open-drawer" data-run-id="callouts" data-testid="review-btn"/);
   assert.match(collapsedHtml, /class="stream-banner is-warn"[\s\S]*class="stream-banner-ico"[\s\S]*data-testid="stream-warning"[\s\S]*<code class="inline-pill">suppress_unstable_features_warning = true<\/code>/);
   assert.match(collapsedHtml, /class="stream-banner is-crit"[\s\S]*class="stream-banner-ico"[\s\S]*data-testid="stream-error">Execution failed cleanly\./);
 
   const expandedHtml = buildDetailStreamItems(makeState(true, true), t).items.map((i) => i.html).join('\n');
   assert.doesNotMatch(expandedHtml, /stream-lbl|引擎回复|Assistant/);
   assert.doesNotMatch(expandedHtml, /stream-prompt-body is-clamped/);
-  assert.match(expandedHtml, /data-testid="toggle-prompt-btn" aria-expanded="true"/);
+  assert.match(expandedHtml, /data-testid="prompt-bubble" aria-expanded="true"/);
 });

@@ -2846,13 +2846,18 @@ async function boot(): Promise<void> {
         return;
       }
 
-      const promptToggleBtn = target.closest('[data-action="toggle-prompt"]') as HTMLElement | null;
-      if (promptToggleBtn) {
-        const rid = promptToggleBtn.dataset.runId || '';
-        if (rid) {
-          if (state.expandedPrompts.has(rid)) state.expandedPrompts.delete(rid);
-          else state.expandedPrompts.add(rid);
+      const promptBubble = target.closest('[data-action="expand-prompt"]') as HTMLElement | null;
+      if (promptBubble) {
+        const rid = promptBubble.dataset.runId || '';
+        if (rid && !state.expandedPrompts.has(rid)) {
+          state.expandedPrompts.add(rid);
           render();
+          for (const node of Array.from((root ?? document).querySelectorAll<HTMLElement>('[data-action="expand-prompt"]'))) {
+            if (node.dataset.runId === rid) {
+              node.focus({ preventScroll: true });
+              break;
+            }
+          }
         }
         return;
       }
@@ -3212,10 +3217,13 @@ async function boot(): Promise<void> {
         return;
       }
 
-      if (target.closest('[data-action="open-drawer"]')) {
+      const openDrawerBtn = target.closest('[data-action="open-drawer"]') as HTMLElement | null;
+      if (openDrawerBtn) {
+        ev.preventDefault();
+        ev.stopPropagation();
         state.reviewDrawerOpen = true;
         render();
-        const reviewRunId = getReviewRunRecord(state)?.run_id;
+        const reviewRunId = openDrawerBtn.dataset.runId || getReviewRunRecord(state)?.run_id;
         if (reviewRunId) {
           void loadRunFilesIfNeeded(reviewRunId);
         }
@@ -4541,7 +4549,7 @@ async function boot(): Promise<void> {
         const summary = target.closest('summary') as HTMLElement | null;
         const details = summary?.parentElement as HTMLDetailsElement | null;
         if (!summary || !details || details.tagName !== 'DETAILS') return;
-        if (!details.matches('details.worked-block, details.work-tool-group, details.work-sub, details.work-cmd')) return;
+        if (!details.matches('details.worked-block, details.work-tool-group, details.work-sub, details.work-cmd, details.turn-changes-card')) return;
         if (typeof details.animate !== 'function') return;
         if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
 
@@ -4589,10 +4597,55 @@ async function boot(): Promise<void> {
           focusDirectComposerEnd();
         }
       }
+      if (state.expandedPrompts.size > 0) {
+        const insidePrompt = target && typeof target.closest === 'function'
+          ? (target.closest('[data-action="expand-prompt"]') as HTMLElement | null)
+          : null;
+        const keepId = insidePrompt?.dataset.runId || '';
+        let changed = false;
+        for (const id of Array.from(state.expandedPrompts)) {
+          if (id !== keepId) {
+            state.expandedPrompts.delete(id);
+            changed = true;
+          }
+        }
+        if (changed) render();
+      }
+    });
+
+    document.addEventListener('focusout', (ev: FocusEvent) => {
+      const target = ev.target as HTMLElement | null;
+      if (!target || typeof target.matches !== 'function' || !target.matches('.stream-prompt-bubble[data-action="expand-prompt"]')) return;
+      const related = ev.relatedTarget as Node | null;
+      if (related && target.contains(related)) return;
+      const rid = target.dataset.runId || '';
+      if (rid && state.expandedPrompts.delete(rid)) {
+        render();
+      }
     });
 
     document.addEventListener('keydown', (ev: KeyboardEvent) => {
+      if ((ev.key === 'Enter' || ev.key === ' ') && ev.target instanceof HTMLElement && ev.target.matches('.stream-prompt-bubble[data-action="expand-prompt"]')) {
+        const rid = ev.target.dataset.runId || '';
+        if (rid && !state.expandedPrompts.has(rid)) {
+          ev.preventDefault();
+          state.expandedPrompts.add(rid);
+          render();
+          for (const node of Array.from((root ?? document).querySelectorAll<HTMLElement>('[data-action="expand-prompt"]'))) {
+            if (node.dataset.runId === rid) {
+              node.focus({ preventScroll: true });
+              break;
+            }
+          }
+        }
+        return;
+      }
       if (ev.key === 'Escape') {
+        if (state.expandedPrompts.size > 0) {
+          state.expandedPrompts.clear();
+          render();
+          return;
+        }
         if (state.quickMenu) {
           const wasFollowupMenu =
             state.quickMenu === 'followup-model'
