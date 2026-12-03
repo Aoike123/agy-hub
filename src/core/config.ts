@@ -234,12 +234,7 @@ export function loadRuntimeConfig(options: LoadConfigOptions = {}): RuntimeConfi
     ? stored.default_model.trim()
     : (envModel || (default_backend !== 'dsh' ? (toml.model || '') : ''));
 
-  const rawEffort = typeof stored.default_reasoning_effort === 'string'
-    ? stored.default_reasoning_effort.trim().toLowerCase()
-    : ((env.AGY_HUB_DEFAULT_REASONING_EFFORT || toml.model_reasoning_effort || '').trim().toLowerCase());
-  const default_reasoning_effort: ReasoningEffort = ALLOWED_REASONING_EFFORTS.has(rawEffort)
-    ? (rawEffort as ReasoningEffort)
-    : '';
+  const default_reasoning_effort: ReasoningEffort = '';
 
   const rawSandbox = typeof stored.default_sandbox === 'string'
     ? stored.default_sandbox.trim()
@@ -310,8 +305,8 @@ export function loadRuntimeConfig(options: LoadConfigOptions = {}): RuntimeConfi
     default_reasoning_effort,
     default_sandbox,
     timeout_seconds,
-    lock_model: parseBool(stored.lock_model, parseBool(env.AGY_HUB_LOCK_MODEL, false)),
-    lock_reasoning_effort: parseBool(stored.lock_reasoning_effort, parseBool(env.AGY_HUB_LOCK_EFFORT, false)),
+    lock_model: false,
+    lock_reasoning_effort: false,
     reasoning_summary,
     delegation_model,
     wait_mode,

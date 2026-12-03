@@ -23,7 +23,6 @@ import {
   CROSS_SVG,
   EDIT_SVG,
   FOLDER_SVG,
-  LOCK_SVG,
   SEND_SVG,
   SPARK_SVG,
   STOP_SVG,
@@ -1105,11 +1104,8 @@ export function renderDetailFooter(state: AppState, t: Translator): string {
     : '';
 
   const doc = state.doctor?.defaults;
-  const lockEffort = Boolean(doc?.lock_reasoning_effort && doc?.reasoning_effort);
   const effectiveModel = state.followupModel || run.model || doc?.model || '';
-  const effectiveEffort = state.followupEffort || (lockEffort
-    ? doc!.reasoning_effort
-    : (run.reasoning_effort || doc?.reasoning_effort || ''));
+  const effectiveEffort = state.followupEffort || run.reasoning_effort || '';
   const effectiveSandbox = action === 'review'
     ? 'read-only'
     : (state.followupSandbox || run.sandbox || doc?.sandbox || 'workspace-write');
@@ -1162,7 +1158,6 @@ export function renderDetailFooter(state: AppState, t: Translator): string {
       ].join('')
     : '';
 
-  const lockActive = Boolean(lockEffort && state.followupEffort && state.followupEffort !== doc?.reasoning_effort);
   const composerPlaceholder = isRunning ? t('composerBusy')
     : action === 'retry' ? t('composerPhRetry') : t('composerPhResume');
   const confirmingCancel = state.cancelConfirmRunId === run.run_id;
@@ -1232,9 +1227,6 @@ export function renderDetailFooter(state: AppState, t: Translator): string {
     '        </button>',
     sandboxMenuHtml,
     '      </div>',
-    lockActive
-      ? `      <span class="composer-lock" data-testid="followup-lock-note" title="${esc(t('followupLockOverride'))}" aria-label="${esc(t('followupLockOverride'))}">${LOCK_SVG}</span>`
-      : '',
     '    </div>',
     '    <div class="composer-acts">',
     `      ${composerActHtml}`,

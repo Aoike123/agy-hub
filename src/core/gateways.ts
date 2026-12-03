@@ -358,7 +358,18 @@ export function syncDshNativeProviders(
         settingsLines.push('        []');
       } else {
         for (const m of models) {
-          settingsLines.push(`        - id: ${JSON.stringify(m)}`, '          input: [text, image]');
+          settingsLines.push(
+            `        - id: ${JSON.stringify(m)}`,
+            '          input: [text, image]',
+            '          reasoningEfforts:',
+            '            off: null',
+            '            minimal: "minimal"',
+            '            low: "low"',
+            '            medium: "medium"',
+            '            high: "high"',
+            '            xhigh: "xhigh"',
+            '            max: "max"',
+          );
         }
       }
 
@@ -754,7 +765,7 @@ export function listAvailableEngineModels(
         gateway_name: gw.name,
         protocol: gw.protocol,
         model: slug,
-        reasoning_effort: param?.reasoning_effort || config.default_reasoning_effort || '',
+        reasoning_effort: param?.reasoning_effort || '',
         override_caller: param?.override_caller !== false,
         enabled: true,
       });

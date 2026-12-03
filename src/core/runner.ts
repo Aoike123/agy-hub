@@ -303,17 +303,11 @@ export function prepareRunSetup(
 
   const requestedModel = String(req.model || '').trim();
   const requestedEffort = req.reasoning_effort ?? undefined;
-  let effectiveModel = pinnedRuleModel || requestedModel || route.gateway.default_model || config.default_model;
+  const effectiveModel = pinnedRuleModel || requestedModel || route.gateway.default_model || config.default_model;
 
   const overridesApplied: string[] = [];
   if (pinnedRuleModel && requestedModel && requestedModel !== pinnedRuleModel) {
     overridesApplied.push('model');
-  }
-  if (config.lock_model && config.default_model) {
-    effectiveModel = config.default_model;
-    if (requestedModel && requestedModel !== effectiveModel && !overridesApplied.includes('model')) {
-      overridesApplied.push('model');
-    }
   }
 
   const modelKey = effectiveModel ? `${route.backend}:${effectiveModel}` : '';
@@ -323,13 +317,11 @@ export function prepareRunSetup(
   const callEffort = requestedEffort || '';
   const inferredEffort = effectiveResponsibility ? '' : inferRuleEffortFallback(respConfig, route.backend, effectiveModel, effectiveSandbox);
   const effectiveEffort: ReasoningEffort =
-    (config.lock_reasoning_effort && config.default_reasoning_effort)
-    || roleEffort
+    roleEffort
     || (modelParam?.override_caller && modelEffort)
     || callEffort
     || modelEffort
     || inferredEffort
-    || config.default_reasoning_effort
     || '';
 
   if (requestedEffort !== undefined && requestedEffort !== effectiveEffort) {

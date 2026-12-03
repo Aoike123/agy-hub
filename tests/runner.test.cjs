@@ -135,9 +135,15 @@ test('concurrent DSH requests on one gateway use independent model and effort se
     name: 'Test', models: ['one', 'two'], base_url: 'http://localhost' }, secret: 'fixture', sandbox: 'read-only' };
   const first = dshAdapter.prepareIsolation({ ...common, model: 'one', reasoningEffort: 'low' });
   const second = dshAdapter.prepareIsolation({ ...common, model: 'two', reasoningEffort: 'high' });
+  const noneMapped = dshAdapter.prepareIsolation({ ...common, model: 'one', reasoningEffort: 'none' });
+  const ultraMapped = dshAdapter.prepareIsolation({ ...common, model: 'two', reasoningEffort: 'ultra' });
   assert.equal(first.isolatedHomeDir, second.isolatedHomeDir);
-  assert.match(fs.readFileSync(first.patchFilePath, 'utf8'), /model: "one"\n    reasoningEffort: "low"/);
+  const firstYaml = fs.readFileSync(first.patchFilePath, 'utf8');
+  assert.match(firstYaml, /reasoningEfforts:\n\s+off: null\n\s+minimal: "minimal"\n\s+low: "low"\n\s+medium: "medium"\n\s+high: "high"\n\s+xhigh: "xhigh"\n\s+max: "max"/);
+  assert.match(firstYaml, /model: "one"\n    reasoningEffort: "low"/);
   assert.match(fs.readFileSync(second.patchFilePath, 'utf8'), /model: "two"\n    reasoningEffort: "high"/);
+  assert.match(fs.readFileSync(noneMapped.patchFilePath, 'utf8'), /model: "one"\n    reasoningEffort: "off"/);
+  assert.match(fs.readFileSync(ultraMapped.patchFilePath, 'utf8'), /model: "two"\n    reasoningEffort: "max"/);
 });
 
 test('a read-only global setting applies to the actual backend command', async t => {
@@ -147,6 +153,25 @@ test('a read-only global setting applies to the actual backend command', async t
   const result = await executeRun({ ...request({ message: 'audit' }), sandbox: 'workspace-write', yolo: true }, options);
   assert.equal(result.status, 'completed');
   assert.equal(result.sandbox, 'read-only');
+});
+
+test('legacy global default_reasoning_effort and lock_reasoning_effort do not override unspecified or caller effort', async t => {
+  const { options, request } = fixture(t);
+  const { prepareRunSetup } = await runner;
+  fs.mkdirSync(options.dataDir, { recursive: true });
+  fs.writeFileSync(path.join(options.dataDir, 'responsibilities.json'), JSON.stringify({
+    schema_version: 1,
+    preset: 'custom',
+    rules: [],
+  }));
+  fs.writeFileSync(path.join(options.dataDir, 'config.json'), JSON.stringify({
+    default_reasoning_effort: 'medium',
+    lock_reasoning_effort: true,
+  }));
+  const unspecified = prepareRunSetup(request({ message: 'check' }), options);
+  assert.equal(unspecified.effectiveEffort, '');
+  const callerLow = prepareRunSetup({ ...request({ message: 'check' }), reasoning_effort: 'low' }, options);
+  assert.equal(callerLow.effectiveEffort, 'low');
 });
 
 test('disk waits follow pending runs and diagnose a worker that disappeared', async t => {

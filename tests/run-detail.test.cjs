@@ -153,30 +153,30 @@ test('new session uses harness composer bound to host workspace, config omits un
   assert.match(configHtml, /data-testid="resp-new-template-btn"/);
 });
 
-test('detail composer effort follows active run effort unless locked by config', async () => {
+test('detail composer effort follows active run effort and ignores legacy lock defaults', async () => {
   const { renderDetailFooter } = await import('../sidecars/agy-hub/dist/web/views/run-detail.js');
   const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
   const t = createTranslator('en');
-  const run = {
-    run_id: 'run-high', timestamp: '2026-12-03T02:00:00Z', status: 'running', duration_ms: 0,
-    session_id: 'sid-high', title: 'High effort run', prompt_preview: 'Test', error: '',
-    model: 'gpt-6.2-astra', reasoning_effort: 'high', sandbox: 'workspace-write',
+  const makeState = (runEffort) => {
+    const run = {
+      run_id: 'run-effort', timestamp: '2026-12-03T02:00:00Z', status: 'running', duration_ms: 0,
+      session_id: 'sid-effort', title: 'Effort run', prompt_preview: 'Test', error: '',
+      model: 'gpt-6.2-astra', reasoning_effort: runEffort, sandbox: 'workspace-write',
+    };
+    return {
+      lang: 'en', selectedRunId: 'run-effort', gateways: [], expandedPrompts: new Set(),
+      followupQueue: [], filesCache: new Map(), followupModel: '', followupEffort: '', followupSandbox: '',
+      followupDraft: '', followupAction: 'resume',
+      doctor: {
+        defaults: { model: 'gpt-6.2-astra', reasoning_effort: 'medium', sandbox: 'workspace-write', param_priority: 'panel', lock_reasoning_effort: true },
+        models_catalog: [{ slug: 'gpt-6.2-astra', supported_reasoning_levels: ['low', 'medium', 'high'] }],
+      },
+      sessions: [{ session_key: 'session:codex:sid-effort', latest_run_id: 'run-effort', runs: [run] }],
+      detailCache: new Map([['run-effort', { run, events: [], workedBlocks: [] }]]),
+    };
   };
-  const makeState = (lock) => ({
-    lang: 'en', selectedRunId: 'run-high', gateways: [], expandedPrompts: new Set(),
-    followupQueue: [], filesCache: new Map(), followupModel: '', followupEffort: '', followupSandbox: '',
-    followupDraft: '', followupAction: 'resume',
-    doctor: {
-      defaults: { model: 'gpt-6.2-astra', reasoning_effort: 'medium', sandbox: 'workspace-write', param_priority: 'panel', lock_reasoning_effort: lock },
-      models_catalog: [{ slug: 'gpt-6.2-astra', supported_reasoning_levels: ['low', 'medium', 'high'] }],
-    },
-    sessions: [{ session_key: 'session:codex:sid-high', latest_run_id: 'run-high', runs: [run] }],
-    detailCache: new Map([['run-high', { run, events: [], workedBlocks: [] }]]),
-  });
 
-  const unlockedHtml = renderDetailFooter(makeState(false), t);
-  assert.match(unlockedHtml, /data-testid="followup-effort-val">High</);
-
-  const lockedHtml = renderDetailFooter(makeState(true), t);
-  assert.match(lockedHtml, /data-testid="followup-effort-val">Medium</);
+  assert.match(renderDetailFooter(makeState('high'), t), /data-testid="followup-effort-val">High</);
+  assert.doesNotMatch(renderDetailFooter(makeState('high'), t), /data-testid="followup-lock-note"/);
+  assert.match(renderDetailFooter(makeState(''), t), /data-testid="followup-effort-val">Default</);
 });
