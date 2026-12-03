@@ -3026,7 +3026,7 @@ async function boot(): Promise<void> {
       const toBtn = target.closest('[data-control-timeout]') as HTMLElement | null;
       if (toBtn && toBtn.dataset.controlTimeout) {
         const sec = Number(toBtn.dataset.controlTimeout);
-        if (Number.isFinite(sec) && sec > 0) {
+        if (Number.isFinite(sec) && sec >= 0) {
           void applyConfigPatch({ timeout_seconds: sec });
         }
         return;
@@ -3040,8 +3040,8 @@ async function boot(): Promise<void> {
 
       if (target.closest('[data-action="apply-timeout"]')) {
         const inp = getElById('settings-timeout-input') as HTMLInputElement | null;
-        const sec = Number(inp ? inp.value : 0);
-        if (Number.isFinite(sec) && sec > 0) {
+        const sec = inp && inp.value.trim() !== '' ? Number(inp.value) : -1;
+        if (Number.isFinite(sec) && sec >= 0) {
           void applyConfigPatch({ timeout_seconds: Math.round(sec) });
         }
         return;

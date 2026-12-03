@@ -260,3 +260,71 @@ test('identical error and turn.failed events are deduplicated in final result.er
   assert.equal(result.error, msg);
   assert.equal(result.retryable, false);
 });
+
+test('ongoing streaming output keeps Codex and DSH alive past idle timeout and 0 disables timeout', async t => {
+  const { options, request } = fixture(t);
+  const { executeRun } = await runner;
+  const { updateRuntimeConfig, loadRuntimeConfig } = await import('../dist/core/config.js');
+  const pkgCodex = path.join(options.dataDir, 'runtimes', 'codex', 'node_modules', '@openai', 'codex');
+  fs.writeFileSync(path.join(pkgCodex, 'fake.cjs'), `
+    let input = '';
+    process.stdin.setEncoding('utf8').on('data', c => input += c).on('end', () => {
+      let step = 0;
+      const iv = setInterval(() => {
+        step += 1;
+        console.log(JSON.stringify({ type: 'item.completed', item: { type: 'reasoning', text: 'step ' + step } }));
+        if (step >= 4) {
+          clearInterval(iv);
+          console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', phase: 'final_answer', text: 'codex alive' } }));
+          console.log(JSON.stringify({ type: 'turn.completed' }));
+        }
+      }, 350);
+    });
+  `);
+  const codexRes = await executeRun({ ...request({}), timeout_seconds: 1 }, options);
+  assert.equal(codexRes.status, 'completed');
+  assert.equal(codexRes.agent_messages, 'codex alive');
+
+  const pkgDsh = path.join(options.dataDir, 'runtimes', 'dsh', 'node_modules', '@deepseek-ai', 'dsh');
+  fs.mkdirSync(pkgDsh, { recursive: true });
+  fs.writeFileSync(path.join(pkgDsh, 'package.json'), JSON.stringify({ bin: 'fake.cjs' }));
+  fs.writeFileSync(path.join(pkgDsh, 'fake.cjs'), `
+    const mode = process.env.DSH_TEST_MODE || 'stream';
+    if (mode === 'refusal') {
+      console.log(JSON.stringify({ type: 'error', message: 'Content Exists Risk' }));
+      process.exit(1);
+    }
+    let step = 0;
+    const iv = setInterval(() => {
+      step += 1;
+      console.log(JSON.stringify({ type: 'thinking', text: 'think ' + step }));
+      if (step >= 4) {
+        clearInterval(iv);
+        console.log(JSON.stringify({ type: 'assistant', text: 'dsh alive' }));
+        console.log(JSON.stringify({ type: 'final' }));
+      }
+    }, 350);
+  `);
+  options.env.AGY_HUB_DSH_BIN = '';
+  options.env.DSH_BIN = '';
+  options.env.AGY_FIXTURE_KEY = 'unused-fixture';
+  fs.writeFileSync(path.join(options.dataDir, 'gateways.json'), JSON.stringify({ gateways: [{
+    id: 'test-gw', name: 'test', protocol: 'openai-completions', enabled: true,
+    base_url: 'http://localhost', auth_type: 'env', secret_ref: 'AGY_FIXTURE_KEY', default_model: 'test', models: ['test'],
+  }] }));
+
+  const dshRes = await executeRun({ ...request({}), backend: 'dsh', gateway: 'test-gw', timeout_seconds: 1 }, options);
+  assert.equal(dshRes.status, 'completed');
+  assert.equal(dshRes.agent_messages, 'dsh alive');
+
+  updateRuntimeConfig({ timeout_seconds: 0 }, { dataDir: options.dataDir, pluginRoot: options.pluginRoot, env: options.env });
+  assert.equal(loadRuntimeConfig({ dataDir: options.dataDir, includeToml: false, env: options.env }).timeout_seconds, 0);
+  const unlimitedRes = await executeRun({ ...request({}), backend: 'dsh', gateway: 'test-gw' }, options);
+  assert.equal(unlimitedRes.status, 'completed');
+
+  const refusedRes = await executeRun({ ...request({}), backend: 'dsh', gateway: 'test-gw' }, {
+    ...options, env: { ...options.env, DSH_TEST_MODE: 'refusal' },
+  });
+  assert.equal(refusedRes.status, 'error');
+  assert.equal(refusedRes.retryable, false);
+});

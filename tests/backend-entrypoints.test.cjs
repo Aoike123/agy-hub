@@ -35,6 +35,11 @@ test('Codex feature notices remain warnings in live output and older saved trans
   assert.deepEqual(events.map(e => e.kind), ['warning', 'error', 'error']);
   assert.equal(events[0].text, notice);
   assert.equal(fs.readFileSync(file, 'utf8'), original);
+
+  const { dshAdapter } = await import('../dist/backends/dsh.js');
+  const dshWarn = dshAdapter.parseStreamLine(JSON.stringify({ type: 'warning', message: 'Gateway slow' }), createAdapterStreamState());
+  assert.equal(dshWarn.events[0].kind, 'warning');
+  assert.equal(dshWarn.errors.length, 0);
 });
 
 test('waiting on an older provider refusal does not recommend resubmitting it', async t => {

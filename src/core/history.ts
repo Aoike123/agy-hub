@@ -513,7 +513,8 @@ export function applyLiveness(runs: HistoryRecord[], dataDir: string, timeoutSec
       return run;
     }
     if (pid === null) {
-      if (!(age > (timeoutSeconds + 120) * 1000)) return run;
+      const graceTimeout = timeoutSeconds > 0 ? timeoutSeconds : 600;
+      if (!(age > (graceTimeout + 120) * 1000)) return run;
     } else {
       try {
         process.kill(pid, 0);

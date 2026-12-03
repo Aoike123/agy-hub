@@ -263,7 +263,7 @@ export const dshAdapter: BackendAdapter = {
         out.events.push({
           kind: 'message',
           title: 'Assistant',
-          text: textVal,
+          text: rawText,
           raw_type: evType,
           is_final_message: false,
         });
@@ -311,6 +311,13 @@ export const dshAdapter: BackendAdapter = {
       return out;
     }
 
+    if (evType === 'warning') {
+      if (textVal) {
+        out.events.push({ kind: 'warning', title: 'DSH warning', text: textVal, raw_type: evType });
+      }
+      return out;
+    }
+
     if (evType === 'error' || evType === 'failed') {
       const errMsg = String(
         (payload.error && typeof payload.error === 'object' ? (payload.error as Record<string, unknown>).message : payload.error)
@@ -323,7 +330,7 @@ export const dshAdapter: BackendAdapter = {
 
     if (evType === 'final' || evType === 'assistant' || evType === 'message' || evType === 'result' || evType === 'turn.completed') {
       out.completed = evType === 'final' || evType === 'result' || evType === 'turn.completed';
-      if (evType === 'final' || evType === 'result') out.finalOutput = rawText;
+      if ((evType === 'final' || evType === 'result') && textVal) out.finalOutput = rawText;
       if (payload.reason && typeof payload.reason === 'object') {
         const reasonObj = payload.reason as Record<string, unknown>;
         if (String(reasonObj.kind || '').toLowerCase() === 'error') {
@@ -355,7 +362,7 @@ export const dshAdapter: BackendAdapter = {
       out.events.push({
         kind: 'message',
         title: 'Assistant',
-        text: textVal,
+        text: rawText,
         raw_type: 'message',
         is_final_message: true,
       });

@@ -67,7 +67,7 @@ export const REASONING_EFFORT_VALUES = [
   'ultra',
 ] as const;
 export type ReasoningEffort = typeof REASONING_EFFORT_VALUES[number];
-export const TIMEOUT_PRESETS: readonly number[] = [300, 600, 1200, 1800] as const;
+export const TIMEOUT_PRESETS: readonly number[] = [300, 600, 1200, 0] as const;
 
 export interface QuotaSegment {
   start_at: number;

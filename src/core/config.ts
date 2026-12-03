@@ -250,10 +250,14 @@ export function loadRuntimeConfig(options: LoadConfigOptions = {}): RuntimeConfi
 
   const rawTimeout = typeof stored.timeout_seconds === 'number'
     ? stored.timeout_seconds
-    : Number(env.AGY_HUB_TIMEOUT_SECONDS || DEFAULT_RUNTIME_CONFIG.timeout_seconds);
-  const timeout_seconds = Number.isFinite(rawTimeout) && rawTimeout > 0
-    ? Math.min(3600, Math.max(10, Math.round(rawTimeout)))
-    : DEFAULT_RUNTIME_CONFIG.timeout_seconds;
+    : (env.AGY_HUB_TIMEOUT_SECONDS !== undefined && String(env.AGY_HUB_TIMEOUT_SECONDS).trim() !== ''
+        ? Number(env.AGY_HUB_TIMEOUT_SECONDS)
+        : DEFAULT_RUNTIME_CONFIG.timeout_seconds);
+  const timeout_seconds = Number.isFinite(rawTimeout) && rawTimeout === 0
+    ? 0
+    : (Number.isFinite(rawTimeout) && rawTimeout > 0
+        ? Math.min(3600, Math.max(10, Math.round(rawTimeout)))
+        : DEFAULT_RUNTIME_CONFIG.timeout_seconds);
 
   const rawSummary = typeof stored.reasoning_summary === 'string'
     ? stored.reasoning_summary.trim().toLowerCase()
@@ -418,8 +422,8 @@ function applyConfigPatch(
 
   if (patch.timeout_seconds !== undefined) {
     const n = Number(patch.timeout_seconds);
-    if (!Number.isFinite(n) || n < 10 || n > 3600) {
-      throw new Error('timeout_seconds must be between 10 and 3600');
+    if (!Number.isFinite(n) || (n !== 0 && (n < 10 || n > 3600))) {
+      throw new Error('timeout_seconds must be 0 (unlimited) or between 10 and 3600');
     }
     next.timeout_seconds = Math.round(n);
   }

@@ -145,7 +145,7 @@ export function renderConfigPane(state: AppState, t: Translator): string {
     state.settingsTimeoutCustomOpen || !isTimeoutPreset
       ? [
           '        <div class="distro-row">',
-          `          <input id="settings-timeout-input" class="ctrl-input num" type="number" min="10" step="10" data-testid="settings-timeout-input" value="${esc(timeoutCustomVal)}" placeholder="${esc(t('timeoutCustom'))}"${disabledAttr}>`,
+          `          <input id="settings-timeout-input" class="ctrl-input num" type="number" min="0" step="10" data-testid="settings-timeout-input" value="${esc(timeoutCustomVal)}" placeholder="${esc(t('timeoutCustom'))}"${disabledAttr}>`,
           `          <button type="button" class="btn-xs" data-action="apply-timeout" data-testid="apply-timeout-btn"${disabledAttr}>${esc(t('ctrlApply'))}</button>`,
           '        </div>',
         ].join('\n')

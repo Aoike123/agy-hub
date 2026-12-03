@@ -63,7 +63,7 @@ const DELEGATE_INPUT_SCHEMA: Record<string, unknown> = {
       enum: ['summary', 'full'],
       description: 'Inline reply length for this run and its waiters: summary (1500 character preview, default) or full. final_output_path contains the complete answer after completion.',
     },
-    timeout_seconds: { type: 'number', minimum: 10, maximum: 3600, description: 'Optional execution timeout in seconds (10-3600).' },
+    timeout_seconds: { type: 'number', minimum: 0, maximum: 3600, description: 'Optional idle timeout in seconds with no output (10-3600, or 0 to disable).' },
     source: { type: 'string', description: 'Origin tag: delegate | dsh | codex | teamwork.' },
     conversation_id: { type: 'string', description: 'Antigravity conversation ID for dashboard grouping.' },
     title: { type: 'string', description: 'Short task title (<=40 chars).' },
@@ -122,10 +122,11 @@ function parseAndValidateDelegateArgs(
 
   let timeoutSeconds: number | null = null;
   if (args.timeout_seconds !== undefined && args.timeout_seconds !== null) {
-    if (typeof args.timeout_seconds !== 'number' || !Number.isFinite(args.timeout_seconds) || args.timeout_seconds < 10 || args.timeout_seconds > 3600) {
-      return { ok: false, error: 'Invalid arguments: "timeout_seconds" must be a finite number between 10 and 3600.' };
+    const ts = args.timeout_seconds;
+    if (typeof ts !== 'number' || !Number.isFinite(ts) || (ts !== 0 && (ts < 10 || ts > 3600))) {
+      return { ok: false, error: 'Invalid arguments: "timeout_seconds" must be 0 (unlimited) or a finite number between 10 and 3600.' };
     }
-    timeoutSeconds = args.timeout_seconds;
+    timeoutSeconds = ts;
   }
 
   let image: string[] = [];

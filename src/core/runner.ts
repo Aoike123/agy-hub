@@ -297,7 +297,7 @@ export function prepareRunSetup(
   const readOnly = globalSandbox === 'read-only' || effectiveResponsibility?.sandbox === 'read-only' || req.sandbox === 'read-only';
   const effectiveSandbox: SandboxMode = readOnly ? 'read-only' : req.sandbox || globalSandbox;
   const reportedSandbox = req.yolo && !readOnly ? 'danger-full-access' : effectiveSandbox;
-  const effectiveTimeout = req.timeout_seconds && req.timeout_seconds > 0
+  const effectiveTimeout = req.timeout_seconds !== undefined && req.timeout_seconds !== null && req.timeout_seconds >= 0
     ? req.timeout_seconds
     : config.timeout_seconds;
 
@@ -355,7 +355,10 @@ export function prepareRunSetup(
 
 function isProviderPolicyRefusal(message: string): boolean {
   return /\bThis content was flagged for possible cybersecurity risk\b/i.test(message)
-    || /\bcontent_policy_violation\b/.test(message);
+    || /\bcontent_policy_violation\b/i.test(message)
+    || /\bContent Exists Risk\b/i.test(message)
+    || /\bcontent filtering policy\b/i.test(message)
+    || /\bcontent_filter\b/i.test(message);
 }
 
 function buildRecoveryHint(
@@ -404,7 +407,7 @@ function buildRecoveryHint(
       recovery_hint: `Retry using an exposed model${exposedHint ? ` (${exposedHint})` : ''}${defaultHint}, or call delegate_doctor to inspect available models.`,
     };
   }
-  if (/quota|usage\s+limit|rate\s+limit|额度已耗尽/i.test(msg)) {
+  if (/quota|usage\s+limit|rate\s+limit|insufficient[_ ]?(?:quota|balance|credit)|额度已耗尽/i.test(msg)) {
     return {
       retryable: true,
       recovery_hint: 'Report the quota or rate limit. Wait for it to reset before retrying on the selected engine.',
@@ -740,33 +743,52 @@ async function runProcessExecution(
         }
       };
       options.signal?.addEventListener('abort', cancelChild, { once: true });
-      const processStartMs = Date.now();
+      let lastActivityMs = Date.now();
       const timeoutMs = setup.effectiveTimeout * 1000;
       const timeoutChild = () => {
         if (cancelled || timedOut || child.exitCode !== null || child.signalCode !== null) return;
         timedOut = true;
-        timeoutElapsedMs = Math.max(timeoutMs, Date.now() - processStartMs);
+        timeoutElapsedMs = Math.max(timeoutMs, Date.now() - lastActivityMs);
         killProcessTree(child.pid);
       };
+      let timeoutTimer: NodeJS.Timeout | undefined;
+      const armIdleTimer = () => {
+        if (timeoutTimer) clearTimeout(timeoutTimer);
+        if (timeoutMs > 0) {
+          timeoutTimer = setTimeout(timeoutChild, timeoutMs);
+          timeoutTimer.unref();
+        }
+      };
+      const touchActivity = () => {
+        lastActivityMs = Date.now();
+        if (!cancelled && !timedOut) armIdleTimer();
+      };
+      armIdleTimer();
       const cancelWatcher = setInterval(() => {
         if (isRunCancelled(dataDir, recorder.runId)) cancelChild();
-        else if (Date.now() - processStartMs >= timeoutMs) timeoutChild();
+        else if (timeoutMs > 0 && Date.now() - lastActivityMs >= timeoutMs) timeoutChild();
       }, 250);
       cancelWatcher.unref();
 
-      const timeoutTimer = setTimeout(timeoutChild, timeoutMs);
-      timeoutTimer.unref();
       const stopWatching = () => {
         options.signal?.removeEventListener('abort', cancelChild);
         clearInterval(cancelWatcher);
-        clearTimeout(timeoutTimer);
+        if (timeoutTimer) clearTimeout(timeoutTimer);
       };
       drainAfterExit(child, stopWatching);
+
+      child.stdout?.on('data', (chunk: Buffer) => {
+        if (chunk.length > 0) touchActivity();
+      });
+      child.stderr?.on('data', (chunk: Buffer) => {
+        if (chunk.length > 0) touchActivity();
+      });
 
       const rlOut = createInterface({ input: child.stdout!, crlfDelay: Infinity });
       const rlErr = createInterface({ input: child.stderr!, crlfDelay: Infinity });
 
       rlOut.on('line', (rawLine) => {
+        if (rawLine.trim()) touchActivity();
         const safeLine = redactSecrets(rawLine, dataDir, prepared.secrets);
         const parsed = adapter.parseStreamLine(safeLine, streamState);
         if (parsed.completed) completedTurn = true;
@@ -800,6 +822,7 @@ async function runProcessExecution(
       rlErr.on('line', (rawLine) => {
         const safeLine = redactSecrets(rawLine, dataDir, prepared.secrets).trim();
         if (safeLine) {
+          touchActivity();
           stderrLines.push(safeLine);
           if (stderrLines.length > 8) stderrLines.shift();
         }
@@ -850,8 +873,8 @@ async function runProcessExecution(
       status = 'timeout';
       success = false;
       errorMsg = timeoutElapsedMs - setup.effectiveTimeout * 1000 >= 2000
-        ? `Execution timed out (configured limit ${setup.effectiveTimeout}s, elapsed ${Math.round(timeoutElapsedMs / 1000)}s before termination was requested).`
-        : `Execution timed out after ${setup.effectiveTimeout}s.`;
+        ? `Execution timed out after no output (configured idle limit ${setup.effectiveTimeout}s, idle ${Math.round(timeoutElapsedMs / 1000)}s before termination was requested).`
+        : `Execution timed out after ${setup.effectiveTimeout}s without output.`;
     } else if (exitCode !== 0 || errors.length > 0) {
       status = 'error';
       success = false;

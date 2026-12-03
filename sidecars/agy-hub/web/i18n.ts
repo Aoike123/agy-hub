@@ -210,10 +210,10 @@ const DICT = {
     diagModel: 'Default model',
     diagEffort: 'Thinking depth',
     diagSandbox: 'Unified Code Permission (All Engines)',
-    diagTimeout: 'Task timeout',
+    diagTimeout: 'Idle timeout',
     autoUpdateEnginesLbl: 'Auto-update engines',
     sandboxWarn: 'Full access disables write restrictions. Use only when intended.',
-    timeoutCustom: 'Custom (s)',
+    timeoutCustom: 'Custom seconds (0 = none)',
     recheckBtn: 'Re-check',
     ctrlApply: 'Apply',
     ctrlHook: 'Write protection',
@@ -720,10 +720,10 @@ const DICT = {
     diagModel: '默认模型',
     diagEffort: '默认思考深度',
     diagSandbox: '统一代码权限（全部引擎）',
-    diagTimeout: '单次超时',
+    diagTimeout: '无输出超时',
     autoUpdateEnginesLbl: '自动检查并更新引擎',
     sandboxWarn: '完全权限会关闭写入保护，请仅在可信隔离环境使用。',
-    timeoutCustom: '自定义(秒)',
+    timeoutCustom: '自定义秒数（0 为不限）',
     recheckBtn: '重新检查',
     ctrlApply: '应用',
     ctrlHook: '启用防误改保护',
@@ -1191,6 +1191,7 @@ export function middleEllipsis(value: string, maxLen = 34): string {
 }
 
 export function fmtTimeout(seconds: number | undefined, lang: Lang): string {
+  if (seconds === 0) return lang === 'zh' ? '不限' : 'None';
   const s = typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0 ? seconds : 600;
   return lang === 'zh' ? `${s} 秒` : `${s}s`;
 }

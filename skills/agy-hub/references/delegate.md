@@ -7,7 +7,7 @@
 
 ## 2. Role-Based Dispatch Flow
 
-1. Check the managed Responsibility Matrix in `rules/AGENTS.md` to confirm whether the task belongs in the main assistant (e.g., UI layout, visual styling, and live browser verification must stay in the main assistant).
+1. Check the managed Responsibility Matrix in `rules/AGENTS.md` to confirm whether the task belongs in the main assistant (e.g., UI layout, visual styling, and live browser verification must stay in the main assistant). If a task matches an external-engine role (e.g., multi-wave bug fixes, backend/concurrency/state logic, cross-module audits), bind `delegate_start` + `responsibility_id` directly inside the implementation plan before Proceed and do not silently edit those files locally in the main assistant.
 2. Call `delegate_start` directly from the main assistant honoring explicit `backend` and role assignments. Report routing conflicts if any; use a lightweight relay subagent only when host limits require it.
 3. Populate `agy-hub` tool arguments:
    - Every parallel call must include uppercase `PROMPT` and absolute `cd`. Parent messages and `title` are not passed to the worker.
