@@ -22,7 +22,9 @@ import {
   COPY_SVG,
   CROSS_SVG,
   EDIT_SVG,
+  FILE_SVG,
   FOLDER_SVG,
+  SEARCH_SVG,
   SEND_SVG,
   SPARK_SVG,
   STOP_SVG,
@@ -267,25 +269,46 @@ function renderReasoning(
   return { key, sig: html, html };
 }
 
+function unwrapOuterQuotes(text: string): string {
+  let out = text.trim();
+  if (out.length >= 4 && out.startsWith('""') && out.endsWith('""')) {
+    return out.slice(2, -2).trim();
+  }
+  if (
+    out.length >= 2
+    && ((out.startsWith("'") && out.endsWith("'") && !out.slice(1, -1).includes("'"))
+      || (out.startsWith('"') && out.endsWith('"') && !out.slice(1, -1).includes('"')))
+  ) {
+    out = out.slice(1, -1).trim();
+  }
+  return out;
+}
+
 function formatCommandLabel(raw: string): string {
   const trimmed = String(raw || '').trim();
   if (!trimmed) return '';
   let inner = trimmed;
-  const psMatch = /^(?:"[^"]*(?:powershell|pwsh)(?:\.exe)?"|(?:powershell|pwsh)(?:\.exe)?)\s+(?:-[A-Za-z]+\s+)*-Command\s+([\s\S]+)$/i.exec(inner);
-  if (psMatch) {
-    inner = psMatch[1].trim();
-  } else {
-    const shMatch = /^(?:"[^"]*(?:bash|sh|zsh)"|\/(?:usr\/)?bin\/(?:bash|sh|zsh)|(?:bash|sh|zsh))\s+-(?:l?c)\s+([\s\S]+)$/i.exec(inner);
-    if (shMatch) inner = shMatch[1].trim();
+  for (let i = 0; i < 3; i += 1) {
+    const before = inner;
+    const psMatch = /^(?:"[^"]*(?:powershell|pwsh)(?:\.exe)?"|(?:[^\s/\\]*[/\\])*(?:powershell|pwsh)(?:\.exe)?)\s+(?:-[A-Za-z]+\s+)*-Command\s+([\s\S]+)$/i.exec(inner);
+    if (psMatch) {
+      inner = unwrapOuterQuotes(psMatch[1]);
+      continue;
+    }
+    const cmdMatch = /^(?:"[^"]*cmd(?:\.exe)?"|(?:[^\s/\\]*[/\\])*cmd(?:\.exe)?)\s+(?:\/(?:d|q|s|a|u|v:(?:on|off)|e:(?:on|off))\s+)*\/[ck]\s+([\s\S]+)$/i.exec(inner);
+    if (cmdMatch) {
+      inner = unwrapOuterQuotes(cmdMatch[1]);
+      continue;
+    }
+    const shMatch = /^(?:"[^"]*(?:bash|sh|zsh)"|(?:[^\s/\\]*[/\\])*(?:bash|sh|zsh))\s+-(?:l?c)\s+([\s\S]+)$/i.exec(inner);
+    if (shMatch) {
+      inner = unwrapOuterQuotes(shMatch[1]);
+      continue;
+    }
+    inner = unwrapOuterQuotes(inner);
+    if (inner === before) break;
   }
-  if (
-    inner.length >= 2
-    && ((inner.startsWith("'") && inner.endsWith("'") && !inner.slice(1, -1).includes("'"))
-      || (inner.startsWith('"') && inner.endsWith('"') && !inner.slice(1, -1).includes('"')))
-  ) {
-    inner = inner.slice(1, -1).trim();
-  }
-  return inner || trimmed;
+  return (inner || trimmed).replace(/\s+/g, ' ');
 }
 
 function shortenToolPath(raw: string): string {
@@ -506,6 +529,14 @@ function renderEditedFilesStepHtml(seq: number, rawText: string, title: string, 
   ].filter(Boolean).join('\n');
 }
 
+function toolCategoryIcon(category: ToolCategory): string {
+  if (category === 'read') return FILE_SVG;
+  if (category === 'search') return SEARCH_SVG;
+  if (category === 'edit') return EDIT_SVG;
+  if (category === 'cmd') return TERMINAL_SVG;
+  return SPARK_SVG;
+}
+
 function renderCompactToolItem(
   runId: string,
   item: MergedCommandEvent,
@@ -517,25 +548,26 @@ function renderCompactToolItem(
   const desc = describeToolEvent(item.command, item.title, t);
   const exitCode = item.exit_code;
   const isToolActive = exitCode === null && isRunning;
-  const statusCls = exitCode === null ? 'is-run' : exitCode === 0 ? 'is-ok' : 'is-err';
-  const statusBadge = exitCode !== null
-    ? `<span class="exit-pill ${statusCls}" data-testid="cmd-status">${esc(exitCode === 0 ? t('cmdSucceeded') : t('cmdFailed'))}</span>`
-    : (isRunning ? `<span class="exit-pill is-run">${esc(t('toolRunning'))}</span>` : '');
+  const statusBadge = exitCode === 0
+    ? `<span class="cmd-stat is-ok" data-testid="cmd-status" title="${esc(t('cmdSucceeded'))}" aria-label="${esc(t('cmdSucceeded'))}">${CHECK_SVG}</span>`
+    : exitCode !== null
+      ? `<span class="exit-pill is-err" data-testid="cmd-status">${esc(t('cmdFailed'))}</span>`
+      : (isRunning ? `<span class="exit-pill is-run"><span class="tool-run-dot" aria-hidden="true"></span>${esc(t('toolRunning'))}</span>` : '');
   const durBadge = item.duration_ms > 0
     ? `<span class="dim num">${esc(fmtDuration(item.duration_ms, state.lang))}</span>`
     : '';
   const copyKey = `cmd:${runId}:${item.seq}`;
   const isCopied = state.copiedKey === copyKey;
   const copyBtn = desc.copyText
-    ? `<button type="button" class="mini-copy-btn" data-copy-text="${esc(desc.copyText)}" data-copy-key="${esc(copyKey)}" data-copied="${isCopied}" title="${esc(t('copyCmd'))}" aria-label="${esc(t('copyCmd'))}">${COPY_SVG}</button>`
+    ? `<button type="button" class="mini-copy-btn work-cmd-copy" data-copy-text="${esc(desc.copyText)}" data-copy-key="${esc(copyKey)}" data-copied="${isCopied}" title="${esc(t('copyCmd'))}" aria-label="${esc(t('copyCmd'))}">${COPY_SVG}</button>`
     : '';
   const bodyHtml = item.text
     ? `  <pre class="cmd-output">${esc(item.text)}</pre>`
     : `  <div class="cmd-output-empty dim">${esc(t('cmdNoOutput'))}</div>`;
   return [
-    `<details class="work-cmd is-compact" data-item-key="${item.seq}" data-testid="merged-command" ${cmdDetailsAttrs(cmdKey, state)}>`,
+    `<details class="work-cmd is-compact${exitCode !== null && exitCode !== 0 ? ' is-failed' : ''}${isToolActive ? ' is-active' : ''}" data-item-key="${item.seq}" data-testid="merged-command" ${cmdDetailsAttrs(cmdKey, state)}>`,
     '  <summary class="work-cmd-head">',
-    `    <span class="work-cmd-title" title="${esc(desc.copyText || item.command)}">${CHEV_SVG}<span class="tool-cat-pill is-${desc.category}">${esc(desc.badge)}</span><code class="mono ellipsis${isToolActive ? ' shimmer-text' : ''}">${esc(desc.label)}</code></span>`,
+    `    <span class="work-cmd-title" title="${esc(desc.copyText || item.command)}">${CHEV_SVG}<span class="tool-cat-ico is-${desc.category}" title="${esc(desc.badge)}" aria-label="${esc(desc.badge)}">${toolCategoryIcon(desc.category)}</span><code class="mono ellipsis${isToolActive ? ' shimmer-text' : ''}">${esc(desc.label)}</code></span>`,
     `    <span class="work-cmd-meta">${durBadge}${statusBadge}${copyBtn}</span>`,
     '  </summary>',
     bodyHtml,
@@ -586,9 +618,9 @@ function renderToolGroup(
   const statusBadge = failedCount > 0
     ? `<span class="exit-pill is-err">${esc(t('toolGroupFailed', failedCount))}</span>`
     : isGroupActive
-      ? `<span class="exit-pill is-run">${esc(t('toolRunning'))}</span>`
+      ? `<span class="exit-pill is-run"><span class="tool-run-dot" aria-hidden="true"></span>${esc(t('toolRunning'))}</span>`
       : doneCount === group.length
-        ? `<span class="exit-pill is-ok">${esc(t('cmdSucceeded'))}</span>`
+        ? `<span class="cmd-stat is-ok" title="${esc(t('cmdSucceeded'))}" aria-label="${esc(t('cmdSucceeded'))}">${CHECK_SVG}</span>`
         : '';
   const inner = group.map((item) => renderCompactToolItem(runId, item, state, t, isRunning)).join('\n');
 

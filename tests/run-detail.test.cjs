@@ -586,3 +586,30 @@ test('shimmer-text marks scoped sessions tab, running titles, and active reasoni
   assert.match(afterReplyHtml, /<div class="work-thought-row"><span class="work-thought-text">Created external build link\.<\/span><\/div>/);
   assert.doesNotMatch(afterReplyHtml, /class="work-thought-text"><span class="shimmer-text"/);
 });
+
+test('tool items unwrap Windows cmd.exe wrappers while preserving full copyText', async () => {
+  const { buildDetailStreamItems } = await import('../sidecars/agy-hub/dist/web/views/run-detail.js');
+  const { computeWorkedBlocks } = await import('../sidecars/agy-hub/dist/web/worked-blocks.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+
+  const rawCmd = '"C:\\\\WINDOWS\\\\system32\\\\cmd.exe" /d /s /c "git status --short"';
+  const events = [
+    { seq: 1, kind: 'prompt', phase_id: '', text: 'Check status' },
+    { seq: 2, kind: 'command', phase_id: 'p1', title: 'Command', raw_type: 'command_execution', command: rawCmd, exit_code: 0, duration_ms: 120 },
+  ];
+  const run = {
+    run_id: 'cmd-unwrap', timestamp: '2026-12-03T08:00:00Z', status: 'completed', duration_ms: 120,
+    session_id: 'sid-cmd', title: 'Status', prompt_preview: 'Check status', error: '',
+  };
+  const state = {
+    lang: 'zh', selectedRunId: 'cmd-unwrap', gateways: [], expandedPrompts: new Set(),
+    openKeys: new Set(), closedKeys: new Set(),
+    sessions: [{ session_key: 'session:codex:sid-cmd', latest_run_id: 'cmd-unwrap', runs: [run] }],
+    detailCache: new Map([['cmd-unwrap', { run, events, workedBlocks: computeWorkedBlocks(events) }]]),
+  };
+  const html = buildDetailStreamItems(state, createTranslator('zh')).items.map((item) => item.html).join('\n');
+  assert.match(html, /class="tool-cat-ico is-cmd"/);
+  assert.match(html, /<code class="mono ellipsis">git status --short<\/code>/);
+  assert.match(html, /class="cmd-stat is-ok" data-testid="cmd-status"/);
+  assert.match(html, /data-copy-text="&quot;C:\\\\WINDOWS\\\\system32\\\\cmd\.exe&quot; \/d \/s \/c &quot;git status --short&quot;"/);
+});

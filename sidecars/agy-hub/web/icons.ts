@@ -54,8 +54,8 @@ export const TODO_SVG =
   + '</svg>';
 
 export const STOP_SVG =
-  '<svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
-  + '<rect x="3.5" y="3.5" width="9" height="9" rx="1.5"/>'
+  '<svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">'
+  + '<rect x="2" y="2" width="8" height="8" rx="1.5"/>'
   + '</svg>';
 
 export const LOCK_SVG =
@@ -114,4 +114,10 @@ export const GRIP_SVG =
   + '<circle cx="3" cy="2.5" r="1"/><circle cx="7" cy="2.5" r="1"/>'
   + '<circle cx="3" cy="6" r="1"/><circle cx="7" cy="6" r="1"/>'
   + '<circle cx="3" cy="9.5" r="1"/><circle cx="7" cy="9.5" r="1"/>'
+  + '</svg>';
+
+export const FILE_SVG =
+  '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+  + '<path d="M4 2.5h5.2L12.5 5.8V13a1 1 0 0 1-1 1h-7.5a1 1 0 0 1-1-1V3.5a1 1 0 0 1 1-1z"/>'
+  + '<path d="M9 2.5v3.5h3.5"/>'
   + '</svg>';
