@@ -180,3 +180,53 @@ test('quota pause stays in the routing rules across saves, presets and startup, 
   assert.equal(resumeQuotaGuard(dir, dir), true);
   assert.ok(readFileSync(rules, 'utf8').includes(compileAgentsRoutingBlock(preset)));
 });
+
+test('custom responsibility templates persist across saves, edits, and preset switches', async (t) => {
+  const { applyResponsibilityPreset, buildPresetConfig, loadResponsibilities, saveResponsibilities } = await import('../dist/core/responsibilities.js');
+  const dir = fixture(t);
+  const base = buildPresetConfig('flagship');
+  const customTpl = {
+    id: 'tpl-daily',
+    name: 'Daily Full-Stack',
+    usage_priority: base.usage_priority,
+    fallback_owner: base.fallback_owner,
+    rules: base.rules.map((r) => ({ ...r, path_globs: [...r.path_globs] })),
+  };
+  const saved = saveResponsibilities(dir, dir, {
+    ...base,
+    preset: 'custom',
+    active_template_id: 'tpl-daily',
+    custom_templates: [customTpl],
+  });
+  assert.equal(saved.active_template_id, 'tpl-daily');
+  assert.equal(saved.custom_templates.length, 1);
+
+  const editedRules = [
+    ...saved.rules,
+    {
+      id: 'extra-dsh',
+      name: 'Extra DSH task',
+      enabled: true,
+      priority: 99,
+      match_description: 'Extra DSH task',
+      path_globs: [],
+      owner: 'subagent',
+      backend: 'dsh',
+      gateway_id: '',
+      model: '',
+      sandbox: 'workspace-write',
+      reasoning_effort: '',
+      strict_guard: false,
+      notes: '',
+    },
+  ];
+  const synced = saveResponsibilities(dir, dir, { ...saved, rules: editedRules });
+  assert.equal(synced.active_template_id, 'tpl-daily');
+  assert.equal(synced.custom_templates[0].rules.some((r) => r.id === 'extra-dsh'), true);
+
+  const switched = applyResponsibilityPreset(dir, dir, 'balanced');
+  assert.equal(switched.preset, 'balanced');
+  assert.equal(switched.active_template_id, undefined);
+  assert.equal(switched.custom_templates.length, 1);
+  assert.equal(loadResponsibilities(dir).custom_templates[0].rules.some((r) => r.id === 'extra-dsh'), true);
+});

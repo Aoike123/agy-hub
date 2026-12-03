@@ -99,9 +99,22 @@ export interface ResponsibilityRule {
   notes: string;
 }
 
+export interface CustomResponsibilityTemplate {
+  id: string;
+  name: string;
+  description?: string;
+  usage_priority?: UsagePriority;
+  fallback_owner?: ResponsibilityOwner;
+  rules: ResponsibilityRule[];
+  created_at?: string;
+  updated_at?: string;
+}
+
 export interface ResponsibilityConfig {
   schema_version: 1;
   preset: ResponsibilityPreset;
+  active_template_id?: string;
+  custom_templates?: CustomResponsibilityTemplate[];
   usage_priority?: UsagePriority;
   default_delegation_model: DelegationModel;
   default_wait_mode: WaitMode;

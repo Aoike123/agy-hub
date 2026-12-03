@@ -61,15 +61,17 @@ export function applyTargetToRule(rule: ResponsibilityRule, targetStr: string): 
   };
 }
 
-interface TreeSlotOption {
+export interface TreeSlotOption {
   target: string;
   label: string;
   model: string;
+  gatewayId: string;
   gatewayName: string;
   group: 'codex' | 'dsh';
 }
 
-function collectNestedTreeSlots(state: AppState, rules: ResponsibilityRule[]): {
+/** Collect ready Codex and DSH Engine-Model slots sorted by capability rank. */
+export function collectReadyModelSlots(state: AppState): {
   codexModels: TreeSlotOption[];
   dshModels: TreeSlotOption[];
 } {
@@ -83,7 +85,7 @@ function collectNestedTreeSlots(state: AppState, rules: ResponsibilityRule[]): {
     const target = `subagent|codex||${m}`;
     if (seen.has(target)) return;
     seen.add(target);
-    codexModels.push({ target, label: m, model: m, gatewayName: '', group: 'codex' });
+    codexModels.push({ target, label: m, model: m, gatewayId: '', gatewayName: '', group: 'codex' });
   };
   const pushDsh = (gwId: string, gwName: string, model: string) => {
     const m = model.trim();
@@ -94,7 +96,7 @@ function collectNestedTreeSlots(state: AppState, rules: ResponsibilityRule[]): {
     seen.add(target);
     const resolvedGwName = gwName || (g ? (state.gateways.find((x) => x.id === g)?.name || g) : '');
     const label = resolvedGwName ? `${resolvedGwName} · ${m}` : m;
-    dshModels.push({ target, label, model: m, gatewayName: resolvedGwName || 'DSH', group: 'dsh' });
+    dshModels.push({ target, label, model: m, gatewayId: g, gatewayName: resolvedGwName || 'DSH', group: 'dsh' });
   };
 
   for (const slot of state.enginesOverview?.engine_models || []) {
@@ -110,12 +112,42 @@ function collectNestedTreeSlots(state: AppState, rules: ResponsibilityRule[]): {
     const ms = gw.models?.length ? gw.models : (gw.default_model ? [gw.default_model] : []);
     for (const m of ms) pushDsh(gw.id, gw.name, m);
   }
+
+  codexModels.sort((a, b) => compareModelSlugs(a.model, b.model));
+  dshModels.sort((a, b) => a.gatewayName.localeCompare(b.gatewayName) || compareModelSlugs(a.model, b.model));
+  return { codexModels, dshModels };
+}
+
+function collectNestedTreeSlots(state: AppState, rules: ResponsibilityRule[]): {
+  codexModels: TreeSlotOption[];
+  dshModels: TreeSlotOption[];
+} {
+  const { codexModels, dshModels } = collectReadyModelSlots(state);
+  const seen = new Set<string>([
+    ...codexModels.map((s) => s.target),
+    ...dshModels.map((s) => s.target),
+  ]);
+
   for (const r of rules) {
-    if (r.owner === 'subagent' && r.backend === 'codex' && r.model) pushCodex(r.model);
+    if (r.owner === 'subagent' && r.backend === 'codex' && r.model) {
+      const m = r.model.trim();
+      const target = `subagent|codex||${m}`;
+      if (m && !seen.has(target)) {
+        seen.add(target);
+        codexModels.push({ target, label: m, model: m, gatewayId: '', gatewayName: '', group: 'codex' });
+      }
+    }
     if (r.owner === 'subagent' && r.backend === 'dsh' && r.model) {
       const m = r.model.trim();
-      if (!r.gateway_id && dshModels.some((s) => s.model === m)) continue;
-      pushDsh(r.gateway_id || '', '', m);
+      const g = (r.gateway_id || '').trim();
+      if (!g && dshModels.some((s) => s.model === m)) continue;
+      const target = `subagent|dsh|${g}|${m}`;
+      if (m && !seen.has(target)) {
+        seen.add(target);
+        const resolvedGwName = g ? (state.gateways.find((x) => x.id === g)?.name || g) : '';
+        const label = resolvedGwName ? `${resolvedGwName} · ${m}` : m;
+        dshModels.push({ target, label, model: m, gatewayId: g, gatewayName: resolvedGwName || 'DSH', group: 'dsh' });
+      }
     }
   }
   codexModels.sort((a, b) => compareModelSlugs(a.model, b.model));
@@ -430,19 +462,55 @@ export function renderRolesPane(state: AppState, t: Translator): string {
     '</div>',
   ].filter(Boolean).join('\n');
 
-  const presetMenuOpen = state.openHubMenu === 'preset';
-  const presetMenuHtml = presetMenuOpen
-    ? [
-        '<div class="hub-popover-menu is-right" data-testid="resp-preset-menu">',
-        ...PRESETS.map((p) => [
-          `<button type="button" class="hub-menu-item${cfg.preset === p.id ? ' is-selected' : ''}" data-action="resp-preset" data-preset="${p.id}" data-testid="resp-preset-${p.id}">`,
-          `  <span class="hub-menu-item-title">${esc(t(p.labelKey))}</span>`,
-          `  <span class="hub-menu-item-desc">${esc(t(p.descKey))}</span>`,
-          '</button>',
-        ].join('\n')),
-        '</div>',
-      ].join('\n')
-    : '';
+  const customTemplates = cfg.custom_templates || [];
+  const activeCustom = cfg.active_template_id
+    ? customTemplates.find((tpl) => tpl.id === cfg.active_template_id) || null
+    : null;
+  const activeBuiltin = !activeCustom ? PRESETS.find((p) => p.id === cfg.preset) || null : null;
+  const isUnsavedCustom = !activeCustom && !activeBuiltin;
+  const renamingTpl = state.respTemplateRenamingId
+    ? customTemplates.find((tpl) => tpl.id === state.respTemplateRenamingId) || null
+    : null;
+  const showNameForm = Boolean(state.respTemplateCreating || renamingTpl);
+
+  const schemeSwitcherHtml = [
+    '<div class="scheme-switcher" data-testid="resp-scheme-bar">',
+    '  <div class="scheme-pills" role="tablist">',
+    ...PRESETS.map((p) => {
+      const selected = Boolean(activeBuiltin && activeBuiltin.id === p.id);
+      return `<button type="button" class="scheme-pill" role="tab" data-action="resp-preset" data-preset="${p.id}" data-testid="resp-preset-${p.id}" aria-selected="${selected}" title="${esc(t(p.descKey))}"${state.respSaving ? ' disabled' : ''}>${esc(t(p.labelKey))}</button>`;
+    }),
+    ...customTemplates.map((tpl) => {
+      const selected = Boolean(activeCustom && activeCustom.id === tpl.id);
+      return [
+        `<span class="scheme-pill-wrap${selected ? ' is-selected' : ''}">`,
+        `  <button type="button" class="scheme-pill is-custom" role="tab" data-action="resp-select-template" data-template-id="${esc(tpl.id)}" data-testid="resp-template-${esc(tpl.id)}" aria-selected="${selected}"${state.respSaving ? ' disabled' : ''}>${esc(tpl.name)}</button>`,
+        `  <button type="button" class="scheme-pill-del" data-action="resp-delete-template" data-template-id="${esc(tpl.id)}" data-testid="resp-delete-template-${esc(tpl.id)}" aria-label="${esc(t('schemeDeleteAria'))}" title="${esc(t('schemeDeleteAria'))}"${state.respSaving ? ' disabled' : ''}>${CROSS_SVG}</button>`,
+        '</span>',
+      ].join('');
+    }),
+    isUnsavedCustom
+      ? `<span class="scheme-pill is-unsaved" aria-selected="true">${esc(t('schemeUnsavedPill'))}</span><button type="button" class="quiet-btn scheme-save-inline" data-action="resp-new-template" data-testid="resp-save-current-btn"${state.respSaving ? ' disabled' : ''}>${esc(t('schemeSaveCurrentBtn'))}</button>`
+      : '',
+    '  </div>',
+    '  <div class="scheme-desc-row">',
+    activeCustom
+      ? `<p class="scheme-desc">${esc(t('schemeCustomDesc', activeCustom.rules.length))}</p><button type="button" class="quiet-btn scheme-rename-btn" data-action="resp-rename-template" data-template-id="${esc(activeCustom.id)}" data-testid="resp-rename-template-btn"${state.respSaving ? ' disabled' : ''}>${esc(t('schemeRenameBtn'))}</button>`
+      : activeBuiltin
+        ? `<p class="scheme-desc">${esc(t(activeBuiltin.descKey))}</p>`
+        : `<p class="scheme-desc">${esc(t('schemeUnsavedDesc'))}</p>`,
+    '  </div>',
+    showNameForm
+      ? [
+          `<form id="scheme-name-form" class="lane-quick-form scheme-name-form" data-mode="${renamingTpl ? 'rename' : 'create'}" data-template-id="${esc(renamingTpl?.id || '')}">`,
+          `  <input id="scheme-name-input" type="text" class="ctrl-input lane-quick-input" required maxlength="40" value="${esc(renamingTpl?.name || '')}" placeholder="${esc(t('schemeNamePh'))}" data-testid="scheme-name-input">`,
+          `  <button type="submit" class="btn-xs btn-primary lane-quick-submit" data-testid="scheme-name-submit">${esc(t('schemeSaveConfirm'))}</button>`,
+          `  <button type="button" class="quiet-btn lane-quick-cancel" data-action="resp-template-cancel" aria-label="${esc(t('close'))}">${CROSS_SVG}</button>`,
+          '</form>',
+        ].join('\n')
+      : '',
+    '</div>',
+  ].filter(Boolean).join('\n');
 
   const renderFlatBranch = (targetStr: string, list: ResponsibilityRule[], emptyHint: string) => {
     const adding = state.respQuickAddTarget === targetStr;
@@ -458,11 +526,9 @@ export function renderRolesPane(state: AppState, t: Translator): string {
     '<section class="pane-sec" data-testid="roles-pane">',
     '  <div class="sec-head-row">',
     `    <h2>${esc(t('laneRoleTitle'))}</h2>`,
-    '    <div class="hub-popover-wrap">',
-    `      <button type="button" class="btn-xs" data-action="toggle-hub-menu" data-menu="preset" data-testid="resp-preset-btn" aria-expanded="${presetMenuOpen}"${state.respSaving ? ' disabled' : ''}>${esc(t('laneTemplatesBtn'))} ▾</button>`,
-    presetMenuHtml,
-    '    </div>',
+    `    <button type="button" class="btn-xs" data-action="resp-new-template" data-testid="resp-new-template-btn" aria-expanded="${Boolean(state.respTemplateCreating)}"${state.respSaving ? ' disabled' : ''}>${esc(t('schemeAddBtn'))}</button>`,
     '  </div>',
+    schemeSwitcherHtml,
     priorityBarHtml,
     '  <div class="lane-board" data-testid="resp-rules-list">',
     // 1. Main Assistant

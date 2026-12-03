@@ -42,6 +42,7 @@ import {
   type WorkedBlock,
 } from '../types.js';
 import { resolveConversationDisplay } from './run-tree.js';
+import { collectReadyModelSlots, type TreeSlotOption } from './responsibilities.js';
 import { collectEffortOptions, collectModelOptions } from './status-strip.js';
 
 const LIFECYCLE_RAW_TYPES = new Set(['thread.started', 'turn.started', 'turn.completed']);
@@ -606,76 +607,230 @@ function appendTurnStreamItems(
   }
 }
 
-export function renderDirectComposerHtml(state: AppState, t: Translator): string {
-  const models = collectModelOptions(state);
-  const backendOpts = [
-    `<option value="auto"${(state.directBackend || 'auto') === 'auto' ? ' selected' : ''}>${esc(t('rolesBackendAuto'))}</option>`,
-    `<option value="codex"${state.directBackend === 'codex' ? ' selected' : ''}>Codex</option>`,
-    `<option value="dsh"${state.directBackend === 'dsh' ? ' selected' : ''}>DSH</option>`,
-  ].join('');
-  const gwOpts = [
-    `<option value="">${esc(t('rolesGatewayDefault'))}</option>`,
-    ...state.gateways.map((gw) => (
-      `<option value="${esc(gw.id)}"${state.directGatewayId === gw.id ? ' selected' : ''}>${esc(gw.name)} (${esc(gw.protocol)})</option>`
-    )),
-  ].join('');
-  const effortOpts = collectEffortOptions(state, state.directModel).map((ef) => (
-    `<option value="${esc(ef)}"${state.directEffort === ef ? ' selected' : ''}>${esc(ef ? fmtEffort(ef, state.lang) : t('followupEffortDefault'))}</option>`
-  ));
-  effortOpts.unshift(`<option value=""${!state.directEffort ? ' selected' : ''}>${esc(t('followupEffortDefault'))}</option>`);
-  const sandboxOpts = [
-    `<option value=""${!state.directSandbox ? ' selected' : ''}>${esc(t('followupEffortDefault'))}</option>`,
-    ...SANDBOX_MODES.map((sb) => (
-      `<option value="${esc(sb)}"${state.directSandbox === sb ? ' selected' : ''}>${esc(fmtSandbox(sb, state.lang))}</option>`
-    )),
-  ].join('');
-  const noteHtml = state.directNote
-    ? `<p class="${state.directNoteErr ? 'error' : 'ctrl-note'}" data-testid="direct-note">${esc(state.directNote)}</p>`
-    : '';
+export function resolveDirectWorkspace(state: Pick<AppState, 'directCd' | 'workspaceUris'>): string {
+  const workspaces = state.workspaceUris || [];
+  if (workspaces.length > 0) {
+    return state.directCd && workspaces.includes(state.directCd) ? state.directCd : workspaces[0];
+  }
+  return String(state.directCd || '').trim();
+}
+
+function workspaceBasename(rawPath: string): string {
+  const cleaned = String(rawPath || '').trim().replace(/[\\/]+$/, '');
+  if (!cleaned) return '';
+  const parts = cleaned.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || cleaned;
+}
+
+function resolveDirectRouteSelection(state: AppState, t: Translator): {
+  backend: 'auto' | 'codex' | 'dsh';
+  gatewayId: string;
+  model: string;
+  label: string;
+  dotCls: string;
+} {
+  const backend = state.directBackend === 'codex' || state.directBackend === 'dsh' ? state.directBackend : 'auto';
+  const model = String(state.directModel || '').trim();
+  const gatewayId = String(state.directGatewayId || '').trim();
+  if (backend === 'auto' && !model) {
+    return {
+      backend: 'auto',
+      gatewayId: '',
+      model: '',
+      label: t('directModelAuto'),
+      dotCls: 'is-auto',
+    };
+  }
+  if (backend === 'codex') {
+    return {
+      backend: 'codex',
+      gatewayId: '',
+      model,
+      label: model ? `Codex · ${model}` : 'Codex',
+      dotCls: 'is-codex',
+    };
+  }
+  if (backend === 'dsh') {
+    const multiDshGw = state.gateways.filter((g) => g.enabled && g.protocol !== 'native-oauth').length > 1;
+    const gwName = gatewayId
+      ? (state.gateways.find((g) => g.id === gatewayId)?.name || gatewayId)
+      : '';
+    const prefix = multiDshGw && gwName ? gwName : 'DSH';
+    return {
+      backend: 'dsh',
+      gatewayId,
+      model,
+      label: model ? `${prefix} · ${model}` : prefix,
+      dotCls: 'is-dsh',
+    };
+  }
+  return {
+    backend: 'auto',
+    gatewayId,
+    model,
+    label: model || t('directModelAuto'),
+    dotCls: 'is-auto',
+  };
+}
+
+export function renderDirectEmptyStageHtml(state: AppState, t: Translator): string {
+  const boundWs = resolveDirectWorkspace(state);
+  const hasHostWs = (state.workspaceUris || []).length > 0;
   const busyAttr = state.directSending ? ' disabled' : '';
 
   return [
-    '<section class="direct-composer-card" data-testid="direct-composer">',
-    '  <div class="sec-head-row">',
-    '    <div>',
-    `      <h2>${esc(t('directTitle'))}</h2>`,
-    `      <p class="meta">${esc(t('directSubtitle'))}</p>`,
-    '    </div>',
-    `    <button type="button" class="quiet-btn" data-action="close-direct-composer" data-testid="close-direct-btn">${esc(t('close'))}</button>`,
-    '  </div>',
-    `  <textarea id="direct-prompt-input" class="composer-input" rows="4" data-testid="direct-prompt-input" placeholder="${esc(t('directPromptPh'))}"${busyAttr}>${esc(state.directPrompt)}</textarea>`,
-    '  <div class="hub-editor-grid">',
-    '    <label class="hub-field hub-field-span">',
-    `      <span>${esc(t('dirLabel'))}</span>`,
-    `      <input id="direct-cd-input" type="text" class="ctrl-input mono" data-testid="direct-cd-input" value="${esc(state.directCd || state.workspaceUris[0] || '')}" placeholder="${esc(t('directCdPh'))}"${busyAttr}>`,
-    '    </label>',
-    '    <label class="hub-field">',
-    `      <span>${esc(t('rolesRuleBackend'))}</span>`,
-    `      <select id="direct-backend-select" class="ctrl-select" data-testid="direct-backend-select"${busyAttr}>${backendOpts}</select>`,
-    '    </label>',
-    '    <label class="hub-field">',
-    `      <span>${esc(t('rolesRuleGateway'))}</span>`,
-    `      <select id="direct-gateway-select" class="ctrl-select" data-testid="direct-gateway-select"${busyAttr}>${gwOpts}</select>`,
-    '    </label>',
-    '    <label class="hub-field">',
-    `      <span>${esc(t('followupModelLabel'))}</span>`,
-    `      <input id="direct-model-input" list="direct-model-list" type="text" class="ctrl-input mono" data-testid="direct-model-input" value="${esc(state.directModel)}" placeholder="${esc(t('followupModelDefault'))}"${busyAttr}>`,
-    `      <datalist id="direct-model-list">${models.map((m) => `<option value="${esc(m)}">`).join('')}</datalist>`,
-    '    </label>',
-    '    <label class="hub-field">',
-    `      <span>${esc(t('followupEffortLabel'))}</span>`,
-    `      <select id="direct-effort-select" class="ctrl-select" data-testid="direct-effort-select"${busyAttr}>${effortOpts.join('')}</select>`,
-    '    </label>',
-    '    <label class="hub-field">',
-    `      <span>${esc(t('followupSandboxLabel'))}</span>`,
-    `      <select id="direct-sandbox-select" class="ctrl-select" data-testid="direct-sandbox-select"${busyAttr}>${sandboxOpts}</select>`,
-    '    </label>',
-    '  </div>',
+    '<div class="direct-empty-stage" data-testid="direct-composer">',
+    `  <div class="direct-hero-icon" aria-hidden="true">${SPARK_SVG}</div>`,
+    `  <h2 class="direct-hero-title">${esc(t('directHeroTitle'))}</h2>`,
+    `  <p class="direct-hero-sub">${esc(t('directSubtitle'))}</p>`,
+    hasHostWs
+      ? `  <div class="direct-hero-ws" title="${esc(boundWs)}">${FOLDER_SVG}<span class="mono ellipsis">${esc(middleEllipsis(boundWs, 56))}</span></div>`
+      : [
+          '  <div class="direct-ws-fallback">',
+          `    <p class="direct-ws-fallback-hint">${esc(t('directNoWorkspace'))}</p>`,
+          `    <input id="direct-cd-input" type="text" class="ctrl-input mono" data-testid="direct-cd-input" value="${esc(boundWs)}" placeholder="${esc(t('directCdPh'))}"${busyAttr}>`,
+          '  </div>',
+        ].join('\n'),
+    '</div>',
+  ].join('\n');
+}
+
+function renderDirectModelMenuHtml(
+  state: AppState,
+  t: Translator,
+  activeBackend: string,
+  activeGatewayId: string,
+  activeModel: string,
+): string {
+  const { codexModels, dshModels } = collectReadyModelSlots(state);
+  const isAutoSelected = activeBackend === 'auto' && !activeModel;
+
+  const renderSlotBtn = (routeVal: string, label: string, selected: boolean) => (
+    `<button type="button" class="quick-menu-item" role="option" data-direct-route="${esc(routeVal)}" aria-selected="${selected}"><span class="ellipsis">${esc(label)}</span>${selected ? CHECK_SVG : ''}</button>`
+  );
+
+  const parts: string[] = [
+    '<div class="quick-menu is-up direct-model-menu" role="listbox" data-testid="direct-model-menu">',
+    renderSlotBtn('auto||', t('directModelAuto'), isAutoSelected),
+  ];
+
+  if (codexModels.length > 0) {
+    parts.push('<div class="quick-menu-group">Codex</div>');
+    for (const s of codexModels) {
+      const selected = activeBackend === 'codex' && activeModel === s.model;
+      parts.push(renderSlotBtn(`codex||${s.model}`, s.model, selected));
+    }
+  }
+
+  if (dshModels.length > 0) {
+    parts.push('<div class="quick-menu-group">DSH</div>');
+    const byGw = new Map<string, TreeSlotOption[]>();
+    for (const s of dshModels) {
+      const list = byGw.get(s.gatewayName) || [];
+      list.push(s);
+      byGw.set(s.gatewayName, list);
+    }
+    const multiGw = byGw.size > 1;
+    for (const [gwName, list] of byGw.entries()) {
+      if (multiGw) {
+        parts.push(`<div class="quick-menu-subgroup">${esc(gwName)}</div>`);
+      }
+      for (const s of list) {
+        const selected = activeBackend === 'dsh'
+          && activeModel === s.model
+          && (!activeGatewayId || !s.gatewayId || activeGatewayId === s.gatewayId);
+        parts.push(renderSlotBtn(`dsh|${s.gatewayId}|${s.model}`, s.model, selected));
+      }
+    }
+  }
+
+  parts.push('</div>');
+  return parts.join('\n');
+}
+
+export function renderDirectFooter(state: AppState, t: Translator): string {
+  const busyAttr = state.directSending ? ' disabled' : '';
+  const boundWs = resolveDirectWorkspace(state);
+  const sendDisabledAttr = state.directSending || (!boundWs && (state.workspaceUris || []).length > 0) ? ' disabled' : '';
+  const noteHtml = state.directNote
+    ? `<div class="followup-note${state.directNoteErr ? ' is-err' : ' is-ok'}" data-testid="direct-note">${esc(state.directNote)}</div>`
+    : '';
+
+  const route = resolveDirectRouteSelection(state, t);
+  const effectiveEffort = state.directEffort || '';
+  const effectiveSandbox = state.directSandbox || 'workspace-write';
+
+  const modelOpen = state.quickMenu === 'direct-model';
+  const effortOpen = state.quickMenu === 'direct-effort';
+  const sandboxOpen = state.quickMenu === 'direct-sandbox';
+
+  const modelMenuHtml = modelOpen
+    ? renderDirectModelMenuHtml(state, t, route.backend, route.gatewayId, route.model)
+    : '';
+
+  const effortOptions = collectEffortOptions(state, route.model, effectiveEffort);
+  const effortItems = [
+    { value: '', label: t('followupEffortDefault') },
+    ...effortOptions.map((v) => ({ value: v, label: fmtEffort(v, state.lang) })),
+  ];
+  const effortMenuHtml = effortOpen
+    ? [
+        '<div class="quick-menu is-up" role="listbox" data-testid="direct-effort-menu">',
+        ...effortItems.map((item) => {
+          const selected = effectiveEffort === item.value;
+          return `<button type="button" class="quick-menu-item" role="option" data-direct-effort="${esc(item.value)}" aria-selected="${selected}"><span class="ellipsis">${esc(item.label)}</span>${selected ? CHECK_SVG : ''}</button>`;
+        }),
+        '</div>',
+      ].join('')
+    : '';
+
+  const sandboxMenuHtml = sandboxOpen
+    ? [
+        '<div class="quick-menu is-up" role="listbox" data-testid="direct-sandbox-menu">',
+        ...SANDBOX_MODES.map((sb) => {
+          const selected = effectiveSandbox === sb;
+          return `<button type="button" class="quick-menu-item" role="option" data-direct-sandbox="${esc(sb)}" aria-selected="${selected}"><span class="ellipsis">${esc(fmtSandbox(sb, state.lang))}</span>${selected ? CHECK_SVG : ''}</button>`;
+        }),
+        '</div>',
+      ].join('')
+    : '';
+
+  return [
     noteHtml,
-    '  <div class="hub-editor-actions">',
-    `    <button type="button" class="btn-xs btn-primary" data-action="send-direct-submit" data-testid="send-direct-btn"${busyAttr}>${SEND_SVG}<span>${esc(state.directSending ? t('directLaunchingBtn') : t('directLaunchBtn'))}</span></button>`,
+    '<div class="composer" data-testid="direct-composer-box">',
+    `  <textarea id="direct-prompt-input" class="composer-input" rows="3" data-testid="direct-prompt-input" placeholder="${esc(t('directPromptPh'))}"${busyAttr}>${esc(state.directPrompt)}</textarea>`,
+    '  <div class="composer-bar">',
+    '    <div class="composer-tools">',
+    '      <div class="quick-field">',
+    `        <button type="button" class="pill quick-trigger" data-action="toggle-quick-menu" data-menu="direct-model" data-testid="direct-model-trigger" aria-haspopup="listbox" aria-expanded="${modelOpen}"${busyAttr}>`,
+    `          <span class="conc-dot ${route.dotCls}" aria-hidden="true"></span>`,
+    `          <span class="ellipsis quick-val" data-testid="direct-model-val">${esc(route.label)}</span>`,
+    `          ${CHEV_DOWN_SVG}`,
+    '        </button>',
+    modelMenuHtml,
+    '      </div>',
+    '      <div class="quick-field">',
+    `        <button type="button" class="pill quick-trigger" data-action="toggle-quick-menu" data-menu="direct-effort" data-testid="direct-effort-trigger" aria-haspopup="listbox" aria-expanded="${effortOpen}"${busyAttr}>`,
+    `          <span class="dim">${esc(t('followupEffortLabel'))}</span>`,
+    `          <span class="ellipsis quick-val" data-testid="direct-effort-val">${esc(effectiveEffort ? fmtEffort(effectiveEffort, state.lang) : t('followupEffortDefault'))}</span>`,
+    `          ${CHEV_DOWN_SVG}`,
+    '        </button>',
+    effortMenuHtml,
+    '      </div>',
+    '      <div class="quick-field">',
+    `        <button type="button" class="pill quick-trigger" data-action="toggle-quick-menu" data-menu="direct-sandbox" data-testid="direct-sandbox-trigger" aria-haspopup="listbox" aria-expanded="${sandboxOpen}"${busyAttr}>`,
+    `          <span class="dim">${esc(t('followupSandboxLabel'))}</span>`,
+    `          <span class="ellipsis quick-val" data-testid="direct-sandbox-val">${esc(fmtSandbox(effectiveSandbox, state.lang))}</span>`,
+    `          ${CHEV_DOWN_SVG}`,
+    '        </button>',
+    sandboxMenuHtml,
+    '      </div>',
+    '    </div>',
+    '    <div class="composer-acts">',
+    `      <button type="button" class="composer-send" data-action="send-direct-submit" data-testid="send-direct-btn" title="${esc(t('sendHint'))}"${sendDisabledAttr}>${SEND_SVG}<span>${esc(state.directSending ? t('directLaunchingBtn') : t('directLaunchBtn'))}</span></button>`,
+    '    </div>',
     '  </div>',
-    '</section>',
+    '</div>',
   ].filter(Boolean).join('\n');
 }
 
@@ -685,7 +840,7 @@ export function buildDetailStreamItems(state: AppState, t: Translator): {
   items: ReconcileItem[];
 } {
   if (state.directComposerOpen) {
-    return { mode: 'empty', emptyHtml: renderDirectComposerHtml(state, t), items: [] };
+    return { mode: 'empty', emptyHtml: renderDirectEmptyStageHtml(state, t), items: [] };
   }
   const run = getSelectedRunRecord(state);
   if (!state.selectedRunId || !run) {
@@ -825,10 +980,38 @@ export function buildDetailStreamItems(state: AppState, t: Translator): {
 
 export function renderDetailHeader(state: AppState, t: Translator): string {
   if (state.directComposerOpen) {
+    const workspaces = state.workspaceUris || [];
+    const boundWs = resolveDirectWorkspace(state);
+    const wsLabel = workspaceBasename(boundWs);
+    let wsHtml = '';
+    if (workspaces.length > 1) {
+      const wsOpen = state.quickMenu === 'direct-workspace';
+      const wsMenuHtml = wsOpen
+        ? [
+            '<div class="quick-menu is-right" role="listbox" data-testid="direct-workspace-menu">',
+            ...workspaces.map((ws) => {
+              const selected = ws === boundWs;
+              return `<button type="button" class="quick-menu-item" role="option" data-direct-workspace="${esc(ws)}" aria-selected="${selected}" title="${esc(ws)}"><span class="ellipsis">${esc(workspaceBasename(ws))}</span>${selected ? CHECK_SVG : ''}</button>`;
+            }),
+            '</div>',
+          ].join('')
+        : '';
+      wsHtml = [
+        '  <div class="quick-field">',
+        `    <button type="button" class="direct-ws-chip is-picker" data-action="toggle-quick-menu" data-menu="direct-workspace" data-testid="direct-workspace-badge" aria-haspopup="listbox" aria-expanded="${wsOpen}" title="${esc(boundWs)}">`,
+        `      ${FOLDER_SVG}<span class="ellipsis">${esc(wsLabel)}</span>${CHEV_DOWN_SVG}`,
+        '    </button>',
+        wsMenuHtml,
+        '  </div>',
+      ].join('\n');
+    } else if (boundWs) {
+      wsHtml = `  <span class="direct-ws-chip" data-testid="direct-workspace-badge" title="${esc(boundWs)}">${FOLDER_SVG}<span class="ellipsis">${esc(wsLabel)}</span></span>`;
+    }
     return [
       `  <button type="button" class="icon-btn back-btn" data-action="close-direct-composer" data-testid="back-sessions-btn" aria-label="${esc(t('backSessionsLabel'))}" title="${esc(t('backSessionsLabel'))}">${CHEV_LEFT_SVG}</button>`,
       `  <span class="detail-bar-title ellipsis">${esc(t('directTitle'))}</span>`,
-    ].join('\n');
+      wsHtml,
+    ].filter(Boolean).join('\n');
   }
   const run = getSelectedRunRecord(state);
   if (!state.selectedRunId || !run) {
@@ -857,6 +1040,9 @@ export function renderDetailHeader(state: AppState, t: Translator): string {
 }
 
 export function renderDetailFooter(state: AppState, t: Translator): string {
+  if (state.directComposerOpen) {
+    return renderDirectFooter(state, t);
+  }
   const run = getSelectedRunRecord(state);
   if (!state.selectedRunId || !run) return '';
 

@@ -40,3 +40,89 @@ test('a resumed session displays each warning, timeout and response in its own t
   state.detailCache.get('first').events.push({ seq: 3, kind: 'error', text: timeout });
   assert.equal(render().split(timeout).length - 1, 1, 'a terminal error already in the stream appears once');
 });
+
+test('new session uses harness composer bound to host workspace, config omits unified sandbox, and roles show scheme switcher', async () => {
+  const { buildDetailStreamItems, renderDetailFooter, renderDetailHeader } = await import('../sidecars/agy-hub/dist/web/views/run-detail.js');
+  const { renderConfigPane } = await import('../sidecars/agy-hub/dist/web/views/controls.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+  const t = createTranslator('zh');
+  const baseState = {
+    lang: 'zh',
+    activeTab: 'config',
+    doctor: {
+      ok: true,
+      mode: 'windows',
+      codex_cli: { found: true, bin: 'codex', version: '0.173.0' },
+      dsh_cli: { found: true, bin: 'dsh', version: '0.2.2' },
+      auth: { authenticated: true, status_text: 'Logged in' },
+      defaults: { model: 'gpt-6.2-astra', reasoning_effort: 'medium', sandbox: 'workspace-write', timeout_seconds: 600, auto_update_engines: true },
+      models_catalog: [{ slug: 'gpt-6.2-astra', display_name: 'GPT-6.2-Astra', supported_reasoning_levels: ['low', 'medium', 'high'] }],
+      issues: [],
+    },
+    gateways: [
+      { id: 'wb', name: 'Workbuddy', protocol: 'openai-completions', enabled: true, default_model: 'step-5', models: ['step-5'] },
+    ],
+    enginesOverview: { engine_models: [{ backend: 'codex', gateway_id: 'codex-native', gateway_name: 'Codex', model: 'gpt-6.2-astra' }] },
+    sessions: [],
+    detailCache: new Map(),
+    filesCache: new Map(),
+    expandedPrompts: new Set(),
+    workspaceUris: ['d:/code/plugin/agy-hub'],
+    directComposerOpen: true,
+    directPrompt: '',
+    directCd: 'd:/code/plugin/agy-hub',
+    directBackend: 'codex',
+    directGatewayId: '',
+    directModel: 'gpt-6.2-astra',
+    directEffort: 'high',
+    directSandbox: '',
+    directSending: false,
+    directNote: '',
+    directNoteErr: false,
+    quickMenu: 'direct-model',
+    settingsTimeoutCustomOpen: false,
+    settingsTimeoutDraft: null,
+    responsibilities: {
+      schema_version: 1,
+      preset: 'custom',
+      active_template_id: 'tpl-1',
+      custom_templates: [{ id: 'tpl-1', name: '我的方案', rules: [] }],
+      usage_priority: 'matrix',
+      default_delegation_model: 'flash_lite',
+      default_wait_mode: 'native_wait',
+      fallback_owner: 'antigravity',
+      rules: [],
+      updated_at: '2026-12-03T00:00:00Z',
+    },
+    respTemplateCreating: false,
+    respTemplateRenamingId: '',
+  };
+
+  const headerHtml = renderDetailHeader(baseState, t);
+  assert.match(headerHtml, /data-testid="direct-workspace-badge"/);
+  assert.match(headerHtml, /agy-hub/);
+
+  const stage = buildDetailStreamItems(baseState, t);
+  assert.equal(stage.mode, 'empty');
+  assert.match(stage.emptyHtml, /direct-empty-stage/);
+  assert.doesNotMatch(stage.emptyHtml, /data-testid="direct-cd-input"/);
+
+  const noWsStage = buildDetailStreamItems({ ...baseState, workspaceUris: [], directCd: '' }, t);
+  assert.match(noWsStage.emptyHtml, /data-testid="direct-cd-input"/);
+
+  const footerHtml = renderDetailFooter(baseState, t);
+  assert.match(footerHtml, /data-testid="direct-prompt-input"/);
+  assert.match(footerHtml, /data-testid="direct-model-trigger"/);
+  assert.match(footerHtml, /data-testid="direct-model-menu"/);
+  assert.match(footerHtml, /data-direct-route="dsh\|wb\|step-5"/);
+  assert.match(footerHtml, /data-testid="direct-effort-trigger"/);
+  assert.match(footerHtml, /data-testid="direct-sandbox-trigger"/);
+  assert.match(footerHtml, /data-testid="send-direct-btn"/);
+
+  const configHtml = renderConfigPane(baseState, t);
+  assert.doesNotMatch(configHtml, /data-testid="sandbox-workspace-write"/);
+  assert.doesNotMatch(configHtml, /统一代码权限/);
+  assert.match(configHtml, /data-testid="resp-scheme-bar"/);
+  assert.match(configHtml, /data-testid="resp-template-tpl-1"/);
+  assert.match(configHtml, /data-testid="resp-new-template-btn"/);
+});

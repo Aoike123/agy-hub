@@ -11,6 +11,7 @@ import { assertSafeId, getResponsibilitiesFilePath, getRulesAgentsPath } from '.
 import { quotaGuardPath, quotaRoutingBlock, readQuotaGuard } from './quota-state.js';
 import type {
   BackendSelection,
+  CustomResponsibilityTemplate,
   DelegationModel,
   QuotaGuard,
   ReasoningEffort,
@@ -443,6 +444,75 @@ export function hasEnabledRuleForPriority(
   return true;
 }
 
+const MAX_CUSTOM_TEMPLATES = 24;
+
+function normalizeTemplateRules(rawRules: unknown): ResponsibilityRule[] {
+  if (!Array.isArray(rawRules)) {
+    throw new Error('Template rules must be an array');
+  }
+  const seenIds = new Set<string>();
+  const rules = rawRules.map((item, idx) => {
+    const rule = normalizeResponsibilityRule(item, idx);
+    if (seenIds.has(rule.id)) {
+      throw new Error(`Duplicate responsibility rule id: ${rule.id}`);
+    }
+    seenIds.add(rule.id);
+    return rule;
+  });
+  rules.sort((a, b) => a.priority - b.priority);
+  return rules;
+}
+
+function normalizeCustomTemplates(raw: unknown, strict = false): CustomResponsibilityTemplate[] {
+  if (!Array.isArray(raw)) return [];
+  if (strict && raw.length > MAX_CUSTOM_TEMPLATES) {
+    throw new Error(`Cannot exceed ${MAX_CUSTOM_TEMPLATES} custom templates`);
+  }
+  const items = raw.slice(0, MAX_CUSTOM_TEMPLATES);
+  const out: CustomResponsibilityTemplate[] = [];
+  const seenIds = new Set<string>();
+
+  for (let i = 0; i < items.length; i += 1) {
+    try {
+      const entry = items[i];
+      if (!entry || typeof entry !== 'object') {
+        throw new Error(`Template #${i + 1} must be an object`);
+      }
+      const t = entry as Record<string, unknown>;
+      const id = assertSafeId(String(t.id || `tpl-${i + 1}`), 'custom template id');
+      if (seenIds.has(id)) {
+        throw new Error(`Duplicate custom template id: ${id}`);
+      }
+      const name = String(t.name || '').trim().slice(0, 40);
+      if (!name) {
+        throw new Error(`Template "${id}" must have a non-empty name`);
+      }
+      const description = typeof t.description === 'string' ? t.description.trim().slice(0, 120) : '';
+      const priRaw = String(t.usage_priority || 'matrix').trim().toLowerCase();
+      const usage_priority: UsagePriority = ALLOWED_USAGE_PRIORITIES.has(priRaw)
+        ? (priRaw as UsagePriority)
+        : 'matrix';
+      const fallbackRaw = String(t.fallback_owner || 'antigravity').trim().toLowerCase();
+      const fallback_owner: ResponsibilityOwner = fallbackRaw === 'subagent' ? 'subagent' : 'antigravity';
+      const rules = normalizeTemplateRules(t.rules);
+      seenIds.add(id);
+      out.push({
+        id,
+        name,
+        ...(description ? { description } : {}),
+        usage_priority,
+        fallback_owner,
+        rules,
+        ...(typeof t.created_at === 'string' && t.created_at ? { created_at: t.created_at } : {}),
+        ...(typeof t.updated_at === 'string' && t.updated_at ? { updated_at: t.updated_at } : {}),
+      });
+    } catch (err) {
+      if (strict) throw err;
+    }
+  }
+  return out;
+}
+
 export function validateResponsibilityConfig(
   raw: unknown,
   options: { strict?: boolean } = {},
@@ -475,21 +545,12 @@ export function validateResponsibilityConfig(
   const fallbackRaw = String(c.fallback_owner || 'antigravity').trim().toLowerCase();
   const fallback_owner: ResponsibilityOwner = fallbackRaw === 'subagent' ? 'subagent' : 'antigravity';
 
-  if (!Array.isArray(c.rules)) {
-    throw new Error('Responsibilities config must contain a rules array');
-  }
-
-  const seenIds = new Set<string>();
-  const rules = c.rules.map((item, idx) => {
-    const rule = normalizeResponsibilityRule(item, idx);
-    if (seenIds.has(rule.id)) {
-      throw new Error(`Duplicate responsibility rule id: ${rule.id}`);
-    }
-    seenIds.add(rule.id);
-    return rule;
-  });
-
-  rules.sort((a, b) => a.priority - b.priority);
+  const rules = normalizeTemplateRules(c.rules);
+  const custom_templates = normalizeCustomTemplates(c.custom_templates, Boolean(options.strict));
+  const rawActiveId = typeof c.active_template_id === 'string' ? c.active_template_id.trim() : '';
+  const active_template_id = rawActiveId && custom_templates.some((t) => t.id === rawActiveId)
+    ? rawActiveId
+    : '';
 
   if (options.strict) {
     if (!hasEnabledRuleForPriority(rules, 'antigravity')) {
@@ -505,6 +566,8 @@ export function validateResponsibilityConfig(
   return {
     schema_version: 1,
     preset,
+    ...(active_template_id ? { active_template_id } : {}),
+    ...(custom_templates.length > 0 ? { custom_templates } : {}),
     usage_priority,
     default_delegation_model,
     default_wait_mode,
@@ -644,7 +707,21 @@ export function saveResponsibilities(
   nextRaw: unknown,
 ): ResponsibilityConfig {
   const validated = validateResponsibilityConfig(nextRaw, { strict: true });
-  validated.updated_at = new Date().toISOString();
+  const now = new Date().toISOString();
+  validated.updated_at = now;
+  if (validated.active_template_id && validated.custom_templates) {
+    validated.custom_templates = validated.custom_templates.map((tpl) => (
+      tpl.id === validated.active_template_id
+        ? {
+            ...tpl,
+            usage_priority: validated.usage_priority,
+            fallback_owner: validated.fallback_owner,
+            rules: validated.rules.map((r) => ({ ...r, path_globs: [...r.path_globs] })),
+            updated_at: now,
+          }
+        : tpl
+    ));
+  }
   atomicWriteJson(getResponsibilitiesFilePath(dataDir), validated);
   syncStoredRoutingPolicy(dataDir, pluginRoot);
   return validated;
@@ -662,6 +739,9 @@ export function applyResponsibilityPreset(
     default_delegation_model: existing.default_delegation_model,
     default_wait_mode: existing.default_wait_mode,
   }, pool);
+  if (existing.custom_templates && existing.custom_templates.length > 0) {
+    next.custom_templates = existing.custom_templates;
+  }
   if (next.usage_priority !== 'matrix' && !hasEnabledRuleForPriority(next.rules, next.usage_priority)) {
     next.usage_priority = 'matrix';
   }

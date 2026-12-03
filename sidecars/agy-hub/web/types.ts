@@ -271,9 +271,22 @@ export interface ResponsibilityRule {
   notes: string;
 }
 
+export interface CustomResponsibilityTemplate {
+  id: string;
+  name: string;
+  description?: string;
+  usage_priority?: UsagePriority;
+  fallback_owner?: ResponsibilityOwner;
+  rules: ResponsibilityRule[];
+  created_at?: string;
+  updated_at?: string;
+}
+
 export interface ResponsibilityConfig {
   schema_version: number;
   preset: ResponsibilityPreset;
+  active_template_id?: string;
+  custom_templates?: CustomResponsibilityTemplate[];
   usage_priority?: UsagePriority;
   default_delegation_model: DelegationModel;
   default_wait_mode: WaitMode;
@@ -821,7 +834,7 @@ export interface AppState {
   configNoteKey: '' | 'saving' | 'saved' | 'switchedNextCall';
   configNoteRaw: string;
   configNoteErr: boolean;
-  quickMenu: '' | 'model' | 'effort' | 'followup-model' | 'followup-effort' | 'followup-sandbox';
+  quickMenu: '' | 'model' | 'effort' | 'followup-model' | 'followup-effort' | 'followup-sandbox' | 'direct-model' | 'direct-effort' | 'direct-sandbox' | 'direct-workspace';
   settingsTimeoutCustomOpen: boolean;
   settingsTimeoutDraft: string | null;
   guardDirDraft: string;
@@ -854,6 +867,8 @@ export interface AppState {
   respIsNewRule: boolean;
   respQuickAddLane: SwimlaneId | null;
   respQuickAddTarget: string;
+  respTemplateCreating: boolean;
+  respTemplateRenamingId: string;
   openHubMenu: string;
   gateways: MaskedGatewayProfile[];
   defaultGatewayId: string;

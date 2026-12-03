@@ -4,7 +4,6 @@ import {
   fmtClockTime,
   fmtDoctorIssue,
   fmtMode,
-  fmtSandbox,
   fmtTimeout,
   type Translator,
 } from '../i18n.js';
@@ -13,10 +12,8 @@ import {
   CROSS_SVG,
   REFRESH_SVG,
   SEARCH_SVG,
-  WARN_SVG,
 } from '../icons.js';
 import {
-  SANDBOX_MODES,
   SCOPE_FILTERS,
   TIMEOUT_PRESETS,
   type AppState,
@@ -86,7 +83,6 @@ export function renderConfigPane(state: AppState, t: Translator): string {
   const doc = state.doctor;
   const mode = doc?.mode || 'windows';
 
-  const currentSandbox = doc?.defaults?.sandbox || 'workspace-write';
   const currentTimeout = doc?.defaults?.timeout_seconds ?? 600;
   const autoUpdateEngines = doc?.defaults?.auto_update_engines !== false;
   const isTimeoutPreset = TIMEOUT_PRESETS.includes(currentTimeout);
@@ -131,10 +127,6 @@ export function renderConfigPane(state: AppState, t: Translator): string {
     ].join('\n');
   }).join('\n');
 
-  const sandboxBtns = SANDBOX_MODES.map((sb) => (
-    `<button type="button" class="seg-btn" data-control-sandbox="${esc(sb)}" data-testid="sandbox-${esc(sb)}" aria-selected="${currentSandbox === sb}"${disabledAttr}>${esc(fmtSandbox(sb, state.lang))}</button>`
-  )).join('');
-
   const timeoutBtns = [
     ...TIMEOUT_PRESETS.map((sec) => (
       `<button type="button" class="seg-btn num" data-control-timeout="${sec}" data-testid="timeout-${sec}" aria-selected="${!state.settingsTimeoutCustomOpen && currentTimeout === sec}"${disabledAttr}>${esc(fmtTimeout(sec, state.lang))}</button>`
@@ -147,14 +139,6 @@ export function renderConfigPane(state: AppState, t: Translator): string {
     '  <section class="pane-sec" data-testid="param-priority-sec">',
     `    <h2>${esc(t('paramPriorityTitle'))}</h2>`,
     '    <div class="ctrl-list">',
-    '      <div class="ctrl-stack">',
-    `        <span class="ctrl-lbl">${esc(t('diagSandbox'))}</span>`,
-    `        <div class="seg seg-3" role="group">${sandboxBtns}</div>`,
-    `        <p class="priority-desc">${esc(t('unifiedSandboxDesc'))}</p>`,
-    currentSandbox === 'danger-full-access'
-      ? `<p class="warn-note">${WARN_SVG}<span>${esc(t('sandboxWarn'))}</span></p>`
-      : '',
-    '      </div>',
     '      <div class="ctrl-stack">',
     `        <span class="ctrl-lbl">${esc(t('diagTimeout'))}</span>`,
     `        <div class="seg seg-5" role="group">${timeoutBtns}</div>`,

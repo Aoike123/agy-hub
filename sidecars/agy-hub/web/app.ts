@@ -58,6 +58,7 @@ import {
   type BackendId,
   type BackendSelection,
   type ConfigPatch,
+  type CustomResponsibilityTemplate,
   type DelegationModel,
   type DshProviderDraft,
   type FollowupAction,
@@ -66,6 +67,7 @@ import {
   type Lang,
   type ProviderTemplateId,
   type QueuedFollowup,
+  type ResponsibilityConfig,
   type ResponsibilityOwner,
   type ResponsibilityPreset,
   type ResponsibilityRule,
@@ -106,6 +108,7 @@ import { getFilteredSessions, renderSessionTree } from './views/run-tree.js';
 import {
   applyLaneToRule,
   applyTargetToRule,
+  collectReadyModelSlots,
   decodeRouteTarget,
 } from './views/responsibilities.js';
 import {
@@ -327,6 +330,8 @@ async function boot(): Promise<void> {
     respIsNewRule: false,
     respQuickAddLane: null,
     respQuickAddTarget: '',
+    respTemplateCreating: false,
+    respTemplateRenamingId: '',
     openHubMenu: '',
     gateways: [],
     defaultGatewayId: 'codex-native',
@@ -504,8 +509,8 @@ async function boot(): Promise<void> {
     ].join('\n');
   }
 
-  function syncComposerHeight(): void {
-    const ta = getElById('followup-input') as HTMLTextAreaElement | null;
+  function syncTextareaHeight(id: string): void {
+    const ta = getElById(id) as HTMLTextAreaElement | null;
     if (!ta || !ta.style) return;
     ta.style.height = 'auto';
     if (ta.scrollHeight > 0) {
@@ -513,13 +518,63 @@ async function boot(): Promise<void> {
     }
   }
 
-  function focusComposerEnd(): void {
-    const inp = getElById('followup-input') as HTMLTextAreaElement | null;
+  function syncComposerHeight(): void {
+    syncTextareaHeight('followup-input');
+  }
+
+  function syncDirectComposerHeight(): void {
+    syncTextareaHeight('direct-prompt-input');
+  }
+
+  function focusTextareaEnd(id: string): void {
+    const inp = getElById(id) as HTMLTextAreaElement | null;
     if (!inp) return;
     inp.focus();
     const len = inp.value.length;
     if (typeof inp.setSelectionRange === 'function') {
       inp.setSelectionRange(len, len);
+    }
+  }
+
+  function focusComposerEnd(): void {
+    focusTextareaEnd('followup-input');
+  }
+
+  function focusDirectComposerEnd(): void {
+    focusTextareaEnd('direct-prompt-input');
+  }
+
+  function syncDirectWorkspace(): void {
+    if (state.workspaceUris.length > 0 && (!state.directCd || !state.workspaceUris.includes(state.directCd))) {
+      state.directCd = state.workspaceUris[0];
+    }
+  }
+
+  function ensureDirectDefaults(): void {
+    syncDirectWorkspace();
+    if (state.directBackend === 'auto' && !state.directModel) {
+      const { codexModels, dshModels } = collectReadyModelSlots(state);
+      const defaultModel = (state.doctor?.defaults?.model || '').trim();
+      const codexReady = state.doctor?.backends?.codex?.found && state.doctor?.backends?.codex?.authenticated;
+      const defaultCodex = defaultModel ? codexModels.find((s) => s.model === defaultModel) : undefined;
+      const defaultDsh = defaultModel ? dshModels.find((s) => s.model === defaultModel) : undefined;
+      if (defaultCodex && codexReady) {
+        state.directBackend = 'codex';
+        state.directGatewayId = '';
+        state.directModel = defaultCodex.model;
+      } else if (defaultDsh) {
+        state.directBackend = 'dsh';
+        state.directGatewayId = defaultDsh.gatewayId;
+        state.directModel = defaultDsh.model;
+      } else if (codexReady && codexModels.length > 0) {
+        state.directBackend = 'codex';
+        state.directGatewayId = '';
+        state.directModel = codexModels[0].model;
+      } else if (dshModels.length > 0) {
+        state.directBackend = 'dsh';
+        state.directGatewayId = dshModels[0].gatewayId;
+        state.directModel = dshModels[0].model;
+      }
     }
   }
 
@@ -1013,17 +1068,21 @@ async function boot(): Promise<void> {
       patchRegion(jumpBtn, jumpHtml, `${state.lang}`);
     }
 
-    const footContext = selectedRun ? selectedRun.run_id + ':' + selectedRun.status : '';
+    const footContext = state.directComposerOpen
+      ? `direct:${state.directSending ? '1' : '0'}:${state.quickMenu}`
+      : (selectedRun ? selectedRun.run_id + ':' + selectedRun.status : '');
     if (detailFootEl && (detailFootEl.dataset.context !== footContext || forceInteractive || !isFocusedWithin(detailFootEl))) {
       const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
-      const hadComposerFocus = Boolean(activeEl && activeEl.id === 'followup-input');
-      const prevSelStart = hadComposerFocus ? (activeEl as HTMLTextAreaElement).selectionStart : null;
-      const prevSelEnd = hadComposerFocus ? (activeEl as HTMLTextAreaElement).selectionEnd : null;
+      const activeComposerId = activeEl && (activeEl.id === 'followup-input' || activeEl.id === 'direct-prompt-input')
+        ? activeEl.id
+        : '';
+      const prevSelStart = activeComposerId ? (activeEl as HTMLTextAreaElement).selectionStart : null;
+      const prevSelEnd = activeComposerId ? (activeEl as HTMLTextAreaElement).selectionEnd : null;
       detailFootEl.dataset.context = footContext;
       const footHtml = renderDetailFooter(state, t);
       const patched = patchRegion(detailFootEl, footHtml, footHtml);
-      if (patched && hadComposerFocus) {
-        const nextInp = getElById('followup-input') as HTMLTextAreaElement | null;
+      if (patched && activeComposerId) {
+        const nextInp = getElById(activeComposerId) as HTMLTextAreaElement | null;
         if (nextInp && !nextInp.disabled) {
           nextInp.focus();
           if (prevSelStart !== null && prevSelEnd !== null && typeof nextInp.setSelectionRange === 'function') {
@@ -1060,6 +1119,7 @@ async function boot(): Promise<void> {
     renderQuotaBanner();
     renderRespToast();
     syncComposerHeight();
+    syncDirectComposerHeight();
     updateLiveDurations();
     updateRelativeTimes();
   }
@@ -1186,6 +1246,7 @@ async function boot(): Promise<void> {
       const uris = await window.sidecar.getWorkspaceUris();
       if (Array.isArray(uris)) {
         state.workspaceUris = normalizeWorkspaceList(uris);
+        syncDirectWorkspace();
       }
     } catch {
       // Ignore host workspace lookup error
@@ -1574,6 +1635,45 @@ async function boot(): Promise<void> {
     showRespToast(t('laneAgyKeepOne'), true);
   }
 
+  function buildMutatedResponsibilities(
+    base: ResponsibilityConfig,
+    patch: Partial<ResponsibilityConfig>,
+  ): ResponsibilityConfig {
+    const nextRules = patch.rules ?? base.rules;
+    const nextPriority = patch.usage_priority ?? base.usage_priority;
+    const nextFallback = patch.fallback_owner ?? base.fallback_owner;
+    const activeId = base.active_template_id;
+    const templates = base.custom_templates || [];
+    const activeIdx = activeId ? templates.findIndex((tpl) => tpl.id === activeId) : -1;
+    if (activeIdx >= 0) {
+      const now = new Date().toISOString();
+      const updatedTemplates = templates.map((tpl, idx) => (
+        idx === activeIdx
+          ? {
+              ...tpl,
+              usage_priority: nextPriority,
+              fallback_owner: nextFallback,
+              rules: nextRules.map((r) => ({ ...r, path_globs: [...r.path_globs] })),
+              updated_at: now,
+            }
+          : tpl
+      ));
+      return {
+        ...base,
+        ...patch,
+        preset: 'custom',
+        active_template_id: activeId,
+        custom_templates: updatedTemplates,
+      };
+    }
+    return {
+      ...base,
+      ...patch,
+      preset: 'custom',
+      active_template_id: '',
+    };
+  }
+
   async function saveResponsibilitiesObject(
     nextCfg: NonNullable<AppState['responsibilities']>,
     options: { customNote?: string } = {},
@@ -1609,10 +1709,11 @@ async function boot(): Promise<void> {
   async function submitDirectRun(): Promise<void> {
     const promptEl = getElById('direct-prompt-input') as HTMLTextAreaElement | null;
     const cdEl = getElById('direct-cd-input') as HTMLInputElement | null;
-    const modelEl = getElById('direct-model-input') as HTMLInputElement | null;
     const prompt = (promptEl ? promptEl.value : state.directPrompt).trim();
-    const cd = (cdEl ? cdEl.value : (state.directCd || state.workspaceUris[0] || '')).trim();
-    const model = (modelEl ? modelEl.value : state.directModel).trim();
+    const cd = state.workspaceUris.length > 0
+      ? (state.directCd && state.workspaceUris.includes(state.directCd) ? state.directCd : state.workspaceUris[0])
+      : (cdEl ? cdEl.value : state.directCd).trim();
+    const model = state.directModel.trim();
     if (!prompt || !cd) {
       state.directNote = !prompt ? t('directPromptPh') : t('directCdPh');
       state.directNoteErr = true;
@@ -1625,6 +1726,7 @@ async function boot(): Promise<void> {
     state.directSending = true;
     state.directNote = '';
     state.directNoteErr = false;
+    state.quickMenu = '';
     render(true);
     try {
       const res = await sendDirectRunApi({
@@ -1634,7 +1736,7 @@ async function boot(): Promise<void> {
         gateway_id: state.directGatewayId || undefined,
         model: model || undefined,
         reasoning_effort: state.directEffort || undefined,
-        sandbox: state.directSandbox || undefined,
+        sandbox: (state.directSandbox || 'workspace-write') as SandboxMode,
         conversation_id: state.conversationId || undefined,
       });
       if (!res?.ok || !res.run_id) {
@@ -2816,9 +2918,54 @@ async function boot(): Promise<void> {
 
       const menuBtn = target.closest('[data-action="toggle-quick-menu"]') as HTMLElement | null;
       if (menuBtn && menuBtn.dataset.menu) {
-        const nextMenu = menuBtn.dataset.menu as 'model' | 'effort' | 'followup-model' | 'followup-effort' | 'followup-sandbox';
+        const nextMenu = menuBtn.dataset.menu as AppState['quickMenu'];
         state.quickMenu = state.quickMenu === nextMenu ? '' : nextMenu;
         render(true);
+        return;
+      }
+
+      const directRouteBtn = target.closest('[data-direct-route]') as HTMLElement | null;
+      if (directRouteBtn && directRouteBtn.dataset.directRoute !== undefined) {
+        const parts = directRouteBtn.dataset.directRoute.split('|');
+        const nextBackend = (parts[0] === 'codex' || parts[0] === 'dsh') ? parts[0] : 'auto';
+        const nextGatewayId = nextBackend === 'dsh' ? (parts[1] || '').trim() : '';
+        const nextModel = (parts[2] || '').trim();
+        state.directBackend = nextBackend;
+        state.directGatewayId = nextGatewayId;
+        state.directModel = nextModel;
+        if (nextModel && !collectEffortOptions(state, nextModel, '').includes(state.directEffort)) {
+          state.directEffort = '';
+        }
+        state.quickMenu = '';
+        render(true);
+        focusDirectComposerEnd();
+        return;
+      }
+
+      const directEffortBtn = target.closest('[data-direct-effort]') as HTMLElement | null;
+      if (directEffortBtn && directEffortBtn.dataset.directEffort !== undefined) {
+        state.directEffort = directEffortBtn.dataset.directEffort;
+        state.quickMenu = '';
+        render(true);
+        focusDirectComposerEnd();
+        return;
+      }
+
+      const directSandboxBtn = target.closest('[data-direct-sandbox]') as HTMLElement | null;
+      if (directSandboxBtn && directSandboxBtn.dataset.directSandbox !== undefined) {
+        state.directSandbox = directSandboxBtn.dataset.directSandbox as AppState['directSandbox'];
+        state.quickMenu = '';
+        render(true);
+        focusDirectComposerEnd();
+        return;
+      }
+
+      const directWsBtn = target.closest('[data-direct-workspace]') as HTMLElement | null;
+      if (directWsBtn && directWsBtn.dataset.directWorkspace) {
+        state.directCd = directWsBtn.dataset.directWorkspace;
+        state.quickMenu = '';
+        render(true);
+        focusDirectComposerEnd();
         return;
       }
 
@@ -2862,12 +3009,6 @@ async function boot(): Promise<void> {
       if (target.closest('[data-testid="auto-update-engines-toggle"]')) {
         const cur = state.doctor?.defaults?.auto_update_engines !== false;
         void applyConfigPatch({ auto_update_engines: !cur });
-        return;
-      }
-
-      const sbBtn = target.closest('[data-control-sandbox]') as HTMLElement | null;
-      if (sbBtn && sbBtn.dataset.controlSandbox) {
-        void applyConfigPatch({ default_sandbox: sbBtn.dataset.controlSandbox });
         return;
       }
 
@@ -3075,7 +3216,7 @@ async function boot(): Promise<void> {
           return;
         }
         const { usage_priority, customNote } = resolveGuardedPriority(nextRules, state.responsibilities.usage_priority);
-        void saveResponsibilitiesObject({ ...state.responsibilities, preset: 'custom', usage_priority, rules: nextRules }, { customNote });
+        void saveResponsibilitiesObject(buildMutatedResponsibilities(state.responsibilities, { usage_priority, rules: nextRules }), { customNote });
         return;
       }
 
@@ -3109,10 +3250,85 @@ async function boot(): Promise<void> {
           showRespToast(t('usagePriorityNeedRule'), true);
           return;
         }
+        const nextCfg = state.responsibilities.active_template_id
+          ? buildMutatedResponsibilities(state.responsibilities, { usage_priority: nextPriority })
+          : { ...state.responsibilities, usage_priority: nextPriority };
+        void saveResponsibilitiesObject(nextCfg);
+        return;
+      }
+
+      if (target.closest('[data-action="resp-new-template"]')) {
+        state.respTemplateCreating = !state.respTemplateCreating;
+        state.respTemplateRenamingId = '';
+        state.respQuickAddTarget = '';
+        state.respQuickAddLane = null;
+        state.openHubMenu = '';
+        render(true);
+        if (state.respTemplateCreating) {
+          requestAnimationFrame(() => (getElById('scheme-name-input') as HTMLInputElement | null)?.focus());
+        }
+        return;
+      }
+
+      const renameTplBtn = target.closest('[data-action="resp-rename-template"]') as HTMLElement | null;
+      if (renameTplBtn && renameTplBtn.dataset.templateId) {
+        state.respTemplateRenamingId = renameTplBtn.dataset.templateId;
+        state.respTemplateCreating = false;
+        state.openHubMenu = '';
+        render(true);
+        requestAnimationFrame(() => {
+          const inp = getElById('scheme-name-input') as HTMLInputElement | null;
+          if (inp) {
+            inp.focus();
+            inp.select();
+          }
+        });
+        return;
+      }
+
+      if (target.closest('[data-action="resp-template-cancel"]')) {
+        state.respTemplateCreating = false;
+        state.respTemplateRenamingId = '';
+        render(true);
+        return;
+      }
+
+      const selectTplBtn = target.closest('[data-action="resp-select-template"]') as HTMLElement | null;
+      if (selectTplBtn && selectTplBtn.dataset.templateId && state.responsibilities) {
+        const tid = selectTplBtn.dataset.templateId;
+        const tpl = (state.responsibilities.custom_templates || []).find((item) => item.id === tid);
+        if (!tpl) return;
+        state.respTemplateCreating = false;
+        state.respTemplateRenamingId = '';
+        state.openHubMenu = '';
+        const clonedRules = tpl.rules.map((r) => ({ ...r, path_globs: [...r.path_globs] }));
+        const { usage_priority, customNote } = resolveGuardedPriority(
+          clonedRules,
+          tpl.usage_priority || state.responsibilities.usage_priority,
+        );
         void saveResponsibilitiesObject({
           ...state.responsibilities,
-          usage_priority: nextPriority,
-        });
+          preset: 'custom',
+          active_template_id: tpl.id,
+          usage_priority,
+          fallback_owner: tpl.fallback_owner || state.responsibilities.fallback_owner,
+          rules: clonedRules,
+        }, { customNote });
+        return;
+      }
+
+      const delTplBtn = target.closest('[data-action="resp-delete-template"]') as HTMLElement | null;
+      if (delTplBtn && delTplBtn.dataset.templateId && state.responsibilities) {
+        const tid = delTplBtn.dataset.templateId;
+        const nextTemplates = (state.responsibilities.custom_templates || []).filter((item) => item.id !== tid);
+        const wasActive = state.responsibilities.active_template_id === tid;
+        if (state.respTemplateRenamingId === tid) state.respTemplateRenamingId = '';
+        void saveResponsibilitiesObject({
+          ...state.responsibilities,
+          preset: wasActive ? 'custom' : state.responsibilities.preset,
+          active_template_id: wasActive ? '' : state.responsibilities.active_template_id,
+          custom_templates: nextTemplates,
+        }, { customNote: t('schemeDeletedToast') });
         return;
       }
 
@@ -3120,6 +3336,8 @@ async function boot(): Promise<void> {
       if (presetBtn && presetBtn.dataset.preset) {
         const preset = presetBtn.dataset.preset as Exclude<ResponsibilityPreset, 'custom'>;
         state.openHubMenu = '';
+        state.respTemplateCreating = false;
+        state.respTemplateRenamingId = '';
         state.respSaving = true;
         showRespToast(t('saving'), false, 0);
         render(true);
@@ -3226,12 +3444,7 @@ async function boot(): Promise<void> {
           return;
         }
         const { usage_priority, customNote } = resolveGuardedPriority(nextRules, state.responsibilities.usage_priority);
-        const nextCfg = {
-          ...state.responsibilities,
-          preset: 'custom' as const,
-          usage_priority,
-          rules: nextRules,
-        };
+        const nextCfg = buildMutatedResponsibilities(state.responsibilities, { usage_priority, rules: nextRules });
         void saveResponsibilitiesObject(nextCfg, { customNote });
         return;
       }
@@ -3248,11 +3461,7 @@ async function boot(): Promise<void> {
           sorted[idx] = sorted[swapIdx];
           sorted[swapIdx] = tmp;
           const reindexed = sorted.map((r, i) => ({ ...r, priority: (i + 1) * 10 }));
-          void saveResponsibilitiesObject({
-            ...state.responsibilities,
-            preset: 'custom',
-            rules: reindexed,
-          });
+          void saveResponsibilitiesObject(buildMutatedResponsibilities(state.responsibilities, { rules: reindexed }));
         }
         return;
       }
@@ -3606,11 +3815,13 @@ async function boot(): Promise<void> {
         state.detailMode = 'new-session';
         state.dshProviderDraft = null;
         state.selectedRunId = '';
-        state.directCd = state.directCd || state.workspaceUris[0] || '';
+        state.quickMenu = '';
+        ensureDirectDefaults();
         state.directNote = '';
         state.directNoteErr = false;
         state.mobilePane = 'detail';
         render(true);
+        requestAnimationFrame(() => focusDirectComposerEnd());
         return;
       }
 
@@ -3618,6 +3829,7 @@ async function boot(): Promise<void> {
         state.directComposerOpen = false;
         state.detailMode = 'run';
         state.mobilePane = 'master';
+        state.quickMenu = '';
         ensureSelection(false);
         render(true);
         return;
@@ -3673,7 +3885,7 @@ async function boot(): Promise<void> {
         const nextRules = state.responsibilities.rules.map((r) => (
           r.id === rid ? applyLaneToRule(r, nextLane) : r
         ));
-        void saveResponsibilitiesObject({ ...state.responsibilities, preset: 'custom', rules: nextRules });
+        void saveResponsibilitiesObject(buildMutatedResponsibilities(state.responsibilities, { rules: nextRules }));
         return;
       }
 
@@ -3702,7 +3914,7 @@ async function boot(): Promise<void> {
           return;
         }
         const { usage_priority, customNote } = resolveGuardedPriority(nextRules, state.responsibilities.usage_priority);
-        void saveResponsibilitiesObject({ ...state.responsibilities, preset: 'custom', usage_priority, rules: nextRules }, { customNote });
+        void saveResponsibilitiesObject(buildMutatedResponsibilities(state.responsibilities, { usage_priority, rules: nextRules }), { customNote });
         return;
       }
 
@@ -3725,27 +3937,59 @@ async function boot(): Promise<void> {
         scheduleDshAutoProbe(true);
         return;
       }
-
-      if (target.id === 'direct-backend-select') {
-        state.directBackend = (target as HTMLSelectElement).value as BackendSelection;
-        return;
-      }
-      if (target.id === 'direct-gateway-select') {
-        state.directGatewayId = (target as HTMLSelectElement).value;
-        return;
-      }
-      if (target.id === 'direct-effort-select') {
-        state.directEffort = (target as HTMLSelectElement).value;
-        return;
-      }
-      if (target.id === 'direct-sandbox-select') {
-        state.directSandbox = (target as HTMLSelectElement).value as AppState['directSandbox'];
-      }
     });
 
     root.addEventListener('submit', (ev: Event) => {
       const form = (ev.target as HTMLElement | null)?.closest('form') as HTMLFormElement | null;
       if (!form) return;
+      if (form.id === 'scheme-name-form' && state.responsibilities) {
+        ev.preventDefault();
+        const inp = form.querySelector('#scheme-name-input') as HTMLInputElement | null;
+        const name = (inp?.value || '').trim().slice(0, 40);
+        if (!name) return;
+        const mode = form.dataset.mode === 'rename' ? 'rename' : 'create';
+        const templates = state.responsibilities.custom_templates || [];
+        if (mode === 'rename') {
+          const tid = form.dataset.templateId || '';
+          const dup = templates.some((tpl) => tpl.id !== tid && tpl.name.toLowerCase() === name.toLowerCase());
+          if (dup) {
+            showRespToast(t('schemeDuplicateName'), true);
+            return;
+          }
+          const now = new Date().toISOString();
+          const nextTemplates = templates.map((tpl) => (
+            tpl.id === tid ? { ...tpl, name, updated_at: now } : tpl
+          ));
+          state.respTemplateRenamingId = '';
+          void saveResponsibilitiesObject({
+            ...state.responsibilities,
+            custom_templates: nextTemplates,
+          }, { customNote: t('saved') });
+          return;
+        }
+        if (templates.some((tpl) => tpl.name.toLowerCase() === name.toLowerCase())) {
+          showRespToast(t('schemeDuplicateName'), true);
+          return;
+        }
+        const now = new Date().toISOString();
+        const newTemplate: CustomResponsibilityTemplate = {
+          id: `tpl-${Date.now()}`,
+          name,
+          usage_priority: state.responsibilities.usage_priority || 'matrix',
+          fallback_owner: state.responsibilities.fallback_owner,
+          rules: state.responsibilities.rules.map((r) => ({ ...r, path_globs: [...r.path_globs] })),
+          created_at: now,
+          updated_at: now,
+        };
+        state.respTemplateCreating = false;
+        void saveResponsibilitiesObject({
+          ...state.responsibilities,
+          preset: 'custom',
+          active_template_id: newTemplate.id,
+          custom_templates: [...templates, newTemplate],
+        }, { customNote: t('schemeSavedToast') });
+        return;
+      }
       if (form.id === 'lane-quick-form' && state.responsibilities) {
         ev.preventDefault();
         const targetStr = form.dataset.target || (form.dataset.lane ? (form.dataset.lane === 'antigravity' ? 'antigravity' : `subagent|${form.dataset.lane}||`) : 'subagent|auto||');
@@ -3772,11 +4016,7 @@ async function boot(): Promise<void> {
         }, targetStr);
         state.respQuickAddTarget = '';
         state.respQuickAddLane = null;
-        void saveResponsibilitiesObject({
-          ...state.responsibilities,
-          preset: 'custom',
-          rules: [...rules, baseRule],
-        });
+        void saveResponsibilitiesObject(buildMutatedResponsibilities(state.responsibilities, { rules: [...rules, baseRule] }));
         return;
       }
       if (form.id === 'resp-rule-form' && state.responsibilities && state.respEditingRule) {
@@ -3816,12 +4056,7 @@ async function boot(): Promise<void> {
           return;
         }
         const { usage_priority, customNote } = resolveGuardedPriority(nextRules, state.responsibilities.usage_priority);
-        void saveResponsibilitiesObject({
-          ...state.responsibilities,
-          preset: 'custom',
-          usage_priority,
-          rules: nextRules,
-        }, { customNote });
+        void saveResponsibilitiesObject(buildMutatedResponsibilities(state.responsibilities, { usage_priority, rules: nextRules }), { customNote });
         return;
       }
       if (form.id === 'dsh-provider-form' && state.dshProviderDraft) {
@@ -3941,7 +4176,7 @@ async function boot(): Promise<void> {
         return;
       }
       const { usage_priority, customNote } = resolveGuardedPriority(nextRules, state.responsibilities.usage_priority);
-      void saveResponsibilitiesObject({ ...state.responsibilities, preset: 'custom', usage_priority, rules: nextRules }, { customNote });
+      void saveResponsibilitiesObject(buildMutatedResponsibilities(state.responsibilities, { usage_priority, rules: nextRules }), { customNote });
     });
 
     root.addEventListener('scroll', (ev: Event) => {
@@ -4009,14 +4244,11 @@ async function boot(): Promise<void> {
       }
       if (target.id === 'direct-prompt-input') {
         state.directPrompt = (target as HTMLTextAreaElement).value;
+        syncDirectComposerHeight();
         return;
       }
       if (target.id === 'direct-cd-input') {
         state.directCd = (target as HTMLInputElement).value;
-        return;
-      }
-      if (target.id === 'direct-model-input') {
-        state.directModel = (target as HTMLInputElement).value;
         return;
       }
       if (target.id === 'followup-input') {
@@ -4058,6 +4290,13 @@ async function boot(): Promise<void> {
       const target = ev.target as HTMLElement | null;
       if (!target) return;
       if (ev.key === 'Escape') {
+        if (target.id === 'scheme-name-input' || target.closest('#scheme-name-form')) {
+          ev.preventDefault();
+          state.respTemplateCreating = false;
+          state.respTemplateRenamingId = '';
+          render(true);
+          return;
+        }
         if (target.id === 'lane-quick-input' || target.closest('#lane-quick-form')) {
           ev.preventDefault();
           state.respQuickAddTarget = '';
@@ -4087,6 +4326,11 @@ async function boot(): Promise<void> {
         ev.preventDefault();
         const addBtn = queryEl('[data-action="add-guard-dir"]');
         addBtn?.click();
+        return;
+      }
+      if (target.id === 'direct-prompt-input' && ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) {
+        ev.preventDefault();
+        void submitDirectRun();
         return;
       }
       if (target.id === 'followup-input' && ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) {
@@ -4148,11 +4392,14 @@ async function boot(): Promise<void> {
     document.addEventListener('click', (ev: Event) => {
       const target = ev.target as HTMLElement | null;
       if (state.quickMenu && (!target || typeof target.closest !== 'function' || !target.closest('.quick-field'))) {
-        const clickedComposerInput = Boolean(target && typeof target.closest === 'function' && target.closest('#followup-input'));
+        const clickedFollowupInput = Boolean(target && typeof target.closest === 'function' && target.closest('#followup-input'));
+        const clickedDirectInput = Boolean(target && typeof target.closest === 'function' && target.closest('#direct-prompt-input'));
         state.quickMenu = '';
         render(true);
-        if (clickedComposerInput) {
+        if (clickedFollowupInput) {
           focusComposerEnd();
+        } else if (clickedDirectInput) {
+          focusDirectComposerEnd();
         }
       }
     });
@@ -4164,10 +4411,16 @@ async function boot(): Promise<void> {
             state.quickMenu === 'followup-model'
             || state.quickMenu === 'followup-effort'
             || state.quickMenu === 'followup-sandbox';
+          const wasDirectMenu =
+            state.quickMenu === 'direct-model'
+            || state.quickMenu === 'direct-effort'
+            || state.quickMenu === 'direct-sandbox';
           state.quickMenu = '';
           render(true);
           if (wasFollowupMenu) {
             focusComposerEnd();
+          } else if (wasDirectMenu) {
+            focusDirectComposerEnd();
           }
           return;
         }
@@ -4227,6 +4480,7 @@ async function boot(): Promise<void> {
   if (typeof window !== 'undefined' && window.sidecar && typeof window.sidecar.onWorkspaceChange === 'function') {
     window.sidecar.onWorkspaceChange((uris: string[]) => {
       state.workspaceUris = normalizeWorkspaceList(uris);
+      syncDirectWorkspace();
       if (!state.scopeManual) {
         state.scopeFilter = resolveDefaultScope(
           state.sessions,
