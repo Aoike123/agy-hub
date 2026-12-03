@@ -61,7 +61,7 @@ const DELEGATE_INPUT_SCHEMA: Record<string, unknown> = {
     response_mode: {
       type: 'string',
       enum: ['summary', 'full'],
-      description: 'Return mode: summary (<=1500 chars default) or full.',
+      description: 'Inline reply length for this run and its waiters: summary (1500 character preview, default) or full. final_output_path contains the complete answer after completion.',
     },
     timeout_seconds: { type: 'number', minimum: 10, maximum: 3600, description: 'Optional execution timeout in seconds (10-3600).' },
     source: { type: 'string', description: 'Origin tag: delegate | dsh | codex | teamwork.' },
@@ -162,7 +162,7 @@ function parseAndValidateDelegateArgs(
       yolo: args.yolo === true,
       source: typeof args.source === 'string' ? args.source : 'delegate',
       conversation_id: typeof args.conversation_id === 'string' ? args.conversation_id : '',
-      title: typeof args.title === 'string' ? args.title : '',
+      title: typeof args.title === 'string' ? Array.from(args.title.trim().split(/[\r\n]/, 1)[0]).slice(0, 40).join('') : '',
     },
   };
 }
@@ -219,7 +219,7 @@ export function createAgyHubMcpServer(options?: {
   server.registerTool(
     {
       name: 'delegate_start',
-      description: 'Start a background subagent run immediately and return run_id. Required: PROMPT, cd. Wait via `cli.mjs wait <run_id>` (preferred) or `delegate_wait`.',
+      description: 'Directly start one background run for each task. Execute its returned wait_command once in the host background and await its exit notification. Read the complete original answer from final_output_path when finished. Report a provider refusal to the caller.',
       inputSchema: DELEGATE_INPUT_SCHEMA,
     },
     delegateHandler(true),
@@ -228,7 +228,7 @@ export function createAgyHubMcpServer(options?: {
   server.registerTool(
     {
       name: 'delegate_wait',
-      description: 'Fallback waiter for an async run_id started by delegate_start. Required: run_id. Optional: wait_seconds (1-1800, default 120), response_mode (summary|full).',
+      description: 'Wait on an existing run when the host cannot execute its wait_command. A running response keeps the same run_id. Inline output inherits the response_mode set at start.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -251,8 +251,13 @@ export function createAgyHubMcpServer(options?: {
           recovery_hint: 'Pass the exact non-empty `run_id` returned by `delegate_start` and retry.',
         };
       }
-      const waitSeconds = typeof args.wait_seconds === 'number' ? args.wait_seconds : 120;
-      const responseMode = args.response_mode === 'full' ? 'full' : 'summary';
+      const waitSeconds = args.wait_seconds ?? 120;
+      const responseMode = args.response_mode;
+      if (typeof waitSeconds !== 'number' || !Number.isFinite(waitSeconds) || waitSeconds < 1 || waitSeconds > 1800 ||
+          (responseMode !== undefined && responseMode !== 'summary' && responseMode !== 'full')) {
+        return { success: false, status: 'error', error_code: 'invalid_arguments',
+          error: 'Use wait_seconds between 1 and 1800 and response_mode of summary or full.' };
+      }
       return (await waitForRun(runId, waitSeconds, { responseMode, signal })) as unknown as Record<string, unknown>;
     },
   );
@@ -260,7 +265,7 @@ export function createAgyHubMcpServer(options?: {
   server.registerTool(
     {
       name: 'delegate_doctor',
-      description: 'Return ready engines (Codex + DSH), user-exposed models (`models_catalog`), enabled gateways, version status, and diagnostics. Call when choosing exposed models or troubleshooting failures.',
+      description: 'Inspect engine readiness, exposed models, enabled gateways, and installed versions when configuring or diagnosing routing.',
       inputSchema: {
         type: 'object',
         properties: {

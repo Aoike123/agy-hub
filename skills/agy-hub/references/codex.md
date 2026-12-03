@@ -5,5 +5,5 @@
    - 传入 `backend="codex"`、`source="codex"`、目标 `model`（如 `gpt-5.4`）、`conversation_id` 与简短 `title`；
    - 仅读分析 / 审查使用 `sandbox="read-only"`，落地改动使用 `sandbox="workspace-write"`；
    - 返工必传上次的 `SESSION_ID`。
-3. **额度与切换**：当 Codex 原生额度触发保护熔断时，只读审查或后续任务可直接改派 `backend="dsh"` 并发分流，无需阻塞整体研发进度。
-4. **诊断与等待**：健康检查调 `delegate_doctor`，统计调 `delegate_stats(backend="codex")`，长任务使用 `delegate_start` + `cli.mjs wait <run_id>` 零轮询唤醒。
+3. **额度与策略**：Codex 额度暂停时报告阻塞，保留用户明确指定的引擎与职责。外部策略拒绝时停止执行，不重试、不改派。
+4. **诊断与等待**：健康检查调 `delegate_doctor`，统计调 `delegate_stats(backend="codex")`。主控直接调用 `delegate_start`，后台执行一次 `wait_command` 后等待宿主退出通知。

@@ -234,6 +234,10 @@ export function assertSafeRunId(runId: string): string {
   return assertSafeId(runId, 'run_id');
 }
 
+export function getRunFinalOutputPath(dataDir: string, runId: string): string {
+  return join(getRunsDirPath(dataDir), `${assertSafeRunId(runId)}.final.md`);
+}
+
 export function getRunEventsFilePath(dataDir: string, runId: string): string {
   const safeId = assertSafeRunId(runId);
   const runsDir = resolve(getRunsDirPath(dataDir));

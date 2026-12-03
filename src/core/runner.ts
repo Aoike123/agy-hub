@@ -10,6 +10,7 @@ import { redactSecrets, resolveGatewaySecret, resolveRoute } from './gateways.js
 import { captureGitSnapshot, diffGitSnapshots } from './git.js';
 import {
   applyLiveness,
+  ensureRunFinalOutput,
   makeRunId,
   readHistoryRuns,
   readPendingRun,
@@ -20,13 +21,15 @@ import {
   getActiveDirPath,
   getPendingDirPath,
   getRunEventsFilePath,
+  getRunFinalOutputPath,
   resolveDataDir,
   resolvePluginRoot,
 } from './paths.js';
 import { readQuotaGuard, writeQuotaGuard } from './quota-guard.js';
 import { findResponsibilityRule, loadResponsibilities } from './responsibilities.js';
 import { buildBackendSpawnSpec, buildModernCliEnv, installOrUpgradeBackend, resolveBackendBinary } from './runtimes.js';
-import { killProcessTree } from './subprocess.js';
+import { drainAfterExit, killProcessTree } from './subprocess.js';
+import { buildWaitCommand } from './wait-command.js';
 import type {
   BackendId,
   GatewayProtocol,
@@ -81,6 +84,9 @@ export interface ExecutionResult {
   retryable?: boolean;
   recovery_hint?: string;
   events_file?: string;
+  events_path?: string;
+  final_output_path?: string;
+  wait_command?: string;
   model?: string;
   reasoning_effort?: string;
   mode?: string;
@@ -97,6 +103,7 @@ export interface ExecutionResult {
 }
 
 interface AsyncRunState {
+  responseMode: ResponseMode;
   promise: Promise<ExecutionResult>;
   result: ExecutionResult | null;
   recorder: RunStreamRecorder;
@@ -346,6 +353,11 @@ export function prepareRunSetup(
   };
 }
 
+function isProviderPolicyRefusal(message: string): boolean {
+  return /\bThis content was flagged for possible cybersecurity risk\b/i.test(message)
+    || /\bcontent_policy_violation\b/.test(message);
+}
+
 function buildRecoveryHint(
   errorMsg: string,
   ctx: {
@@ -366,16 +378,22 @@ function buildRecoveryHint(
       recovery_hint: 'Run was cancelled; start a new run only if the user re-requests it.',
     };
   }
+  if (isProviderPolicyRefusal(msg)) {
+    return {
+      retryable: false,
+      recovery_hint: 'The provider declined this request under its content policy. Report the provider response to the caller.',
+    };
+  }
   if (ctx.status === 'timeout' || /\btimed\s*out\b/i.test(msg)) {
     return {
       retryable: true,
-      recovery_hint: `Inspect partial logs in "${ctx.eventsFile || 'events_file'}", narrow task scope or increase timeout_seconds, and retry${resumeSuffix}. Do NOT silently abandon the task.`,
+      recovery_hint: `Inspect partial logs in "${ctx.eventsFile || 'events_file'}" and report the timeout. An authorized continuation can use the same engine${resumeSuffix}.`,
     };
   }
   if (/must be a non-empty/i.test(msg) || /Workspace directory does not exist/i.test(msg) || /No prompt provided via stdin/i.test(msg)) {
     return {
       retryable: true,
-      recovery_hint: 'Fix the required PROMPT and valid existing `cd` directory path, then retry immediately (do NOT silently skip reporting or switch away blindly).',
+      recovery_hint: 'Check the required PROMPT and workspace directory before resubmitting on the selected engine.',
     };
   }
   if (/not exposed on DSH gateway/i.test(msg)) {
@@ -389,13 +407,13 @@ function buildRecoveryHint(
   if (/quota|usage\s+limit|rate\s+limit|额度已耗尽/i.test(msg)) {
     return {
       retryable: true,
-      recovery_hint: 'Codex quota/rate limit hit; retry with backend="dsh" (omit model for default DSH model) or handle directly in Antigravity.',
+      recovery_hint: 'Report the quota or rate limit. Wait for it to reset before retrying on the selected engine.',
     };
   }
   if (/Electron runtime fingerprint/i.test(msg)) {
     return {
       retryable: true,
-      recovery_hint: 'Stale/Electron MCP host runtime rejected DSH; reload Antigravity/MCP or retry with backend="codex", and report this runtime issue clearly instead of dropping it.',
+      recovery_hint: 'Report the DSH runtime issue and reload the MCP connection before retrying.',
     };
   }
   if (/Unknown gateway|disabled|no API key configured|Executable for backend .* not found|does not support/i.test(msg)) {
@@ -406,7 +424,7 @@ function buildRecoveryHint(
   }
   return {
     retryable: true,
-    recovery_hint: `Do NOT silently discard this error. Inspect the cause above, fix arguments/scope or check delegate_doctor, then retry once${resumeSuffix} before falling back.`,
+    recovery_hint: `Report the error and diagnose its cause on the selected engine before retrying${resumeSuffix}.`,
   };
 }
 
@@ -484,6 +502,7 @@ async function runProcessExecution(
 
   const runId = req.run_id ? assertSafeRunId(req.run_id) : makeRunId();
   const recorder = new RunStreamRecorder({ dataDir, runId });
+  const artifactPaths = { events_path: recorder.eventsPath, final_output_path: getRunFinalOutputPath(dataDir, runId) };
   if (req.run_id) {
     recorder.openEvents(true);
   }
@@ -500,6 +519,7 @@ async function runProcessExecution(
   } catch (err) {
     const errMsg = redactSecrets((err as Error).message, dataDir);
     recorder.start({
+      responseMode,
       prompt: req.prompt,
       cd: cdStr,
       source: resolvedSource,
@@ -536,10 +556,12 @@ async function runProcessExecution(
       title: recorder.title,
       title_source: recorder.titleSource,
       events_file: recorder.eventsFile,
+      ...artifactPaths,
     };
   }
 
   recorder.start({
+    responseMode,
     prompt: req.prompt,
     cd: cdStr,
     source: resolvedSource,
@@ -611,6 +633,7 @@ async function runProcessExecution(
       changed_files: extra.changed_files || [],
       duration_ms: recorder.durationMs,
       events_file: recorder.eventsFile,
+      ...artifactPaths,
       model: setup.effectiveModel,
       reasoning_effort: setup.effectiveEffort,
       mode,
@@ -639,7 +662,7 @@ async function runProcessExecution(
       const resetIso = new Date(guard.resets_at).toISOString();
       const local = new Date(guard.resets_at).toLocaleString();
       return makeFailure(
-        `Codex 订阅额度已耗尽，预计 ${local} 重置；native-oauth 委派已暂停（可改用 DSH + 第三方网关）。`,
+        `Codex 订阅额度已耗尽，预计 ${local} 重置。native-oauth 委派已暂停。`,
         'error',
         { quota_exhausted: true, resets_at: resetIso },
       );
@@ -674,11 +697,14 @@ async function runProcessExecution(
     if (options.signal?.aborted || isRunCancelled(dataDir, recorder.runId)) return cancelledFailure();
     let timedOut = false;
     let cancelled = false;
+    let timeoutElapsedMs = 0;
     let spawnErr = '';
     let exitCode: number | null = null;
     let resolvedSessionId = cleanedSession;
     let completedTurn = false;
     const allMessages: string[] = [];
+    const finalMessages: string[] = [];
+    let explicitFinalOutput: string | undefined;
     const errors: string[] = [];
     const stderrLines: string[] = [];
     const streamState = createAdapterStreamState();
@@ -714,16 +740,28 @@ async function runProcessExecution(
         }
       };
       options.signal?.addEventListener('abort', cancelChild, { once: true });
+      const processStartMs = Date.now();
+      const timeoutMs = setup.effectiveTimeout * 1000;
+      const timeoutChild = () => {
+        if (cancelled || timedOut || child.exitCode !== null || child.signalCode !== null) return;
+        timedOut = true;
+        timeoutElapsedMs = Math.max(timeoutMs, Date.now() - processStartMs);
+        killProcessTree(child.pid);
+      };
       const cancelWatcher = setInterval(() => {
         if (isRunCancelled(dataDir, recorder.runId)) cancelChild();
+        else if (Date.now() - processStartMs >= timeoutMs) timeoutChild();
       }, 250);
       cancelWatcher.unref();
 
-      const timeoutTimer = setTimeout(() => {
-        timedOut = true;
-        killProcessTree(child.pid);
-      }, setup.effectiveTimeout * 1000);
+      const timeoutTimer = setTimeout(timeoutChild, timeoutMs);
       timeoutTimer.unref();
+      const stopWatching = () => {
+        options.signal?.removeEventListener('abort', cancelChild);
+        clearInterval(cancelWatcher);
+        clearTimeout(timeoutTimer);
+      };
+      drainAfterExit(child, stopWatching);
 
       const rlOut = createInterface({ input: child.stdout!, crlfDelay: Infinity });
       const rlErr = createInterface({ input: child.stderr!, crlfDelay: Infinity });
@@ -734,13 +772,15 @@ async function runProcessExecution(
         if (parsed.completed) completedTurn = true;
         if (parsed.sessionId) resolvedSessionId = parsed.sessionId;
         if (parsed.usage) recorder.addUsage(parsed.usage);
+        if (parsed.finalOutput !== undefined) explicitFinalOutput = parsed.finalOutput;
         for (const msg of parsed.finalMessages) {
-          allMessages.push(msg);
+          finalMessages.push(msg);
         }
         for (const errText of parsed.errors) {
           errors.push(errText);
         }
         for (const ev of parsed.events) {
+          if (req.return_all_messages && ev.kind === 'message' && ev.text) allMessages.push(ev.text);
           if (ev.advance_phase) {
             recorder.advancePhase();
           }
@@ -752,6 +792,7 @@ async function runProcessExecution(
             exit_code: ev.exit_code ?? null,
             duration_ms: ev.duration_ms ?? 0,
             raw_type: ev.raw_type,
+            is_final_message: ev.is_final_message,
           });
         }
       });
@@ -774,9 +815,7 @@ async function runProcessExecution(
       });
 
       child.once('close', (code) => {
-        options.signal?.removeEventListener('abort', cancelChild);
-        clearInterval(cancelWatcher);
-        clearTimeout(timeoutTimer);
+        stopWatching();
         rlOut.close();
         rlErr.close();
         exitCode = code;
@@ -784,14 +823,14 @@ async function runProcessExecution(
       });
     });
 
-    if (isRunCancelled(dataDir, recorder.runId)) {
+    if (!timedOut && isRunCancelled(dataDir, recorder.runId)) {
       cancelled = true;
     }
 
     const changedFiles = gitBefore
       ? diffGitSnapshots(gitBefore, await captureGitSnapshot(cdStr), cdStr)
       : [];
-    const combinedMessages = allMessages.join('\n\n').trim();
+    const combinedMessages = explicitFinalOutput ?? finalMessages.join('\n\n');
     const combinedErrors = [...errors, ...stderrLines]
       .filter(Boolean)
       .join('\n');
@@ -811,7 +850,9 @@ async function runProcessExecution(
     } else if (timedOut) {
       status = 'timeout';
       success = false;
-      errorMsg = `Execution timed out after ${setup.effectiveTimeout}s.`;
+      errorMsg = timeoutElapsedMs - setup.effectiveTimeout * 1000 >= 2000
+        ? `Execution timed out (configured limit ${setup.effectiveTimeout}s, elapsed ${Math.round(timeoutElapsedMs / 1000)}s before termination was requested).`
+        : `Execution timed out after ${setup.effectiveTimeout}s.`;
     } else if (exitCode !== 0 || errors.length > 0) {
       status = 'error';
       success = false;
@@ -874,6 +915,7 @@ async function runProcessExecution(
       sessionId: resolvedSessionId,
       changedFiles,
       summary: safeAgentMsg,
+      finalOutput: safeAgentMsg,
       error: safeErrorMsg,
     });
     recorder.close();
@@ -894,6 +936,7 @@ async function runProcessExecution(
       error: safeErrorMsg,
       ...(hintInfo ? { retryable: hintInfo.retryable, recovery_hint: hintInfo.recovery_hint } : {}),
       events_file: recorder.eventsFile,
+      ...artifactPaths,
       model: setup.effectiveModel,
       reasoning_effort: setup.effectiveEffort,
       mode,
@@ -914,6 +957,7 @@ async function runProcessExecution(
 
   if (options.background) {
     const state: AsyncRunState = {
+      responseMode,
       promise: execPromise,
       result: null,
       recorder,
@@ -937,6 +981,7 @@ async function runProcessExecution(
       ...(setup.responsibility?.id ? { responsibility_id: setup.responsibility.id } : {}),
       SESSION_ID: cleanedSession,
       events_file: recorder.eventsFile,
+      ...artifactPaths,
       model: setup.effectiveModel,
       reasoning_effort: setup.effectiveEffort,
       mode,
@@ -962,7 +1007,11 @@ export async function startRunBackground(
   req: ExecuteRequest,
   options: { dataDir?: string; pluginRoot?: string; env?: NodeJS.ProcessEnv } = {},
 ): Promise<ExecutionResult> {
-  return runProcessExecution(req, { ...options, background: true });
+  const result = await runProcessExecution(req, { ...options, background: true });
+  if (result.status !== 'running') return result;
+  const dataDir = options.dataDir || resolveDataDir(options.env);
+  const pluginRoot = options.pluginRoot || resolvePluginRoot(options.env);
+  return { ...result, wait_command: buildWaitCommand(result.run_id, dataDir, pluginRoot) };
 }
 
 function readLatestActivityLine(eventsPath: string): string {
@@ -996,13 +1045,14 @@ export async function waitForRun(
   options.signal?.throwIfAborted();
   const safeId = assertSafeRunId(runId);
   const dataDir = options.dataDir || resolveDataDir(options.env);
-  const responseMode: ResponseMode = options.responseMode === 'full' ? 'full' : 'summary';
   const clampedWaitMs = Math.max(100, Math.min(1800, Number(waitSeconds) || 120) * 1000);
   const pollMs = Math.max(50, options.pollIntervalMs ?? 250);
 
   const eventsPath = getRunEventsFilePath(dataDir, safeId);
+  const artifactPaths = { events_path: eventsPath, final_output_path: getRunFinalOutputPath(dataDir, safeId) };
   const memState = activeAsyncRuns.get(eventsPath);
   if (memState) {
+    const responseMode = options.responseMode ?? memState.responseMode;
     if (memState.result) {
       return applyResponseMode(memState.result, responseMode);
     }
@@ -1026,6 +1076,7 @@ export async function waitForRun(
       elapsed_ms: Math.max(0, Math.round(performance.now() - memState.recorder.startedMono)),
       latest_activity: readLatestActivityLine(memState.recorder.eventsPath),
       events_file: memState.recorder.eventsFile,
+      ...artifactPaths,
     };
   }
 
@@ -1053,7 +1104,9 @@ export async function waitForRun(
       }>(
         eventsPath.replace(/\.jsonl$/, '.result.json'),
       );
-      const fallbackHint = record.status !== 'completed' && extras?.recovery_hint === undefined
+      // Older receipts stored a generic retry hint for explicit provider policy refusals.
+      const savedHint = record.status === 'error' && isProviderPolicyRefusal(record.error) ? undefined : extras;
+      const fallbackHint = record.status !== 'completed' && savedHint?.recovery_hint === undefined
         ? buildRecoveryHint(record.error, {
             status: record.status,
             backend: record.backend,
@@ -1061,8 +1114,8 @@ export async function waitForRun(
             eventsFile: record.events_file || `runs/${safeId}.jsonl`,
           })
         : null;
-      const resolvedRetryable = extras?.retryable ?? fallbackHint?.retryable;
-      const resolvedHint = extras?.recovery_hint ?? fallbackHint?.recovery_hint;
+      const resolvedRetryable = savedHint?.retryable ?? fallbackHint?.retryable;
+      const resolvedHint = savedHint?.recovery_hint ?? fallbackHint?.recovery_hint;
       const res: ExecutionResult = {
         success: record.status === 'completed',
         run_id: safeId,
@@ -1080,6 +1133,8 @@ export async function waitForRun(
         ...(resolvedHint ? { recovery_hint: resolvedHint } : {}),
         ...(extras?.quota_exhausted ? { quota_exhausted: true, resets_at: extras.resets_at } : {}),
         events_file: record.events_file || `runs/${safeId}.jsonl`,
+        events_path: eventsPath,
+        final_output_path: ensureRunFinalOutput(dataDir, record),
         model: record.model,
         reasoning_effort: record.reasoning_effort,
         mode: record.mode,
@@ -1092,7 +1147,7 @@ export async function waitForRun(
         ...(record.status === 'cancelled' ? { cancelled: true } : {}),
         ...(record.status === 'timeout' ? { timed_out: true } : {}),
       };
-      return applyResponseMode(res, responseMode);
+      return applyResponseMode(res, options.responseMode ?? record.response_mode ?? 'summary');
     }
 
     if (!active && !record) {
@@ -1113,6 +1168,7 @@ export async function waitForRun(
         elapsed_ms: Math.max(0, Date.now() - startedMs),
         latest_activity: readLatestActivityLine(eventsPath),
         events_file: `runs/${safeId}.jsonl`,
+        ...artifactPaths,
       };
     }
 

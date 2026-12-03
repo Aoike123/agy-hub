@@ -222,7 +222,8 @@ export const dshAdapter: BackendAdapter = {
     }
 
     const evType = String(payload.type ?? payload.event ?? '').trim().toLowerCase();
-    const textVal = String(payload.text ?? payload.content ?? payload.message ?? payload.output ?? '').trim();
+    const rawText = String(payload.text ?? payload.content ?? payload.message ?? payload.output ?? '');
+    const textVal = rawText.trim();
 
     if (evType === 'session' || evType === 'session.started' || evType === 'init') {
       out.events.push({ kind: 'status', title: 'DSH session started', raw_type: evType, advance_phase: true });
@@ -322,6 +323,7 @@ export const dshAdapter: BackendAdapter = {
 
     if (evType === 'final' || evType === 'assistant' || evType === 'message' || evType === 'result' || evType === 'turn.completed') {
       out.completed = evType === 'final' || evType === 'result' || evType === 'turn.completed';
+      if (evType === 'final' || evType === 'result') out.finalOutput = rawText;
       if (payload.reason && typeof payload.reason === 'object') {
         const reasonObj = payload.reason as Record<string, unknown>;
         if (String(reasonObj.kind || '').toLowerCase() === 'error') {
@@ -334,12 +336,12 @@ export const dshAdapter: BackendAdapter = {
         }
       }
       if (textVal) {
-        out.finalMessages.push(textVal);
+        out.finalMessages.push(rawText);
         if (!state.seenMessageIds.has(`dsh-text:${textVal}`)) {
           out.events.push({
             kind: 'message',
             title: 'Assistant',
-            text: textVal,
+            text: rawText,
             raw_type: evType,
             is_final_message: true,
           });
@@ -349,7 +351,7 @@ export const dshAdapter: BackendAdapter = {
     }
 
     if (textVal && !evType) {
-      out.finalMessages.push(textVal);
+      out.finalMessages.push(rawText);
       out.events.push({
         kind: 'message',
         title: 'Assistant',

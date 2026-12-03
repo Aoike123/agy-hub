@@ -21,8 +21,9 @@
 
 - **Pure TypeScript / Node >= 20 ESM**: Zero Python, zero `uv`, zero runtime `dependencies`.
 - **Zero-Waste Antigravity Orchestration**:
-  - `node bin/run-node.cjs dist/cli.mjs wait <run_id>` process-exit native wakeup (zero polling waste), or `invoke_subagent(TypeName="self", Model="flash_lite")`.
-  - Concise compiled `rules/AGENTS.md` routing table & `response_mode="summary"` (`<= 1500` chars).
+  - The main agent calls `delegate_start` directly and starts the returned `wait_command` once in the host background for each run. After the host returns a `task_id`, wait for its exit notification. Do not poll via `schedule`, `manage_task`, repeated waits or heartbeat calls. Use `delegate_wait` only when no terminal is available and no waiter is active.
+  - By default the waiter runs to completion and prints a short JSON receipt. Read `final_output_path` or run `node bin/run-node.cjs dist/cli.mjs result <run_id>` for the complete response, including responses from older runs. Use a lightweight relay only when required by the host. It returns only `run_id`, `SESSION_ID` and `final_output_path`.
+  - Honor the requested `backend` and responsibility. A provider policy refusal ends the task. Report it without retrying, rephrasing to bypass it or switching engines. For recoverable technical failures, follow the recovery hint on the selected route.
   - **Sidecar Direct Composer**: Dispatch CLI tasks straight from the dashboard with zero Antigravity token usage.
 - **Responsibility Matrix (`Roles` Tab)**:
   - Custom rules CRUD, priority ordering, 4 presets (`balanced`, `max-offload`, `conservative`, `dual-engine`), per-rule owner/backend/gateway/model/sandbox/reasoning/strict_guard binding, instant `AGENTS.md` compilation, and Path Guard glob sync.

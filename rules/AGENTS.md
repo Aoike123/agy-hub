@@ -2,13 +2,13 @@
 
 启用 `agy-hub` 时，严格按下方受管职责分工决定任务归属：**命中外部引擎场景（含深度代码审计、并发/安全隐患排查、跨模块根因分析或多模块并行扇出）时优先读 `agy-hub` Skill 并走 `agy-hub` 并发调度；其余日常交互、视觉与未命中任务留在 Antigravity 主控**：
 
-- **零自定义 Agent**：不定义 `agents/*.md` 或 `define_subagent`，直接通过内置 `self` 子智能体或主 Agent 调用 `agy-hub` MCP（`delegate` / `delegate_start` / `delegate_wait`）。
+- 主控直接调用 `agy-hub` MCP 派单。无需创建自定义 Agent。
 - **并发 `引擎 - 模型` 调度**：`Codex` 与 `DSH`（及 DSH 下级已启用的模型服务商）同时在线并发，无单一激活通道限制；按任务需要直接传入 `backend` 与 `model` 即可，引擎依赖插件内置 Node 24 与独立目录隔离运行。
 - **渐进式单入口 Skill**：仅通过统一 `agy-hub` Skill 获取策略总览，需要特定细节时再按需读取 `skills/agy-hub/references/*.md`。
 - **省流强制纪律**：
-  1. 后台委派子代理必须传 `invoke_subagent(TypeName="self", Model="flash_lite")`（或 `flash`），禁止用旗舰模型空转传话；**命中外部引擎场景或需多模块并行深度审查/开发时，禁止用多个 `Model="inherit"` 原生 `research` / `self` 子代理替代 `agy-hub`**，应由主控拆域后并发拉起 `flash_lite` 子代理调 `delegate_start` + `cli.mjs wait`（主控自身做 1~2 步快速 `read_file`/`grep` 定位文件不受限）；
-  2. 预计 > 90s 的任务调用 `delegate_start` 获取 `run_id` 后，在子代理内通过 `run_command` 后台执行 `node ${PLUGIN_ROOT}/bin/run-node.cjs ${PLUGIN_ROOT}/dist/cli.mjs wait <run_id>`，由进程退出一次性唤醒（0 轮询、0 token 等待；无终端环境降级使用 `delegate_wait`）；
-  3. **指针式派单**：只传文件路径、符号名、契约不变量与验收命令，禁止粘贴整段源码；默认 `response_mode="summary"`；返工必带 `SESSION_ID`。
+  1. 主控对每个后台工作单元直接调用一次 `delegate_start`，填写大写 `PROMPT`、绝对目录 `cd` 和匹配的 `responsibility_id`。尊重明确指定的职责和 `backend`。供应商或引擎明确因策略拒绝时，报告拒绝并结束该任务，禁止重试、改写提示规避或更换引擎。
+  2. 收到 `run_id` 后，每个 run 只在宿主后台运行一次返回的 `wait_command`。宿主返回 `task_id` 表示等待已登记，等待退出通知即可。禁止用 `schedule`、`manage_task`、重复 wait 或心跳查询状态。没有终端且尚未启动 waiter 时才用 `delegate_wait`。
+  3. 默认等待至终态并返回短 JSON 收据。主控按需读取 `final_output_path` 或用 `cli.mjs result <run_id>` 读取完整原文，旧记录也可用此命令。只有宿主限制需要轻量代理代传时才启用它，只回传 `run_id`、`SESSION_ID`、`final_output_path`，禁止复述报告。后续工作可用原 `SESSION_ID` 续跑。
 - **推进与验证底线**：
   1. **按风险精准测试（拒 Test Slop）**：不追求覆盖率，纯 UI 样式、简单配置/文案与外围透传不写单测（以类型检查、构建与最小实机冒烟闭环）；仅在**修复非显而易见的 Bug（补 1 个 Red→Green 回归用例）**或**改动核心逻辑、状态机与并发/落盘边界**时补精简行为测试；严禁过度 Mock、测实现细节或擅自放宽既有断言凑绿；
   2. **测试集调用边界（由窄到宽、主从分离）**：纯文档/静态样式不跑测试集；代码改动按 `类型检查/Lint → 单文件/受影响用例 → 构建` 快速失败；**迭代内循环只跑局部用例，全量快速测试仅在最终收口或改动公共底座时跑一次**（优先精简/仅失败输出防灌爆上下文）；慢速 E2E 与实网/计费测试未经显式要求禁跑；**多引擎并行时，子代理只跑派单指定的局部验收命令，合流后的跨模块/全量与实机验收由主控统一执行**；遇无关历史红灯只汇报不越界修改；
@@ -21,7 +21,7 @@
 
 > **推进底线**：按任务性质自主判断职责（不死卡路径）· 最小必要改动 · **按风险精准测试（拒 Test Slop，先局部后收口，并行子代理仅跑局部验收）** · 阻塞/返工超过 2 轮立即止损汇报。
 
-> **调度约定**：命中外部引擎场景（含多模块并行审查/开发）时优先走 `agy-hub` 并发派单，勿用原生 `research`/`self(inherit)` 替代；派单传 `responsibility_id`，括号内已写定的模型与思考深度按表执行，标注「自动选模 / 跟随默认」时由主控自主选择（查看开放模型池调 `delegate_doctor`）；未命中场景默认归 Antigravity 主控。
+> **调度约定**：主控按已指定的 `backend` 和职责派单，外部策略拒绝后停止，不重试或改派。任务适合外部引擎时，直接调用 `delegate_start` 并传 `responsibility_id`。每个 run 只后台执行一次 `wait_command`，宿主返回 `task_id` 后等待退出通知，禁止 `schedule`、`manage_task`、重复 wait 或心跳。根据短 JSON 收据按需读取 `final_output_path`。仅在宿主需要代传时使用轻量代理，只回传 `run_id`、`SESSION_ID`、`final_output_path`。模型与思考深度按表选择，未命中场景默认归 Antigravity 主控。
 
 | ID | 职责与判断标准 | 归属 / 引擎（模型 · 思考） | 权限 |
 | :--- | :--- | :--- | :--- |

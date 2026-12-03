@@ -172,6 +172,7 @@ export type StreamEventKind =
   | 'command_output'
   | 'message'
   | 'reconnect'
+  | 'warning'
   | 'error'
   | 'status'
   | string;
@@ -187,6 +188,7 @@ export interface StreamEvent {
   command: string;
   exit_code: number | null;
   raw_type: string;
+  is_final_message?: boolean;
 }
 
 export interface HistoryRecord {
@@ -197,6 +199,7 @@ export interface HistoryRecord {
   finished_at: string;
   duration_ms: number;
   status: RunStatus;
+  response_mode?: ResponseMode;
   source: string;
   backend: BackendId;
   gateway_id: string;

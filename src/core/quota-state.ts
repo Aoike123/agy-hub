@@ -15,5 +15,5 @@ export function readQuotaGuard(dataDir: string, now = Date.now()): QuotaGuard | 
 
 export function quotaRoutingBlock(guard: QuotaGuard): string {
   const local = new Date(guard.resets_at).toLocaleString();
-  return `> **Codex 订阅额度暂已耗尽**（预计 ${local} 重置）：\`codex-native\` 网关暂停，请将子任务路由至 **DSH + 第三方网关** 或由 Antigravity 直接完成。`;
+  return `> **Codex 订阅额度暂已耗尽**（预计 ${local} 重置）。\`codex-native\` 网关已暂停。保留已指定的后端与职责，并向用户报告受影响的任务。其他任务按已有职责分工派发，职责详情可查 \`delegate_doctor\`。更改已指定的路由需用户明确同意。`;
 }

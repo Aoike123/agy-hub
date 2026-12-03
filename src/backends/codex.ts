@@ -14,6 +14,11 @@ import type {
 
 const RECONNECTING_RE = /^Reconnecting\.\.\.\s+\d+\/\d+/;
 
+// Codex exec emits this startup notice as an item of type "error", even on successful turns.
+export function isCodexFeatureWarning(message: string): boolean {
+  return /^Under-development features enabled: [\w-]+(?:,\s*[\w-]+)*\.\s+Under-development features are incomplete and may behave unpredictably\.(?:\s|$)/.test(message);
+}
+
 function tomlEscape(val: string): string {
   return String(val || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
@@ -238,15 +243,17 @@ export const codexAdapter: BackendAdapter = {
 
       if (itemType === 'agent_message') {
         const text = String(itemObj.text || '');
+        const isAnswer = itemObj.phase !== 'commentary';
+        if (itemObj.phase === 'final_answer') out.finalOutput = text;
         if (text) {
-          out.finalMessages.push(text);
+          if (isAnswer) out.finalMessages.push(text);
           out.events.push({
             kind: 'message',
             title: 'Assistant',
             text,
             duration_ms: durationMs,
             raw_type: 'item.completed:agent_message',
-            is_final_message: true,
+            is_final_message: isAnswer,
           });
         }
       } else if (itemType === 'reasoning') {
@@ -298,9 +305,10 @@ export const codexAdapter: BackendAdapter = {
       } else if (itemType === 'error') {
         const msg = String(itemObj.message || '').trim();
         if (msg) {
+          const warning = isCodexFeatureWarning(msg);
           out.events.push({
-            kind: 'error',
-            title: 'Item error',
+            kind: warning ? 'warning' : 'error',
+            title: warning ? 'Codex warning' : 'Item error',
             text: msg,
             duration_ms: durationMs,
             raw_type: 'item.completed:error',

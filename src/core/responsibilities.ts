@@ -537,14 +537,14 @@ export function compileAgentsRoutingBlock(config: ResponsibilityConfig, _dataDir
     : 'matrix';
   const baselineCallout = '> **推进底线**：按任务性质自主判断职责（不死卡路径）· 最小必要改动 · **按风险精准测试（拒 Test Slop，先局部后收口，并行子代理仅跑局部验收）** · 阻塞/返工超过 2 轮立即止损汇报。';
   const priorityCallout = usagePriority === 'antigravity'
-    ? '> **临时算力优先级：优先消耗 Antigravity 主控**（临近刷新/余量充裕时生效：常规开发、改造与排查优先由 Antigravity 主控直接完成，仅极端疑难或用户明确要求时再委派外部引擎）。'
+    ? '> **临时算力优先级：Antigravity 主控**。当本次调用及所选职责均未指定引擎时，常规开发、改造与排查优先由主控完成。'
     : usagePriority === 'codex'
-      ? '> **临时算力优先级：优先消耗 Codex**（临近刷新/有重置卡时生效：除前端 UI 视觉外，优先将后端、重构、排查与审查任务委派至 **Codex**；未显式指定引擎时默认优先走 `codex`）。'
+      ? '> **临时算力优先级：Codex**。当本次调用及所选职责均未指定引擎时，后台、重构、排查与审查任务优先走 `codex`。'
       : usagePriority === 'dsh'
-        ? '> **临时算力优先级：优先消耗 DSH**（除前端 UI 视觉外，优先将后端、调研与常规改造委派至 **DSH 网关**；未显式指定引擎时默认优先走 `dsh`，保护主控与 Codex 额度）。'
+        ? '> **临时算力优先级：DSH**。当本次调用及所选职责均未指定引擎时，后台、调研与常规改造任务优先走 `dsh`。'
         : '';
   const fallbackLabel = config.fallback_owner === 'subagent' ? '并发引擎子代理' : 'Antigravity 主控';
-  const dispatchCallout = `> **调度约定**：命中外部引擎场景（含多模块并行审查/开发）时优先走 \`agy-hub\` 并发派单，勿用原生 \`research\`/\`self(inherit)\` 替代；派单传 \`responsibility_id\`，括号内已写定的模型与思考深度按表执行，标注「自动选模 / 跟随默认」时由主控自主选择（查看开放模型池调 \`delegate_doctor\`）；未命中场景默认归 ${fallbackLabel}。`;
+  const dispatchCallout = `> **调度约定**：主控按已指定的 \`backend\` 和职责派单，外部策略拒绝后停止，不重试或改派。任务适合外部引擎时，直接调用 \`delegate_start\` 并传 \`responsibility_id\`。每个 run 只后台执行一次 \`wait_command\`，宿主返回 \`task_id\` 后等待退出通知，禁止 \`schedule\`、\`manage_task\`、重复 wait 或心跳。根据短 JSON 收据按需读取 \`final_output_path\`。仅在宿主需要代传时使用轻量代理，只回传 \`run_id\`、\`SESSION_ID\`、\`final_output_path\`。模型与思考深度按表选择，未命中场景默认归 ${fallbackLabel}。`;
   const hasAnyGlobs = activeRules.some((r) => r.path_globs.length > 0);
   const lines = [
     baselineCallout,

@@ -2649,6 +2649,18 @@ h2 .hint {
   color: var(--dim);
 }
 .meta-item { white-space: nowrap; }
+.stream-turn-heading {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin: 0;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--line);
+  color: var(--dim);
+  font-size: 12px;
+  font-weight: 400;
+}
+.stream-turn-heading strong { color: var(--fg); }
 .detail-sid-row {
   margin-top: 8px;
   display: flex;
@@ -2714,13 +2726,16 @@ h2 .hint {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  width: 100%;
+  min-width: 0;
 }
 .stream-message {
   font-size: 13px;
   line-height: 21px;
   color: var(--fg);
   word-break: break-word;
-  max-width: 72ch;
+  width: 100%;
+  min-width: 0;
 }
 .md-body p { margin: 0 0 8px; }
 .md-body p:last-child { margin-bottom: 0; }

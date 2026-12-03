@@ -17,13 +17,20 @@ function fixture(t) {
   fs.writeFileSync(path.join(pkg, 'fake.cjs'), `
     let task = '';
     process.stdin.setEncoding('utf8').on('data', text => task += text).on('end', () => {
-      const { message, failure, code, delay, marker, completed } = JSON.parse(task);
+      const { message, phase, commentary, failure, code, delay, marker, completed, holdPipesMs } = JSON.parse(task);
       const args = process.argv.slice(2);
       if (args[args.indexOf('--sandbox') + 1] !== 'read-only') process.exit(13);
+      if (holdPipesMs) {
+        const grandchild = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, ' + holdPipesMs + ')'], {
+          stdio: ['ignore', 'inherit', 'inherit'], windowsHide: true,
+        });
+        grandchild.unref();
+      }
       setTimeout(() => {
         if (marker) require('node:fs').writeFileSync(marker, 'completed');
         const lines = [];
-        if (message) lines.push({ type: 'item.completed', item: { type: 'agent_message', text: message } });
+        if (commentary) lines.push({ type: 'item.completed', item: { type: 'agent_message', phase: 'commentary', text: commentary } });
+        if (message) lines.push({ type: 'item.completed', item: { type: 'agent_message', phase, text: message } });
         if (failure) lines.push({ type: 'turn.failed', error: { message: failure } });
         if (completed) lines.push({ type: 'turn.completed' });
         process.stdout.write(lines.map(line => JSON.stringify(line)).join('\\n'));
@@ -53,7 +60,7 @@ test('six simultaneous background audits retain their own output and terminal st
   assert.deepEqual(results.map(result => result.status), ['completed', 'error', 'error', 'completed', 'completed', 'completed']);
   assert.match(results[1].error, /7/);
   assert.match(results[2].error, /turn rejected/);
-  assert.deepEqual(results.map(result => result.agent_messages), cases.map(task => task.message.trim()));
+  assert.deepEqual(results.map(result => result.agent_messages), cases.map(task => task.message));
   const summary = await waitForRun(runs[0].run_id, 3, options);
   assert.equal(summary.truncated, true);
   assert.equal((await waitForRun(runs[0].run_id, 3, { ...options, responseMode: 'full' })).truncated, undefined);
@@ -69,7 +76,35 @@ test('isolation setup failure leaves a terminal record that another process can 
   const { startRunBackground, waitForRun } = await runner;
   const result = await startRunBackground(request({ message: 'irrelevant' }), options);
   assert.equal(result.status, 'error');
+  assert.equal(fs.readFileSync(result.final_output_path, 'utf8'), '');
   assert.equal((await waitForRun(result.run_id, 0.1, options)).status, 'error');
+});
+
+test('a full assignment keeps its unabridged final report across processes and separates commentary', async t => {
+  const { options, request } = fixture(t);
+  const { startRunBackground, waitForRun } = await runner;
+  const message = '  ' + '最终报告。\n'.repeat(500) + '\n';
+  const commentary = '检查进行中';
+  const started = await startRunBackground({ ...request({ message, commentary, phase: 'final_answer' }),
+    response_mode: 'full', return_all_messages: true }, options);
+  assert.equal(started.status, 'running');
+  assert.equal(path.isAbsolute(started.final_output_path), true);
+  assert.equal(path.isAbsolute(started.events_path), true);
+  assert.ok(started.wait_command.includes(started.run_id));
+  const result = await waitForRun(started.run_id, 3, options);
+  assert.equal(result.agent_messages, message);
+  assert.deepEqual(result.all_messages, [commentary, message]);
+  assert.equal(result.final_output_path, started.final_output_path);
+  assert.equal(result.events_path, started.events_path);
+  assert.equal(fs.readFileSync(result.final_output_path, 'utf8'), message);
+  const summary = await waitForRun(started.run_id, 3, { ...options, responseMode: 'summary' });
+  assert.equal(summary.truncated, true);
+  const disk = JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e',
+    "import { waitForRun } from './dist/core/runner.js'; console.log(JSON.stringify(await waitForRun(process.argv[1], 1)))", started.run_id], {
+    cwd: path.resolve(__dirname, '..'), env: { ...options.env, AGY_HUB_DATA_DIR: options.dataDir },
+    windowsHide: true, encoding: 'utf8',
+  }));
+  assert.deepEqual(disk, result);
 });
 
 test('aborting a waiter preserves its background run; aborting synchronous execution stops the child', async t => {
@@ -168,4 +203,49 @@ test('an overlay cleanup failure leaves a single completed DSH result', async t 
   assert.equal(result.status, 'completed');
   const records = fs.readFileSync(path.join(options.dataDir, 'history.jsonl'), 'utf8').trimEnd().split('\n').map(JSON.parse);
   assert.deepEqual(records.filter(record => record.event === 'run.finished').map(record => record.status), ['completed']);
+});
+
+test('a finished backend reports its final unterminated JSON while a descendant holds its output pipes', async t => {
+  const { root, options, request } = fixture(t);
+  const { executeRun } = await runner;
+  const marker = path.join(root, 'output-written');
+  if (process.platform === 'win32') {
+    const message = JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'final output' } });
+    const script = [
+      "$p = New-Object Diagnostics.ProcessStartInfo",
+      "$p.UseShellExecute = $false",
+      "$p.CreateNoWindow = $true",
+      "$p.WorkingDirectory = [IO.Path]::GetTempPath()",
+      "$p.FileName = 'powershell.exe'",
+      "$p.Arguments = '-NoProfile -NonInteractive -Command Start-Sleep -Seconds 5'",
+      "[void][Diagnostics.Process]::Start($p)",
+      `[IO.File]::WriteAllText('${marker.replaceAll("'", "''")}', 'ready')`,
+      `[Console]::Write('${message}')`,
+    ].join('\n');
+    const cmdPath = path.join(root, 'backend.cmd');
+    fs.writeFileSync(cmdPath, '@echo off\r\npowershell.exe -NoProfile -NonInteractive -EncodedCommand ' +
+      Buffer.from(script, 'utf16le').toString('base64') + '\r\n');
+    options.env.AGY_HUB_CODEX_BIN = cmdPath;
+  }
+  const result = await executeRun({
+    ...request({ message: 'final output', holdPipesMs: 5000, marker }), timeout_seconds: 30,
+  }, options);
+  assert.equal(result.status, 'completed');
+  assert.equal(result.agent_messages, 'final output');
+  assert.ok(Date.now() - fs.statSync(marker).mtimeMs < 3000, 'an inherited pipe should not extend the run until the descendant exits');
+});
+
+test('a deadline missed while the host was unavailable reports both the limit and wall-clock elapsed time', async t => {
+  const { options, request } = fixture(t);
+  const { executeRun } = await runner;
+  const wallClock = Date.now;
+  let elapsedDuringPause = 0;
+  t.mock.method(Date, 'now', () => wallClock() + elapsedDuringPause);
+  const resultPromise = executeRun({ ...request({ message: 'late', delay: 2000 }), timeout_seconds: 5 }, options);
+  const timer = setTimeout(() => { elapsedDuringPause = 60000; }, 100);
+  t.after(() => clearTimeout(timer));
+  const result = await resultPromise;
+  assert.equal(result.status, 'timeout');
+  assert.equal(result.timed_out, true);
+  assert.match(result.error, /5s.*6\ds/);
 });

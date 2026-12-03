@@ -72,6 +72,7 @@ import {
   type SandboxMode,
   type ScopeFilter,
   type SessionTreeNode,
+  type SessionTurnNode,
   type SourceFilter,
   type StatsEngineFilter,
   type StatsWindow,
@@ -1160,15 +1161,7 @@ async function boot(): Promise<void> {
   }
 
   function isSelectedRunRunning(): boolean {
-    if (!state.selectedRunId) return false;
-    const cachedRun = state.detailCache.get(state.selectedRunId)?.run;
-    if (cachedRun) return cachedRun.status === 'running';
-    for (const s of state.sessions) {
-      for (const r of s.runs || []) {
-        if (r.run_id === state.selectedRunId) return r.status === 'running';
-      }
-    }
-    return false;
+    return getSelectedRunRecord(state)?.status === 'running';
   }
 
   function scheduleStreamPoll(): void {
@@ -1902,18 +1895,19 @@ async function boot(): Promise<void> {
     return Boolean(sess && (sess.runs || []).some((r) => r.run_id === runId));
   }
 
+  function needsTurnDetail(turn: SessionTurnNode): boolean {
+    const cached = state.detailCache.get(turn.run_id);
+    return !cached || (cached.run?.status === 'running' && turn.status !== 'running');
+  }
+
   async function loadSessionDetails(primaryRunId: string, forcePrimary = false): Promise<void> {
     if (!primaryRunId) return;
     const sess = state.sessions.find((s) =>
       s.latest_run_id === primaryRunId || (s.runs || []).some((r) => r.run_id === primaryRunId)
     );
-    const runIds = sess && sess.runs.length > 0
-      ? sess.runs.map((r) => r.run_id)
-      : [primaryRunId];
-
     await loadRunDetail(primaryRunId, forcePrimary);
 
-    const earlierIds = runIds.filter((rid) => rid !== primaryRunId && !state.detailCache.has(rid));
+    const earlierIds = (sess?.runs || []).filter((r) => r.run_id !== primaryRunId && needsTurnDetail(r)).map((r) => r.run_id);
     if (earlierIds.length === 0) return;
     let cursor = 0;
     const concurrency = Math.min(2, earlierIds.length);
@@ -2228,7 +2222,7 @@ async function boot(): Promise<void> {
     syncLiveTicker();
     render();
     void processFollowupQueue();
-    if (changed || !state.detailCache.has(targetId) || (sess && sess.runs.some((r) => !state.detailCache.has(r.run_id)))) {
+    if (changed || !state.detailCache.has(targetId) || sess?.runs.some(needsTurnDetail)) {
       void loadSessionDetails(targetId, !state.detailCache.has(targetId));
     } else {
       scheduleStreamPoll();
@@ -4324,8 +4318,7 @@ async function boot(): Promise<void> {
         }
         if (state.selectedRunId) {
           const sess = findSelectedSession(state);
-          const missingEarlier = Boolean(sess && sess.runs.some((r) => !state.detailCache.has(r.run_id)));
-          if (missingEarlier) {
+          if (sess?.runs.some(needsTurnDetail)) {
             await loadSessionDetails(state.selectedRunId, false);
           }
         }

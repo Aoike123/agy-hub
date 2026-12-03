@@ -1,8 +1,9 @@
 import { readFileSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { ensureRunFinalOutput, readHistoryRuns, readPendingRun } from './core/history.js';
 import { runDoctor } from './core/doctor.js';
 import { migrateFromLegacyAgyCodex } from './core/migration.js';
-import { getPendingDirPath, resolveDataDir, resolvePluginRoot } from './core/paths.js';
+import { assertSafeRunId, getPendingDirPath, resolveDataDir, resolvePluginRoot } from './core/paths.js';
 import { executeRun, waitForRun } from './core/runner.js';
 import { checkAllRuntimesStatus } from './core/runtime-updater.js';
 import { installOrUpgradeBackend, removeManagedBackend } from './core/runtimes.js';
@@ -32,7 +33,7 @@ function parseArgs(argv: string[]): { flags: Record<string, string | boolean>; p
       } else {
         const key = arg.slice(2);
         const next = argv[i + 1];
-        if (next !== undefined && !next.startsWith('--')) {
+        if (!['full', 'receipt', 'json', 'refresh'].includes(key) && next !== undefined && !next.startsWith('--')) {
           flags[key] = next;
           i += 1;
         } else {
@@ -50,19 +51,52 @@ async function cmdWait(rest: string[]): Promise<number> {
   const { flags, positionals } = parseArgs(rest);
   const runId = positionals[0];
   if (!runId) {
-    process.stderr.write('Usage: agyhub wait <run_id> [--timeout 1800] [--poll-ms 250] [--full]\n');
+    process.stderr.write('Usage: agyhub wait <run_id> [--timeout seconds] [--poll-ms 250] [--full | --receipt] [--data-dir path]\n');
     return 1;
   }
-  const timeoutSec = Number(flags.timeout ?? 1800);
+  const timeoutSec = flags.timeout === undefined ? Infinity : Number(flags.timeout);
+  if (flags.timeout !== undefined && (typeof flags.timeout !== 'string' || !Number.isFinite(timeoutSec) || timeoutSec <= 0)) {
+    throw new Error('--timeout requires a positive number of seconds.');
+  }
+  const deadline = Date.now() + timeoutSec * 1000;
+  const dataDir = cliDataDir(flags);
   const pollMs = Number(flags['poll-ms'] ?? 250);
-  const responseMode = flags.full ? 'full' : 'summary';
-  const result = await waitForRun(runId, Number.isFinite(timeoutSec) ? timeoutSec : 1800, {
-    responseMode,
-    pollIntervalMs: Number.isFinite(pollMs) ? pollMs : 250,
-  });
-  process.stdout.write(JSON.stringify(result) + '\n');
-  if (result.status === 'running') return 124;
+  let result;
+  do {
+    result = await waitForRun(runId, Math.min(1800, (deadline - Date.now()) / 1000), {
+      dataDir,
+      responseMode: flags.receipt ? 'summary' : flags.full ? 'full' : undefined,
+      pollIntervalMs: Number.isFinite(pollMs) ? pollMs : 250,
+    });
+  } while (result.status === 'running' && Date.now() < deadline);
+  const output = flags.receipt ? {
+    success: result.success, run_id: result.run_id, status: result.status,
+    SESSION_ID: result.SESSION_ID, final_output_path: result.final_output_path, events_path: result.events_path,
+    ...(result.error ? { error: result.error, retryable: result.retryable, recovery_hint: result.recovery_hint } : {}),
+  } : result;
+  const expired = result.status === 'running';
+  process.stdout.write(JSON.stringify(expired ? { ...output, wait_timed_out: true } : output) + '\n');
+  if (expired) return 124;
   return result.success ? 0 : 1;
+}
+
+function cliDataDir(flags: Record<string, string | boolean>): string {
+  if (flags['data-dir'] === undefined) return resolveDataDir();
+  const dir = flags['data-dir'];
+  if (typeof dir !== 'string' || !dir.trim()) throw new Error('--data-dir requires a directory path.');
+  return resolve(dir);
+}
+
+function cmdResult(rest: string[]): number {
+  const { flags, positionals } = parseArgs(rest);
+  if (!positionals[0]) throw new Error('Usage: agyhub result <run_id> [--data-dir path]');
+  const runId = assertSafeRunId(positionals[0]);
+  const dataDir = cliDataDir(flags);
+  const record = readHistoryRuns(dataDir).find(run => run.run_id === runId) ?? readPendingRun(dataDir, runId);
+  if (!record) throw new Error(`Run not found: ${runId}`);
+  if (record.status === 'running') throw new Error(`Run ${runId} has no final result yet.`);
+  process.stdout.write(readFileSync(ensureRunFinalOutput(dataDir, record)));
+  return 0;
 }
 
 async function cmdWorker(): Promise<number> {
@@ -180,6 +214,9 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   if (cmd === 'wait') {
     return cmdWait(rest);
   }
+  if (cmd === 'result') {
+    return cmdResult(rest);
+  }
   if (cmd === 'worker') {
     return cmdWorker();
   }
@@ -207,6 +244,6 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     return 0;
   }
 
-  process.stderr.write('Usage: cli.mjs <wait|worker|migrate|runtime|doctor|--version>\n');
+  process.stderr.write('Usage: cli.mjs <wait|result|worker|migrate|runtime|doctor|--version>\n');
   return 1;
 }

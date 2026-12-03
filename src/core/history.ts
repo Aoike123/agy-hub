@@ -11,18 +11,21 @@ import {
 } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { appendJsonlRecord } from './fs-atomic.js';
+import { isCodexFeatureWarning } from '../backends/codex.js';
+import { appendJsonlRecord, atomicWriteText } from './fs-atomic.js';
 import {
   assertSafeRunId,
   getHistoryFilePath,
   getPendingDirPath,
   getRunEventsFilePath,
+  getRunFinalOutputPath,
   resolveDataDir,
 } from './paths.js';
 import type {
   BackendId,
   GatewayProtocol,
   HistoryRecord,
+  ResponseMode,
   RunStatus,
   StreamEvent,
   UsageTotals,
@@ -315,6 +318,7 @@ function normalizeHistoryRecord(raw: Record<string, unknown>): HistoryRecord {
     finished_at: normalizeString(raw.finished_at),
     duration_ms: durationMs,
     status: normalizeStatus(raw.status, eventName),
+    response_mode: raw.response_mode === 'full' || raw.response_mode === 'summary' ? raw.response_mode : undefined,
     source: normalizeString(raw.source, ''),
     backend: normalizeBackend(raw.backend),
     gateway_id: normalizeString(raw.gateway_id, 'codex-native').trim() || 'codex-native',
@@ -362,6 +366,7 @@ function mergeHistoryRecords(prev: HistoryRecord, next: HistoryRecord): HistoryR
     finished_at: pickNonEmpty(prev.finished_at, next.finished_at),
     duration_ms: next.duration_ms > 0 || isTerminal ? next.duration_ms : prev.duration_ms,
     status: isTerminal ? next.status : (next.status || prev.status),
+    response_mode: next.response_mode ?? prev.response_mode,
     source: pickNonEmpty(prev.source, next.source),
     backend: next.backend || prev.backend,
     gateway_id: pickNonEmpty(prev.gateway_id, next.gateway_id),
@@ -382,7 +387,7 @@ function mergeHistoryRecords(prev: HistoryRecord, next: HistoryRecord): HistoryR
     sandbox: pickNonEmpty(prev.sandbox, next.sandbox),
     changed_files: changedFiles,
     changed_files_count: changedCount,
-    summary: pickNonEmpty(prev.summary, next.summary),
+    summary: next.summary || prev.summary,
     error: pickNonEmpty(prev.error, next.error),
     events_file: pickNonEmpty(prev.events_file, next.events_file),
   };
@@ -762,25 +767,29 @@ function appendEventLines(snapshot: EventSnapshot, raw: string): void {
     if (events.length && seq < events[events.length - 1].seq) needsSort = true;
     const kind = normalizeString(obj.kind, normalizeString(obj.event, 'status'));
     const ts = normalizeString(obj.ts, normalizeString(obj.timestamp));
+    const text = normalizeString(obj.text);
+    const rawType = normalizeString(obj.raw_type);
+    const legacyWarning = kind === 'error' && rawType === 'item.completed:error' && isCodexFeatureWarning(text);
 
     events.push({
       seq,
       ts,
-      kind,
+      kind: legacyWarning ? 'warning' : kind,
       phase_id: normalizeString(obj.phase_id),
       duration_ms: typeof obj.duration_ms === 'number' ? obj.duration_ms : 0,
-      title: normalizeString(obj.title),
-      text: normalizeString(obj.text),
+      title: legacyWarning ? 'Codex warning' : normalizeString(obj.title),
+      text,
       command: normalizeString(obj.command),
       exit_code: typeof obj.exit_code === 'number' ? obj.exit_code : null,
-      raw_type: normalizeString(obj.raw_type),
+      raw_type: rawType,
+      ...(typeof obj.is_final_message === 'boolean' ? { is_final_message: obj.is_final_message } : {}),
     });
   }
 
   if (needsSort) events.sort((a, b) => a.seq - b.seq);
 }
 
-function readEventSnapshot(eventsPath: string): EventSnapshot | undefined {
+function readEventSnapshot(eventsPath: string, strict = false): EventSnapshot | undefined {
   try {
     const { size, mtimeMs, ino } = statSync(eventsPath);
     let snapshot = eventCache.get(eventsPath);
@@ -816,6 +825,7 @@ function readEventSnapshot(eventsPath: string): EventSnapshot | undefined {
     return snapshot;
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') eventCache.delete(eventsPath);
+    else if (strict) throw err;
     return undefined;
   }
 }
@@ -823,6 +833,36 @@ function readEventSnapshot(eventsPath: string): EventSnapshot | undefined {
 export function readRunEvents(dataDir: string, runId: string): StreamEvent[] {
   const path = getRunEventsFilePath(resolve(dataDir), runId);
   return readEventSnapshot(path)?.events.slice() ?? [];
+}
+
+function readLegacyFinalMessages(dataDir: string, runId: string): string {
+  const saved = readEventSnapshot(getRunEventsFilePath(dataDir, runId), true);
+  if (!saved) return '';
+  // A completed legacy JSONL file can end without a newline.
+  const snapshot = saved.remainder.length ? { ...saved, events: saved.events.slice() } : saved;
+  if (snapshot !== saved) appendEventLines(snapshot, saved.remainder.toString('utf8'));
+  const messages = snapshot.events.filter(event => event.kind === 'message');
+  const finals = messages.filter(event => event.is_final_message === true
+    || (event.is_final_message === undefined && ['final', 'result', 'turn.completed'].includes(event.raw_type)));
+  // Older streams lack a final-message flag. Keep their recorded message text in order.
+  const selected = finals.length ? finals : messages.filter(event => event.is_final_message !== false);
+  return selected.map(event => event.text).join('\n\n');
+}
+
+export function ensureRunFinalOutput(
+  dataDir: string,
+  record: Pick<HistoryRecord, 'run_id' | 'status' | 'summary'>,
+): string {
+  if (record.status === 'running') throw new Error('Final output is available after the run finishes.');
+  const path = getRunFinalOutputPath(dataDir, record.run_id);
+  const existing = statSync(path, { throwIfNoEntry: false });
+  if (existing) {
+    if (!existing.isFile()) throw new Error(`Expected final output file at ${path}`);
+  } else {
+    const output = record.summary || readLegacyFinalMessages(dataDir, record.run_id);
+    atomicWriteText(path, output, 0o600);
+  }
+  return path;
 }
 
 function snapshotWorkedBlocks(snapshot: EventSnapshot): WorkedBlock[] {
@@ -1084,6 +1124,7 @@ export class RunStreamRecorder {
   started = false;
   finished = false;
   durationMs = 0;
+  responseMode?: ResponseMode;
 
   source = 'delegate';
   backend: BackendId = 'codex';
@@ -1152,6 +1193,7 @@ export class RunStreamRecorder {
     isContinuation?: boolean;
     conversationId?: string;
     title?: string;
+    responseMode?: ResponseMode;
   }): void {
     if (this.started) return;
     this.started = true;
@@ -1159,6 +1201,7 @@ export class RunStreamRecorder {
     this.phaseStartMono = performance.now();
 
     this.source = params.source || 'delegate';
+    this.responseMode = params.responseMode;
     this.backend = params.backend;
     this.gatewayId = params.gatewayId;
     this.protocol = params.protocol;
@@ -1184,6 +1227,7 @@ export class RunStreamRecorder {
       finished_at: '',
       duration_ms: 0,
       status: 'running',
+      response_mode: this.responseMode,
       source: this.source,
       backend: this.backend,
       gateway_id: this.gatewayId,
@@ -1230,6 +1274,7 @@ export class RunStreamRecorder {
     command?: string;
     exit_code?: number | null;
     raw_type?: string;
+    is_final_message?: boolean;
   }): StreamEvent {
     this.seq += 1;
     const ev: StreamEvent = {
@@ -1243,6 +1288,7 @@ export class RunStreamRecorder {
       command: params.command ?? '',
       exit_code: params.exit_code ?? null,
       raw_type: params.raw_type ?? params.kind,
+      ...(params.is_final_message !== undefined ? { is_final_message: params.is_final_message } : {}),
     };
     this.appendEventRecord(ev as unknown as Record<string, unknown>);
     return ev;
@@ -1274,15 +1320,15 @@ export class RunStreamRecorder {
     sessionId?: string;
     changedFiles?: string[];
     summary?: string;
+    finalOutput?: string;
     error?: string;
   }): void {
     if (this.finished) return;
-    this.finished = true;
 
     const changedFiles = params.changedFiles ?? [];
     const durationMs = Math.max(0, Math.round(performance.now() - this.startedMono));
     const finishedAt = utcIsoNow();
-    const effectiveSummary = params.summary ?? '';
+    const effectiveSummary = params.finalOutput ?? (params.summary || readLegacyFinalMessages(this.dataDir, this.runId));
     const derivedTitle = this.titleSource === 'explicit'
       ? this.title
       : (firstSentenceSummary(effectiveSummary, 60) || this.title);
@@ -1297,6 +1343,7 @@ export class RunStreamRecorder {
       finished_at: finishedAt,
       duration_ms: durationMs,
       status: params.status,
+      response_mode: this.responseMode,
       source: this.source,
       backend: this.backend,
       gateway_id: this.gatewayId,
@@ -1322,7 +1369,10 @@ export class RunStreamRecorder {
       ...(this.hasUsage ? { usage: this.usageTotals } : {}),
     };
 
+    const path = getRunFinalOutputPath(this.dataDir, this.runId);
+    atomicWriteText(path, effectiveSummary, 0o600);
     appendJsonlRecord(this.historyPath, finishedRecord);
+    this.finished = true;
     this.appendEventRecord(finishedRecord);
   }
 }

@@ -8,4 +8,4 @@
    - 源码调研 / 风险排查 / 只读 Code Review 传 `sandbox="read-only"`；
    - 编码 / 修复 / 局部验收闭环传 `sandbox="workspace-write"`；
    - 追问与返工传入 `SESSION_ID`。
-4. **零轮询等待**：长任务通过 `delegate_start` + `node <PLUGIN_ROOT>/bin/run-node.cjs <PLUGIN_ROOT>/dist/cli.mjs wait <run_id>` 等待完成。
+4. **等待与错误处理**：主控调用 `delegate_start`，后台执行一次 `wait_command`，收到 `task_id` 后等待宿主退出通知。供应商因策略拒绝时停止，不重试、不改派。保留明确指定的引擎与职责。

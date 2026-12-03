@@ -1,0 +1,103 @@
+const assert = require('node:assert/strict');
+const { execFile, spawn } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { createInterface } = require('node:readline');
+const { once } = require('node:events');
+const { pathToFileURL } = require('node:url');
+const { promisify } = require('node:util');
+const test = require('node:test');
+
+const exec = promisify(execFile);
+const repo = path.resolve(__dirname, '..');
+
+test('MCP background wait command survives shell quoting and returns a receipt; CLI result preserves bytes', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy hub's cli-"));
+  const dataDir = path.join(root, "agent's data");
+  const cli = path.join(root, 'dist', 'cli.mjs');
+  const release = path.join(root, 'continue');
+  const pkg = path.join(dataDir, 'runtimes', 'codex', 'node_modules', '@openai', 'codex');
+  fs.mkdirSync(path.dirname(cli), { recursive: true });
+  fs.writeFileSync(cli, 'import ' + JSON.stringify(pathToFileURL(path.join(repo, 'dist', 'cli.mjs')).href) + ';\n');
+  fs.mkdirSync(pkg, { recursive: true });
+  fs.writeFileSync(path.join(pkg, 'package.json'), JSON.stringify({ bin: 'fixture.cjs' }));
+  fs.writeFileSync(path.join(pkg, 'fixture.cjs'), `
+    const fs = require('node:fs');
+    let input = '';
+    process.stdin.setEncoding('utf8').on('data', chunk => input += chunk).on('end', () => {
+      const { report, release } = JSON.parse(input);
+      // Keep the run active until the separate bounded waiter has expired.
+      const watcher = fs.watch(require('node:path').dirname(release), finish);
+      const deadline = setTimeout(() => { watcher.close(); process.exitCode = 3; }, 15000);
+      function finish() {
+        if (!fs.existsSync(release)) return;
+        watcher.close();
+        clearTimeout(deadline);
+        for (const event of [
+          { type: 'thread.started', thread_id: 'fixture-session' },
+          { type: 'item.completed', item: { type: 'agent_message', phase: 'commentary', text: 'Still working' } },
+          { type: 'item.completed', item: { type: 'agent_message', phase: 'final_answer', text: report } },
+          { type: 'turn.completed' },
+        ]) console.log(JSON.stringify(event));
+      }
+      finish();
+    });
+  `);
+  const env = {
+    ...process.env, AGY_HUB_PLUGIN_ROOT: root, AGY_HUB_DATA_DIR: dataDir,
+    AGY_HUB_CODEX_BIN: '', CODEX_BIN: '', AGY_HUB_DISABLE_AUTO_PULL: '1',
+    CODEX_HOME: path.join(root, 'fixture-home'),
+  };
+  const server = spawn(process.execPath, [path.join(repo, 'dist', 'mcp', 'server.mjs')], {
+    cwd: root, env, windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'],
+  });
+  const closed = once(server, 'close');
+  t.after(async () => {
+    fs.writeFileSync(release, '');
+    server.stdin.end();
+    await closed;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const lines = createInterface({ input: server.stdout });
+  const startedLine = once(lines, 'line');
+  const report = ' \t审查结果 🧪\r\n' + 'Unicode Ω.\r\n'.repeat(240) + '  \r\n\r\n';
+  server.stdin.write(JSON.stringify({
+    jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'delegate_start', arguments: {
+      PROMPT: JSON.stringify({ report, release }), cd: root, backend: 'codex', sandbox: 'read-only', response_mode: 'full',
+    } },
+  }) + '\n');
+  const [line] = await startedLine;
+  const started = JSON.parse(line).result.structuredContent;
+  assert.equal(started.status, 'running', started.error);
+  assert.match(started.wait_command, /--receipt/);
+  const options = { cwd: os.tmpdir(), env: { ...env, AGY_HUB_DATA_DIR: path.join(root, 'other') },
+    encoding: 'buffer', windowsHide: true, timeout: 10000 };
+  const command = process.platform === 'win32'
+    ? ['powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', started.wait_command]]
+    : ['/bin/sh', ['-c', started.wait_command]];
+
+  // This is the same single background waiter a host registers. It must not include the report.
+  const waiting = exec(command[0], command[1], options);
+  const bounded = exec(process.execPath, [cli, 'wait', started.run_id, '--timeout', '0.1', '--data-dir', dataDir], options);
+  await assert.rejects(bounded, (err) => {
+    assert.equal(err.code, 124);
+    assert.equal(JSON.parse(err.stdout).status, 'running');
+    assert.equal(JSON.parse(err.stdout).wait_timed_out, true);
+    return true;
+  });
+  fs.writeFileSync(release, '');
+  const receipt = JSON.parse((await waiting).stdout);
+  assert.equal(receipt.status, 'completed', receipt.error);
+  assert.equal(receipt.run_id, started.run_id);
+  assert.equal(receipt.SESSION_ID, 'fixture-session');
+  assert.equal(receipt.final_output_path, started.final_output_path);
+  assert.equal(receipt.agent_messages, undefined);
+  assert.ok(!JSON.stringify(receipt).includes('审查结果'));
+  assert.deepEqual(fs.readFileSync(receipt.final_output_path), Buffer.from(report));
+
+  const result = await exec(process.execPath, [cli, 'result', started.run_id, '--data-dir', dataDir], options);
+  assert.deepEqual(result.stdout, Buffer.from(report));
+  const inherited = await exec(process.execPath, [cli, 'wait', started.run_id, '--data-dir', dataDir], options);
+  assert.equal(JSON.parse(inherited.stdout).agent_messages, report);
+});

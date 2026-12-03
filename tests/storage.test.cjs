@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const { spawn, spawnSync } = require('node:child_process');
-const { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
+const { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { once } = require('node:events');
@@ -87,6 +87,57 @@ test('history keeps append order for same-second turns and sorts mixed timestamp
   assert.deepEqual(session.runs.map(turn => turn.run_id), ids);
   assert.equal(session.latest_run_id, 'turn-b');
   assert.deepEqual(computeStats(runs).recent_runs.map(turn => turn.run_id), ids.slice().reverse());
+});
+
+test('finalization publishes the exact Markdown before terminal history, including on retry', async (t) => {
+  const { RunStreamRecorder, readHistoryRuns } = await import('../dist/core/history.js');
+  const { getRunFinalOutputPath } = await import('../dist/core/paths.js');
+  const dir = fixture(t);
+  const recorder = new RunStreamRecorder({ dataDir: dir, runId: 'artifact' });
+  try {
+    recorder.start({ prompt: 'fixture', cd: dir, source: 'delegate', backend: 'codex', gatewayId: 'fixture',
+      protocol: 'native-oauth', mode: 'posix', model: '', reasoningEffort: '', sandbox: 'read-only', responseMode: 'full' });
+    const path = getRunFinalOutputPath(dir, recorder.runId);
+    const output = '  保留空白\r\n\r\n```js\r\n' + 'a'.repeat(64000) + '\r\n```\n\n';
+    const result = { status: 'completed', finalOutput: output, summary: 'preview' };
+    mkdirSync(path);
+    assert.throws(() => recorder.finish(result));
+    assert.equal(readHistoryRuns(dir)[0].status, 'running');
+    rmSync(path, { recursive: true });
+    recorder.finish(result);
+    assert.equal(path, join(dir, 'runs', 'artifact.final.md'));
+    assert.deepEqual(readFileSync(path), Buffer.from(output));
+    const [record] = readHistoryRuns(dir);
+    assert.equal(record.response_mode, 'full');
+    assert.equal(record.status, 'completed');
+    assert.equal(record.summary, output);
+    assert.throws(() => getRunFinalOutputPath(dir, '../outside'), /Invalid run_id/);
+  } finally {
+    recorder.close();
+  }
+});
+
+test('old terminal runs restore saved summaries or assistant messages and empty failures', async (t) => {
+  const { ensureRunFinalOutput } = await import('../dist/core/history.js');
+  const dir = fixture(t);
+  const archived = { run_id: 'archived', status: 'completed', summary: '\n  Archived Ω\r\n\n' };
+  const saved = ensureRunFinalOutput(dir, archived);
+  assert.equal(readFileSync(saved, 'utf8'), archived.summary);
+  ensureRunFinalOutput(dir, { ...archived, summary: 'stale description' });
+  assert.equal(readFileSync(saved, 'utf8'), archived.summary);
+
+  const events = [
+    { kind: 'message', text: 'Progress', is_final_message: false },
+    { kind: 'command_output', text: 'Tool result' },
+    { kind: 'message', text: '  最终答复\n\n', is_final_message: true },
+  ];
+  writeFileSync(join(dir, 'runs', 'streamed.jsonl'), events.map(event => JSON.stringify(event)).join('\n'));
+  const partial = ensureRunFinalOutput(dir, { run_id: 'streamed', status: 'timeout', summary: '' });
+  assert.equal(readFileSync(partial, 'utf8'), '  最终答复\n\n');
+  const empty = ensureRunFinalOutput(dir, { run_id: 'failed', status: 'error', summary: '' });
+  assert.equal(readFileSync(empty).length, 0);
+  assert.throws(() => ensureRunFinalOutput(dir, { run_id: 'live', status: 'running', summary: '' }), /finishes/);
+  assert.equal(existsSync(join(dir, 'runs', 'live.final.md')), false);
 });
 
 test('migration retries when the legacy data arrives after a prior empty check', async (t) => {

@@ -21,8 +21,8 @@
 
 - **100% 纯 TypeScript / Node >= 20 ESM**：零 Python、零 `uv`、零第三方运行时依赖，直接基于 Node 内置 API 与 Antigravity Sidecar 运行。
 - **零浪费反重力流量调度**：
-  - 优先零轮询异步等待：使用 `node bin/run-node.cjs dist/cli.mjs wait <run_id>`（或 `invoke_subagent(TypeName="self", Model="flash_lite")`），进程退出即原生唤醒。
-  - 精简 `rules/AGENTS.md` + 默认 `response_mode="summary"`（<= 1500 字符），严控主上下文膨胀。
+  - 主控直接调用 `delegate_start`，每个 run 仅在宿主后台执行一次返回的 `wait_command`。收到 `task_id` 后等待退出通知，禁止用 `schedule`、`manage_task`、重复 wait 或心跳轮询。
+  - 默认等待至终态，输出短 JSON 收据。完整答复可从 `final_output_path` 或 `node bin/run-node.cjs dist/cli.mjs result <run_id>` 读取，旧记录也可用该命令。只有宿主限制需要代传时才使用轻量代理，代理只回传 `run_id`、`SESSION_ID`、`final_output_path`。
   - **Sidecar 直连派活（Direct Composer）**：支持在侧边栏直接向子代理发任务，彻底绕过反重力主模型 Token 消耗。
 - **职责管理面板（`Roles` 标签页）**：
   - 自由增删、排序与开关每一条职责规则（内置 4 套预设：`balanced`、`max-offload`、`conservative`、`dual-engine`）。
@@ -63,12 +63,13 @@ curl -fsSL https://raw.githubusercontent.com/Aoike123/agy-hub/main/scripts/insta
 
 - MCP 服务名：`agy-hub`
   - `delegate` — 同步/汇总委派执行
-  - `delegate_start` — 立即返回 `run_id`，配合 `cli.mjs wait` 零轮询唤醒
-  - `delegate_wait` — 阻塞等待运行结束
+  - `delegate_start` — 提交任务，保留返回的 `run_id` 和 `wait_command`
+  - `delegate_wait` — 无终端且该 run 尚无后台 waiter 时的阻塞等待
   - `delegate_doctor` — 双 CLI、网关与路径门禁全量自检
   - `delegate_stats` — 按来源、引擎、网关统计调用耗时与 Token
 - 钩子：`agy-hub-path-guard`（仓库默认 `enabled: false`，可在面板开关并同步 `strict_guard` Glob）
-- 内置 Skills：`/delegate`、`/dsh`、`/codex`、`/teamwork`
+- 调度规则保留明确指定的 `backend` 和职责。供应商策略拒绝时停止并报告原因，禁止重试、改写提示规避或换引擎。可恢复的技术故障依据 `recovery_hint` 在原路由处理。
+- 内置 Skill 为 `agy-hub`，含派单、DSH、Codex 和多工作树协作参考。
 
 ---
 

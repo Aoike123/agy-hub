@@ -9,7 +9,7 @@ import type {
 } from '../core/types.js';
 
 export interface CanonicalEvent {
-  kind: 'step' | 'command' | 'command_output' | 'message' | 'reconnect' | 'error' | 'status';
+  kind: 'step' | 'command' | 'command_output' | 'message' | 'reconnect' | 'warning' | 'error' | 'status';
   title?: string;
   text?: string;
   command?: string;
@@ -27,6 +27,7 @@ export interface ParsedLineOutput {
   events: CanonicalEvent[];
   errors: string[];
   finalMessages: string[];
+  finalOutput?: string;
 }
 
 export interface PreparedIsolation {

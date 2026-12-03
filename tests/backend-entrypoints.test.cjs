@@ -14,6 +14,42 @@ function tempDir(t) {
   return dir;
 }
 
+test('Codex feature notices remain warnings in live output and older saved transcripts', async t => {
+  const { codexAdapter } = await import('../dist/backends/codex.js');
+  const { createAdapterStreamState } = await import('../dist/backends/base.js');
+  const { getRunDetail } = await import('../dist/core/history.js');
+  const notice = 'Under-development features enabled: prefer_mxc. Under-development features are incomplete and may behave unpredictably.';
+  const messages = [notice, 'Failed to configure the sandbox.'];
+  const live = messages.map(message => codexAdapter.parseStreamLine(JSON.stringify({
+    type: 'item.completed', item: { type: 'error', message },
+  }), createAdapterStreamState()).events[0]);
+  assert.deepEqual(live.map(e => e.kind), ['warning', 'error']);
+  const dir = tempDir(t);
+  fs.mkdirSync(path.join(dir, 'runs'));
+  const legacy = live.map((e, i) => ({ ...e, seq: i + 1, kind: 'error', title: 'Item error' }));
+  legacy.push({ ...legacy[0], seq: 3, raw_type: 'turn.failed' });
+  const file = path.join(dir, 'runs', 'audit.jsonl');
+  const original = legacy.map(e => JSON.stringify(e)).join('\n') + '\n';
+  fs.writeFileSync(file, original);
+  const { events } = getRunDetail(dir, 'audit', 0, { lite: true });
+  assert.deepEqual(events.map(e => e.kind), ['warning', 'error', 'error']);
+  assert.equal(events[0].text, notice);
+  assert.equal(fs.readFileSync(file, 'utf8'), original);
+});
+
+test('waiting on an older provider refusal does not recommend resubmitting it', async t => {
+  const { waitForRun } = await import('../dist/core/runner.js');
+  const dir = tempDir(t);
+  const run = { run_id: 'declined', event: 'run.finished', status: 'error', error: 'This content was flagged for possible cybersecurity risk.' };
+  fs.mkdirSync(path.join(dir, 'runs'));
+  fs.writeFileSync(path.join(dir, 'history.jsonl'), JSON.stringify(run) + '\n');
+  fs.writeFileSync(path.join(dir, 'runs', 'declined.result.json'), JSON.stringify({ retryable: true, recovery_hint: 'Retry' }));
+  const result = await waitForRun(run.run_id, 1, { dataDir: dir });
+  assert.equal(result.error, run.error);
+  assert.equal(result.retryable, false);
+  assert.match(result.recovery_hint, /provider declined/i);
+});
+
 test('MCP rejects incomplete tasks before recording them and refuses new work on an outdated connection', async t => {
   const { createAgyHubMcpServer } = await import('../dist/mcp/server.js');
   const root = tempDir(t);

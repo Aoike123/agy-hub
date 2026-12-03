@@ -80,6 +80,10 @@ export function turnToHistoryFallback(turn: SessionTurnNode): HistoryRecord {
     duration_ms: turn.duration_ms,
     status: turn.status,
     source: turn.source,
+    backend: turn.backend,
+    gateway_id: turn.gateway_id,
+    protocol: turn.protocol,
+    responsibility_id: turn.responsibility_id,
     title: turn.title,
     prompt_preview: turn.prompt_preview,
     cd: turn.cd || '',
@@ -100,10 +104,16 @@ export function turnToHistoryFallback(turn: SessionTurnNode): HistoryRecord {
   };
 }
 
+function getTurnRecord(turn: SessionTurnNode, detail?: CachedRunDetail): HistoryRecord {
+  const cached = detail?.run;
+  if (!cached || (cached.status === 'running' && turn.status !== 'running')) return turnToHistoryFallback(turn);
+  return cached;
+}
+
 export function getSelectedRunRecord(state: AppState): HistoryRecord | undefined {
   const turnFallback = findSelectedTurn(state);
   const cached = state.selectedRunId ? state.detailCache.get(state.selectedRunId) : undefined;
-  return cached?.run ?? (turnFallback ? turnToHistoryFallback(turnFallback) : undefined);
+  return turnFallback ? getTurnRecord(turnFallback, cached) : cached?.run;
 }
 
 export function getReviewRunRecord(state: AppState): HistoryRecord | undefined {
@@ -479,11 +489,12 @@ function renderSingleEvent(
     return renderReasoning(runId, ev, state, t, isRunning);
   }
 
-  if (ev.kind === 'reconnect') {
+  if (ev.kind === 'reconnect' || ev.kind === 'warning') {
+    const message = ev.text || ev.title || '';
     return {
-      key: `ev:${runId}:reconn:${ev.seq}`,
-      sig: `${ev.text || ''}`,
-      html: `<div class="stream-banner is-warn" data-testid="stream-reconnect">${esc(ev.text || ev.title || '')}</div>`,
+      key: `ev:${runId}:${ev.kind}:${ev.seq}`,
+      sig: message,
+      html: `<div class="stream-banner is-warn" data-testid="stream-${ev.kind}">${esc(message)}</div>`,
     };
   }
 
@@ -534,38 +545,12 @@ function appendTurnStreamItems(
   const turnRunning = turnRun.status === 'running';
   const events = turnCached?.events ?? [];
   const workedBlocks = turnCached?.workedBlocks ?? [];
-  if (turnCached?.error && events.length === 0 && workedBlocks.length === 0) {
+  if (turnRun.prompt_preview && events.length === 0 && workedBlocks.length === 0) {
     items.push({
-      key: `turn-err:${turnRun.run_id}`,
-      sig: turnCached.error,
-      html: `<div class="stream-banner is-crit" data-testid="stream-error">${esc(turnCached.error)}</div>`,
+      key: `fb:${turnRun.run_id}:prompt`,
+      sig: `${turnRun.prompt_preview}:${state.lang}`,
+      html: `<div class="stream-prompt" data-testid="stream-prompt"><div class="stream-prompt-text md-body">${formatMessageMarkdownHtml(turnRun.prompt_preview, t('copyCmd'))}</div></div>`,
     });
-    return;
-  }
-
-  if (events.length === 0 && workedBlocks.length === 0) {
-    if (turnRun.prompt_preview) {
-      items.push({
-        key: `fb:${turnRun.run_id}:prompt`,
-        sig: `${turnRun.prompt_preview}:${state.lang}`,
-        html: `<div class="stream-prompt" data-testid="stream-prompt"><div class="stream-prompt-text md-body">${formatMessageMarkdownHtml(turnRun.prompt_preview, t('copyCmd'))}</div></div>`,
-      });
-    }
-    if (turnRun.error) {
-      items.push({
-        key: `fb:${turnRun.run_id}:err`,
-        sig: turnRun.error,
-        html: `<div class="stream-banner is-crit" data-testid="stream-error">${esc(turnRun.error)}</div>`,
-      });
-    }
-    if (turnRun.summary) {
-      items.push({
-        key: `fb:${turnRun.run_id}:msg`,
-        sig: `${turnRun.summary}:${state.lang}`,
-        html: `<div class="stream-response" data-testid="stream-message"><div class="stream-lbl">${esc(t('responseLabel'))}</div><div class="stream-message md-body">${formatMessageMarkdownHtml(turnRun.summary, t('copyCmd'))}</div></div>`,
-      });
-    }
-    return;
   }
 
   const blockByStart = new Map<number, WorkedBlock>();
@@ -597,12 +582,26 @@ function appendTurnStreamItems(
   }
   if (draft) {
     items.splice(draft.index, 0, renderResponse(turnRun.run_id, draft.seq, draft.latest, state, t));
+  } else if (turnRun.summary && !events.some((ev) => ev.kind === 'message')) {
+    items.push({
+      key: `fb:${turnRun.run_id}:msg`,
+      sig: `${turnRun.summary}:${state.lang}`,
+      html: `<div class="stream-response" data-testid="stream-message"><div class="stream-lbl">${esc(t('responseLabel'))}</div><div class="stream-message md-body">${formatMessageMarkdownHtml(turnRun.summary, t('copyCmd'))}</div></div>`,
+    });
+  }
+  if (turnRun.error && !turnRunning && turnRun.status !== 'completed' &&
+      !events.some((ev) => ev.kind === 'error' && (ev.text || ev.title) === turnRun.error)) {
+    items.push({
+      key: `outcome:${turnRun.run_id}`,
+      sig: turnRun.error,
+      html: `<div class="stream-banner is-crit" data-testid="stream-error">${esc(turnRun.error)}</div>`,
+    });
   }
   if (turnCached?.error) {
     items.push({
       key: `turn-err:${turnRun.run_id}`,
       sig: `warn:${turnCached.error}`,
-      html: `<div class="stream-banner is-warn" data-testid="stream-error">${esc(turnCached.error)}</div>`,
+      html: `<div class="stream-banner is-warn" data-testid="detail-load-error">${esc(turnCached.error)}</div>`,
     });
   }
 }
@@ -699,7 +698,7 @@ export function buildDetailStreamItems(state: AppState, t: Translator): {
 
   const sess = findSelectedSession(state);
   const turns: HistoryRecord[] = sess && sess.runs.length > 0
-    ? sess.runs.map((turn) => state.detailCache.get(turn.run_id)?.run ?? turnToHistoryFallback(turn))
+    ? sess.runs.map((turn) => getTurnRecord(turn, state.detailCache.get(turn.run_id)))
     : [run];
   const latestRun = turns[turns.length - 1] ?? run;
   const cachedLatest = state.detailCache.get(latestRun.run_id);
@@ -755,9 +754,8 @@ export function buildDetailStreamItems(state: AppState, t: Translator): {
     ? `<button type="button" class="sid-copy-btn conv-chip${convInfo.isCurrent ? ' is-current' : ''}" data-testid="detail-conv-chip" data-copy-text="${esc(convInfo.rootId || runCid)}" data-copy-key="${esc(convCopyKey)}" data-copied="${state.copiedKey === convCopyKey ? 'true' : 'false'}" title="${esc(`${t('agyConvChipLabel')}: ${convInfo.title} (${runCid})`)}">${CHAT_SVG}<span class="ellipsis conv-chip-title">${esc(convInfo.title)}</span>${convInfo.isCurrent ? `<span class="conv-cur-pill">${esc(t('agyCurrentBadge'))}</span>` : ''}</button>`
     : '';
 
-  const durHtml = runningTurn
-    ? `<span class="meta-item">${liveDurSpan(runningTurn, finishedSumMs, state.lang)}</span>`
-    : `<span class="meta-item">${liveDurSpan({ status: 'completed', duration_ms: finishedSumMs }, 0, state.lang)}</span>`;
+  const durLabel = turns.length > 1 ? esc(t('totalDuration')) + ' ' : '';
+  const durHtml = `<span class="meta-item">${durLabel}${liveDurSpan(runningTurn ?? undefined, finishedSumMs, state.lang)}</span>`;
   const introKey = `intro:${sess?.session_key || latestRun.run_id}`;
   const introHtml = [
     '<div class="detail-intro">',
@@ -775,12 +773,14 @@ export function buildDetailStreamItems(state: AppState, t: Translator): {
     },
   ];
 
-  for (const turnRun of turns) {
+  for (const [idx, turnRun] of turns.entries()) {
+    if (turns.length > 1) {
+      const html = `<h2 class="stream-turn-heading"><strong>${esc(t('turnLabel', idx + 1))}</strong><span>${esc(fmtRunStatus(turnRun.status, state.lang))}</span>${liveDurSpan(turnRun, 0, state.lang)}</h2>`;
+      items.push({ key: `turn:${turnRun.run_id}`, sig: html, html });
+    }
     appendTurnStreamItems(items, turnRun, state.detailCache.get(turnRun.run_id), state, t);
-  }
-
-  if (runningTurn) {
-    const runEvents = state.detailCache.get(runningTurn.run_id)?.events ?? [];
+    if (turnRun.status !== 'running') continue;
+    const runEvents = state.detailCache.get(turnRun.run_id)?.events ?? [];
     const meaningful = runEvents.filter((ev) => !isLifecycleNoiseEvent(ev));
     const lastEv = meaningful[meaningful.length - 1];
     const pendingCmd = lastEv && lastEv.kind === 'command'
@@ -788,18 +788,19 @@ export function buildDetailStreamItems(state: AppState, t: Translator): {
       : '';
     if (pendingCmd) {
       items.push({
-        key: `live-indicator:${runningTurn.run_id}`,
+        key: `live-indicator:${turnRun.run_id}`,
         sig: `cmd:${pendingCmd}:${state.lang}`,
-        html: `<div class="stream-live-indicator" data-testid="live-indicator"><span class="ring-pulse" aria-hidden="true"></span><span class="live-ind-label">${esc(t('runningCmdLive'))}</span><code class="mono ellipsis">${esc(pendingCmd)}</code><span class="dim live-ind-dur">${liveDurSpan(runningTurn, 0, state.lang)}</span></div>`,
+        html: `<div class="stream-live-indicator" data-testid="live-indicator"><span class="ring-pulse" aria-hidden="true"></span><span class="live-ind-label">${esc(t('runningCmdLive'))}</span><code class="mono ellipsis">${esc(pendingCmd)}</code><span class="dim live-ind-dur">${liveDurSpan(turnRun, 0, state.lang)}</span></div>`,
       });
     } else {
       items.push({
-        key: `live-indicator:${runningTurn.run_id}`,
+        key: `live-indicator:${turnRun.run_id}`,
         sig: `thinking:${state.lang}`,
-        html: `<div class="stream-live-indicator" data-testid="live-indicator"><span class="ring-pulse" aria-hidden="true"></span><span class="live-ind-label">${esc(t('thinkingLive'))}</span><span class="dim live-ind-dur">${liveDurSpan(runningTurn, 0, state.lang)}</span></div>`,
+        html: `<div class="stream-live-indicator" data-testid="live-indicator"><span class="ring-pulse" aria-hidden="true"></span><span class="live-ind-label">${esc(t('thinkingLive'))}</span><span class="dim live-ind-dur">${liveDurSpan(turnRun, 0, state.lang)}</span></div>`,
       });
     }
-  } else if (items.length === 1) {
+  }
+  if (items.length === 1) {
     items.push({
       key: `fb:${latestRun.run_id}:empty`,
       sig: state.lang,
@@ -835,7 +836,8 @@ export function renderDetailHeader(state: AppState, t: Translator): string {
   }
 
   const sess = findSelectedSession(state);
-  const status = sess?.status || run.status;
+  const hasRunningTurn = sess?.runs.some((turn) => getTurnRecord(turn, state.detailCache.get(turn.run_id)).status === 'running');
+  const status = hasRunningTurn ? 'running' : run.status;
   const statusLiveCls =
     status === 'error' || status === 'cancelled'
       ? 'live err'

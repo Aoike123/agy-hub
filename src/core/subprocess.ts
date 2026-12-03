@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
 
 export interface SubprocessResult {
@@ -62,6 +62,25 @@ export function killProcessTree(pid: number | undefined): void {
       // already exited
     }
   }
+}
+
+// A descendant can inherit stdout/stderr after the process we launched exits.
+// Give buffered writes time to drain, then send EOF so readline emits its final line.
+export function drainAfterExit(child: ChildProcess, onExit: () => void): void {
+  let drainTimer: NodeJS.Timeout | undefined;
+  child.once('exit', () => {
+    onExit();
+    drainTimer = setTimeout(() => {
+      for (const output of [child.stdout, child.stderr]) {
+        if (output && !output.destroyed) {
+          output.push(null);
+          output.destroy();
+        }
+      }
+    }, 500);
+    drainTimer.unref();
+  });
+  child.once('close', () => clearTimeout(drainTimer));
 }
 
 export function runSubprocess(
@@ -129,6 +148,7 @@ export function runSubprocess(
       killProcessTree(child.pid);
       setTimeout(() => finalize(null), 150).unref();
     }, timeoutMs);
+    drainAfterExit(child, () => clearTimeout(timer));
 
     child.stdout?.on('data', (chunk: Buffer) => {
       if (stdoutLen < maxBytes) {
