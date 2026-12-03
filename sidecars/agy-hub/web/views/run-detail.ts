@@ -1105,10 +1105,10 @@ export function renderDetailFooter(state: AppState, t: Translator): string {
     : '';
 
   const doc = state.doctor?.defaults;
-  const panelWins = (doc?.param_priority || 'panel') === 'panel';
+  const lockEffort = Boolean(doc?.lock_reasoning_effort && doc?.reasoning_effort);
   const effectiveModel = state.followupModel || run.model || doc?.model || '';
-  const effectiveEffort = state.followupEffort || (panelWins && doc?.reasoning_effort
-    ? doc.reasoning_effort
+  const effectiveEffort = state.followupEffort || (lockEffort
+    ? doc!.reasoning_effort
     : (run.reasoning_effort || doc?.reasoning_effort || ''));
   const effectiveSandbox = action === 'review'
     ? 'read-only'
@@ -1162,7 +1162,7 @@ export function renderDetailFooter(state: AppState, t: Translator): string {
       ].join('')
     : '';
 
-  const lockActive = Boolean(panelWins && doc?.reasoning_effort && state.followupEffort && state.followupEffort !== doc.reasoning_effort);
+  const lockActive = Boolean(lockEffort && state.followupEffort && state.followupEffort !== doc?.reasoning_effort);
   const composerPlaceholder = isRunning ? t('composerBusy')
     : action === 'retry' ? t('composerPhRetry') : t('composerPhResume');
   const confirmingCancel = state.cancelConfirmRunId === run.run_id;
