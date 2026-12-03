@@ -5,80 +5,49 @@
 <h1 align="center">Agy Hub</h1>
 
 <p align="center">
-  <strong>纯 TypeScript · 零运行时依赖 · 面向 Antigravity 2.0 的双引擎并发子代理枢纽</strong>
+  <strong>让 Antigravity 主助手专注交互与视觉，把复杂疑难、长链排障与代码审查流畅分给 Codex 和 DeepSeek 等模型并行完成</strong>
 </p>
 
 <p align="center">
   <a href="docs/README_EN.md">English</a> ·
-  <a href="docs/WORKFLOWS.md">工作流与分工指南</a> ·
-  <a href="docs/REFERENCE.md">CLI / MCP 与配置参考</a> ·
+  <a href="docs/WORKFLOWS.md">实用玩法</a> ·
   <a href="CHANGELOG.md">更新日志</a> ·
+  <a href="docs/REFERENCE.md">进阶与开发者参考</a> ·
   <a href="https://github.com/Aoike123/agy-hub/releases">Releases</a>
 </p>
 
 ---
 
-## 核心定位
+## 它能帮你解决什么问题
 
-**Agy Hub (`agy-hub`)** 不代理、不劫持 Antigravity 的主对话流量——主控继续原汁原味使用自身模型、界面交互与实时浏览器工具；当任务涉及复杂疑难 Bug 攻坚、并发竞态定位、跨模块后端实现或全仓深度审计时，主控按职责矩阵通过 `agy-hub` MCP 与零轮询 CLI，将子任务精准委派给并发就绪的 **Codex CLI** 与 **精简无头 DSH CLI**。
+使用 Antigravity 2.0 日常开发时，很多时候并不想所有活都挤在主模型一个对话里消耗额度：
+
+- **把额度花在刀刃上**：Antigravity 原生主对话、界面布局与浏览器预览保持不变；真正费上下文或偏硬核的后端排障、并发定位、代码审查与大仓库检索，按你的分工方案自动分给更合适的模型。
+- **双引擎并发，不再互相排队**：同时接入 **OpenAI Codex** 与 **DSH**（可挂 DeepSeek、Claude 或任意 OpenAI 兼容服务商），不同任务与不同服务商之间互不阻塞、独立运行。
+- **侧边栏直连派活，零主对话消耗**：不想打扰主对话时，直接在侧边栏「会话」页底部输入框向 Codex 或 DSH 发任务，完全不花 Antigravity 主模型额度。
+- **Codex 额度看板与自动保护**：随时查看 5 小时限额与本周剩余额度、历史周期消费走势，支持周额度刷新后自动唤醒；周额度用满时自动保护性暂停委派，重置后自动恢复。
+
+---
+
+## 一图看懂怎么协作
 
 ```mermaid
 flowchart LR
-  User["用户 · Antigravity 主控 (/plan · /swarm · /teamwork)"]
-  Rules["rules/AGENTS.md 职责矩阵 + skills/agy-hub + Path Guard"]
-  MCP["agy-hub MCP Server & CLI (Node >= 20 · 零运行时依赖)"]
-  UI["Sidecar 四页签仪表盘 (会话 · 引擎 · 配置 · 统计)"]
-  Codex["Codex CLI (OAuth · 本机导入 · Responses)"]
-  DSH["精简无头 DSH CLI (OpenAI 兼容 · Anthropic · Responses)"]
-  Store["隔离环境 & 状态存储 (0o600 secrets.json · 独立 HOME · 历史账本)"]
+  User["你在 Antigravity 对话或用 /plan /swarm /teamwork"]
+  Sidecar["Agy Hub 侧边栏直连派活 (不花主模型额度)"]
+  Hub["Agy Hub 智能分工中心 (按你的配置自动路由)"]
+  Codex["OpenAI Codex (疑难攻关 · 并发分析 · 代码审查)"]
+  DSH["DSH 多服务商池 (DeepSeek · Claude · 兼容模型)"]
 
-  User -->|"按分工语义路由"| Rules
-  Rules -->|"delegate_start / 单次 wait_command"| MCP
-  User -->|"侧边栏直连派活 · 零主模型消耗"| UI
-  UI -->|"共享核心执行器与实时状态"| MCP
-  MCP -->|"并发调度 (零单通道锁)"| Codex
-  MCP -->|"并发调度 (按网关隔离)"| DSH
-  MCP <-->|"JSONL + final.md + 脱敏日志"| Store
+  User -->|"复杂逻辑 · 只读审查 · 并行模块"| Hub
+  Sidecar -->|"随时单独提问或追问"| Hub
+  Hub -->|"独立隔离运行"| Codex
+  Hub -->|"多渠道并发运行"| DSH
 ```
 
 ---
 
-## 核心特性
-
-### 1. 纯 TypeScript 架构与零闪窗宿主适配
-- **零外部运行时依赖**：100% 纯 TypeScript (`Node >= 20` ESM)，无 Python、无 `uv`、无第三方 npm 运行时包，构建产物可直接打包为轻量离线插件 ZIP。
-- **标准 Node 自动定位**：即使在 Electron 宿主环境内执行，`bin/run-node.cjs` 与 `wait_command` 也会自动定位本机标准 `Node.js` 运行后台等待与无头引擎，避免 Electron 进程阻塞。
-- **Windows 原生无闪窗**：子进程拉起 CLI 与 Git 检视全程隐藏控制台窗口，保持独立可写工作区与只读沙箱策略稳定生效。
-
-### 2. 双引擎并发与通用多协议网关
-- **Codex CLI (`@openai/codex`)**：运行于插件隔离目录 `homes/codex`，原生支持 ChatGPT OAuth 登录、设备码认证、一键导入宿主机已有登录态，以及 `openai-responses` 通道。
-- **精简无头 DSH CLI (`@deepseek-ai/dsh`)**：采用纯无头 `headless` 形态（安装阶段排除 `web` / `desktop` 重型界面依赖），通过多网关同时挂载多个服务商与模型（DeepSeek、Anthropic、OpenAI 兼容等），支持 `openai-completions`、`openai-responses` 与 `anthropic-messages` 协议。
-- **零单通道并发锁**：`Codex` 与 `DSH`（及其下不同服务商网关）可同时并发执行，互不阻塞；每次执行按 `backend` 与 `gateway_id` 构建独立 `isolated_homes`，密钥以 `0o600` 权限独立存储在 `secrets.json` 中并对日志自动脱敏。
-- **暂存校验式升级与失败回滚**：引擎安装与更新先在暂存目录校验版本探针后再原子切换；失败时自动保留现有可用版本。
-
-### 3. 四页签双语 Sidecar 仪表盘
-
-| 页签 | 核心能力 |
-| :--- | :--- |
-| **会话（Sessions）** | **新建会话统一输入框**：自动绑定宿主当前工作区，可在侧边栏直接向 Codex / DSH 派活，彻底零主模型 Token 消耗；支持按对话 / 项目 / 全部范围与来源（自动分工 / DSH / Codex / 多分支协作）过滤；**详情页追问**自动联动当前运行思考深度；右侧**文件审查抽屉**支持展示 Git 变更并按文件还原。 |
-| **引擎（Engines）** | 独立开关并监控 `Codex` 与 `DSH` 运行时状态；支持一键安装、上游 `npm dist-tags` / GitHub Release 检查更新与卸载；管理 Codex 插件独立账号（登录 / 设备码 / 切号 / 导入本机）及 DSH 多服务商网关与连通性测活。 |
-| **配置（Config）** | **分工方案切换器**：内置 **4 套开箱方案**（`双旗舰异构 flagship`、`多引擎并发流水线 balanced`、`保额度卸载 budget`、`主控 + DSH 互补 main-dsh`）并支持自定义方案新增、编辑、切换与删改；配置**算力消耗优先级**（按分工 / 主助手 / Codex / DSH）、**参数优先级**（配置优先 / 规则优先 / 对话优先）、单次**无输出空闲超时**（`10–3600` 秒或 `0` 禁用）与**防误改路径门禁**，保存时实时编译 `rules/AGENTS.md`。 |
-| **统计（Stats）** | **Codex 账号额度总览**：实时展示 5 小时限额与周限额进度、重置倒计时与刷新周期重置卡，开启**重置自动唤醒**；同账号自动合并插件隔离目录与宿主机 `~/.codex/sessions` 消费账本并按 `session_id` 去重，不同账号严格隔离；提供历史周期估值热力图、Tokens 与活跃度分布，并在周额度触顶时自动保护性暂停外部 Codex 委派（重置后自动恢复）。 |
-
-### 4. Antigravity 工作流自然绑定
-- **`/plan` 计划阶段绑定**：编写实施计划时，为命中外部引擎职责的波次标注 `delegate_start`、`responsibility_id`、`backend`、`cd` 与局部验证命令，点击 `Proceed` 后顺滑交由对应引擎执行；小型直接调整自然留在主控。
-- **`/swarm` 原生协同共存**：保留 `/swarm` 作为顶层协作看板，协调者或 worker 可随时将重型后端修复、并发排查或交叉审查经由 `delegate_start` 交给 `agy-hub`（使用 worker 各自隔离工作区作为 `cd`），UI、视觉验证与板内协调继续留在原生 Swarm。
-- **`/teamwork` 多分支 Worktree 并发**：按职责矩阵拆出互不重叠的模块，传入独立 Git worktree 绝对路径与 `source="teamwork"` 并发改码；worker 仅执行局部类型检查与受影响单测，由主控合流后统一跑完整回归与实机验收。
-- 详细分工原则、Prompt 模板与测试边界规范请参阅 [工作流与分工实战指南](docs/WORKFLOWS.md)。
-
-### 5. 零轮询调度与中性容错机制
-- **单次后台等待**：主控调用 `delegate_start` 后仅在宿主后台执行一次返回的 `wait_command`，凭 `task_id` 被动等待退出通知；绝不额外发起 `schedule` 定时轮询或重复 `wait`。
-- **完整原文回读**：默认等待结束返回紧凑 JSON 收据，完整报告直接读取 `final_output_path` 或运行 `cli.mjs result <run_id>`，追问或返工复用同一 `SESSION_ID`。
-- **中性策略与有界澄清**：若良性本地工程任务遭上游策略过滤器误拦，允许补充技术范围与收敛目标文件（最多 2 次尝试）；仍被拦截则暂停并向用户汇报，只读审计类任务可回退至主控本地完成。
-
----
-
-## 快速安装
+## 1 分钟安装
 
 ### Windows (PowerShell)
 
@@ -92,48 +61,78 @@ irm https://raw.githubusercontent.com/Aoike123/agy-hub/main/scripts/install.ps1 
 curl -fsSL https://raw.githubusercontent.com/Aoike123/agy-hub/main/scripts/install.sh | bash
 ```
 
-安装器会自动完成：
-1. 下载纯 JS 轻量发布包并部署至 `~/.gemini/config/plugins/agy-hub`；
-2. 若检测到旧版 `~/.gemini/config/plugins/agy-codex` 与历史数据，自动执行一次性幂等迁移并补全账本与快照；
-3. 按需从上游 npm 拉取 `Codex CLI` 与 `精简无头 DSH CLI`（尊重本机 npm 镜像源配置）。
+> **安装说明**：
+> - 仅需本机已安装 `Node.js >= 20`，无需配置 Python 或其他额外运行环境。
+> - 如果你之前用过旧版 `agy-codex`，安装器会自动把历史记录和配置无损迁移过来，放心覆盖即可。
+> - 安装完成后，直接在侧边栏面板即可一键下载或更新所需的 Codex / DSH 运行环境。
 
 ---
 
-## 三步快速上手
+## 3 步快速上手
 
-1. **初始化引擎**：打开 Antigravity 侧边栏 **Agy Hub -> 引擎**，安装所需 CLI；使用 Codex 时点击 **登录账号** 或 **导入本机**，使用第三方大模型时在 **DSH -> 服务商** 中添加 API 网关。
-2. **选择分工方案**：切换至 **配置** 页签，从 4 套内置分工方案中任选其一（默认 `双旗舰异构`），按需开启**重置自动唤醒**或修改无输出超时，系统会自动编译生效 `rules/AGENTS.md`。
-3. **开始协同研发**：正常在主对话中使用 `/plan`、`/swarm`、`/teamwork` 或直接提出复杂任务；也可切回 **会话** 页签底部输入框直接向 Codex / DSH 发起独立会话。
+1. **连上你的引擎**：打开 Antigravity 侧边栏 **Agy Hub -> 引擎**，安装需要使用的引擎。使用 Codex 可直接网页登录或一键「导入本机」已有登录；使用第三方 API 可在 DSH 下添加服务商与密钥。
+2. **选一套分工方案**：切换到 **配置** 页签，从 4 套内置方案里挑选最合手的一套（默认推荐「双旗舰异构」），面板会自动帮你生成好分工规则。
+3. **正常对话或随时旁路派活**：回到主对话继续用平时习惯的方式提问，或配合 `/plan`、`/swarm`、`/teamwork` 协作；也可以随时切到侧边栏 **会话** 页底部直接给助手单独派活、追问和查看改动。
 
 ---
 
-## MCP 工具、CLI 与 Hook 速查
+## 侧边栏 4 个页面一眼看懂
 
-| 入口 | 名称 / 子命令 | 用途 |
+| 页面 | 你能在这里做什么 |
+| :--- | :--- |
+| **会话** | 像聊天一样直接向 Codex / DSH 发起新任务（自动关联当前打开的项目目录）；按「本对话 / 本项目 / 全部」筛选历史任务；在详情页底部直接追问返工；右侧抽屉一键对比改动文件并支持单文件还原。 |
+| **引擎** | 一键安装、检查更新或卸载 Codex 与 DSH；管理 Codex 账号登录、设备码登录、切号或导入本机账号；在 DSH 下同时挂载多个第三方服务商并一键测试连通性。 |
+| **配置** | 切换或新建自己的分工方案；随时调节「算力消耗优先级」（按分工 / 优先主助手 / 优先 Codex / 优先 DSH）；设置长任务超时时间与「防误改保护目录」。 |
+| **统计** | 查看 Codex 5 小时限额与本周剩余额度、重置倒计时与历史周期热力图；开启「重置自动唤醒」；查看各来源、模型和网关的调用耗时与成功率。 |
+
+---
+
+## 4 套内置分工方案怎么选
+
+| 方案名称 | 谁负责什么 | 适合什么情况 |
 | :--- | :--- | :--- |
-| **MCP 工具** | `delegate_start` / `delegate` / `delegate_wait` | 后台启动任务（配合 `wait_command`）、同步执行短任务、无 Shell 环境阻塞等待 |
-| **MCP 工具** | `delegate_doctor` / `delegate_stats` | 实时诊断双 CLI 就绪度与可用模型目录；统计耗时、来源与失败分布 |
-| **CLI 命令** | `cli.mjs wait \| result \| worker \| migrate \| runtime \| doctor \| --version` | 零轮询等待、导出完整 `.final.md` 原文、运行时安装升级与健康自检 |
-| **Hook 钩子** | `agy-hub-path-guard` | 可选编辑前路径门禁（仓库默认 `enabled: false`，可在 **配置** 页签联动 `strict_guard`） |
-
-完整参数 Schema、环境变量列表、数据目录布局与故障排查请查看 [CLI / MCP 与配置参考手册](docs/REFERENCE.md)。
+| **双旗舰异构**（默认） | 主助手负责日常全栈与界面，Codex 专攻疑难 Bug 与代码审查 | 希望主力体验丝滑，同时借重 Codex 解决硬骨头与做第二视角审查。 |
+| **多引擎并发流水线** | 主助手定框架与验收，Codex 攻核心与审查，DSH 并行写模块与扫库 | 模块多、想同时开几条线并行推进交付进度。 |
+| **保额度卸载** | 主助手负责界面与拍板，日常实现与扫库交给 DSH，Codex 仅做关键审查 | 主模型和 Codex 额度紧张时，把大吞吐常规工作卸载给第三方网关。 |
+| **主控 + DSH 互补** | 主助手包办核心与界面，DSH 承担交叉复核、外围脚本与大仓检索 | 手头没有 Codex 或 Codex 周额度刚用完时，照样享有多引擎并行体验。 |
 
 ---
 
-## 本地开发与构建
+## 常见疑问
 
-```bash
-npm ci
-npm run typecheck
-npm run build
-npm test
-npm run build:release
-```
+<details>
+<summary><strong>1. 装上之后会影响 Antigravity 主助手平时的对话吗？</strong></summary>
 
-- `npm run typecheck`：并行检查核心 (`tsconfig.json`)、Sidecar 后端 (`sidecars/agy-hub/tsconfig.json`)、Sidecar 前端 (`sidecars/agy-hub/tsconfig.web.json`) 与构建脚本 (`scripts/tsconfig.json`)。
-- `npm test`：自动编译完整构建产物后运行全量 Node 原生测试套件。
-- `npm run build:release`：执行发布级完整性与零依赖哨兵校验，生成 `release/agy-hub.zip`、`release/agy-hub-v<version>.zip` 与 `release/SHA256SUMS.txt`。
+不会。Agy Hub 不会拦截或替换你的主对话模型。只有遇到命中你开启的分工场景，或你主动在侧边栏发任务时，才会由对应引擎独立接手处理；平时写页面、小改配置和日常聊天依然原汁原味走主助手。
 
-## 开源许可
+</details>
 
-[MIT License](LICENSE) — Copyright (c) 2026 Aoike123
+<details>
+<summary><strong>2. API 密钥和 Codex 账号登录安全吗？不同账号会不会串？</strong></summary>
+
+放心。Agy Hub 会将密钥独立加密级权限保存在本地配置中，日志里会自动脱敏隐藏密钥，绝不会随任务记录泄露；同时每次运行都会为不同引擎和网关准备彼此隔离的运行环境。Codex 切号时会自动识别账号身份并隔离周期统计，同一账号则会安全合并本机历史消费。
+
+</details>
+
+<details>
+<summary><strong>3. 我是旧版 <code>agy-codex</code> 用户，升级会丢记录吗？</strong></summary>
+
+不会。安装完成后插件会自动迁移旧版数据目录里的历史会话和消费账本，你可以直接在「会话」和「统计」里看到以前的记录。
+
+</details>
+
+<details>
+<summary><strong>4. 跑一个特别大的重构或全仓代码审计，会中途超时断掉吗？</strong></summary>
+
+不会因为总耗时稍长就误杀。超时检测是按「连续没有输出思考/进展的空闲时间」计算的，只要引擎还在工作就会自动保持活跃；如果偶尔遇到极长静默任务，也可以在「配置 -> 单次超时」里把时间调长或改为不限时长。
+
+</details>
+
+---
+
+## 更多文档与开源许可
+
+- **实用玩法**：查看 [工作流与分工实战指南](docs/WORKFLOWS.md)，了解怎么选优先级、怎么自然搭配 `/plan` `/swarm` `/teamwork`，以及日常开口技巧。
+- **版本记录**：查看 [更新日志](CHANGELOG.md)，了解每个版本的新增能力与体验改善。
+- **进阶参考**：面向高阶配置定制与插件开发者，参阅 [进阶配置与开发者参考](docs/REFERENCE.md)（含全部 MCP / CLI 参数、环境变量及本地开发打包命令）。
+- **开源许可**：[MIT License](LICENSE) — Copyright (c) 2026 Aoike123

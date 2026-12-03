@@ -1,12 +1,12 @@
-# Agy Hub CLI / MCP 与配置参考手册
+# Agy Hub 进阶配置与开发者参考手册
 
 <p>
   <a href="../README.md">← 返回首页</a> ·
   <a href="README_EN.md">English README</a> ·
-  <a href="WORKFLOWS.md">工作流与分工实战指南</a>
+  <a href="WORKFLOWS.md">实用玩法</a>
 </p>
 
-本文档提供 `agy-hub` 的 MCP 工具参数 Schema、CLI 命令行为、环境变量优先级、数据目录结构与常见问题排查方法（对应 **`v1.1.14`**）。
+> **读者说明**：如果你只是日常使用 Agy Hub，直接通过侧边栏「配置」和「引擎」页面可视化操作即可；本页主要面向需要深度定制环境变量、排障或参与本地开发构建的进阶用户与开发者（对应 **`v1.1.14`**）。
 
 ---
 
@@ -168,3 +168,19 @@ Agy Hub 通过解析登录账号 `account_id` 判定身份：当插件独立账�
 安装脚本和首次启动会自动检测 `~/.gemini/antigravity/plugin_data/agy-codex` 并执行一次性幂等迁移；若历史目录是在迁移后才手动拷入，重新打开插件或执行 `node bin/run-node.cjs dist/cli.mjs migrate` 会自动补全。
 
 </details>
+
+---
+
+## 六、本地开发与打包发布
+
+```bash
+npm ci
+npm run typecheck
+npm run build
+npm test
+npm run build:release
+```
+
+- `npm run typecheck`：检查核心 (`tsconfig.json`)、Sidecar 后端 (`sidecars/agy-hub/tsconfig.json`)、Sidecar 前端 (`sidecars/agy-hub/tsconfig.web.json`) 与构建脚本 (`scripts/tsconfig.json`)。
+- `npm test`：重新编译构建产物后运行全量 Node 原生测试套件。
+- `npm run build:release`：校验插件清单与零依赖哨兵（含确认 `hooks.json` 默认关闭及无冗余运行时文件），打包生成 `release/agy-hub.zip`、`release/agy-hub-v<version>.zip` 与 `release/SHA256SUMS.txt`。

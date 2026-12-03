@@ -5,80 +5,49 @@
 <h1 align="center">Agy Hub</h1>
 
 <p align="center">
-  <strong>100% Pure TypeScript · Zero Runtime Dependencies · Concurrent Dual-Engine Subagent Hub for Antigravity 2.0</strong>
+  <strong>Keep Antigravity focused on your UI and workflow while smoothly delegating hard bugs, parallel modules, and code reviews to Codex and DeepSeek-compatible engines</strong>
 </p>
 
 <p align="center">
   <a href="../README.md">中文文档</a> ·
-  <a href="WORKFLOWS.md">Workflows & Role Guide</a> ·
-  <a href="REFERENCE.md">CLI / MCP & Config Reference</a> ·
+  <a href="WORKFLOWS.md">Workflows & Tips</a> ·
   <a href="../CHANGELOG.md">Changelog</a> ·
+  <a href="REFERENCE.md">Advanced & Developer Reference</a> ·
   <a href="https://github.com/Aoike123/agy-hub/releases">Releases</a>
 </p>
 
 ---
 
-## Overview
+## What It Solves for You
 
-**Agy Hub (`agy-hub`)** keeps Antigravity's main model, UI interactions, and browser workflows completely native. Whenever work calls for deep root-cause debugging, concurrency race analysis, cross-module backend engineering, or read-only full-repo audits, the main assistant delegates cleanly along a configurable Responsibility Matrix to concurrent **Codex CLI** and **Minimal Headless DSH CLI** workers via MCP and zero-poll CLI primitives.
+When working in Antigravity 2.0, keeping every heavy task inside a single main chat burns quota quickly:
+
+- **Spend every quota where it shines**: Antigravity stays completely native for daily conversation, UI craft, and live browser checks, while complex backend debugging, concurrency issues, deep repo audits, and second-opinion reviews route naturally along your chosen rules.
+- **True multi-engine concurrency**: Run **OpenAI Codex** and **DSH** (DeepSeek, Claude, or any OpenAI-compatible provider) side by side with zero single-channel queueing.
+- **Direct sidebar dispatch (zero main-model tokens)**: Message Codex or DSH straight from the sidebar composer whenever you want quick isolated help without spending your main Antigravity quota.
+- **Live Codex quota tracker & safeguard**: Watch your 5-hour and weekly Codex limits, reset countdowns, and cycle trends at a glance—complete with automatic wake-on-reset and protective pause when your weekly limit fills up.
+
+---
+
+## How It Works at a Glance
 
 ```mermaid
 flowchart LR
-  User["User · Antigravity Main (/plan · /swarm · /teamwork)"]
-  Rules["rules/AGENTS.md Responsibility Matrix + skills/agy-hub + Path Guard"]
-  MCP["agy-hub MCP Server & CLI (Node >= 20 · Zero Dependencies)"]
-  UI["4-Tab Sidecar Dashboard (Sessions · Engines · Config · Stats)"]
-  Codex["Codex CLI (OAuth · Host Import · Responses)"]
-  DSH["Minimal Headless DSH CLI (OpenAI-Compatible · Anthropic · Responses)"]
-  Store["Isolated Homes & State (0o600 secrets.json · History · Runs)"]
+  User["You in Antigravity (Normal chat · /plan · /swarm · /teamwork)"]
+  Sidecar["Agy Hub Sidebar Composer (Zero main-model tokens)"]
+  Hub["Agy Hub Smart Router (Follows your active scheme)"]
+  Codex["OpenAI Codex (Hard bugs · Concurrency · Code reviews)"]
+  DSH["DSH Provider Pool (DeepSeek · Claude · Compatible APIs)"]
 
-  User -->|"Route by role & task nature"| Rules
-  Rules -->|"delegate_start / single wait_command"| MCP
-  User -->|"Direct sidebar composer · Zero main tokens"| UI
-  UI -->|"Shared runner & live progress"| MCP
-  MCP -->|"Concurrent scheduling (no lock)"| Codex
-  MCP -->|"Concurrent scheduling (per gateway)"| DSH
-  MCP <-->|"JSONL + final.md + redaction"| Store
+  User -->|"Heavy logic · Read-only audit · Parallel work"| Hub
+  Sidecar -->|"Standalone task or quick follow-up"| Hub
+  Hub -->|"Isolated execution"| Codex
+  Hub -->|"Concurrent per provider"| DSH
 ```
 
 ---
 
-## Key Capabilities
-
-### 1. Pure TypeScript & Host-Safe Process Execution
-- **Zero external runtime dependencies**: 100% pure TypeScript targeting `Node >= 20` ESM — no Python, no `uv`, and zero runtime npm `dependencies`, packaged into a lightweight direct-install ZIP.
-- **Standard Node resolution inside Electron hosts**: `bin/run-node.cjs` and `wait_command` automatically resolve a standard system `Node.js >= 20` binary even when invoked from an Electron process.
-- **Windowless Windows execution**: Child CLI calls and Git review commands run cleanly without console window flashing across `read-only` and `workspace-write` sandboxes.
-
-### 2. Concurrent Dual Engines & Universal Gateways
-- **Codex CLI (`@openai/codex`)**: Runs in isolated home `homes/codex`, supporting native ChatGPT OAuth login, device code auth, one-click host session import, and `openai-responses` gateways.
-- **Minimal Headless DSH CLI (`@deepseek-ai/dsh`)**: Installed with headless-only dependencies (excluding heavy `web` / `desktop` profiles) and mounts multiple providers simultaneously across `openai-completions`, `openai-responses`, and `anthropic-messages`.
-- **Zero single-channel lock**: `Codex` and `DSH` gateways run concurrently in per-gateway `isolated_homes`, keeping secrets in `0o600` `secrets.json` with automatic log redaction.
-- **Staged upgrades with rollback**: Engine installations and upgrades validate the staged binary version probe before switching atomically, preserving the working installation on failure.
-
-### 3. Bilingual Four-Tab Sidecar Dashboard
-
-| Tab | Highlights |
-| :--- | :--- |
-| **Sessions** | **Unified New-Session Composer**: Auto-binds to the active workspace so you can dispatch directly to Codex or DSH from the sidebar without spending main-assistant tokens; filters by conversation / project / all and source (`Auto Route`, `DSH`, `Codex`, `Multi-branch`); **follow-up composer** tracks active run reasoning effort unless locked; **Git File Review Drawer** previews diffs and restores files per change. |
-| **Engines** | Toggle `Codex` and `DSH` independently, inspect upstream npm `dist-tags` & GitHub Releases, trigger atomic installs/upgrades/removals, manage isolated Codex auth (login / device / switch / import host login), and configure DSH multi-provider gateways with live health tests. |
-| **Config** | **Scheme Switcher**: Ships with **4 built-in schemes** (`Dual-Frontier flagship`, `Parallel Pipeline balanced`, `Quota Offload budget`, `Main + DSH Assist main-dsh`) plus custom schemes; configures **burn priority** (`By Role`, `Antigravity`, `Codex`, `DSH`), **parameter priority** (`Config First`, `Rule First`, `Per-Chat First`), **idle output timeout** (`10–3600s` or `0` to disable), and optional **Path Guard** rules with live `rules/AGENTS.md` compilation. |
-| **Stats** | **Codex Account Limits**: Tracks 5-hour and weekly quota windows, reset countdowns, reset cards, and **auto-wake on reset**; merges matching-account host `~/.codex/sessions` with `session_id` deduplication while isolating distinct accounts; visualizes cycle valuation heatmaps, token breakdowns, and automatically pauses Codex routing at cap until reset. |
-
-### 4. Natural Antigravity Workflow Integration
-- **`/plan` binding**: Annotate phases or waves matching external-engine roles with `delegate_start`, `responsibility_id`, `backend`, `cd`, and local checks before `Proceed` so execution naturally follows the same route, while small straightforward edits stay on the main assistant.
-- **`/swarm` coexistence**: Keep `/swarm` as the primary collaboration board; coordinators or workers can dispatch heavy backend fixes or deep audits via `delegate_start` using the worker's isolated workspace as `cd`, while keeping UI and coordination on native workers.
-- **`/teamwork` parallel worktrees**: Split non-overlapping modules by matrix with `source="teamwork"` and isolated Git worktree `cd` paths; workers run narrow local checks while the main assistant handles merging, full fast tests, and live checks.
-- See [Workflows & Role Guide](WORKFLOWS.md) for templates, prompt patterns, and test boundaries.
-
-### 5. Zero-Poll Orchestration & Neutral Recovery
-- **Single background waiter**: Call `delegate_start`, execute the returned `wait_command` once in background, and await exit notification without polling via `schedule` or `manage_task`.
-- **Complete output retrieval**: Receive compact JSON receipts on completion and read `final_output_path` (or `cli.mjs result <run_id>`) on demand; pass `SESSION_ID` to continue in context.
-- **Bounded scope clarification**: When a benign local engineering task hits an upstream policy filter, clarify technical scope and narrow target files (at most 2 attempts); pause and report if still declined (read-only audits may fall back locally).
-
----
-
-## Quick Install
+## 1-Minute Install
 
 ### Windows (PowerShell)
 
@@ -92,41 +61,78 @@ irm https://raw.githubusercontent.com/Aoike123/agy-hub/main/scripts/install.ps1 
 curl -fsSL https://raw.githubusercontent.com/Aoike123/agy-hub/main/scripts/install.sh | bash
 ```
 
-The installer deploys the pure-JS plugin to `~/.gemini/config/plugins/agy-hub`, performs idempotent one-time migration from legacy `agy-codex` installations when detected, and fetches managed CLIs on demand while respecting your configured npm registry.
+> **Good to know**:
+> - Only requires `Node.js >= 20` on your machine (no Python or extra runtime setup needed).
+> - Existing `agy-codex` users keep their history and quota records automatically via one-time migration.
+> - You can install or update Codex and DSH with a single click directly inside the Agy Hub sidebar.
 
 ---
 
 ## Quick Start in 3 Steps
 
-1. **Ready Your Engines**: Open **Agy Hub -> Engines** in the Antigravity side pane, install **Codex** (sign in or import host login) and/or **DSH** (add third-party API providers and test connectivity).
-2. **Pick a Scheme**: Switch to **Config**, pick one of the 4 built-in schemes (default: `Dual-Frontier`), optionally enable **Auto-wake on reset** or tune idle timeout, and let `rules/AGENTS.md` compile automatically.
-3. **Collaborate**: Use `/plan`, `/swarm`, `/teamwork`, or normal chat in Antigravity—or dispatch standalone CLI runs straight from the **Sessions** composer.
+1. **Connect your engines**: Open **Agy Hub -> Engines** in the Antigravity sidebar to install Codex (sign in directly or import your existing host login) and/or add your third-party API providers under DSH.
+2. **Choose a scheme**: Open **Config**, pick one of the 4 built-in schemes (default: `Dual-Frontier`), and your routing rules compile automatically.
+3. **Start building**: Ask normally or use `/plan`, `/swarm`, and `/teamwork` as usual—or dispatch standalone tasks directly from the bottom composer in the **Sessions** tab.
 
 ---
 
-## MCP Tools, CLI & Hook Summary
+## Four Sidebar Tabs at a Glance
 
-| Surface | Name / Subcommand | Purpose |
+| Tab | What You Can Do |
+| :--- | :--- |
+| **Sessions** | Send tasks straight to Codex or DSH bound to your current workspace; filter by current chat, project, or all runs; ask follow-up questions in context; inspect changed files and restore any file individually. |
+| **Engines** | Install, update, or remove Codex and DSH; sign in, switch accounts, or import host login for Codex; configure and test multiple DSH API providers concurrently. |
+| **Config** | Switch between 4 built-in schemes or save your own custom schemes; shift burn priority (`By Role`, `Antigravity`, `Codex`, `DSH`); tune idle timeout and optional directory edit guards. |
+| **Stats** | Monitor Codex 5-hour and weekly limits, cycle reset cards, activity heatmaps, and **Auto-wake on reset**; track dispatch latency, success rate, and usage across engines and providers. |
+
+---
+
+## Built-in Schemes Cheat Sheet
+
+| Scheme | Who Owns What | Best For |
 | :--- | :--- | :--- |
-| **MCP Tools** | `delegate_start` / `delegate` / `delegate_wait` | Background start + `wait_command`, synchronous run, or shell-free blocking wait |
-| **MCP Tools** | `delegate_doctor` / `delegate_stats` | Readiness, exposed `models_catalog`, gateways diagnostics, and invocation stats |
-| **CLI** | `cli.mjs wait \| result \| worker \| migrate \| runtime \| doctor \| --version` | Zero-poll waiting, full `.final.md` output export, runtime installs/upgrades, and health JSON |
-| **Hook** | `agy-hub-path-guard` | Optional pre-edit directory guard (`enabled: false` by default, synced from `strict_guard` rules) |
-
-Full schemas, environment variables, data directory layout, and troubleshooting live in [CLI / MCP & Config Reference](REFERENCE.md).
+| **Dual-Frontier** (Default) | Main assistant handles full-stack & UI; Codex handles hard bugs & cross-review | Balanced daily workflow with top-tier second opinions on tricky code. |
+| **Parallel Pipeline** | Main assistant coordinates contracts; Codex handles core; DSH runs parallel modules & scans | Multi-module builds where several streams run concurrently. |
+| **Quota Offload** | Main handles UI & decisions; DSH handles routine work & scans; Codex focuses on key reviews | Saving main & Codex weekly quota by offloading bulk coding/reading to DSH. |
+| **Main + DSH Assist** | Main owns core & UI; DSH handles cross-review, parallel scripts, & repo scans | Using Antigravity alongside DeepSeek/third-party APIs when Codex isn't enabled. |
 
 ---
 
-## Development & Release Build
+## Everyday FAQ
 
-```bash
-npm ci
-npm run typecheck
-npm run build
-npm test
-npm run build:release
-```
+<details>
+<summary><strong>1. Will installing Agy Hub hijack or slow down my normal Antigravity chats?</strong></summary>
 
-## License
+No. Normal UI work, quick edits, and everyday questions stay 100% native in Antigravity. Agy Hub only steps in when a task matches a rule you enabled or when you message Codex/DSH from the sidebar.
 
-[MIT License](../LICENSE) — Copyright (c) 2026 Aoike123
+</details>
+
+<details>
+<summary><strong>2. Are my API keys and Codex accounts kept private and isolated?</strong></summary>
+
+Yes. API keys are stored separately with strict local permissions and automatically redacted from logs. Each engine and provider gateway runs in its own isolated home directory, and switching Codex accounts cleanly isolates cycle tracking.
+
+</details>
+
+<details>
+<summary><strong>3. Will upgrading from <code>agy-codex</code> erase my previous history?</strong></summary>
+
+No. Agy Hub automatically migrates your past runs and cycle snapshots from `agy-codex` on setup and first launch.
+
+</details>
+
+<details>
+<summary><strong>4. Will long code reviews or large refactors time out midway?</strong></summary>
+
+The timeout tracks idle silence (no streaming output or progress), not total wall time—so active thinking keeps the task alive. For unusually quiet long tasks, you can raise the timeout or disable it in **Config**.
+
+</details>
+
+---
+
+## Further Reading & License
+
+- **Workflows & Tips**: See [WORKFLOWS.md](WORKFLOWS.md) for practical guidance on choosing schemes, pairing with `/plan`, `/swarm`, and `/teamwork`, and natural prompting tips.
+- **Release History**: See [CHANGELOG.md](../CHANGELOG.md) for everything shipped across releases.
+- **Advanced & Developer Reference**: See [REFERENCE.md](REFERENCE.md) for full MCP tool schemas, CLI subcommands, environment variables, and local build commands.
+- **License**: [MIT License](../LICENSE) — Copyright (c) 2026 Aoike123

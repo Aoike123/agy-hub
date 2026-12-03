@@ -5,7 +5,6 @@ import { computeStats } from '../core/history.js';
 import { resolveDataDir, resolvePluginRoot } from '../core/paths.js';
 import {
   executeRun,
-  hasActiveAsyncRuns,
   startRunBackground,
   waitForRun,
   type ExecuteRequest,
@@ -279,7 +278,7 @@ export function createAgyHubMcpServer(options?: {
       const diskVersion = readPackageVersion();
       const issues = [...(report.issues || [])];
       if (diskVersion && diskVersion !== bootVersion) {
-        issues.push(`Running MCP server (v${bootVersion}) differs from installed plugin (v${diskVersion}); reload Antigravity or wait for idle MCP auto-restart.`);
+        issues.push(`Running MCP server (v${bootVersion}) differs from installed plugin (v${diskVersion}); reload the Agy Hub MCP connection or restart Antigravity to load the updated version.`);
       }
       return {
         ...report,
@@ -319,30 +318,6 @@ export function createAgyHubMcpServer(options?: {
 }
 
 export async function main(): Promise<void> {
-  const bootVersion = readPackageVersion();
-  let restartScheduled = false;
-  let server: StdioMcpServer | null = null;
-
-  const maybeRestartIfStale = () => {
-    if (restartScheduled || !server) return;
-    if (server.inFlightCount > 0 || hasActiveAsyncRuns()) return;
-    const diskVersion = readPackageVersion();
-    if (diskVersion && diskVersion !== bootVersion) {
-      restartScheduled = true;
-      setTimeout(() => {
-        if (server?.inFlightCount === 0 && !hasActiveAsyncRuns()) process.exit(0);
-        restartScheduled = false;
-      }, 150);
-    }
-  };
-
-  server = createAgyHubMcpServer({ onIdleAfterCall: maybeRestartIfStale });
-  const versionCheckTimer = setInterval(maybeRestartIfStale, 15_000);
-  versionCheckTimer.unref();
-
-  try {
-    await server.listen();
-  } finally {
-    clearInterval(versionCheckTimer);
-  }
+  const server = createAgyHubMcpServer();
+  await server.listen();
 }

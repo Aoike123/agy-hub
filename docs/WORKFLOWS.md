@@ -1,117 +1,76 @@
-# Agy Hub 工作流与分工实战指南
+# Agy Hub 实用玩法与分工建议
 
 <p>
   <a href="../README.md">← 返回首页</a> ·
   <a href="README_EN.md">English README</a> ·
-  <a href="REFERENCE.md">CLI / MCP 与配置参考手册</a>
+  <a href="REFERENCE.md">进阶与开发者参考</a>
 </p>
 
-本指南介绍如何根据项目场景选择合适的分工方案，并在 Antigravity 的 **`/plan`**、**`/swarm`**、**`/teamwork`** 工作流及 Sidecar 面板中顺畅协同多引擎执行。
+这份指南用日常开发最顺手的视角，说明怎么挑分工方案、怎么配合 Antigravity 常见指令（`/plan`、`/swarm`、`/teamwork`），以及平时怎么开口、怎么用侧边栏效率最高。
 
 ---
 
-## 一、四套内置分工方案选型
+## 一、选对方案 + 用好「算力消耗优先级」
 
-在 Sidecar 面板 **配置（Config）-> 分工配置** 中，Agy Hub 内置了四套即选即用方案；任何手动增删或调整都会自动保留并在保存时实时编译写入 `rules/AGENTS.md`。
+打开侧边栏 **配置（Config）-> 分工配置**，你可以随时切换内置方案，或基于现有方案微调后保存成自己的专属方案：
 
-| 方案 ID | 面板名称 | 内置规则与默认归属 | 适用场景 |
-| :--- | :--- | :--- | :--- |
-| **`flagship`**（默认） | **双旗舰异构** | `main-daily`（主控）<br>`complex-codex`（Codex · `workspace-write` · `high`）<br>`code-review`（Codex · `read-only` · `high`） | 日常全栈与 UI 由主控推进，复杂疑难 Bug、并发竞态与深度审查交给 Codex。 |
-| **`balanced`** | **多引擎并发流水线** | `main-daily`（主控）<br>`core-codex`（Codex · `workspace-write` · `high`）<br>`parallel-dsh`（DSH · `workspace-write` · `high`）<br>`research-offload`（DSH · `read-only` · `medium`） | 多模块并行开发：主控定契约并合流，Codex 攻核心与审查，DSH 并行写模块与扫库。 |
-| **`budget`** | **保额度卸载** | `frontend-ui`（主控）<br>`backend-dsh`（DSH · `workspace-write` · `high`）<br>`research-offload`（DSH · `read-only` · `medium`）<br>`code-review`（Codex · `read-only` · `high`） | 保护主模型与 Codex 周额度：常规业务与扫库走 DSH 第三方池，Codex 专盯关键 Review。 |
-| **`main-dsh`** | **主控 + DSH 互补** | `main-core`（主控）<br>`review-dsh`（DSH · `read-only` · `high`）<br>`parallel-dsh`（DSH · `workspace-write` · `high`）<br>`research-offload`（DSH · `read-only` · `medium`） | 无 Codex 或 Codex 额度暂停期：主控包办核心攻坚与视觉，DSH 承担异构复核与扫库卸载。 |
+| 方案名称 | 直观理解 | 什么时候选它 |
+| :--- | :--- | :--- |
+| **双旗舰异构**（默认） | 主助手全栈推进，Codex 攻疑难 Bug 与代码审查 | 平时最省心的搭配：UI 与日常需求手感连贯，硬骨头和复核交给 Codex。 |
+| **多引擎并发流水线** | 主助手定好目标并收口，Codex 攻核心，DSH 并行写模块与扫大仓 | 任务可以明显拆成几块独立功能时，多个引擎一起开跑最省时间。 |
+| **保额度卸载** | 主助手守界面与拍板，常规开发和读仓走 DSH，Codex 只盯关键 Review | 本周 Codex 或主助手额度吃紧时，把高消耗长读取交给第三方 API 池。 |
+| **主控 + DSH 互补** | 主助手负责核心与界面，DSH 做第二视角复核、脚本与资料检索 | 手头只配了 DeepSeek / 第三方 API，或 Codex 暂时用满休眠时很顺手。 |
 
-> **自定义方案与算力消耗优先级**：
-> - 方案切换器支持 **新增、切换、重命名、删除** 个人自定义方案，切换预置套餐时也不会覆盖已保存的自定义方案。
-> - **算力消耗优先级（按分工 / 主助手 / Codex / DSH）** 可根据各引擎当前额度动态切换倾向；若切往某个当前没有已启用场景的分组，面板会安全回退为「按分工」。
-> - 当 Codex 周额度达到 100% 触顶暂停时，系统会自动把规则切换到额度暂停状态并在重置后自动恢复你最近保存的规则。
-
----
-
-## 二、常用工作流绑定实战
-
-### 1. `/plan`：计划期绑定执行路由
-
-当任务复杂度较高、需要先审阅 `implementation_plan.md` 再点击 `Proceed` 时：
-
-1. **计划标注**：对命中外部引擎职责的波次或步骤，直接在计划中写明建议路由（例如：`delegate_start` + `responsibility_id="complex-codex"` + 目标 `cd` + 局部验收命令），避免审批通过后执行阶段无意识退回主控手动逐文件改动。
-2. **自然分流**：UI 布局交互、简单文案/配置微调以及合流收口，自然留在 Antigravity 主控执行。
-3. **审批即执行**：点击 `Proceed` 后，执行阶段按计划标注逐波调用 `delegate_start` 并发推进，主控专心负责协调、合流验证与交付验收。
+**小技巧：按额度情况动态调「算力消耗优先级」**
+- 主助手额度快过期或很充裕时：切到「**主助手**」，日常能自己搞定的就不必外派。
+- 刚买/刚重置 Codex 额度或有重置卡时：切到「**Codex**」，除 UI 视觉外放手让 Codex 分担。
+- 想省着主模型和 Codex 额度用时：切到「**DSH**」，自动把可外派的活往第三方接口分流。
 
 ---
 
-### 2. `/swarm`：与原生 Swarm 协作共存
+## 二、怎么自然搭配 `/plan`、`/swarm`、`/teamwork`
 
-启用 `/swarm` 时，Agy Hub 不替代原生协作看板，而是作为底层并发专业算力池与之共存：
-
-- **保持顶层看板结构**：UI 调整、浏览器实机检查与任务板内协同继续由原生 Swarm worker 负责。
-- **按需外派专业单元**：协调者或持有隔离工作区（`share` / `branch`）的 worker，遇到复杂并发定位、算法重构或只读深度审计时，可直接调用 `delegate_start` 并传入**该 worker 自身工作区的绝对路径**作为 `cd`。
-- **防文件碰撞**：多个并行改码单元（无论原生 worker 还是外部引擎）不要同时修改同一批文件；外部并行改码建议显式标记 `source="teamwork"` 便于在面板中追踪筛选。
-
----
-
-### 3. `/teamwork`：多模块 Git Worktree 并行流水线
-
-当一个大型需求可以拆分为互不重叠的子模块同时推进时，建议采用标准 Worktree 流水线：
+你不需要记任何内部命令，平时怎么用这些快捷工作流，现在还怎么用——Agy Hub 会在后台自然接力：
 
 ```mermaid
-sequenceDiagram
-  participant Main as "Antigravity 主控"
-  participant WT1 as "Worktree A (DSH / parallel-dsh)"
-  participant WT2 as "Worktree B (Codex / core-codex)"
-  participant CR as "Read-only Audit (code-review)"
+flowchart LR
+  Plan["/plan 先定方案再动手"]
+  Swarm["/swarm 多人看板协同"]
+  Teamwork["/teamwork 并行拆分支"]
+  Route["自动按分工方案配合外部引擎"]
+  Main["主助手把关界面 · 合流与最终验收"]
 
-  Main->>Main: "定清架构契约、接口签名与文件边界"
-  par "并发派单 (source=teamwork)"
-    Main->>WT1: "delegate_start(cd=wt_a, PROMPT + 局部单测)"
-    Main->>WT2: "delegate_start(cd=wt_b, PROMPT + 局部单测)"
-  end
-  WT1-->>Main: "wait_command 退出通知 (JSON 收据)"
-  WT2-->>Main: "wait_command 退出通知 (JSON 收据)"
-  Main->>Main: "核对 changed_files 并合流分支"
-  Main->>CR: "delegate_start(sandbox=read-only, diff 交叉审查)"
-  CR-->>Main: "仅回传 P0/P1 与缺失验证风险"
-  Main->>Main: "主控统一跑全量快测、构建与实机验收"
+  Plan -->|"计划里标出外派波次 -> 点 Proceed 后自动派单"| Route
+  Swarm -->|"保留看板协作 · 专业难题顺手转给 Codex / DSH"| Route
+  Teamwork -->|"隔离目录并发改互不冲突的模块"| Route
+  Route -->|"各自跑完局部检查"| Main
 ```
 
-**关键操作要点**：
-- 为每个并行改码 worker 分配独立 Git worktree 绝对路径作为 `cd`，传入 `source="teamwork"` 与匹配的 `responsibility_id`。
-- **Test Scope Isolation**：Worktree 只隔离文件目录，**不隔离本机端口或共享状态**。因此并发 worker 只能运行 prompt 中指定的局部 `typecheck` 和单文件/受影响测试，禁止启动占用端口的服务或跑完整慢速 E2E。
-- 合流后统一由主控执行一次构建、完整快速测试和实机冒烟。
+- **用 `/plan` 时**：先让主助手把实施计划写清楚。对那些明显属于复杂后端修复、并发问题或全仓审计的波次，计划中会直接标好由哪个引擎接手；你点完 **Proceed** 审批通过后，就会直接按计划派单出去，不再全部堆回主助手手改。
+- **用 `/swarm` 时**：顶层的协作看板和分工体验完全保留。界面调整、浏览器效果确认、多角色协调继续留在 Swarm 里；遇到特别棘手的并发 Bug 或深度复查时，协调者或某个角色可以顺手把这块子任务转给 Codex / DSH 配合处理。
+- **用 `/teamwork` 时**：最适合把互不打架的模块拆给多个引擎同时写。每个并行助手都会在彼此隔离的工作副本里专注完成自己那一块并跑一遍本地检查；等大家全都交卷后，再由主助手统一合流并跑一次完整验证。
 
 ---
 
-## 三、高效 Prompt 写法与测试边界
+## 三、日常怎么开口效果最好
 
-### 1. 精炼英文工程 Prompt 结构
+平时直接用大白话表达意图即可；下面这几种说法最容易触发精准配合：
 
-推荐主控给外部引擎下发任务时使用精炼英文工程术语描述技术细节（中文对话末尾附加 `Reply in Chinese.`），只提供**目标、契约不变量、允许/禁止路径、局部验收命令**，避免把大段源码直接塞入 Prompt：
-
-```text
-Fix lock-order inversion in session lease renewal without changing public exports.
-
-Scope & invariants:
-- Edit only: src/core/session-lease.ts, tests/session-lease.test.cjs
-- Preserve acquire -> state -> renew lock ordering and cancel timers before release.
-- Add 1 minimal Red->Green regression test covering concurrent renew + release.
-
-Local checks (run only these):
-- npm run typecheck
-- node --test tests/session-lease.test.cjs
-
-Reply in Chinese.
-```
-
-### 2. 风险导向测试与中性容错规则
-
-- **精简测试原则（拒绝 Test Slop）**：纯 UI 样式或静态文案调整跳过单元测试；修非显而易见的 Bug 或核心状态/并发边界改动时，补 **1 条最小 Red->Green 行为用例**；不放宽已有断言，不越界修改无关历史失败。
-- **零轮询等待规范**：每次 `delegate_start` 后仅在后台执行一次返回的 `wait_command`，凭 `task_id` 等退出通知，绝不使用 `schedule` 或重复 `wait` 轮询；返工追问始终携带原 `SESSION_ID` 复用上下文缓存。
-- **2 轮止损与上游误拦澄清**：同一子任务连续阻塞或返工超过 2 轮即暂停并向用户汇报原因与可选方案；若良性本地工程任务意外命中上游策略过滤，可收窄目标文件并补充纯技术范围澄清（最多 2 次），仍被拦截则暂停汇报（只读审计可回退主控本地完成）。
+- **想做全面体检 / 只读审查**：
+  > 「帮我用只读模式让 Codex 对这几个核心模块做一次并发安全和隐患排查，只报严重问题。」
+- **想先查大仓库又不浪费主对话上下文**：
+  > 「先让 DSH 帮我把这个目录下的调用链和日志逻辑梳理成结构化结论。」
+- **想明确指定某位助手并保持上下文**：
+  > 在侧边栏「**会话**」页先让 Codex 定位问题，看到分析报告后，直接在页面底部继续追问：
+  > 「就按第 2 条建议直接修复并补一条最小回归测试，不用跑全量。」
+- **改完不放心想局部撤回**：
+  > 点开详情页右下角的 **文件审查**，可以直接看这次具体改了哪几个文件、改了哪些行，不满意的地方按单个文件一键还原即可，不会误伤主工作区其他改动。
 
 ---
 
-## 四、Sidecar 面板直连派活日常用法
+## 四、两个实用的防踩坑保护开关
 
-- **直接新建会话（零主模型消耗）**：切至 **会话 -> + 新建会话**，输入框会自动绑定当前宿主工作区；选中目标引擎、模型、思考深度与单次权限即可直接向 `Codex` 或 `DSH` 发任务。
-- **详情页追问联动**：在任务详情底部输入框直接追问后续修改；未锁定思考深度时，选择器会自动随当前历史轮次同步切换。
-- **变更文件审查与按文件还原**：点击详情底部操作栏右侧 **文件审查** 抽屉，可查看本轮改动文件状态与 Diff，并对误改文件一键单独还原。
+1. **「防误改保护」（配置页 -> 分工编辑框内勾选）**：
+   - 如果你明确想把后端关键目录（比如 `backend`、`server`、`api`、`migrations`）交给外部引擎把关，可以给对应规则勾选防误改保护并开启开关；开启后，主助手会避开直接修改这些目录，减少改乱关键代码的风险。
+2. **Codex 额度保护与「重置自动唤醒」（统计页右上角）**：
+   - 当检测到 Codex 周额度耗尽时，Agy Hub 会自动暂停向 Codex 派新任务，避免频繁报错卡死；开启「**重置自动唤醒**」后，一到每周额度刷新时间点，规则与状态会自动恢复，不用你手动重新开关。

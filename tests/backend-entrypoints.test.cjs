@@ -1,5 +1,5 @@
 const assert = require('node:assert/strict');
-const { spawnSync } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const { once } = require('node:events');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -93,6 +93,66 @@ test('MCP rejects incomplete tasks before recording them and refuses new work on
     assert.equal((await call(name, valid)).structuredContent.error_code, 'stale_mcp');
   }
   assert.equal(fs.existsSync(path.join(dataDir, 'history.jsonl')), false);
+});
+
+test('MCP stays connected after an on-disk plugin upgrade instead of self-exiting when idle', async t => {
+  const root = tempDir(t);
+  const dataDir = path.join(root, 'data');
+  const manifest = path.join(root, 'plugin.json');
+  fs.writeFileSync(manifest, '{"version":"1.0.0"}');
+  const child = spawn(process.execPath, [path.join(__dirname, '../dist/mcp/server.mjs')], {
+    cwd: path.resolve(__dirname, '..'),
+    env: {
+      ...process.env,
+      PATH: '',
+      AGY_HUB_PLUGIN_ROOT: root,
+      AGY_HUB_DATA_DIR: dataDir,
+      AGY_HUB_DISABLE_AUTO_PULL: '1',
+      AGY_HUB_DISABLE_UPSTREAM_CHECK: '1',
+      AGY_HUB_CODEX_BIN: '',
+      AGY_HUB_DSH_BIN: '',
+      CODEX_HOME: path.join(dataDir, 'home'),
+      DSH_HOME: path.join(dataDir, 'dsh-home'),
+    },
+    windowsHide: true,
+    stdio: ['pipe', 'pipe', 'inherit'],
+  });
+  const closed = once(child, 'close');
+  const replies = createInterface({ input: child.stdout });
+  try {
+    let id = 0;
+    async function call(name, args) {
+      const reply = once(replies, 'line');
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: ++id, method: 'tools/call', params: { name, arguments: args } }) + '\n');
+      const [line] = await reply;
+      const msg = JSON.parse(line);
+      assert.equal(msg.id, id);
+      return msg.result.structuredContent;
+    }
+
+    const initReply = once(replies, 'line');
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: ++id, method: 'initialize', params: { protocolVersion: '2025-03-26' } }) + '\n');
+    assert.equal(JSON.parse((await initReply)[0]).result.serverInfo.version, '1.0.0');
+
+    fs.writeFileSync(manifest, '{"version":"1.0.1"}');
+    const firstDoc = await call('delegate_doctor', {});
+    assert.equal(firstDoc.running_mcp_version, '1.0.0');
+    assert.equal(firstDoc.disk_plugin_version, '1.0.1');
+    assert.ok(firstDoc.issues.some((issue) => /reload/i.test(issue) && !/auto-restart/i.test(issue)));
+
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    assert.equal(child.exitCode, null);
+
+    const secondDoc = await call('delegate_doctor', {});
+    assert.equal(secondDoc.running_mcp_version, '1.0.0');
+    const stale = await call('delegate_start', { PROMPT: 'read sample.txt', cd: root });
+    assert.equal(stale.error_code, 'stale_mcp');
+    assert.equal(child.exitCode, null);
+  } finally {
+    replies.close();
+    child.stdin.end();
+    await closed;
+  }
 });
 
 test('CLI wait distinguishes an expired wait from task completion', t => {
