@@ -27,13 +27,10 @@ export function renderTopBar(state: AppState, t: Translator): string {
   const isConfig = state.activeTab === 'config';
   const isStats = state.activeTab === 'stats';
   const hasActive = state.activeCount > 0;
-  const activeCountHtml = state.activeCount > 0
-    ? `<span class="tab-count num">(${state.activeCount})</span>`
-    : '';
   return [
     '<header class="bar">',
     '  <nav class="tabs" role="tablist">',
-    `    <button type="button" class="tab" role="tab" id="tab-live" data-tab="live" data-testid="tab-live" aria-selected="${isLive}"><span class="tab-label${hasActive ? ' shimmer-text' : ''}">${esc(t('tabLive'))}</span>${activeCountHtml}</button>`,
+    `    <button type="button" class="tab" role="tab" id="tab-live" data-tab="live" data-testid="tab-live" aria-selected="${isLive}"><span class="tab-label${hasActive ? ' shimmer-text' : ''}">${esc(t('tabLive'))}</span></button>`,
     `    <button type="button" class="tab" role="tab" id="tab-engines" data-tab="engines" data-testid="tab-engines" aria-selected="${isEngines}">${esc(t('tabEngines'))}</button>`,
     `    <button type="button" class="tab" role="tab" id="tab-config" data-tab="config" data-testid="tab-config" aria-selected="${isConfig}">${esc(t('tabConfig'))}</button>`,
     `    <button type="button" class="tab" role="tab" id="tab-stats" data-tab="stats" data-testid="tab-stats" aria-selected="${isStats}">${esc(t('tabStats'))}</button>`,

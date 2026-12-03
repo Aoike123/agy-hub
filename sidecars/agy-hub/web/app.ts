@@ -1676,7 +1676,9 @@ async function boot(): Promise<void> {
       state.respMigration = migration;
       state.respQuickAddTarget = '';
       state.respQuickAddLane = null;
+      showRespToast(t('respMigrationToast'), false, 5000);
       render(true);
+      requestAnimationFrame(() => getElById('resp-rule-form')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }));
       return;
     }
     const { usage_priority, customNote } = resolveGuardedPriority(previewRules, state.responsibilities.usage_priority);
@@ -3275,6 +3277,12 @@ async function boot(): Promise<void> {
           && nextRouted.owner === 'subagent'
           && nextRouted.backend === state.respEditingRule.backend) {
           state.respEditingRule = applyTargetToRule(state.respEditingRule, targetStr);
+          if (state.respEditingRule.model && state.respMigration) {
+            state.respMigration = {
+              ...state.respMigration,
+              issues: state.respMigration.issues.filter((it) => it.kind !== 'model'),
+            };
+          }
           clearResolvedMigrationEffort();
         }
         state.openHubMenu = '';
@@ -3287,6 +3295,14 @@ async function boot(): Promise<void> {
         syncEditingRuleDraftFromDom();
         state.respEditingRule.reasoning_effort = editEffortBtn.dataset.effort ?? '';
         clearResolvedMigrationEffort();
+        render(true);
+        return;
+      }
+
+      const editSandboxBtn = target.closest('[data-action="edit-rule-sandbox"]') as HTMLElement | null;
+      if (editSandboxBtn && state.respEditingRule && editSandboxBtn.dataset.sandbox) {
+        syncEditingRuleDraftFromDom();
+        state.respEditingRule.sandbox = editSandboxBtn.dataset.sandbox as SandboxMode;
         render(true);
         return;
       }

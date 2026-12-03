@@ -174,6 +174,39 @@ test('legacy global default_reasoning_effort and lock_reasoning_effort do not ov
   assert.equal(callerLow.effectiveEffort, 'low');
 });
 
+test('responsibility rule danger-full-access sandbox applies when global sandbox is not read-only', async t => {
+  const { options, request } = fixture(t);
+  const { prepareRunSetup } = await runner;
+  fs.mkdirSync(options.dataDir, { recursive: true });
+  fs.writeFileSync(path.join(options.dataDir, 'responsibilities.json'), JSON.stringify({
+    schema_version: 1,
+    preset: 'custom',
+    rules: [{
+      id: 'full-rule',
+      name: 'Full sandbox rule',
+      enabled: true,
+      priority: 10,
+      match_description: 'Needs full access',
+      path_globs: [],
+      owner: 'subagent',
+      backend: 'codex',
+      gateway_id: '',
+      model: '',
+      sandbox: 'danger-full-access',
+      reasoning_effort: 'high',
+      strict_guard: false,
+      notes: '',
+    }],
+  }));
+  fs.writeFileSync(path.join(options.dataDir, 'config.json'), JSON.stringify({ default_sandbox: 'workspace-write' }));
+  const fullSetup = prepareRunSetup({ ...request({ message: 'run' }), responsibility_id: 'full-rule', sandbox: undefined }, options);
+  assert.equal(fullSetup.effectiveSandbox, 'danger-full-access');
+
+  fs.writeFileSync(path.join(options.dataDir, 'config.json'), JSON.stringify({ default_sandbox: 'read-only' }));
+  const roSetup = prepareRunSetup({ ...request({ message: 'run' }), responsibility_id: 'full-rule', sandbox: undefined }, options);
+  assert.equal(roSetup.effectiveSandbox, 'read-only');
+});
+
 test('disk waits follow pending runs and diagnose a worker that disappeared', async t => {
   const { options, request } = fixture(t);
   const { executeRun, waitForRun } = await runner;

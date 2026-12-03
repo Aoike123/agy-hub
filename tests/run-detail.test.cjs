@@ -258,7 +258,10 @@ test('responsibility rule editor displays and binds match_description field', as
     respEditingRule: { ...rule },
   };
   const html = renderConfigPane(state, createTranslator('zh'));
-  assert.match(html, /data-testid="resp-rule-desc">除前端视觉界面以外的所有逻辑开发<\/textarea>/);
+  assert.match(html, /<input[^>]*name="match_description"[^>]*value="除前端视觉界面以外的所有逻辑开发"[^>]*data-testid="resp-rule-desc">/);
+  assert.match(html, /Codex 沙箱权限/);
+  assert.match(html, /data-testid="resp-rule-sandbox"/);
+  assert.match(html, /data-action="edit-rule-sandbox" data-sandbox="danger-full-access"/);
 });
 
 test('collectRuleEffortChoices reflects real per-engine and per-model supported reasoning levels', async () => {
@@ -382,7 +385,11 @@ test('planCrossEngineTransfer detects non-portable options and renders migration
     },
   }, t);
   const dshSection = rolesHtml.slice(rolesHtml.indexOf('data-testid="lane-dsh"'), rolesHtml.indexOf('data-testid="lane-auto"'));
+  assert.match(dshSection, /class="lane-editor is-migrating"/);
   assert.match(dshSection, /data-testid="resp-migration-banner"/);
+  assert.match(dshSection, /data-testid="resp-model-repick-badge"/);
+  assert.match(dshSection, /class="lane-editor-route-pill is-migration-attention"/);
+  assert.match(dshSection, /DSH 权限模式/);
   assert.match(dshSection, /data-testid="resp-effort-warn"/);
   assert.match(dshSection, /data-effort="max"[^>]*data-testid="resp-effort-fix"/);
   assert.match(dshSection, /data-action="edit-rule-effort" data-effort="ultra"[^>]*data-unsupported="true"/);
@@ -421,6 +428,7 @@ test('shimmer-text marks active sessions tab, running titles, and active reasoni
   assert.doesNotMatch(topIdle, /shimmer-text/);
   const topBusy = renderTopBar({ activeTab: 'engines', activeCount: 2, doctorLoading: false, lang: 'zh' }, t);
   assert.match(topBusy, /<span class="tab-label shimmer-text">会话<\/span>/);
+  assert.doesNotMatch(topBusy, /tab-count|\(2\)/);
 
   const runningRun = {
     run_id: 'r-run', timestamp: '2026-12-03T06:00:00Z', status: 'running', duration_ms: 0,

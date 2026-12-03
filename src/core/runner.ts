@@ -317,7 +317,9 @@ export function prepareRunSetup(
 
   const globalSandbox: SandboxMode = config.default_sandbox || 'workspace-write';
   const readOnly = globalSandbox === 'read-only' || effectiveResponsibility?.sandbox === 'read-only' || req.sandbox === 'read-only';
-  const effectiveSandbox: SandboxMode = readOnly ? 'read-only' : req.sandbox || globalSandbox;
+  const effectiveSandbox: SandboxMode = readOnly
+    ? 'read-only'
+    : (req.sandbox || effectiveResponsibility?.sandbox || globalSandbox);
   const reportedSandbox = req.yolo && !readOnly ? 'danger-full-access' : effectiveSandbox;
   const effectiveTimeout = req.timeout_seconds !== undefined && req.timeout_seconds !== null && req.timeout_seconds >= 0
     ? req.timeout_seconds

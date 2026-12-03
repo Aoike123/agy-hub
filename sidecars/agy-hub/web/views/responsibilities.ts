@@ -1,7 +1,8 @@
 import { compareModelSlugs, esc } from '../api.js';
-import { fmtEffort, type Translator } from '../i18n.js';
+import { fmtEffort, fmtSandbox, type Translator } from '../i18n.js';
 import { CROSS_SVG, GRIP_SVG } from '../icons.js';
 import {
+  SANDBOX_MODES,
   type AppState,
   type ResponsibilityConfig,
   type ResponsibilityRule,
@@ -271,8 +272,8 @@ export function planCrossEngineTransfer(
       });
       nextBase.reasoning_effort = '';
     }
-    if (original.sandbox === 'read-only') {
-      issues.push({ kind: 'sandbox', fromLabel: 'read-only' });
+    if (original.sandbox && original.sandbox !== 'workspace-write') {
+      issues.push({ kind: 'sandbox', fromLabel: fmtSandbox(original.sandbox, state.lang) });
       nextBase.sandbox = 'workspace-write';
     }
   } else {
@@ -329,7 +330,7 @@ function renderMigrationBanner(
   const itemsHtml = migration.issues.map((it) => {
     if (it.kind === 'model') return `<li>${esc(t('respMigrationModel', it.fromLabel))}</li>`;
     if (it.kind === 'effort') return `<li>${esc(t('respMigrationEffort', it.fromLabel, it.suggestedLabel || ''))}</li>`;
-    return `<li>${esc(t('respMigrationSandbox'))}</li>`;
+    return `<li>${esc(t('respMigrationSandbox', it.fromLabel))}</li>`;
   }).join('');
 
   return [
@@ -358,8 +359,12 @@ function renderRuleEditor(
   const activeEffort = String(rule.reasoning_effort || '').trim().toLowerCase();
   const hasModelSelector = rule.owner === 'subagent' && (rule.backend === 'codex' || rule.backend === 'dsh');
   const laneTitle = laneTitleForId(ruleToLane(rule), t);
-  const migrationBannerHtml = state.respMigration && state.respMigration.originalRule.id === rule.id
-    ? renderMigrationBanner(state.respMigration, effortInfo.currentUnsupported, rule.owner === 'subagent', t)
+  const activeMigration = state.respMigration && state.respMigration.originalRule.id === rule.id && state.respMigration.issues.length > 0
+    ? state.respMigration
+    : null;
+  const modelNeedsRepick = Boolean(activeMigration?.issues.some((it) => it.kind === 'model'));
+  const migrationBannerHtml = activeMigration
+    ? renderMigrationBanner(activeMigration, effortInfo.currentUnsupported, rule.owner === 'subagent', t)
     : '';
   const routeMenuOpen = hasModelSelector && state.openHubMenu === 'edit-route';
   const modelLabel = hasModelSelector ? formatEditorModelLabel(rule, state, t) : '';
@@ -376,18 +381,24 @@ function renderRuleEditor(
     ? `<span class="hub-tip-wrap is-tip-l" data-tip="${esc(t('laneAgyKeepOne'))}">${editorDeleteBtn}</span>`
     : editorDeleteBtn;
 
+  const sandboxLbl = rule.backend === 'codex'
+    ? t('rolesRuleSandboxCodex')
+    : rule.backend === 'dsh'
+      ? t('rolesRuleSandboxDsh')
+      : t('rolesRuleSandbox');
+
   return [
-    `<form id="resp-rule-form" class="lane-editor" data-testid="resp-rule-form">`,
+    `<form id="resp-rule-form" class="lane-editor${activeMigration ? ' is-migrating' : ''}" data-testid="resp-rule-form">`,
     migrationBannerHtml,
     '  <div class="lane-editor-head">',
     hasModelSelector
-      ? `    <span class="lane-editor-lbl">${esc(t('rolesRuleModel'))}</span>`
+      ? `    <span class="lane-editor-lbl lane-editor-route-main"><span>${esc(t('rolesRuleModel'))}</span>${modelNeedsRepick ? `<span class="lane-migration-badge" data-testid="resp-model-repick-badge">${esc(t('respMigrationNeedRepick'))}</span>` : ''}</span>`
       : `    <span class="lane-editor-lbl lane-editor-route-main"><span class="conc-dot ${routeDotCls}" aria-hidden="true"></span><span>${esc(laneTitle)}</span></span>`,
     `    <button type="button" class="quiet-btn lane-editor-close" data-action="resp-cancel-edit" aria-label="${esc(t('close'))}" data-testid="resp-rule-close">${CROSS_SVG}</button>`,
     '  </div>',
     hasModelSelector ? [
       '  <div class="hub-popover-wrap is-full">',
-      `    <button type="button" class="lane-editor-route-pill" data-action="toggle-hub-menu" data-menu="edit-route" aria-expanded="${routeMenuOpen}" aria-label="${esc(t('rolesRuleModel'))}">`,
+      `    <button type="button" class="lane-editor-route-pill${modelNeedsRepick ? ' is-migration-attention' : ''}" data-action="toggle-hub-menu" data-menu="edit-route" aria-expanded="${routeMenuOpen}" aria-label="${esc(t('rolesRuleModel'))}">`,
       `      <span class="lane-editor-route-main ellipsis"><span class="conc-dot ${routeDotCls}" aria-hidden="true"></span><span class="ellipsis">${esc(modelLabel)}</span></span>`,
       '      <span aria-hidden="true">▾</span>',
       '    </button>',
@@ -400,7 +411,7 @@ function renderRuleEditor(
     '  </label>',
     '  <label class="lane-editor-field">',
     `    <span class="lane-editor-lbl">${esc(t('rolesRuleDesc'))}</span>`,
-    `    <textarea name="match_description" rows="2" class="ctrl-input lane-editor-textarea" placeholder="${esc(t('rolesRuleDescPh'))}" data-testid="resp-rule-desc">${esc(rule.match_description || '')}</textarea>`,
+    `    <input type="text" name="match_description" class="ctrl-input" value="${esc(rule.match_description || '')}" placeholder="${esc(t('rolesRuleDescPh'))}" data-testid="resp-rule-desc">`,
     '  </label>',
     '  <label class="lane-editor-field">',
     `    <span class="lane-editor-lbl">${esc(t('rolesRuleNotes'))}</span>`,
@@ -423,10 +434,15 @@ function renderRuleEditor(
         '    </div>',
       ].join('\n') : '',
       '  </div>',
-      '  <label class="lane-editor-check">',
-      `    <input type="checkbox" name="read_only" data-action="edit-rule-readonly" data-testid="resp-rule-readonly"${rule.sandbox === 'read-only' ? ' checked' : ''}>`,
-      `    <span>${esc(t('rolesRuleReadOnly'))}</span>`,
-      '  </label>',
+      '  <div class="lane-editor-field">',
+      `    <span class="lane-editor-lbl">${esc(sandboxLbl)}</span>`,
+      `    <input type="hidden" name="sandbox" value="${esc(rule.sandbox)}">`,
+      '    <div class="effort-pill-grid" role="group" data-testid="resp-rule-sandbox">',
+      ...SANDBOX_MODES.map((sb) => (
+        `      <button type="button" class="effort-pill${sb === 'danger-full-access' ? ' is-danger-opt' : ''}" data-action="edit-rule-sandbox" data-sandbox="${esc(sb)}" aria-selected="${rule.sandbox === sb}">${esc(fmtSandbox(sb, state.lang))}</button>`
+      )),
+      '    </div>',
+      '  </div>',
     ].filter(Boolean).join('\n') : '',
     '  <div class="lane-editor-acts">',
     `    ${wrappedEditorDelete}`,
@@ -572,6 +588,7 @@ function renderLaneItem(
     }
     if (rule.reasoning_effort) metaParts.push(fmtEffort(rule.reasoning_effort, state.lang));
     if (rule.sandbox === 'read-only') metaParts.push(t('laneReadOnlyShort'));
+    else if (rule.sandbox === 'danger-full-access') metaParts.push(t('laneFullAccessShort'));
   }
   const metaText = metaParts.join(' · ');
 
