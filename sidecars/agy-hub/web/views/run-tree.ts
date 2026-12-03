@@ -360,6 +360,11 @@ function renderSessionItemHtml(
     isActive ? 'is-active' : '',
   ].filter(Boolean).join(' ');
 
+  const actionsHtml = [
+    durHtml ? `<span class="row-dur">${durHtml}</span>` : '',
+    stopBtnHtml,
+  ].filter(Boolean).join('');
+
   return [
     `<li class="session-item" data-session-key="${esc(sess.session_key)}" data-testid="session-${esc(sess.session_key)}">`,
     `  <div class="${rowCls}" role="button" tabindex="0" data-run-id="${esc(targetRunId)}" data-session-row="${esc(sess.session_key)}">`,
@@ -367,13 +372,12 @@ function renderSessionItemHtml(
     '      <div class="session-main">',
     `        ${renderStatusDot(sess.status, state.lang)}`,
     `        <span class="row-title ellipsis${isRunning ? ' shimmer-text' : ''}">${esc(sess.title || shortSid || targetRunId)}</span>`,
-    `        <span class="row-dur">${durHtml}</span>`,
     '      </div>',
     '      <div class="session-sub">',
     `        <span class="ellipsis">${subInnerHtml}</span>`,
     '      </div>',
     '    </div>',
-    stopBtnHtml ? `    <div class="session-actions">${stopBtnHtml}</div>` : '',
+    actionsHtml ? `    <div class="session-actions">${actionsHtml}</div>` : '',
     '  </div>',
     '</li>',
   ].filter(Boolean).join('\n');

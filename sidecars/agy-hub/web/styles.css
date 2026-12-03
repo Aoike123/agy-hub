@@ -2419,6 +2419,7 @@ h2 .hint {
   flex: none;
   display: inline-flex;
   align-items: center;
+  gap: 6px;
 }
 .session-row:hover { background: var(--raise); }
 .session-row:focus-visible {
@@ -2452,8 +2453,13 @@ h2 .hint {
 
 .row-dur {
   flex: none;
+  display: inline-flex;
+  align-items: center;
   font-size: var(--fs-sub);
+  line-height: var(--lh-sub);
   color: var(--dim);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
 .session-sub {
