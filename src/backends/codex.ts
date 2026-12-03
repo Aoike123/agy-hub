@@ -236,6 +236,31 @@ export const codexAdapter: BackendAdapter = {
       return out;
     }
 
+    if (eventType === 'item.updated') {
+      if (itemType === 'reasoning') {
+        const text = String(itemObj.text || '').trim();
+        if (text) {
+          out.events.push({
+            kind: 'step',
+            title: 'Reasoning',
+            text,
+            raw_type: 'item.updated',
+          });
+        }
+      } else if (itemType === 'agent_message') {
+        const text = String(itemObj.text || '');
+        if (text.trim()) {
+          out.events.push({
+            kind: 'step',
+            title: 'Drafting response',
+            text,
+            raw_type: 'item.updated',
+          });
+        }
+      }
+      return out;
+    }
+
     if (eventType === 'item.completed') {
       const startMono = itemId ? state.itemStartTimes.get(itemId) : undefined;
       if (itemId) state.itemStartTimes.delete(itemId);

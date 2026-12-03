@@ -137,6 +137,7 @@ export function getReviewRunRecord(state: AppState): HistoryRecord | undefined {
 interface MergedCommandEvent {
   type: 'command';
   seq: number;
+  title: string;
   command: string;
   text: string;
   exit_code: number | null;
@@ -146,6 +147,15 @@ interface MergedCommandEvent {
 type BlockDisplayItem =
   | MergedCommandEvent
   | { type: 'event'; event: StreamEvent };
+
+type ToolCategory = 'read' | 'search' | 'edit' | 'cmd' | 'tool';
+
+interface DescribedTool {
+  category: ToolCategory;
+  badge: string;
+  label: string;
+  copyText: string;
+}
 
 function isDraft(ev: StreamEvent): boolean {
   return ev.raw_type === 'item.updated' && ev.title === 'Drafting response';
@@ -169,8 +179,8 @@ function* mergeReasoning(events: StreamEvent[]): Generator<StreamEvent> {
   }
 }
 
-function detailsAttrs(key: string, state: AppState, isRunning: boolean): string {
-  const open = (isRunning || state.openKeys.has(key)) && !state.closedKeys.has(key);
+function detailsAttrs(key: string, state: AppState, defaultOpen: boolean): string {
+  const open = (defaultOpen || state.openKeys.has(key)) && !state.closedKeys.has(key);
   return `data-key="${esc(key)}"${open ? ' open data-rendered-open' : ''}`;
 }
 
@@ -196,12 +206,28 @@ function parseReasoningText(raw: string):
   return { mode: 'detailed', heading: '', body: raw };
 }
 
+function snippetFromReasoning(body: string): string {
+  const firstLine = String(body || '')
+    .split(/\r?\n/)
+    .map((l) => l.replace(/^[#>*\-\s]+/, '').replace(/\*\*([^*]+)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1').trim())
+    .find(Boolean) || '';
+  if (!firstLine) return '';
+  return firstLine.length > 64 ? `${firstLine.slice(0, 64)}…` : firstLine;
+}
+
 function renderReasoning(
-  runId: string, ev: StreamEvent, state: AppState, t: Translator, isRunning: boolean, duration = ''
+  runId: string,
+  ev: StreamEvent,
+  state: AppState,
+  t: Translator,
+  isRunning: boolean,
+  duration = '',
+  isLatest = true,
 ): ReconcileItem {
   const key = `reason:${runId}:${ev.seq}`;
   const rawText = String(ev.text || '').trim();
   const parsed = parseReasoningText(rawText);
+  const isStreaming = ev.raw_type === 'item.updated' && isRunning;
   if (parsed.mode === 'milestones') {
     const rows = parsed.titles.map((title, idx) => (
       `  <div class="work-thought-row">${SPARK_SVG}<span class="work-thought-text">${esc(title)}</span>${idx === 0 ? duration : ''}</div>`
@@ -213,11 +239,13 @@ function renderReasoning(
     ].join('\n');
     return { key, sig: html, html };
   }
-  const summaryLabel = parsed.heading || t('thinkingLabel');
+  const summaryLabel = parsed.heading || (isStreaming ? t('thinkingStreaming') : snippetFromReasoning(parsed.body) || t('thinkingLabel'));
+  const autoOpen = isRunning && isLatest;
+  const liveDot = isStreaming ? '<span class="stream-dot" aria-hidden="true"></span>' : '';
   const html = [
-    `<details class="work-sub reasoning-block" data-item-key="${ev.seq}" ${detailsAttrs(key, state, isRunning)} data-testid="reasoning-block">`,
-    `  <summary class="work-sub-summary">${CHEV_SVG}${SPARK_SVG}<span>${esc(summaryLabel)}</span>${duration}</summary>`,
-    parsed.body ? `  <div class="work-sub-body md-body">${formatMessageMarkdownHtml(parsed.body, t('copyCmd'))}</div>` : '',
+    `<details class="work-sub reasoning-block${isStreaming ? ' is-streaming' : ''}" data-item-key="${ev.seq}" ${detailsAttrs(key, state, autoOpen)} data-testid="reasoning-block">`,
+    `  <summary class="work-sub-summary">${CHEV_SVG}${SPARK_SVG}${liveDot}<span class="work-sub-title">${esc(summaryLabel)}</span>${duration}</summary>`,
+    parsed.body ? `  <div class="work-sub-body md-body${isRunning ? ' is-live-scroll' : ''}">${formatMessageMarkdownHtml(parsed.body, t('copyCmd'))}</div>` : '',
     '</details>',
   ].filter(Boolean).join('\n');
   return { key, sig: html, html };
@@ -242,6 +270,99 @@ function formatCommandLabel(raw: string): string {
     inner = inner.slice(1, -1).trim();
   }
   return inner || trimmed;
+}
+
+function shortenToolPath(raw: string): string {
+  const cleaned = String(raw || '').trim().replaceAll('\\', '/').replace(/\/+$/, '');
+  if (!cleaned) return '';
+  const parts = cleaned.split('/').filter(Boolean);
+  return parts.length > 2 ? parts.slice(-2).join('/') : cleaned;
+}
+
+function parseLegacyToolJson(raw: string): Record<string, unknown> | null {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('{')) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function pickStr(obj: Record<string, unknown> | null, keys: readonly string[]): string {
+  if (!obj) return '';
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === 'string' && val.trim()) return val.trim();
+  }
+  return '';
+}
+
+function describeToolEvent(command: string, title: string, t: Translator): DescribedTool {
+  const raw = String(command || '').trim();
+  const ttl = String(title || '').trim();
+  const ttlLower = ttl.toLowerCase();
+  const jsonObj = parseLegacyToolJson(raw);
+
+  const badgeFor = (category: ToolCategory): string => {
+    if (category === 'read') return t('toolCatRead');
+    if (category === 'search') return t('toolCatSearch');
+    if (category === 'edit') return t('toolCatEdit');
+    if (category === 'cmd') return t('toolCatCmd');
+    return t('toolCatTool');
+  };
+
+  if (jsonObj) {
+    if (ttlLower === 'pwsh' || ttlLower === 'bash' || ttlLower === 'terminal_send') {
+      const cmd = pickStr(jsonObj, ['command', 'cmd', 'script', 'input']) || ttl;
+      const clean = formatCommandLabel(cmd);
+      return { category: 'cmd', badge: badgeFor('cmd'), label: clean, copyText: cmd };
+    }
+    if (ttlLower === 'read' || ttlLower === 'read_image') {
+      const p = shortenToolPath(pickStr(jsonObj, ['file_path', 'path', 'file', 'target_file']));
+      const lbl = p ? `read ${p}` : 'read';
+      return { category: 'read', badge: badgeFor('read'), label: lbl, copyText: lbl };
+    }
+    if (ttlLower === 'write' || ttlLower === 'edit' || ttlLower === 'str_replace_editor' || ttlLower === 'apply_patch') {
+      const p = shortenToolPath(pickStr(jsonObj, ['file_path', 'path', 'file', 'target_file']));
+      const lbl = p ? `${ttlLower} ${p}` : ttlLower;
+      return { category: 'edit', badge: badgeFor('edit'), label: lbl, copyText: lbl };
+    }
+    if (ttlLower === 'glob' || ttlLower === 'grep') {
+      const pat = pickStr(jsonObj, ['pattern', 'query', 'regex']) || '*';
+      const dir = shortenToolPath(pickStr(jsonObj, ['path', 'dir', 'cwd']));
+      const lbl = `${ttlLower} ${pat}${dir ? ` in ${dir}` : ''}`;
+      return { category: 'search', badge: badgeFor('search'), label: lbl, copyText: lbl };
+    }
+    if (ttlLower === 'working_directory') {
+      return { category: 'tool', badge: badgeFor('tool'), label: 'working_directory', copyText: 'working_directory' };
+    }
+    const arg = pickStr(jsonObj, ['command', 'query', 'url', 'pattern', 'file_path', 'path', 'description', 'name']);
+    const lbl = arg ? `${ttl || 'tool'} ${arg.slice(0, 100)}` : (ttl || 'tool');
+    return { category: 'tool', badge: badgeFor('tool'), label: lbl, copyText: lbl };
+  }
+
+  const lowerCmd = raw.toLowerCase();
+  if (ttlLower === 'read' || /^read(?:_image)?\b/.test(lowerCmd)) {
+    return { category: 'read', badge: badgeFor('read'), label: raw || 'read', copyText: raw || 'read' };
+  }
+  if (ttlLower === 'search' || /^(?:glob|grep)\b/.test(lowerCmd)) {
+    return { category: 'search', badge: badgeFor('search'), label: raw || ttlLower, copyText: raw || ttlLower };
+  }
+  if (ttlLower === 'write' || ttlLower === 'edit' || /^(?:write|edit|apply_patch)\b/.test(lowerCmd)) {
+    return { category: 'edit', badge: badgeFor('edit'), label: raw || ttlLower, copyText: raw || ttlLower };
+  }
+  if (ttlLower === 'workspace' || lowerCmd === 'working_directory') {
+    return { category: 'tool', badge: badgeFor('tool'), label: raw || 'working_directory', copyText: raw || 'working_directory' };
+  }
+  if (ttlLower === 'command' || ttlLower === 'pwsh' || ttlLower === 'bash' || ttlLower === 'tool' || ttlLower === 'tool output') {
+    const clean = formatCommandLabel(raw);
+    return { category: 'cmd', badge: badgeFor('cmd'), label: clean || raw || ttl, copyText: raw || clean };
+  }
+  return { category: 'tool', badge: badgeFor('tool'), label: formatCommandLabel(raw) || ttl || 'Tool', copyText: raw || ttl };
 }
 
 function mergeBlockEvents(events: StreamEvent[]): BlockDisplayItem[] {
@@ -272,7 +393,7 @@ function mergeBlockEvents(events: StreamEvent[]): BlockDisplayItem[] {
         if (idx >= 0) pendingAll.splice(idx, 1);
         return match;
       }
-      return undefined;
+      return pendingAll.shift();
     }
     const match = pendingAll.shift();
     if (match && match.command) {
@@ -290,6 +411,7 @@ function mergeBlockEvents(events: StreamEvent[]): BlockDisplayItem[] {
       const entry: MergedCommandEvent = {
         type: 'command',
         seq: ev.seq,
+        title: String(ev.title || '').trim(),
         command: String(ev.command || ev.title || '').trim(),
         text: String(ev.text || ''),
         exit_code: typeof ev.exit_code === 'number' ? ev.exit_code : null,
@@ -304,6 +426,7 @@ function mergeBlockEvents(events: StreamEvent[]): BlockDisplayItem[] {
       const cmdStr = String(ev.command || '').trim();
       const target = takePending(cmdStr);
       if (target) {
+        if (!target.title && ev.title) target.title = String(ev.title).trim();
         if (ev.text) target.text = String(ev.text);
         if (typeof ev.exit_code === 'number') target.exit_code = ev.exit_code;
         if (typeof ev.duration_ms === 'number' && ev.duration_ms > 0) target.duration_ms = ev.duration_ms;
@@ -312,6 +435,7 @@ function mergeBlockEvents(events: StreamEvent[]): BlockDisplayItem[] {
         out.push({
           type: 'command',
           seq: ev.seq,
+          title: String(ev.title || '').trim(),
           command: String(ev.command || ev.title || '').trim(),
           text: String(ev.text || ''),
           exit_code: typeof ev.exit_code === 'number' ? ev.exit_code : null,
@@ -366,49 +490,139 @@ function renderEditedFilesStepHtml(seq: number, rawText: string, title: string, 
   ].filter(Boolean).join('\n');
 }
 
+function renderCompactToolItem(
+  runId: string,
+  item: MergedCommandEvent,
+  state: AppState,
+  t: Translator,
+  isRunning: boolean,
+): string {
+  const cmdKey = `cmd:${runId}:${item.seq}`;
+  const desc = describeToolEvent(item.command, item.title, t);
+  const exitCode = item.exit_code;
+  const statusCls = exitCode === null ? 'is-run' : exitCode === 0 ? 'is-ok' : 'is-err';
+  const statusBadge = exitCode !== null
+    ? `<span class="exit-pill ${statusCls}" data-testid="cmd-status">${esc(exitCode === 0 ? t('cmdSucceeded') : t('cmdFailed'))}</span>`
+    : (isRunning ? `<span class="exit-pill is-run">${esc(t('toolRunning'))}</span>` : '');
+  const durBadge = item.duration_ms > 0
+    ? `<span class="dim num">${esc(fmtDuration(item.duration_ms, state.lang))}</span>`
+    : '';
+  const copyKey = `cmd:${runId}:${item.seq}`;
+  const isCopied = state.copiedKey === copyKey;
+  const copyBtn = desc.copyText
+    ? `<button type="button" class="mini-copy-btn" data-copy-text="${esc(desc.copyText)}" data-copy-key="${esc(copyKey)}" data-copied="${isCopied}" title="${esc(t('copyCmd'))}" aria-label="${esc(t('copyCmd'))}">${COPY_SVG}</button>`
+    : '';
+  const bodyHtml = item.text
+    ? `  <pre class="cmd-output">${esc(item.text)}</pre>`
+    : `  <div class="cmd-output-empty dim">${esc(t('cmdNoOutput'))}</div>`;
+  return [
+    `<details class="work-cmd is-compact" data-item-key="${item.seq}" data-testid="merged-command" ${cmdDetailsAttrs(cmdKey, state)}>`,
+    '  <summary class="work-cmd-head">',
+    `    <span class="work-cmd-title" title="${esc(desc.copyText || item.command)}">${CHEV_SVG}<span class="tool-cat-pill is-${desc.category}">${esc(desc.badge)}</span><code class="mono ellipsis">${esc(desc.label)}</code></span>`,
+    `    <span class="work-cmd-meta">${durBadge}${statusBadge}${copyBtn}</span>`,
+    '  </summary>',
+    bodyHtml,
+    '</details>',
+  ].join('\n');
+}
+
+function renderToolGroup(
+  runId: string,
+  group: MergedCommandEvent[],
+  state: AppState,
+  t: Translator,
+  isRunning: boolean,
+): string {
+  if (group.length === 1) {
+    return renderCompactToolItem(runId, group[0], state, t, isRunning);
+  }
+  const groupKey = `tg:${runId}:${group[0].seq}`;
+  const counts = new Map<string, number>();
+  let totalDur = 0;
+  let failedCount = 0;
+  let doneCount = 0;
+  let activeLabel = '';
+
+  for (const item of group) {
+    const desc = describeToolEvent(item.command, item.title, t);
+    counts.set(desc.badge, (counts.get(desc.badge) ?? 0) + 1);
+    if (item.duration_ms > 0) totalDur += item.duration_ms;
+    if (item.exit_code !== null) {
+      doneCount += 1;
+      if (item.exit_code !== 0) failedCount += 1;
+    } else if (!activeLabel) {
+      activeLabel = desc.label;
+    }
+  }
+
+  const breakdown = Array.from(counts.entries())
+    .slice(0, 3)
+    .map(([badge, count]) => `${badge} ×${count}`)
+    .join(' · ');
+  const isGroupActive = isRunning && doneCount < group.length && Boolean(activeLabel);
+  const summaryText = isGroupActive
+    ? t('toolGroupRunning', activeLabel, doneCount, group.length)
+    : t('toolGroupSummary', group.length, breakdown);
+  const durBadge = totalDur > 0
+    ? `<span class="dim num">${esc(fmtDuration(totalDur, state.lang))}</span>`
+    : '';
+  const statusBadge = failedCount > 0
+    ? `<span class="exit-pill is-err">${esc(t('toolGroupFailed', failedCount))}</span>`
+    : isGroupActive
+      ? `<span class="exit-pill is-run">${esc(t('toolRunning'))}</span>`
+      : doneCount === group.length
+        ? `<span class="exit-pill is-ok">${esc(t('cmdSucceeded'))}</span>`
+        : '';
+  const inner = group.map((item) => renderCompactToolItem(runId, item, state, t, isRunning)).join('\n');
+
+  return [
+    `<details class="work-tool-group" data-item-key="tg:${group[0].seq}" data-testid="tool-group" ${detailsAttrs(groupKey, state, failedCount > 0)}>`,
+    '  <summary class="work-tool-group-head">',
+    `    <span class="work-tool-group-title">${CHEV_SVG}${TERMINAL_SVG}<span class="ellipsis">${esc(summaryText)}</span></span>`,
+    `    <span class="work-cmd-meta">${durBadge}${statusBadge}</span>`,
+    '  </summary>',
+    `  <div class="work-tool-group-list">${inner}</div>`,
+    '</details>',
+  ].join('\n');
+}
+
 function renderWorkedBlock(
   runId: string,
   block: WorkedBlock,
   state: AppState,
   t: Translator,
-  isRunning: boolean
+  isRunning: boolean,
+  latestReasoningSeq = -1,
 ): { key: string; sig: string; html: string } | null {
   const displayItems = mergeBlockEvents(block.events || []);
   if (displayItems.length === 0) return null;
 
+  let resolvedLatestReasoningSeq = latestReasoningSeq;
+  if (resolvedLatestReasoningSeq < 0) {
+    for (const item of displayItems) {
+      if (item.type === 'event' && isReasoning(item.event)) {
+        resolvedLatestReasoningSeq = item.event.seq;
+      }
+    }
+  }
+
   const key = `wb:${runId}:${block.start_seq}`;
   const label = fmtWorkedBlockLabel(block.duration_ms, displayItems.length, state.lang);
 
-  const innerItems = displayItems.map((item) => {
+  const chunks: string[] = [];
+  let pendingTools: MergedCommandEvent[] = [];
+  const flushTools = () => {
+    if (pendingTools.length === 0) return;
+    chunks.push(renderToolGroup(runId, pendingTools, state, t, isRunning));
+    pendingTools = [];
+  };
+
+  for (const item of displayItems) {
     if (item.type === 'command') {
-      const cmdKey = `cmd:${runId}:${item.seq}`;
-      const exitCode = item.exit_code;
-      const statusCls = exitCode === null ? '' : exitCode === 0 ? 'is-ok' : 'is-err';
-      const statusBadge = exitCode !== null
-        ? `<span class="exit-pill ${statusCls}" data-testid="cmd-status">${esc(exitCode === 0 ? t('cmdSucceeded') : t('cmdFailed'))}</span>`
-        : '';
-      const durBadge = item.duration_ms > 0
-        ? `<span class="dim num">${esc(fmtDuration(item.duration_ms, state.lang))}</span>`
-        : '';
-      const copyKey = `cmd:${runId}:${item.seq}`;
-      const isCopied = state.copiedKey === copyKey;
-      const copyBtn = item.command
-        ? `<button type="button" class="mini-copy-btn" data-copy-text="${esc(item.command)}" data-copy-key="${esc(copyKey)}" data-copied="${isCopied}" title="${esc(t('copyCmd'))}" aria-label="${esc(t('copyCmd'))}">${COPY_SVG}</button>`
-        : '';
-      const bodyHtml = item.text
-        ? `  <pre class="cmd-output">${esc(item.text)}</pre>`
-        : `  <div class="cmd-output-empty dim">${esc(t('cmdNoOutput'))}</div>`;
-      const cmdLabel = formatCommandLabel(item.command);
-      return [
-        `<details class="work-cmd" data-item-key="${item.seq}" data-testid="merged-command" ${cmdDetailsAttrs(cmdKey, state)}>`,
-        '  <summary class="work-cmd-head">',
-        `    <span class="work-cmd-title" title="${esc(item.command)}">${CHEV_SVG}${TERMINAL_SVG}<code class="mono ellipsis">${esc(cmdLabel)}</code></span>`,
-        `    <span class="work-cmd-meta">${durBadge}${statusBadge}${copyBtn}</span>`,
-        '  </summary>',
-        bodyHtml,
-        '</details>',
-      ].join('\n');
+      pendingTools.push(item);
+      continue;
     }
+    flushTools();
 
     const ev = item.event;
     const durHtml = typeof ev.duration_ms === 'number' && ev.duration_ms > 0
@@ -416,26 +630,31 @@ function renderWorkedBlock(
       : '';
 
     if (isReasoning(ev)) {
-      return renderReasoning(runId, ev, state, t, isRunning, durHtml).html;
+      chunks.push(renderReasoning(runId, ev, state, t, isRunning, durHtml, ev.seq === resolvedLatestReasoningSeq).html);
+      continue;
     }
 
     if (ev.title === 'Updated plan' || ev.title === 'Todo list') {
-      return renderTodoListHtml(ev.seq, String(ev.text || ''), t('planLabel'));
+      chunks.push(renderTodoListHtml(ev.seq, String(ev.text || ''), t('planLabel')));
+      continue;
     }
 
-    if (ev.title === 'Edited files') {
-      return renderEditedFilesStepHtml(ev.seq, String(ev.text || ''), t('editedFilesLabel'), durHtml);
+    if (ev.title === 'Edited files' || ev.title === 'File changes') {
+      chunks.push(renderEditedFilesStepHtml(ev.seq, String(ev.text || ''), t('editedFilesLabel'), durHtml));
+      continue;
     }
 
     const title = ev.title || ev.kind;
-    return [
+    chunks.push([
       `<div class="work-step" data-item-key="${ev.seq}">`,
       `  <div class="work-step-head"><span>${esc(title)}</span>${durHtml}</div>`,
       ev.text ? `  <div class="dim">${formatInlineCodeHtml(ev.text)}</div>` : '',
       '</div>',
-    ].filter(Boolean).join('\n');
-  }).join('');
+    ].filter(Boolean).join('\n'));
+  }
+  flushTools();
 
+  const innerItems = chunks.join('\n');
   const html = [
     `<details class="worked-block" ${detailsAttrs(key, state, isRunning)} data-testid="worked-block">`,
     `  <summary class="worked-summary">${CHEV_SVG}<span>${esc(label)}</span></summary>`,
@@ -465,7 +684,8 @@ function renderSingleEvent(
   ev: StreamEvent,
   state: AppState,
   t: Translator,
-  isRunning: boolean
+  isRunning: boolean,
+  isLatestReasoning = true,
 ): { key: string; sig: string; html: string } | null {
   if (ev.kind === 'prompt') {
     const rawText = String(ev.text || '');
@@ -486,7 +706,7 @@ function renderSingleEvent(
   }
 
   if (isReasoning(ev)) {
-    return renderReasoning(runId, ev, state, t, isRunning);
+    return renderReasoning(runId, ev, state, t, isRunning, '', isLatestReasoning);
   }
 
   if (ev.kind === 'reconnect' || ev.kind === 'warning') {
@@ -553,6 +773,12 @@ function appendTurnStreamItems(
     });
   }
 
+  const mergedEvents = [...mergeReasoning(events)];
+  let latestReasoningSeq = -1;
+  for (const ev of mergedEvents) {
+    if (isReasoning(ev)) latestReasoningSeq = ev.seq;
+  }
+
   const blockByStart = new Map<number, WorkedBlock>();
   for (const b of workedBlocks) {
     blockByStart.set(b.start_seq, b);
@@ -562,10 +788,10 @@ function appendTurnStreamItems(
   let draft: { seq: number; index: number; latest: StreamEvent } | undefined;
   const seenErrorTexts = new Set<string>();
   let lastErrorText = '';
-  for (const ev of mergeReasoning(events)) {
+  for (const ev of mergedEvents) {
     const block = blockByStart.get(ev.seq);
     if (block) {
-      const rendered = renderWorkedBlock(turnRun.run_id, block, state, t, turnRunning);
+      const rendered = renderWorkedBlock(turnRun.run_id, block, state, t, turnRunning, latestReasoningSeq);
       if (rendered) {
         items.push(rendered);
         lastErrorText = '';
@@ -590,7 +816,7 @@ function appendTurnStreamItems(
           seenErrorTexts.add(errText);
         }
       }
-      const single = renderSingleEvent(turnRun.run_id, ev, state, t, turnRunning);
+      const single = renderSingleEvent(turnRun.run_id, ev, state, t, turnRunning, ev.seq === latestReasoningSeq);
       if (single) {
         items.push(single);
         if (ev.kind !== 'error') lastErrorText = '';

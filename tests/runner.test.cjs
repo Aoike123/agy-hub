@@ -353,3 +353,82 @@ test('ongoing streaming output keeps Codex and DSH alive past idle timeout and 0
   assert.equal(refusedRes.status, 'error');
   assert.equal(refusedRes.retryable, false);
 });
+
+test('DSH stream tap emits live thinking_delta and text_delta and dshAdapter maps tools and callIds', async () => {
+  const { dshAdapter } = await import('../dist/backends/dsh.js');
+  const { createAdapterStreamState } = await import('../dist/backends/base.js');
+  const { installStreamTap } = await import('../dist/backends/dsh-stream-tap.js');
+
+  const listeners = new Map();
+  const tapLines = [];
+  const dispose = installStreamTap(
+    { on: (ev, fn) => { listeners.set(ev, fn); return () => listeners.delete(ev); } },
+    (chunk) => tapLines.push(JSON.parse(chunk)),
+  );
+  const emitFrame = listeners.get('agent/assistant-stream');
+  assert.equal(typeof emitFrame, 'function');
+  emitFrame({ frame: { type: 'start' } });
+  emitFrame({ frame: { type: 'chunk', chunk: { type: 'reasoning-delta', text: 'Analyze ' } } });
+  emitFrame({ frame: { type: 'chunk', chunk: { type: 'reasoning-delta', text: 'shaders' } } });
+  emitFrame({ frame: { type: 'chunk', chunk: { type: 'block-end', block: { type: 'reasoning' } } } });
+  emitFrame({ frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'Done!' } } });
+  emitFrame({ frame: { type: 'end' } });
+  dispose();
+
+  assert.deepEqual(tapLines, [
+    { type: 'stream_reset' },
+    { type: 'thinking_delta', text: 'Analyze shaders' },
+    { type: 'text_delta', text: 'Done!' },
+  ]);
+
+  const state = createAdapterStreamState();
+  const d1 = dshAdapter.parseStreamLine(JSON.stringify({ type: 'thinking_delta', text: 'Analyze ' }), state);
+  const d2 = dshAdapter.parseStreamLine(JSON.stringify({ type: 'thinking_delta', text: 'shaders' }), state);
+  assert.equal(d1.events[0].raw_type, 'item.updated');
+  assert.equal(d2.events[0].text, 'Analyze shaders');
+
+  const globCall = dshAdapter.parseStreamLine(JSON.stringify({
+    type: 'tool_call', callId: 'c1', tool: 'glob', input: { pattern: '**/*.ts', path: 'd:/repo/src/core' },
+  }), state);
+  assert.equal(globCall.events[0].kind, 'command');
+  assert.equal(globCall.events[0].title, 'Search');
+  assert.equal(globCall.events[0].command, 'glob **/*.ts in src/core');
+
+  const writeCall = dshAdapter.parseStreamLine(JSON.stringify({
+    type: 'tool_call', callId: 'c2', tool: 'write', input: { file_path: 'd:/repo/out/index.html', content: '<html/>' },
+  }), state);
+  assert.equal(writeCall.events[0].title, 'Write');
+  assert.equal(writeCall.events[0].command, 'write out/index.html');
+
+  const todoCall = dshAdapter.parseStreamLine(JSON.stringify({
+    type: 'tool_call', callId: 'c3', tool: 'todo_write', input: { todos: [{ content: 'Build shaders', status: 'completed' }] },
+  }), state);
+  assert.equal(todoCall.events[0].kind, 'step');
+  assert.equal(todoCall.events[0].title, 'Todo list');
+  assert.match(todoCall.events[0].text, /^\[x\] Build shaders$/);
+
+  const todoRes = dshAdapter.parseStreamLine(JSON.stringify({
+    type: 'tool_result', callId: 'c3', status: 'completed', result: 'ok',
+  }), state);
+  assert.equal(todoRes.events.length, 0);
+
+  const globRes = dshAdapter.parseStreamLine(JSON.stringify({
+    type: 'tool_result', callId: 'c1', status: 'completed', result: 'src/core/a.ts',
+  }), state);
+  assert.equal(globRes.events[0].kind, 'command_output');
+  assert.equal(globRes.events[0].title, 'Search');
+  assert.equal(globRes.events[0].command, 'glob **/*.ts in src/core');
+
+  const { codexAdapter } = await import('../dist/backends/codex.js');
+  const codexState = createAdapterStreamState();
+  const codexReasonDelta = codexAdapter.parseStreamLine(JSON.stringify({
+    type: 'item.updated', item: { id: 'r1', type: 'reasoning', text: '**Inspect**\nChecking...' },
+  }), codexState);
+  assert.equal(codexReasonDelta.events[0].title, 'Reasoning');
+  assert.equal(codexReasonDelta.events[0].raw_type, 'item.updated');
+  const codexMsgDelta = codexAdapter.parseStreamLine(JSON.stringify({
+    type: 'item.updated', item: { id: 'm1', type: 'agent_message', text: 'Draft answer...' },
+  }), codexState);
+  assert.equal(codexMsgDelta.events[0].title, 'Drafting response');
+  assert.equal(codexMsgDelta.events[0].raw_type, 'item.updated');
+});

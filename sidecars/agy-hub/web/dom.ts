@@ -37,7 +37,7 @@ export function patchTree(container: HTMLElement | null, html: string, sig: stri
 }
 
 function keyedAttributeFor(el: Element): string {
-  if (el.classList.contains('worked-body')) return 'data-item-key';
+  if (el.classList.contains('worked-body') || el.classList.contains('work-tool-group-list')) return 'data-item-key';
   if (el.classList.contains('session-list')) return 'data-session-key';
   if (
     el.classList.contains('conv-groups')

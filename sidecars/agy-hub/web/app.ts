@@ -123,7 +123,7 @@ import { buildUpdateBannerState } from './views/update-banner.js';
 import { computeWorkedBlocks } from './worked-blocks.js';
 
 const TREE_POLL_MS = 3000;
-const STREAM_POLL_MS = 700;
+const STREAM_POLL_MS = 280;
 const DOCTOR_POLL_MS = 60000;
 const STATS_POLL_MS = 30000;
 const UPDATE_POLL_MS = 30 * 60 * 1000;

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { atomicWriteText } from '../core/fs-atomic.js';
 import { getIsolatedHomeDir } from '../core/paths.js';
 import type { GatewayProtocol } from '../core/types.js';
@@ -11,6 +12,188 @@ import type {
   ParsedLineOutput,
   PreparedIsolation,
 } from './base.js';
+
+interface ActiveDshCall {
+  title: string;
+  command: string;
+  startMono: number;
+  ignoreResult?: boolean;
+}
+
+interface DshStreamTracker {
+  reasoningBuffer: string;
+  textBuffer: string;
+  activeCalls: Map<string, ActiveDshCall>;
+}
+
+const dshTrackers = new WeakMap<AdapterStreamState, DshStreamTracker>();
+
+function getTracker(state: AdapterStreamState): DshStreamTracker {
+  let tracker = dshTrackers.get(state);
+  if (!tracker) {
+    tracker = {
+      reasoningBuffer: '',
+      textBuffer: '',
+      activeCalls: new Map<string, ActiveDshCall>(),
+    };
+    dshTrackers.set(state, tracker);
+  }
+  return tracker;
+}
+
+function parseInputObject(rawInput: unknown): Record<string, unknown> | null {
+  if (!rawInput) return null;
+  if (typeof rawInput === 'object' && !Array.isArray(rawInput)) {
+    return rawInput as Record<string, unknown>;
+  }
+  if (typeof rawInput === 'string') {
+    const trimmed = rawInput.trim();
+    if (!trimmed.startsWith('{')) return null;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function shortenPath(raw: string): string {
+  const cleaned = String(raw || '').trim().replaceAll('\\', '/').replace(/\/+$/, '');
+  if (!cleaned) return '';
+  const parts = cleaned.split('/').filter(Boolean);
+  if (parts.length <= 2) return cleaned;
+  return parts.slice(-2).join('/');
+}
+
+function strField(obj: Record<string, unknown> | null, keys: readonly string[]): string {
+  if (!obj) return '';
+  for (const k of keys) {
+    const val = obj[k];
+    if (typeof val === 'string' && val.trim()) return val.trim();
+  }
+  return '';
+}
+
+function extractPatchTargets(patchText: string): string {
+  const files: string[] = [];
+  const re = /^\*\*\* (?:Update|Add|Delete) File:\s*(.+)$/gm;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(patchText)) !== null) {
+    const short = shortenPath(match[1]);
+    if (short && !files.includes(short)) files.push(short);
+    if (files.length >= 4) break;
+  }
+  return files.join(', ');
+}
+
+function formatDshToolCall(
+  toolRaw: string,
+  payload: Record<string, unknown>,
+): { kind: 'command' | 'step'; title: string; command: string; text?: string; ignoreResult?: boolean } {
+  const toolName = String(toolRaw || payload.tool || payload.name || 'Tool').trim();
+  const toolKey = toolName.toLowerCase();
+  const inputObj = parseInputObject(payload.input);
+  const directCmd = typeof payload.command === 'string' ? payload.command.trim() : '';
+
+  if (toolKey === 'pwsh' || toolKey === 'bash' || toolKey === 'powershell' || toolKey === 'sh' || toolKey === 'terminal_send') {
+    const cmd = directCmd || strField(inputObj, ['command', 'cmd', 'script', 'input']);
+    return { kind: 'command', title: 'Command', command: cmd || toolName };
+  }
+
+  if (toolKey === 'read' || toolKey === 'read_image') {
+    const target = shortenPath(strField(inputObj, ['file_path', 'path', 'file', 'target_file']));
+    const offset = typeof inputObj?.offset === 'number' ? inputObj.offset : null;
+    const limit = typeof inputObj?.limit === 'number' ? inputObj.limit : null;
+    let range = '';
+    if (offset !== null && limit !== null) range = `:${offset}-${offset + Math.max(0, limit - 1)}`;
+    else if (offset !== null) range = `:${offset}+`;
+    return {
+      kind: 'command',
+      title: 'Read',
+      command: target ? `read ${target}${range}` : 'read',
+    };
+  }
+
+  if (toolKey === 'write') {
+    const target = shortenPath(strField(inputObj, ['file_path', 'path', 'file', 'target_file']));
+    return {
+      kind: 'command',
+      title: 'Write',
+      command: target ? `write ${target}` : 'write',
+    };
+  }
+
+  if (toolKey === 'edit' || toolKey === 'str_replace_editor') {
+    const target = shortenPath(strField(inputObj, ['file_path', 'path', 'file', 'target_file']));
+    return {
+      kind: 'command',
+      title: 'Edit',
+      command: target ? `edit ${target}` : 'edit',
+    };
+  }
+
+  if (toolKey === 'apply_patch') {
+    const patchBody = strField(inputObj, ['patch', 'input', 'diff']);
+    const targets = patchBody ? extractPatchTargets(patchBody) : '';
+    return {
+      kind: 'command',
+      title: 'Edit',
+      command: targets ? `apply_patch ${targets}` : 'apply_patch',
+    };
+  }
+
+  if (toolKey === 'glob') {
+    const pattern = strField(inputObj, ['pattern', 'glob']);
+    const dir = shortenPath(strField(inputObj, ['path', 'dir', 'cwd']));
+    const cmd = `glob ${pattern || '*'}${dir ? ` in ${dir}` : ''}`;
+    return { kind: 'command', title: 'Search', command: cmd };
+  }
+
+  if (toolKey === 'grep') {
+    const pattern = strField(inputObj, ['pattern', 'query', 'regex']);
+    const dir = shortenPath(strField(inputObj, ['path', 'dir', 'glob']));
+    const cmd = `grep ${pattern || ''}${dir ? ` in ${dir}` : ''}`.trim();
+    return { kind: 'command', title: 'Search', command: cmd };
+  }
+
+  if (toolKey === 'working_directory') {
+    return { kind: 'command', title: 'Workspace', command: 'working_directory' };
+  }
+
+  if (toolKey === 'todo_write') {
+    const todos = inputObj?.todos;
+    if (Array.isArray(todos)) {
+      const formatted = todos
+        .map((item) => {
+          if (!item || typeof item !== 'object') return '';
+          const rec = item as Record<string, unknown>;
+          const status = String(rec.status || '').toLowerCase();
+          const done = status === 'completed' || status === 'done' || rec.completed === true;
+          const content = String(rec.content ?? rec.text ?? rec.title ?? '').trim();
+          return content ? `[${done ? 'x' : ' '}] ${content}` : '';
+        })
+        .filter(Boolean)
+        .join('\n');
+      if (formatted) {
+        return { kind: 'step', title: 'Todo list', command: 'todo_write', text: formatted, ignoreResult: true };
+      }
+    }
+  }
+
+  const summaryArg = directCmd || strField(inputObj, [
+    'command', 'query', 'url', 'pattern', 'file_path', 'path', 'description', 'name', 'id',
+  ]);
+  const clipped = summaryArg.length > 120 ? `${summaryArg.slice(0, 120)}…` : summaryArg;
+  return {
+    kind: 'command',
+    title: toolName,
+    command: clipped ? `${toolName} ${clipped}` : toolName,
+  };
+}
 
 function yamlQuote(val: string): string {
   return JSON.stringify(String(val ?? ''));
@@ -125,6 +308,8 @@ export const dshAdapter: BackendAdapter = {
 
     const dshEffort = mapDshReasoningEffort(reasoningEffort);
     const headerEntries = Object.entries(gateway.extra_headers || {}).filter(([k]) => k.trim().length > 0);
+    const tapUrl = new URL('./dsh-stream-tap.js', import.meta.url);
+    const hasTap = existsSync(fileURLToPath(tapUrl));
     const patchLines: string[] = [
       '# Auto-generated by Agy Hub — Cordis overlay patch for Minimal DSH Headless',
       '- id: llm-pi-ai',
@@ -167,6 +352,13 @@ export const dshAdapter: BackendAdapter = {
       '  config:',
       '    maxInlineTokens: 8000',
       ...HEADLESS_DISABLED_PLUGIN_IDS.flatMap((id) => [`- id: ${id}`, '  disabled: true']),
+      ...(hasTap
+        ? [
+            '- insert:',
+            '    - id: agy-hub-stream-tap',
+            `      name: ${yamlQuote(tapUrl.href)}`,
+          ]
+        : []),
     ];
 
     const patchFilePath = join(isolatedHomeDir, `agy-hub-${randomUUID()}.patch.yml`);
@@ -240,9 +432,46 @@ export const dshAdapter: BackendAdapter = {
       };
     }
 
+    const tracker = getTracker(state);
     const evType = String(payload.type ?? payload.event ?? '').trim().toLowerCase();
     const rawText = String(payload.text ?? payload.content ?? payload.message ?? payload.output ?? '');
     const textVal = rawText.trim();
+
+    if (evType === 'stream_reset') {
+      tracker.reasoningBuffer = '';
+      tracker.textBuffer = '';
+      return out;
+    }
+
+    if (evType === 'thinking_delta') {
+      if (rawText) {
+        tracker.reasoningBuffer += rawText;
+        if (tracker.reasoningBuffer.trim()) {
+          out.events.push({
+            kind: 'step',
+            title: 'Reasoning',
+            text: tracker.reasoningBuffer,
+            raw_type: 'item.updated',
+          });
+        }
+      }
+      return out;
+    }
+
+    if (evType === 'text_delta') {
+      if (rawText) {
+        tracker.textBuffer += rawText;
+        if (tracker.textBuffer.trim()) {
+          out.events.push({
+            kind: 'step',
+            title: 'Drafting response',
+            text: tracker.textBuffer,
+            raw_type: 'item.updated',
+          });
+        }
+      }
+      return out;
+    }
 
     if (evType === 'session' || evType === 'session.started' || evType === 'init') {
       out.events.push({ kind: 'status', title: 'DSH session started', raw_type: evType, advance_phase: true });
@@ -251,6 +480,10 @@ export const dshAdapter: BackendAdapter = {
 
     if (evType === 'status') {
       const phase = String(payload.phase ?? '').trim().toLowerCase();
+      if (phase === 'turn_start' || phase === 'step_start') {
+        tracker.reasoningBuffer = '';
+        tracker.textBuffer = '';
+      }
       if (phase === 'turn_end' && payload.reason && typeof payload.reason === 'object') {
         const reasonObj = payload.reason as Record<string, unknown>;
         if (String(reasonObj.kind || '').toLowerCase() === 'error') {
@@ -270,6 +503,7 @@ export const dshAdapter: BackendAdapter = {
     }
 
     if (evType === 'thinking' || evType === 'reasoning' || evType === 'thought') {
+      tracker.reasoningBuffer = '';
       if (textVal) {
         out.events.push({ kind: 'step', title: 'Reasoning', text: textVal, raw_type: evType });
       }
@@ -277,6 +511,7 @@ export const dshAdapter: BackendAdapter = {
     }
 
     if (evType === 'text') {
+      tracker.textBuffer = '';
       if (textVal) {
         state.seenMessageIds.add(`dsh-text:${textVal}`);
         out.events.push({
@@ -291,24 +526,43 @@ export const dshAdapter: BackendAdapter = {
     }
 
     if (evType === 'tool_call' || evType === 'command' || evType === 'tool.started') {
-      const inputStr = payload.input !== undefined
-        ? (typeof payload.input === 'string' ? payload.input : JSON.stringify(payload.input))
-        : '';
-      const cmd = String(payload.command ?? '').trim() || inputStr || String(payload.tool ?? payload.name ?? '').trim();
+      tracker.reasoningBuffer = '';
+      tracker.textBuffer = '';
       const callId = String(payload.callId ?? payload.id ?? payload.call_id ?? '');
-      if (callId) state.itemStartTimes.set(callId, performance.now());
-      out.events.push({
-        kind: 'command',
-        title: String(payload.tool || 'Tool'),
-        command: cmd || textVal,
-        raw_type: evType,
-      });
+      const mapped = formatDshToolCall(String(payload.tool ?? payload.name ?? ''), payload);
+      const nowMono = performance.now();
+      if (callId) {
+        state.itemStartTimes.set(callId, nowMono);
+        tracker.activeCalls.set(callId, {
+          title: mapped.title,
+          command: mapped.command,
+          startMono: nowMono,
+          ignoreResult: mapped.ignoreResult,
+        });
+      }
+      if (mapped.kind === 'step') {
+        out.events.push({
+          kind: 'step',
+          title: mapped.title,
+          text: mapped.text || '',
+          raw_type: evType,
+        });
+      } else {
+        out.events.push({
+          kind: 'command',
+          title: mapped.title,
+          command: mapped.command || textVal,
+          raw_type: evType,
+        });
+      }
       return out;
     }
 
     if (evType === 'tool_result' || evType === 'command_output' || evType === 'tool.completed') {
       const callId = String(payload.callId ?? payload.id ?? payload.call_id ?? '');
-      const startMono = callId ? state.itemStartTimes.get(callId) : undefined;
+      const activeCall = callId ? tracker.activeCalls.get(callId) : undefined;
+      if (callId) tracker.activeCalls.delete(callId);
+      const startMono = activeCall?.startMono ?? (callId ? state.itemStartTimes.get(callId) : undefined);
       if (callId) state.itemStartTimes.delete(callId);
       const durationMs = startMono !== undefined ? Math.max(0, Math.round(performance.now() - startMono)) : 0;
       const errDetail = payload.error && typeof payload.error === 'object'
@@ -318,10 +572,13 @@ export const dshAdapter: BackendAdapter = {
       const exitCode = typeof payload.exit_code === 'number'
         ? payload.exit_code
         : (String(payload.status || '').toLowerCase() === 'error' ? 1 : 0);
+      if (activeCall?.ignoreResult && exitCode === 0) {
+        return out;
+      }
       out.events.push({
         kind: 'command_output',
-        title: String(payload.tool || 'Tool output'),
-        command: String(payload.command || payload.tool || ''),
+        title: activeCall?.title || String(payload.tool || 'Tool output'),
+        command: activeCall?.command || String(payload.command || payload.tool || ''),
         text: resultText.length > 8000 ? `${resultText.slice(0, 8000)}\n... [truncated]` : resultText,
         exit_code: exitCode,
         duration_ms: durationMs,
@@ -348,6 +605,8 @@ export const dshAdapter: BackendAdapter = {
     }
 
     if (evType === 'final' || evType === 'assistant' || evType === 'message' || evType === 'result' || evType === 'turn.completed') {
+      tracker.reasoningBuffer = '';
+      tracker.textBuffer = '';
       out.completed = evType === 'final' || evType === 'result' || evType === 'turn.completed';
       if ((evType === 'final' || evType === 'result') && textVal) out.finalOutput = rawText;
       if (payload.reason && typeof payload.reason === 'object') {

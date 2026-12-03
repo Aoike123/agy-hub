@@ -180,3 +180,38 @@ test('detail composer effort follows active run effort and ignores legacy lock d
   assert.doesNotMatch(renderDetailFooter(makeState('high'), t), /data-testid="followup-lock-note"/);
   assert.match(renderDetailFooter(makeState(''), t), /data-testid="followup-effort-val">Default</);
 });
+
+test('worked block collapses consecutive tools including legacy DSH JSON while keeping latest streaming reasoning open', async () => {
+  const { buildDetailStreamItems } = await import('../sidecars/agy-hub/dist/web/views/run-detail.js');
+  const { computeWorkedBlocks } = await import('../sidecars/agy-hub/dist/web/worked-blocks.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+
+  const events = [
+    { seq: 1, kind: 'prompt', phase_id: '', text: 'Build WebGL scene' },
+    { seq: 2, kind: 'step', phase_id: 'phase-1', title: 'Reasoning', raw_type: 'thinking', text: '**Inspect workspace**\nChecking files first.' },
+    { seq: 3, kind: 'command', phase_id: 'phase-1', title: 'glob', raw_type: 'tool_call', command: '{"pattern":"**/*"}' },
+    { seq: 4, kind: 'command_output', phase_id: 'phase-1', title: 'Tool output', raw_type: 'tool_result', command: '', text: 'No files found', exit_code: 0, duration_ms: 15 },
+    { seq: 5, kind: 'command', phase_id: 'phase-1', title: 'read', raw_type: 'tool_call', command: '{"file_path":"d:/app/src/main.ts"}' },
+    { seq: 6, kind: 'command_output', phase_id: 'phase-1', title: 'Tool output', raw_type: 'tool_result', command: '', text: 'ok', exit_code: 0, duration_ms: 10 },
+    { seq: 7, kind: 'step', phase_id: 'phase-1', title: 'Reasoning', raw_type: 'item.updated', text: 'Designing ACES bloom pass...' },
+  ];
+  const run = {
+    run_id: 'stream-dsh', timestamp: '2026-12-03T03:00:00Z', status: 'running', duration_ms: 0,
+    session_id: 'sid-stream', title: 'WebGL', prompt_preview: 'Build WebGL scene', error: '',
+  };
+  const state = {
+    lang: 'zh', selectedRunId: 'stream-dsh', gateways: [], expandedPrompts: new Set(),
+    openKeys: new Set(), closedKeys: new Set(),
+    sessions: [{ session_key: 'session:dsh:sid-stream', latest_run_id: 'stream-dsh', runs: [run] }],
+    detailCache: new Map([['stream-dsh', { run, events, workedBlocks: computeWorkedBlocks(events) }]]),
+  };
+
+  const html = buildDetailStreamItems(state, createTranslator('zh')).items.map((item) => item.html).join('\n');
+  assert.match(html, /data-testid="tool-group"/);
+  assert.match(html, /执行了 2 个工具/);
+  assert.match(html, /glob \*\*\/\*/);
+  assert.match(html, /read src\/main\.ts/);
+  assert.doesNotMatch(html, /\{"pattern":"\*\*\/\*"\}/);
+  assert.match(html, /class="work-sub reasoning-block" data-item-key="2" data-key="reason:stream-dsh:2" data-testid="reasoning-block">/);
+  assert.match(html, /class="work-sub reasoning-block is-streaming" data-item-key="7" data-key="reason:stream-dsh:7" open data-rendered-open/);
+});
