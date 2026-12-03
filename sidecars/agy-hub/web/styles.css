@@ -2883,14 +2883,17 @@ h2 .hint {
   align-items: center;
   gap: 8px;
   padding: 4px 2px;
-  font-size: 12.5px;
-  line-height: 19px;
+  font-size: 12px;
+  line-height: 18px;
   color: var(--dim);
   min-width: 0;
 }
 .live-ind-label {
+  display: inline-block;
   flex: none;
-  font-weight: 500;
+  font-weight: 400;
+  transform: scale(1.06);
+  transform-origin: left center;
 }
 .live-ind-dur {
   margin-left: auto;
@@ -2980,7 +2983,7 @@ details[open] > summary .chev { transform: rotate(90deg); }
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 1.5px 2px;
+  padding: 2px 2px;
   font-size: 12px;
   line-height: 18px;
   color: var(--dim);
@@ -2991,16 +2994,22 @@ details[open] > summary .chev { transform: rotate(90deg); }
   opacity: .78;
 }
 .work-thought-text {
+  display: inline-block;
   color: color-mix(in srgb, var(--fg) 76%, var(--dim));
   font-weight: 400;
   word-break: break-word;
+  transform: scale(1);
+  transform-origin: left center;
+  transition: transform 280ms var(--ease), opacity 220ms var(--ease), color 260ms var(--ease);
 }
-.work-thought.is-streaming .work-thought-row {
-  font-size: 12.5px;
-  line-height: 19px;
+.work-thought-row:has(.shimmer-text) .work-thought-text {
+  transform: scale(1.06);
 }
-.work-thought.is-streaming .work-thought-text {
-  font-weight: 500;
+@starting-style {
+  .work-thought-row:has(.shimmer-text) .work-thought-text {
+    opacity: 0;
+    transform: translateY(3px) scale(1);
+  }
 }
 
 .work-sub-summary {
@@ -3017,21 +3026,31 @@ details[open] > summary .chev { transform: rotate(90deg); }
   border-radius: 6px;
   cursor: pointer;
   user-select: none;
-  transition: background-color .15s var(--ease);
+  transition: background-color .15s var(--ease), color 260ms var(--ease);
 }
 .work-sub-summary:hover { color: var(--fg); background: var(--raise); }
 .work-sub-summary svg { flex: none; opacity: .78; }
 .work-sub-title {
   flex: 1 1 auto;
   min-width: 0;
+  padding-right: 10px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  transform: scale(1);
+  transform-origin: left center;
+  transition: transform 280ms var(--ease), opacity 220ms var(--ease), color 260ms var(--ease);
+}
+.work-sub-summary:has(.shimmer-text) .work-sub-title {
+  transform: scale(1.06);
+}
+@starting-style {
+  .work-sub-summary:has(.shimmer-text) .work-sub-title {
+    opacity: 0;
+    transform: translateY(3px) scale(1);
+  }
 }
 .work-sub.is-streaming > .work-sub-summary {
-  font-size: 12.5px;
-  line-height: 19px;
-  font-weight: 500;
   color: var(--fg);
 }
 .stream-dot {
@@ -3696,7 +3715,7 @@ details[open] > summary .chev { transform: rotate(90deg); }
   align-items: baseline;
   margin-left: 1.5px;
   letter-spacing: 1px;
-  font-weight: 600;
+  font-weight: inherit;
   color: var(--shimmer-mid);
 }
 .thinking-dots > span {
@@ -3724,7 +3743,7 @@ details[open] > summary .chev { transform: rotate(90deg); }
     -webkit-text-fill-color: currentColor;
     color: var(--fg);
   }
-  .chev, .switch-track, .switch-track::after { transition: none; }
+  .chev, .switch-track, .switch-track::after, .work-thought-text, .work-sub-title { transition: none; }
   button:active { transform: none; }
 }
 
