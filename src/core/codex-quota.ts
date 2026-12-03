@@ -637,6 +637,7 @@ function splitCycles(samples: SessionSample[], kind: Kind, now: number, redeemed
   });
   const cycles: Cycle[] = [];
   const owners = new Map<SessionSample, Cycle>();
+  const stale = new Set<SessionSample>();
   let active: Cycle | undefined;
   let latestWindow: Window | null = null;
   let latestObsTime: number | null = null;
@@ -656,6 +657,7 @@ function splitCycles(samples: SessionSample[], kind: Kind, now: number, redeemed
         }
         owners.set(sample, staleOwner);
       }
+      stale.add(sample);
       continue;
     }
     const redeemedAt = active
@@ -718,7 +720,7 @@ function splitCycles(samples: SessionSample[], kind: Kind, now: number, redeemed
     active.ended_at = active.resets_at;
     active.reset_reason = 'scheduled';
   }
-  return { cycles, owners, latestWindow, latestObsTime };
+  return { cycles, owners, latestWindow, latestObsTime, stale };
 }
 
 type DisplaySpan = {
@@ -931,7 +933,7 @@ function summarize(
   const cutoffs = { today: +dayAt(now, 0), '7d': +dayAt(now, -6), '30d': +dayAt(now, -29), all: -Infinity };
   const sessions = { today: new Set<string>(), '7d': new Set<string>(), '30d': new Set<string>(), all: new Set<string>() };
   for (const sample of samples) {
-    if (sample.observation) {
+    if (sample.observation && !intervals.weekly.stale.has(sample) && !intervals.five_hour.stale.has(sample)) {
       latest = sample.observation;
       observed_at = sample.time;
     }
@@ -1028,8 +1030,8 @@ function summarize(
     observed_at,
     plan_type: latest?.plan_type ?? null,
     credits: latest?.credits ?? null,
-    weekly: limit(intervals.weekly.latestWindow, cycles),
-    five_hour: limit(intervals.five_hour.latestWindow, cyclesOf(intervals.five_hour.cycles, 'five_hour')),
+    weekly: latest?.weekly ? limit(intervals.weekly.latestWindow, cycles) : null,
+    five_hour: latest?.five_hour ? limit(intervals.five_hour.latestWindow, cyclesOf(intervals.five_hour.cycles, 'five_hour')) : null,
     daily: history,
     hourly_today,
     reset_credits: resetCredits,

@@ -512,20 +512,63 @@ function renderTodoListHtml(seq: number, rawText: string, title: string): string
   ].join('\n');
 }
 
-function renderEditedFilesStepHtml(seq: number, rawText: string, title: string, durHtml: string): string {
+function shortenFilePath(raw: string): string {
+  const cleaned = String(raw || '').trim().replaceAll('\\', '/').replace(/\/+$/, '');
+  if (!cleaned) return '';
+  const parts = cleaned.split('/').filter(Boolean);
+  return parts.length > 3 ? parts.slice(-3).join('/') : cleaned;
+}
+
+function parseEditedFileLine(line: string): { action: string; tag: string; cls: string; shortPath: string; fullPath: string } {
+  const parts = line.split(/\s+/, 2);
+  const rawAction = parts.length === 2 ? parts[0].trim() : '';
+  const fullPath = parts.length === 2 ? parts[1].trim() : line.trim();
+  const actLower = rawAction.toLowerCase();
+  let tag = rawAction ? rawAction.slice(0, 1).toUpperCase() : 'M';
+  let cls = 'is-edit';
+  if (actLower === 'add' || actLower === 'added' || actLower === 'create' || actLower === 'created' || actLower === 'new') {
+    tag = '+';
+    cls = 'is-add';
+  } else if (actLower === 'delete' || actLower === 'deleted' || actLower === 'remove' || actLower === 'removed' || actLower === 'del') {
+    tag = '-';
+    cls = 'is-del';
+  } else if (actLower === 'update' || actLower === 'updated' || actLower === 'modify' || actLower === 'modified' || actLower === 'edit') {
+    tag = 'M';
+    cls = 'is-edit';
+  }
+  return { action: rawAction || 'update', tag, cls, shortPath: shortenFilePath(fullPath) || fullPath, fullPath };
+}
+
+function renderEditedFilesStepHtml(
+  runId: string,
+  seq: number,
+  rawText: string,
+  title: string,
+  durHtml: string,
+  state: AppState,
+): string {
   const lines = String(rawText || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  const items = lines.map((line) => {
-    const parts = line.split(/\s+/, 2);
-    if (parts.length === 2) {
-      return `<li class="edited-file-item"><span class="diff-badge">${esc(parts[0])}</span><span class="mono ellipsis">${esc(parts[1])}</span></li>`;
-    }
-    return `<li class="edited-file-item"><span class="mono ellipsis">${esc(line)}</span></li>`;
-  }).join('');
+  const parsed = lines.map(parseEditedFileLine);
+  const filesKey = `files:${runId}:${seq}`;
+  const summaryLabel = parsed.length === 1
+    ? `${esc(title)} · <code class="mono">${esc(parsed[0].shortPath)}</code>`
+    : parsed.length > 1
+      ? `${esc(title)} · ${parsed.length}`
+      : esc(title);
+  const items = parsed.map((item) => (
+    `<div class="work-file-item" title="${esc(item.fullPath)}">`
+    + `<span class="file-act-tag ${item.cls}" title="${esc(item.action)}">${esc(item.tag)}</span>`
+    + `<code class="mono ellipsis">${esc(item.shortPath)}</code>`
+    + '</div>'
+  )).join('\n');
   return [
-    `<div class="work-step work-files" data-item-key="${seq}">`,
-    `  <div class="work-step-head"><span class="step-label-ico">${EDIT_SVG}<span>${esc(title)}</span></span>${durHtml}</div>`,
-    items ? `  <ul class="edited-file-list">${items}</ul>` : '',
-    '</div>',
+    `<details class="work-tool-group work-files-group" data-item-key="${seq}" data-testid="edited-files-group" ${detailsAttrs(filesKey, state, false)}>`,
+    '  <summary class="work-tool-group-head">',
+    `    <span class="work-tool-group-title">${CHEV_SVG}${EDIT_SVG}<span class="ellipsis">${summaryLabel}</span></span>`,
+    durHtml ? `    <span class="work-cmd-meta">${durHtml}</span>` : '',
+    '  </summary>',
+    items ? `  <div class="work-tool-group-list">${items}</div>` : '',
+    '</details>',
   ].filter(Boolean).join('\n');
 }
 
@@ -567,7 +610,7 @@ function renderCompactToolItem(
   return [
     `<details class="work-cmd is-compact${exitCode !== null && exitCode !== 0 ? ' is-failed' : ''}${isToolActive ? ' is-active' : ''}" data-item-key="${item.seq}" data-testid="merged-command" ${cmdDetailsAttrs(cmdKey, state)}>`,
     '  <summary class="work-cmd-head">',
-    `    <span class="work-cmd-title" title="${esc(desc.copyText || item.command)}">${CHEV_SVG}<span class="tool-cat-ico is-${desc.category}" title="${esc(desc.badge)}" aria-label="${esc(desc.badge)}">${toolCategoryIcon(desc.category)}</span><code class="mono ellipsis${isToolActive ? ' shimmer-text' : ''}">${esc(desc.label)}</code></span>`,
+    `    <span class="work-cmd-title" title="${esc(desc.copyText || item.command)}"><span class="tool-ico-slot">${CHEV_SVG}<span class="tool-cat-ico is-${desc.category}" title="${esc(desc.badge)}" aria-label="${esc(desc.badge)}">${toolCategoryIcon(desc.category)}</span></span><code class="mono ellipsis${isToolActive ? ' shimmer-text' : ''}">${esc(desc.label)}</code></span>`,
     `    <span class="work-cmd-meta">${durBadge}${statusBadge}${copyBtn}</span>`,
     '  </summary>',
     bodyHtml,
@@ -581,6 +624,7 @@ function renderToolGroup(
   state: AppState,
   t: Translator,
   isRunning: boolean,
+  autoOpen = false,
 ): string {
   if (group.length === 1) {
     return renderCompactToolItem(runId, group[0], state, t, isRunning);
@@ -625,7 +669,7 @@ function renderToolGroup(
   const inner = group.map((item) => renderCompactToolItem(runId, item, state, t, isRunning)).join('\n');
 
   return [
-    `<details class="work-tool-group" data-item-key="tg:${group[0].seq}" data-testid="tool-group" ${detailsAttrs(groupKey, state, failedCount > 0)}>`,
+    `<details class="work-tool-group" data-item-key="tg:${group[0].seq}" data-testid="tool-group" ${detailsAttrs(groupKey, state, autoOpen)}>`,
     '  <summary class="work-tool-group-head">',
     `    <span class="work-tool-group-title">${CHEV_SVG}${TERMINAL_SVG}<span class="ellipsis${isGroupActive ? ' shimmer-text' : ''}">${esc(summaryText)}</span></span>`,
     `    <span class="work-cmd-meta">${durBadge}${statusBadge}</span>`,
@@ -643,6 +687,7 @@ function renderWorkedBlock(
   isRunning: boolean,
   latestReasoningSeq = -1,
   activeReasoningSeq = -1,
+  autoOpenBlock = isRunning,
 ): { key: string; sig: string; html: string } | null {
   const displayItems = mergeBlockEvents(block.events || []);
   if (displayItems.length === 0) return null;
@@ -659,22 +704,45 @@ function renderWorkedBlock(
   const key = `wb:${runId}:${block.start_seq}`;
   const label = fmtWorkedBlockLabel(block.duration_ms, displayItems.length, state.lang);
 
-  const chunks: string[] = [];
+  type BlockSegment =
+    | { type: 'tools'; items: MergedCommandEvent[] }
+    | { type: 'event'; event: StreamEvent };
+  const segments: BlockSegment[] = [];
   let pendingTools: MergedCommandEvent[] = [];
   const flushTools = () => {
     if (pendingTools.length === 0) return;
-    chunks.push(renderToolGroup(runId, pendingTools, state, t, isRunning));
+    segments.push({ type: 'tools', items: pendingTools });
     pendingTools = [];
   };
-
   for (const item of displayItems) {
     if (item.type === 'command') {
       pendingTools.push(item);
       continue;
     }
     flushTools();
+    segments.push({ type: 'event', event: item.event });
+  }
+  flushTools();
 
-    const ev = item.event;
+  let activeToolGroupIdx = -1;
+  if (autoOpenBlock) {
+    for (let i = segments.length - 1; i >= 0; i -= 1) {
+      const seg = segments[i];
+      if (seg.type === 'tools' && seg.items.length > 1 && seg.items.some((item) => item.exit_code === null)) {
+        activeToolGroupIdx = i;
+        break;
+      }
+    }
+  }
+
+  const chunks: string[] = [];
+  for (const [segIdx, seg] of segments.entries()) {
+    if (seg.type === 'tools') {
+      chunks.push(renderToolGroup(runId, seg.items, state, t, isRunning, autoOpenBlock && segIdx === activeToolGroupIdx));
+      continue;
+    }
+
+    const ev = seg.event;
     const durHtml = typeof ev.duration_ms === 'number' && ev.duration_ms > 0
       ? `<span class="dim num">${esc(fmtDuration(ev.duration_ms, state.lang))}</span>`
       : '';
@@ -699,7 +767,7 @@ function renderWorkedBlock(
     }
 
     if (ev.title === 'Edited files' || ev.title === 'File changes') {
-      chunks.push(renderEditedFilesStepHtml(ev.seq, String(ev.text || ''), t('editedFilesLabel'), durHtml));
+      chunks.push(renderEditedFilesStepHtml(runId, ev.seq, String(ev.text || ''), t('editedFilesLabel'), durHtml, state));
       continue;
     }
 
@@ -711,11 +779,10 @@ function renderWorkedBlock(
       '</div>',
     ].filter(Boolean).join('\n'));
   }
-  flushTools();
 
   const innerItems = chunks.join('\n');
   const html = [
-    `<details class="worked-block" ${detailsAttrs(key, state, isRunning)} data-testid="worked-block">`,
+    `<details class="worked-block" ${detailsAttrs(key, state, autoOpenBlock)} data-testid="worked-block">`,
     `  <summary class="worked-summary">${CHEV_SVG}<span>${esc(label)}</span></summary>`,
     `  <div class="worked-body">${innerItems}</div>`,
     '</details>',
@@ -820,7 +887,8 @@ function appendTurnStreamItems(
   turnRun: HistoryRecord,
   turnCached: CachedRunDetail | undefined,
   state: AppState,
-  t: Translator
+  t: Translator,
+  isActiveRunningTurn = true,
 ): void {
   const turnRunning = turnRun.status === 'running';
   const events = turnCached?.events ?? [];
@@ -841,6 +909,9 @@ function appendTurnStreamItems(
     if (isDraft(ev) || ev.kind === 'message') lastResponseSeq = ev.seq;
   }
   const activeReasoningSeq = turnRunning && latestReasoningSeq > lastResponseSeq ? latestReasoningSeq : -1;
+  const activeBlockStartSeq = turnRunning && isActiveRunningTurn
+    ? (workedBlocks.filter((b) => b.end_seq > lastResponseSeq).at(-1)?.start_seq ?? -1)
+    : -1;
 
   const blockByStart = new Map<number, WorkedBlock>();
   for (const b of workedBlocks) {
@@ -854,7 +925,16 @@ function appendTurnStreamItems(
   for (const ev of mergedEvents) {
     const block = blockByStart.get(ev.seq);
     if (block) {
-      const rendered = renderWorkedBlock(turnRun.run_id, block, state, t, turnRunning, latestReasoningSeq, activeReasoningSeq);
+      const rendered = renderWorkedBlock(
+        turnRun.run_id,
+        block,
+        state,
+        t,
+        turnRunning,
+        latestReasoningSeq,
+        activeReasoningSeq,
+        block.start_seq === activeBlockStartSeq,
+      );
       if (rendered) {
         items.push(rendered);
         lastErrorText = '';
@@ -1237,12 +1317,13 @@ export function buildDetailStreamItems(state: AppState, t: Translator): {
     },
   ];
 
+  const activeRunningTurnId = [...turns].reverse().find((tr) => tr.status === 'running')?.run_id ?? '';
   for (const [idx, turnRun] of turns.entries()) {
     if (turns.length > 1) {
       const html = `<h2 class="stream-turn-heading"><strong>${esc(t('turnLabel', idx + 1))}</strong><span>${esc(fmtRunStatus(turnRun.status, state.lang))}</span>${liveDurSpan(turnRun, 0, state.lang)}</h2>`;
       items.push({ key: `turn:${turnRun.run_id}`, sig: html, html });
     }
-    appendTurnStreamItems(items, turnRun, state.detailCache.get(turnRun.run_id), state, t);
+    appendTurnStreamItems(items, turnRun, state.detailCache.get(turnRun.run_id), state, t, turnRun.run_id === activeRunningTurnId);
     if (turnRun.status !== 'running') continue;
     const turnCached = state.detailCache.get(turnRun.run_id);
     const runEvents = turnCached?.events ?? [];

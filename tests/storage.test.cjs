@@ -416,6 +416,18 @@ test('codex quota keeps weekly resets_at aligned with active cycle despite 1s re
   assert.equal(q.weekly.resets_at, q.cycles.at(-1).resets_at);
 });
 
+test('codex quota hides five_hour when current plan omits it despite historical 5h records', async (t) => {
+  const { read } = await quotaFixture(t);
+  const start = Date.parse('2026-12-01T10:00:00.000Z');
+  const oldSnap = weeklySnapshot(start, start + week, 10);
+  oldSnap.observation.five_hour = { window_minutes: 300, used_percent: 100, resets_at: start + 300 * minute };
+  await read(start, oldSnap);
+  const currentSnap = weeklySnapshot(start + 2 * 24 * 60 * minute, start + week, 25);
+  const q = await read(currentSnap.observed_at, currentSnap);
+  assert.equal(q.five_hour, null);
+  assert.equal(q.weekly.used_percent, 25);
+});
+
 test('compileAgentsRoutingBlock avoids duplicate name: name cells and preserves distinct trigger descriptions', async () => {
   const { buildPresetConfig, compileAgentsRoutingBlock } = await import('../dist/core/responsibilities.js');
   const cfg = buildPresetConfig('flagship');

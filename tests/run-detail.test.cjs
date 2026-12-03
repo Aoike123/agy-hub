@@ -613,3 +613,48 @@ test('tool items unwrap Windows cmd.exe wrappers while preserving full copyText'
   assert.match(html, /class="cmd-stat is-ok" data-testid="cmd-status"/);
   assert.match(html, /data-copy-text="&quot;C:\\\\WINDOWS\\\\system32\\\\cmd\.exe&quot; \/d \/s \/c &quot;git status --short&quot;"/);
 });
+
+test('auto-collapse keeps only active worked-block and active tool-group open, and makes edited files collapsible', async () => {
+  const { buildDetailStreamItems } = await import('../sidecars/agy-hub/dist/web/views/run-detail.js');
+  const { computeWorkedBlocks } = await import('../sidecars/agy-hub/dist/web/worked-blocks.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+
+  const events = [
+    { seq: 1, kind: 'prompt', phase_id: '', text: 'Fix and verify' },
+    { seq: 2, kind: 'command', phase_id: 'p1', title: 'Command', raw_type: 'command_execution', command: 'npm run lint', exit_code: 1, duration_ms: 50 },
+    { seq: 3, kind: 'command', phase_id: 'p1', title: 'Command', raw_type: 'command_execution', command: 'npm run typecheck', exit_code: 0, duration_ms: 80 },
+    { seq: 4, kind: 'step', phase_id: 'p1', title: 'Edited files', raw_type: 'file_change', text: 'update D:\\Code\\Plugin\\agy-hub\\src\\core\\codex-quota.ts', duration_ms: 10 },
+    { seq: 5, kind: 'command', phase_id: 'p1', title: 'Command', raw_type: 'command_execution', command: 'npm test', exit_code: 0, duration_ms: 90 },
+    { seq: 6, kind: 'command', phase_id: 'p1', title: 'Command', raw_type: 'command_execution', command: 'node check.mjs' },
+  ];
+  const run = {
+    run_id: 'auto-collapse', timestamp: '2026-12-03T08:00:00Z', status: 'running', duration_ms: 0,
+    session_id: 'sid-auto', title: 'Auto collapse', prompt_preview: 'Fix and verify', error: '',
+  };
+  const makeState = (evList, status = 'running') => ({
+    lang: 'zh', selectedRunId: 'auto-collapse', gateways: [], expandedPrompts: new Set(),
+    openKeys: new Set(), closedKeys: new Set(),
+    sessions: [{ session_key: 'session:codex:sid-auto', latest_run_id: 'auto-collapse', runs: [{ ...run, status }] }],
+    detailCache: new Map([['auto-collapse', { run: { ...run, status }, events: evList, workedBlocks: computeWorkedBlocks(evList) }]]),
+  });
+
+  const runningHtml = buildDetailStreamItems(makeState(events, 'running'), createTranslator('zh')).items.map((item) => item.html).join('\n');
+  assert.match(runningHtml, /<details class="worked-block" data-key="wb:auto-collapse:2" open data-rendered-open data-testid="worked-block">/);
+  // First tool group had a failure but finished -> auto-collapsed (no open)
+  assert.match(runningHtml, /<details class="work-tool-group" data-item-key="tg:2" data-testid="tool-group" data-key="tg:auto-collapse:2">/);
+  // Second tool group is still running -> auto-opened
+  assert.match(runningHtml, /<details class="work-tool-group" data-item-key="tg:5" data-testid="tool-group" data-key="tg:auto-collapse:5" open data-rendered-open>/);
+  // Single edited file is collapsible (collapsed by default) with shortened path
+  assert.match(runningHtml, /<details class="work-tool-group work-files-group" data-item-key="4" data-testid="edited-files-group" data-key="files:auto-collapse:4">/);
+  assert.match(runningHtml, /<code class="mono">src\/core\/codex-quota\.ts<\/code>/);
+  assert.match(runningHtml, /title="D:\\Code\\Plugin\\agy-hub\\src\\core\\codex-quota\.ts"/);
+
+  // Once a reply arrives after the worked-block, worked-block auto-collapses too
+  const withReply = [
+    ...events.slice(0, 5),
+    { seq: 6, kind: 'command', phase_id: 'p1', title: 'Command', raw_type: 'command_execution', command: 'node check.mjs', exit_code: 0, duration_ms: 40 },
+    { seq: 7, kind: 'message', phase_id: 'p1', text: 'All done' },
+  ];
+  const afterReplyHtml = buildDetailStreamItems(makeState(withReply, 'running'), createTranslator('zh')).items.map((item) => item.html).join('\n');
+  assert.match(afterReplyHtml, /<details class="worked-block" data-key="wb:auto-collapse:2" data-testid="worked-block">/);
+});
