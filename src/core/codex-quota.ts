@@ -104,6 +104,7 @@ export interface CodexQuota {
 
 const DAY = 86_400_000;
 const RESET_DRIFT = 120_000;
+const MIN_WEEKLY_VALUATION_USED = 3;
 const ranges = ['today', '7d', '30d', 'all'] as const;
 const kinds = ['weekly', 'five_hour'] as const;
 type Kind = typeof kinds[number];
@@ -118,6 +119,7 @@ type Call = { time: number; sessionId: string; model: string; cost: number | nul
 type Point = { ms: number; used: number };
 type Cycle = {
   start_at: number; resets_at: number; ended_at: number | null; reset_reason: QuotaCycle['reset_reason'];
+  window_minutes: number;
   peakUsed: number; lastUsed: number; lastObsTime: number; points: Point[]; calls: Call[];
 };
 
@@ -365,7 +367,7 @@ export async function readLiveCodexRateLimits(options: LiveQueryOptions = {}): P
   try {
     const resolved = resolveBackendBinary('codex', { dataDir: options.dataDir, pluginRoot: options.pluginRoot });
     if (!resolved.found || !resolved.bin) return null;
-    const key = JSON.stringify([home, resolved.bin]);
+    const key = JSON.stringify([home, resolved.bin, readAuthAccountId(home)]);
     const cached = liveCache.get(key);
     if (!options.forceRefresh && cached && time - cached.time < 45_000) return cached.query;
     const spec = buildBackendSpawnSpec(resolved.bin, ['app-server'], {
@@ -433,28 +435,45 @@ async function writeLedgerJson(path: string, value: unknown): Promise<void> {
   }
 }
 
-async function updateLedger(path: string, live: LiveCodexRateLimits | null): Promise<LiveCodexRateLimits[]> {
+async function updateLedger(path: string, live: LiveCodexRateLimits | null, accountId: string): Promise<LiveCodexRateLimits[]> {
   let rows: LiveCodexRateLimits[] = [];
+  let storedAccountId = '';
   try {
     const parsed = JSON.parse(await readFile(path, 'utf8'));
-    if (Array.isArray(parsed)) rows = parsed.filter(isStoredSnapshot);
+    if (Array.isArray(parsed)) {
+      rows = parsed.filter(isStoredSnapshot);
+    } else if (parsed?.version === 2 && Array.isArray(parsed.snapshots)) {
+      storedAccountId = typeof parsed.account_id === 'string' ? parsed.account_id.trim() : '';
+      rows = parsed.snapshots.filter(isStoredSnapshot);
+    }
   } catch (error) {
     if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
-  if (!live) return rows;
-  const index = rows.findLastIndex((r) => r.observed_at <= live.observed_at);
-  if (index >= 0 && sameSnapshot(rows[index], live)) return rows;
-  rows.splice(index + 1, 0, live);
-  rows = rows.slice(-2000);
-  await writeLedgerJson(path, rows);
+  let dirty = false;
+  if (accountId && accountId !== storedAccountId) {
+    if (storedAccountId) rows = [];
+    storedAccountId = accountId;
+    dirty = true;
+  }
+  if (live) {
+    const index = rows.findLastIndex((r) => r.observed_at <= live.observed_at);
+    if (index < 0 || !sameSnapshot(rows[index], live)) {
+      rows.splice(index + 1, 0, live);
+      rows = rows.slice(-2000);
+      dirty = true;
+    }
+  }
+  if (dirty) {
+    await writeLedgerJson(path, { version: 2, ...(storedAccountId ? { account_id: storedAccountId } : {}), snapshots: rows });
+  }
   return rows;
 }
 
 const ledgerWrites = new Map<string, Promise<LiveCodexRateLimits[]>>();
-async function readLedger(dataDir: string, live: LiveCodexRateLimits | null) {
+async function readLedger(dataDir: string, live: LiveCodexRateLimits | null | Promise<LiveCodexRateLimits | null>, accountId: string) {
   const path = resolve(dataDir, 'quota-snapshots.json');
   const previous = ledgerWrites.get(path);
-  const pending = (previous ?? Promise.resolve()).catch(() => {}).then(() => updateLedger(path, live));
+  const pending = Promise.all([previous?.catch(() => {}), live]).then(([, snapshot]) => updateLedger(path, snapshot, accountId));
   ledgerWrites.set(path, pending);
   try { return await pending; } finally {
     if (ledgerWrites.get(path) === pending) ledgerWrites.delete(path);
@@ -605,6 +624,12 @@ function sameCycleReset(active: Cycle, window: Window, kind: Kind): boolean {
   return kind === 'weekly' && drift <= 10 * 60_000 && inferredStart < active.lastObsTime - RESET_DRIFT;
 }
 
+function findEarlierCycle(cycles: Cycle[], window: Window, kind: Kind): Cycle | undefined {
+  for (let i = cycles.length - 2; i >= 0; i -= 1) {
+    if (sameCycleReset(cycles[i], window, kind)) return cycles[i];
+  }
+}
+
 function splitCycles(samples: SessionSample[], kind: Kind, now: number, redeemedTimes: number[] = []) {
   const observations = samples.flatMap((sample) => {
     const window = sample.observation?.[kind];
@@ -613,15 +638,31 @@ function splitCycles(samples: SessionSample[], kind: Kind, now: number, redeemed
   const cycles: Cycle[] = [];
   const owners = new Map<SessionSample, Cycle>();
   let active: Cycle | undefined;
+  let latestWindow: Window | null = null;
+  let latestObsTime: number | null = null;
   for (const [i, { sample, window }] of observations.entries()) {
     const { time } = sample;
     const { used_percent: used, resets_at: end } = window;
     let start = end - window.window_minutes * 60_000;
+    if (active && end < active.resets_at && window.window_minutes >= active.window_minutes && !sameCycleReset(active, window, kind)) {
+      const staleOwner = findEarlierCycle(cycles, window, kind);
+      if (staleOwner) {
+        if (used > staleOwner.peakUsed) {
+          staleOwner.peakUsed = used;
+          const point = { ms: Math.min(time, staleOwner.ended_at ?? time), used: used / 100 };
+          // A prior sample can already be past the scheduled end.
+          const index = staleOwner.points.findLastIndex(p => p.ms <= point.ms);
+          staleOwner.points.splice(index + 1, 0, point);
+        }
+        owners.set(sample, staleOwner);
+      }
+      continue;
+    }
     const redeemedAt = active
       ? redeemedTimes.find((t) => t > active!.lastObsTime && t <= time)
       : undefined;
     if (active && active.peakUsed === 0 && redeemedAt === undefined && time < active.resets_at && end >= active.resets_at
-      && (isUnactivatedRollingWindow(window, time) || (used > 0 && startsNearObservation(window, time)))) {
+      && (isUnactivatedRollingWindow(window, time) || (used > 0 && start <= time + 15 * 60_000 && start >= active.start_at - RESET_DRIFT))) {
       active.resets_at = end;
       active.start_at = Math.max(active.start_at, cycles.at(-2)?.ended_at ?? -Infinity);
     } else if (active && !sameCycleReset(active, window, kind)) {
@@ -637,26 +678,30 @@ function splitCycles(samples: SessionSample[], kind: Kind, now: number, redeemed
       active = undefined;
     } else if (active && (active.peakUsed - used >= 5 || (used === 0 && active.peakUsed >= 3))) {
       let rebound = false;
-      if (used > 2 || active.peakUsed < 5) {
-        for (let j = i + 1; j < observations.length; j += 1) {
-          const next = observations[j];
-          if (next.sample.time > time + RESET_DRIFT || !sameCycleReset(active, next.window, kind)) break;
-          if (next.window.used_percent >= active.peakUsed - 1) {
-            rebound = true;
-            break;
-          }
+      for (let j = i + 1; j < observations.length; j += 1) {
+        const next = observations[j];
+        if (next.sample.time > time + RESET_DRIFT) break;
+        if (!sameCycleReset(active, next.window, kind)) {
+          if (next.window.resets_at < active.resets_at) continue;
+          break;
+        }
+        if (next.window.used_percent >= active.peakUsed - 1) {
+          rebound = true;
+          break;
         }
       }
-      if (!rebound) {
-        active.ended_at = active.lastObsTime;
-        active.reset_reason = 'manual';
-        start = time;
-        active = undefined;
+      if (rebound) {
+        owners.set(sample, active);
+        continue;
       }
+      active.ended_at = active.lastObsTime;
+      active.reset_reason = 'manual';
+      start = time;
+      active = undefined;
     }
     if (!active) {
       active = {
-        start_at: start, resets_at: end, ended_at: null, reset_reason: null,
+        start_at: start, resets_at: end, window_minutes: window.window_minutes, ended_at: null, reset_reason: null,
         peakUsed: 0, lastUsed: 0, lastObsTime: time, points: [], calls: [],
       };
       cycles.push(active);
@@ -666,12 +711,14 @@ function splitCycles(samples: SessionSample[], kind: Kind, now: number, redeemed
     active.lastObsTime = time;
     active.points.push({ ms: time, used: used / 100 });
     owners.set(sample, active);
+    latestWindow = window;
+    latestObsTime = time;
   }
   if (active && active.resets_at <= now) {
     active.ended_at = active.resets_at;
     active.reset_reason = 'scheduled';
   }
-  return { cycles, owners };
+  return { cycles, owners, latestWindow, latestObsTime };
 }
 
 type DisplaySpan = {
@@ -822,6 +869,7 @@ function drillDown(cycle: Cycle, result: QuotaCycle) {
 }
 
 function cyclesOf(cycles: Cycle[], kind: Kind): QuotaCycle[] {
+  const minUsed = kind === 'weekly' ? MIN_WEEKLY_VALUATION_USED : 1;
   let peak: number | null = null;
   let previous: number | null = null;
   return cycles.map((c) => {
@@ -831,7 +879,7 @@ function cyclesOf(cycles: Cycle[], kind: Kind): QuotaCycle[] {
     const partial = c.calls.some((call) => call.cost === null);
     const priced = c.calls.some((call) => call.cost !== null);
     const spend = c.calls.reduce((sum, call) => sum + (call.cost ?? 0), 0);
-    const capacity = priced && used > 0 ? spend * 100 / used : null;
+    const capacity = priced && used >= minUsed ? spend * 100 / used : null;
     const result: QuotaCycle = {
       start_at, ended_at, resets_at, reset_reason, cycle_duration_ms: duration,
       early_reset: reset_reason === 'manual' || reset_reason === 'early' || (kind === 'weekly' && ended_at !== null && duration < 6.5 * DAY),
@@ -956,7 +1004,7 @@ function summarize(
       const c = explicit ?? cycles[cursor[kind]];
       if (!c || s.time < c.start_at) continue;
       const end = c.ended_at ?? c.resets_at;
-      if (s.time < end || (explicit && s.time === end)) c.calls.push(call);
+      if (explicit || s.time < end) c.calls.push(call);
     }
   }
 
@@ -980,8 +1028,8 @@ function summarize(
     observed_at,
     plan_type: latest?.plan_type ?? null,
     credits: latest?.credits ?? null,
-    weekly: limit(latest?.weekly, cycles),
-    five_hour: limit(latest?.five_hour, cyclesOf(intervals.five_hour.cycles, 'five_hour')),
+    weekly: limit(intervals.weekly.latestWindow, cycles),
+    five_hour: limit(intervals.five_hour.latestWindow, cyclesOf(intervals.five_hour.cycles, 'five_hour')),
     daily: history,
     hourly_today,
     reset_credits: resetCredits,
@@ -1152,8 +1200,10 @@ export async function readCodexQuota(now = Date.now(), options: ReadCodexQuotaOp
   const home = resolveCodexHome(process.env, options.dataDir);
   const { dirs, accountId } = resolveQuotaSessionDirs(home, process.env, options.hostCodexHome);
   const rollouts = options.dataDir ? readUsageLedger(options.dataDir, dirs, now, accountId) : readSessionFiles(dirs);
-  const [found, live] = await Promise.all([rollouts, liveQuery]);
-  const snapshots = options.dataDir ? await readLedger(options.dataDir, live) : [];
+  const ledgerRows: Promise<LiveCodexRateLimits[]> = options.dataDir
+    ? readLedger(options.dataDir, liveQuery, accountId)
+    : Promise.resolve([]);
+  const [found, live, snapshots] = await Promise.all([rollouts, liveQuery, ledgerRows]);
   if (live && !snapshots.some((s) => s.observed_at === live.observed_at && isDeepStrictEqual(s, live))) {
     snapshots.push(live);
     snapshots.sort((a, b) => a.observed_at - b.observed_at);

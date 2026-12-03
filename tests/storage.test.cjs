@@ -231,6 +231,52 @@ test('custom responsibility templates persist across saves, edits, and preset sw
   assert.equal(loadResponsibilities(dir).custom_templates[0].rules.some((r) => r.id === 'extra-dsh'), true);
 });
 
+const minute = 60_000;
+const week = 10080 * minute;
+
+function weeklySnapshot(observedAt, resetsAt, usedPercent) {
+  return {
+    observed_at: observedAt,
+    observation: {
+      weekly: { window_minutes: 10080, used_percent: usedPercent, resets_at: resetsAt },
+      five_hour: null, plan_type: 'prolite', credits: null,
+    },
+    reset_credits: null,
+  };
+}
+
+function writeQuotaRollout(home, file, sessionId, samples) {
+  const timestamp = new Date(samples[0].time).toISOString();
+  const records = [
+    { timestamp, type: 'session_meta', payload: { id: sessionId } },
+    { timestamp, type: 'turn_context', payload: { model: 'gpt-6.2-astra' } },
+    ...samples.map(({ time, resetsAt, usedPercent, inputTokens }) => ({
+      timestamp: new Date(time).toISOString(),
+      type: 'event_msg',
+      payload: {
+        type: 'token_count',
+        info: { total_token_usage: { input_tokens: inputTokens } },
+        rate_limits: { secondary: { window_minutes: 10080, used_percent: usedPercent, resets_at: resetsAt / 1000 } },
+      },
+    })),
+  ];
+  writeFileSync(join(home, 'sessions', file), records.map(row => JSON.stringify(row)).join('\n') + '\n');
+}
+
+async function quotaFixture(t) {
+  const { readCodexQuota } = await import('../dist/core/codex-quota.js');
+  const dataDir = fixture(t);
+  const home = join(dataDir, 'homes', 'codex');
+  mkdirSync(join(home, 'sessions'), { recursive: true });
+  const prevHome = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = home;
+  t.after(() => {
+    if (prevHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevHome;
+  });
+  return { dataDir, home, read: (now, liveSnapshot = null) => readCodexQuota(now, { dataDir, liveSnapshot }) };
+}
+
 test('codex quota merges host sessions for the same account, isolates different accounts, and resets on switch', async (t) => {
   const { readCodexQuota } = await import('../dist/core/codex-quota.js');
   const prevCodexHome = process.env.CODEX_HOME;
@@ -251,43 +297,111 @@ test('codex quota merges host sessions for the same account, isolates different 
   mkdirSync(join(pluginCodex, 'sessions'), { recursive: true });
   mkdirSync(join(hostCodex, 'sessions'), { recursive: true });
 
-  const writeRollout = (baseDir, file, sessionId, ts, usedPercent) => {
-    const resetsAt = Math.floor((Date.parse('2026-12-09T00:00:00.000Z')) / 1000);
-    const lines = [
-      JSON.stringify({ timestamp: ts, type: 'session_meta', payload: { id: sessionId } }),
-      JSON.stringify({ timestamp: ts, type: 'turn_context', payload: { model: 'gpt-6.2-astra' } }),
-      JSON.stringify({
-        timestamp: ts,
-        type: 'event_msg',
-        payload: {
-          type: 'token_count',
-          info: { total_token_usage: { input_tokens: 1_000_000, cached_input_tokens: 0, output_tokens: 0, reasoning_output_tokens: 0 } },
-          rate_limits: { limit_id: 'codex', plan_type: 'prolite', secondary: { window_minutes: 10080, used_percent: usedPercent, resets_at: resetsAt } },
-        },
-      }),
-    ];
-    writeFileSync(join(baseDir, 'sessions', file), lines.join('\n') + '\n');
-  };
-
   writeFileSync(join(pluginCodex, 'auth.json'), JSON.stringify({ tokens: { account_id: 'acct-shared' } }));
   writeFileSync(join(hostCodex, 'auth.json'), JSON.stringify({ tokens: { account_id: 'acct-shared' } }));
-  writeRollout(pluginCodex, 'p1.jsonl', 'sess-plugin', '2026-12-02T10:00:00.000Z', 2);
-  writeRollout(hostCodex, 'h1.jsonl', 'sess-host', '2026-12-02T11:00:00.000Z', 4);
+  const resetsAt = Date.parse('2026-12-09T00:00:00.000Z');
+  const pluginSample = { time: Date.parse('2026-12-02T10:00:00Z'), resetsAt, usedPercent: 4, inputTokens: 2_000_000 };
+  writeQuotaRollout(pluginCodex, 'p1.jsonl', 'sess-plugin', [pluginSample]);
+  writeQuotaRollout(hostCodex, 'h1.jsonl', 'sess-host', [
+    { time: Date.parse('2026-12-02T11:00:00Z'), resetsAt, usedPercent: 8, inputTokens: 2_000_000 },
+  ]);
   // Duplicate session ID across both dirs must only count once
-  writeRollout(hostCodex, 'dup.jsonl', 'sess-plugin', '2026-12-02T10:00:00.000Z', 2);
+  writeQuotaRollout(hostCodex, 'dup.jsonl', 'sess-plugin', [pluginSample]);
 
   const now = Date.parse('2026-12-03T01:00:00.000Z');
   const merged = await readCodexQuota(now, { dataDir, skipLive: true, hostCodexHome: hostCodex });
   assert.equal(merged.cycles.length, 1);
-  assert.equal(merged.cycles[0].spend_usd, 16);
+  assert.equal(merged.cycles[0].spend_usd, 32);
   assert.equal(merged.cycles[0].capacity_usd, 400);
 
   // Switching plugin to a different account clears stale ledger rollouts and excludes host sessions
   writeFileSync(join(pluginCodex, 'auth.json'), JSON.stringify({ tokens: { account_id: 'acct-other' } }));
   const isolated = await readCodexQuota(now, { dataDir, skipLive: true, hostCodexHome: hostCodex });
   assert.equal(isolated.cycles.length, 1);
-  assert.equal(isolated.cycles[0].spend_usd, 8);
+  assert.equal(isolated.cycles[0].spend_usd, 16);
   assert.equal(isolated.cycles[0].capacity_usd, 400);
+});
+
+test('codex quota routes interleaved stale rollouts and live snapshots to the closed week', async (t) => {
+  const { home, read } = await quotaFixture(t);
+  const midnight = new Date(2026, 11, 3).getTime();
+  const oldEnd = midnight - 10 * minute;
+  const newEnd = oldEnd + week;
+  writeQuotaRollout(home, 'old.jsonl', 'old', [
+    { time: oldEnd - minute, resetsAt: oldEnd, usedPercent: 90, inputTokens: 1_000_000 },
+    { time: midnight + minute, resetsAt: oldEnd, usedPercent: 94, inputTokens: 3_000_000 },
+  ]);
+  writeQuotaRollout(home, 'new.jsonl', 'new', [
+    { time: midnight, resetsAt: newEnd, usedPercent: 3, inputTokens: 1_000_000 },
+  ]);
+  const current = weeklySnapshot(midnight + 2 * minute, newEnd, 7);
+  current.observation.five_hour = { window_minutes: 300, used_percent: 1, resets_at: midnight + 300 * minute };
+  await read(current.observed_at, current);
+  const stale = weeklySnapshot(midnight + 3 * minute, oldEnd, 96);
+  const q = await read(stale.observed_at, stale);
+  assert.deepEqual(q.cycles.map(c => [c.resets_at, c.ended_at, c.reset_reason, c.used_percent, c.spend_usd]), [
+    [oldEnd, oldEnd, 'scheduled', 96, 24],
+    [newEnd, null, null, 7, 8],
+  ]);
+  assert.equal(q.overview.today.weekly_percent, 7);
+  assert.equal(q.weekly.resets_at, newEnd);
+  assert.equal(q.weekly.used_percent, 7);
+  assert.equal(q.five_hour.resets_at, current.observation.five_hour.resets_at);
+});
+
+test('codex quota ignores a zero dip that rebounds at the same reset within two minutes', async (t) => {
+  const { read } = await quotaFixture(t);
+  const start = Date.parse('2026-12-02T10:00:00Z');
+  const end = start + week;
+  for (const [offset, resetsAt, used] of [[0, end, 20], [minute, end, 0], [1.5 * minute, start, 90]]) {
+    await read(start + offset, weeklySnapshot(start + offset, resetsAt, used));
+  }
+  const q = await read(start + 2 * minute, weeklySnapshot(start + 2 * minute, end, 21));
+  assert.deepEqual(q.cycles.map(c => [c.used_percent, c.reset_reason]), [[21, null]]);
+  assert.equal(q.overview.today.weekly_percent, 21);
+});
+
+test('codex quota absorbs a rolling zero window when usage is first observed well after activation', async (t) => {
+  const { read } = await quotaFixture(t);
+  const start = Date.parse('2026-12-02T10:00:00Z');
+  const activated = start + 30 * minute;
+  const observed = activated + 45 * minute;
+  await read(start, weeklySnapshot(start, start + week, 0));
+  const q = await read(observed, weeklySnapshot(observed, activated + week, 4));
+  assert.deepEqual(q.cycles.map(c => [c.start_at, c.resets_at, c.used_percent, c.reset_reason]), [
+    [start, activated + week, 4, null],
+  ]);
+});
+
+test('codex quota preserves spend below three percent and compares against the last valued week', async (t) => {
+  const { home, read } = await quotaFixture(t);
+  const start = Date.parse('2026-12-02T10:00:00Z');
+  writeQuotaRollout(home, 'valuation.jsonl', 'valuation', [
+    { time: start - 2 * week, resetsAt: start - week, usedPercent: 4, inputTokens: 1_000_000 },
+    { time: start - week, resetsAt: start, usedPercent: 1, inputTokens: 2_000_000 },
+    { time: start, resetsAt: start + week, usedPercent: 2, inputTokens: 5_000_000 },
+  ]);
+  const early = (await read(start)).weekly;
+  assert.deepEqual([early.spend_usd, early.capacity_usd, early.previous_change_pct], [24, null, null]);
+  const q = await read(start + minute, weeklySnapshot(start + minute, start + week, 3));
+  assert.deepEqual(q.cycles.map(c => [c.spend_usd, c.capacity_usd, c.previous_change_pct]), [
+    [8, 200, null], [8, null, null], [24, 800, 300],
+  ]);
+});
+
+test('codex quota migrates legacy snapshots and clears the ledger when the account changes', async (t) => {
+  const { dataDir, home, read } = await quotaFixture(t);
+  const start = Date.parse('2026-12-02T10:00:00Z');
+  const legacy = weeklySnapshot(start, start + week, 37);
+  const path = join(dataDir, 'quota-snapshots.json');
+  writeFileSync(path, JSON.stringify([legacy]));
+  const auth = join(home, 'auth.json');
+  writeFileSync(auth, JSON.stringify({ account_id: 'first' }));
+  assert.equal((await read(start)).weekly.used_percent, 37);
+  assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), { version: 2, account_id: 'first', snapshots: [legacy] });
+  writeFileSync(auth, JSON.stringify({ account_id: 'second' }));
+  assert.equal((await read(start)).weekly, null);
+  assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), { version: 2, account_id: 'second', snapshots: [] });
 });
 
 test('compileAgentsRoutingBlock avoids duplicate name: name cells and preserves distinct trigger descriptions', async () => {
