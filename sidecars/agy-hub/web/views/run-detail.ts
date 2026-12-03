@@ -215,6 +215,12 @@ function snippetFromReasoning(body: string): string {
   return firstLine.length > 64 ? `${firstLine.slice(0, 64)}…` : firstLine;
 }
 
+const THINKING_DOTS_HTML = '<span class="thinking-dots" aria-hidden="true"><span>.</span><span>.</span><span>.</span></span>';
+
+function stripTrailingDots(text: string): string {
+  return String(text || '').replace(/[.。…]+$/u, '').trimEnd();
+}
+
 function renderReasoning(
   runId: string,
   ev: StreamEvent,
@@ -223,28 +229,38 @@ function renderReasoning(
   isRunning: boolean,
   duration = '',
   isLatest = true,
+  isActiveThought = false,
 ): ReconcileItem {
   const key = `reason:${runId}:${ev.seq}`;
   const rawText = String(ev.text || '').trim();
   const parsed = parseReasoningText(rawText);
   const isStreaming = ev.raw_type === 'item.updated' && isRunning;
+  const showSheen = isStreaming || (isRunning && isActiveThought);
   if (parsed.mode === 'milestones') {
     const rows = parsed.titles.map((title, idx) => {
-      const shimmerCls = isStreaming && idx === parsed.titles.length - 1 ? ' shimmer-text' : '';
-      return `  <div class="work-thought-row"><span class="work-thought-text${shimmerCls}">${esc(title)}</span>${idx === 0 ? duration : ''}</div>`;
+      const clean = stripTrailingDots(title);
+      const activeRow = showSheen && idx === parsed.titles.length - 1;
+      const textHtml = activeRow
+        ? `<span class="work-thought-text"><span class="shimmer-text">${esc(clean)}</span>${THINKING_DOTS_HTML}</span>`
+        : `<span class="work-thought-text">${esc(clean)}.</span>`;
+      return `  <div class="work-thought-row">${textHtml}${idx === 0 ? duration : ''}</div>`;
     }).join('\n');
     const html = [
-      `<div class="work-thought reasoning-block${isStreaming ? ' is-streaming' : ''}" data-item-key="${ev.seq}" data-testid="reasoning-block">`,
+      `<div class="work-thought reasoning-block${showSheen ? ' is-streaming' : ''}" data-item-key="${ev.seq}" data-testid="reasoning-block">`,
       rows,
       '</div>',
     ].join('\n');
     return { key, sig: html, html };
   }
   const summaryLabel = parsed.heading || (isStreaming ? t('thinkingStreaming') : snippetFromReasoning(parsed.body) || t('thinkingLabel'));
+  const cleanSummary = stripTrailingDots(summaryLabel);
+  const titleHtml = showSheen
+    ? `<span class="work-sub-title"><span class="shimmer-text">${esc(cleanSummary)}</span>${THINKING_DOTS_HTML}</span>`
+    : `<span class="work-sub-title">${esc(cleanSummary)}.</span>`;
   const autoOpen = isRunning && isLatest;
   const html = [
     `<details class="work-sub reasoning-block${isStreaming ? ' is-streaming' : ''}" data-item-key="${ev.seq}" ${detailsAttrs(key, state, autoOpen)} data-testid="reasoning-block">`,
-    `  <summary class="work-sub-summary">${CHEV_SVG}<span class="work-sub-title${isStreaming ? ' shimmer-text' : ''}">${esc(summaryLabel)}</span>${duration}</summary>`,
+    `  <summary class="work-sub-summary">${CHEV_SVG}${titleHtml}${duration}</summary>`,
     parsed.body ? `  <div class="work-sub-body md-body${isRunning ? ' is-live-scroll' : ''}">${formatMessageMarkdownHtml(parsed.body, t('copyCmd'))}</div>` : '',
     '</details>',
   ].filter(Boolean).join('\n');
@@ -594,6 +610,7 @@ function renderWorkedBlock(
   t: Translator,
   isRunning: boolean,
   latestReasoningSeq = -1,
+  activeReasoningSeq = -1,
 ): { key: string; sig: string; html: string } | null {
   const displayItems = mergeBlockEvents(block.events || []);
   if (displayItems.length === 0) return null;
@@ -631,7 +648,16 @@ function renderWorkedBlock(
       : '';
 
     if (isReasoning(ev)) {
-      chunks.push(renderReasoning(runId, ev, state, t, isRunning, durHtml, ev.seq === resolvedLatestReasoningSeq).html);
+      chunks.push(renderReasoning(
+        runId,
+        ev,
+        state,
+        t,
+        isRunning,
+        durHtml,
+        ev.seq === resolvedLatestReasoningSeq,
+        ev.seq === activeReasoningSeq,
+      ).html);
       continue;
     }
 
@@ -658,7 +684,7 @@ function renderWorkedBlock(
   const innerItems = chunks.join('\n');
   const html = [
     `<details class="worked-block" ${detailsAttrs(key, state, isRunning)} data-testid="worked-block">`,
-    `  <summary class="worked-summary">${CHEV_SVG}<span${isRunning ? ' class="shimmer-text"' : ''}>${esc(label)}</span></summary>`,
+    `  <summary class="worked-summary">${CHEV_SVG}<span>${esc(label)}</span></summary>`,
     `  <div class="worked-body">${innerItems}</div>`,
     '</details>',
   ].join('\n');
@@ -687,6 +713,7 @@ function renderSingleEvent(
   t: Translator,
   isRunning: boolean,
   isLatestReasoning = true,
+  isActiveThought = false,
 ): { key: string; sig: string; html: string } | null {
   if (ev.kind === 'prompt') {
     const rawText = String(ev.text || '');
@@ -707,7 +734,7 @@ function renderSingleEvent(
   }
 
   if (isReasoning(ev)) {
-    return renderReasoning(runId, ev, state, t, isRunning, '', isLatestReasoning);
+    return renderReasoning(runId, ev, state, t, isRunning, '', isLatestReasoning, isActiveThought);
   }
 
   if (ev.kind === 'reconnect' || ev.kind === 'warning') {
@@ -776,9 +803,12 @@ function appendTurnStreamItems(
 
   const mergedEvents = [...mergeReasoning(events)];
   let latestReasoningSeq = -1;
+  let lastResponseSeq = -1;
   for (const ev of mergedEvents) {
     if (isReasoning(ev)) latestReasoningSeq = ev.seq;
+    if (isDraft(ev) || ev.kind === 'message') lastResponseSeq = ev.seq;
   }
+  const activeReasoningSeq = turnRunning && latestReasoningSeq > lastResponseSeq ? latestReasoningSeq : -1;
 
   const blockByStart = new Map<number, WorkedBlock>();
   for (const b of workedBlocks) {
@@ -792,7 +822,7 @@ function appendTurnStreamItems(
   for (const ev of mergedEvents) {
     const block = blockByStart.get(ev.seq);
     if (block) {
-      const rendered = renderWorkedBlock(turnRun.run_id, block, state, t, turnRunning, latestReasoningSeq);
+      const rendered = renderWorkedBlock(turnRun.run_id, block, state, t, turnRunning, latestReasoningSeq, activeReasoningSeq);
       if (rendered) {
         items.push(rendered);
         lastErrorText = '';
@@ -817,7 +847,7 @@ function appendTurnStreamItems(
           seenErrorTexts.add(errText);
         }
       }
-      const single = renderSingleEvent(turnRun.run_id, ev, state, t, turnRunning, ev.seq === latestReasoningSeq);
+      const single = renderSingleEvent(turnRun.run_id, ev, state, t, turnRunning, ev.seq === latestReasoningSeq, ev.seq === activeReasoningSeq);
       if (single) {
         items.push(single);
         if (ev.kind !== 'error') lastErrorText = '';
@@ -1182,23 +1212,15 @@ export function buildDetailStreamItems(state: AppState, t: Translator): {
     }
     appendTurnStreamItems(items, turnRun, state.detailCache.get(turnRun.run_id), state, t);
     if (turnRun.status !== 'running') continue;
-    const runEvents = state.detailCache.get(turnRun.run_id)?.events ?? [];
-    const meaningful = runEvents.filter((ev) => !isLifecycleNoiseEvent(ev));
-    const lastEv = meaningful[meaningful.length - 1];
-    const pendingCmd = lastEv && lastEv.kind === 'command'
-      ? String(lastEv.command || lastEv.title || '').trim()
-      : '';
-    if (pendingCmd) {
-      items.push({
-        key: `live-indicator:${turnRun.run_id}`,
-        sig: `cmd:${pendingCmd}:${state.lang}`,
-        html: `<div class="stream-live-indicator" data-testid="live-indicator"><span class="live-ind-label shimmer-text">${esc(t('runningCmdLive'))}</span><code class="mono ellipsis shimmer-text">${esc(pendingCmd)}</code><span class="dim live-ind-dur">${liveDurSpan(turnRun, 0, state.lang)}</span></div>`,
-      });
-    } else {
+    const turnCached = state.detailCache.get(turnRun.run_id);
+    const runEvents = turnCached?.events ?? [];
+    const hasActivity = (turnCached?.workedBlocks?.length ?? 0) > 0
+      || runEvents.some((ev) => ev.kind !== 'prompt' && !isLifecycleNoiseEvent(ev));
+    if (!hasActivity) {
       items.push({
         key: `live-indicator:${turnRun.run_id}`,
         sig: `thinking:${state.lang}`,
-        html: `<div class="stream-live-indicator" data-testid="live-indicator"><span class="live-ind-label shimmer-text">${esc(t('thinkingLive'))}</span><span class="dim live-ind-dur">${liveDurSpan(turnRun, 0, state.lang)}</span></div>`,
+        html: `<div class="stream-live-indicator" data-testid="live-indicator"><span class="live-ind-label"><span class="shimmer-text">${esc(stripTrailingDots(t('thinkingLive')))}</span>${THINKING_DOTS_HTML}</span></div>`,
       });
     }
   }

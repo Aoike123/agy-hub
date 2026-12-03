@@ -542,32 +542,47 @@ test('shimmer-text marks scoped sessions tab, running titles, and active reasoni
   assert.match(headerDone, /class="detail-bar-title ellipsis">Finished job<\/span>/);
 
   const streamHtml = buildDetailStreamItems(baseTreeState, t).items.map((i) => i.html).join('\n');
-  assert.match(streamHtml, /class="worked-summary"[^>]*>.*<span class="shimmer-text">/s);
-  assert.match(streamHtml, /class="work-sub-title shimmer-text"/);
+  assert.doesNotMatch(streamHtml, /<summary class="worked-summary">.*shimmer-text/);
+  assert.match(streamHtml, /<span class="work-sub-title"><span class="shimmer-text">正在思考<\/span><span class="thinking-dots"/);
   assert.match(streamHtml, /class="work-tool-group-title">.*<span class="ellipsis shimmer-text">/s);
   assert.match(streamHtml, /class="mono ellipsis shimmer-text">read styles\.css<\/code>/);
-  assert.match(streamHtml, /class="live-ind-label shimmer-text"/);
+  assert.doesNotMatch(streamHtml, /data-testid="live-indicator"/);
   assert.doesNotMatch(streamHtml, /stream-dot|ring-pulse/);
 
+  const coldStartState = {
+    ...baseTreeState,
+    detailCache: new Map([
+      ['r-run', { run: runningRun, events: [{ seq: 1, kind: 'prompt', phase_id: '', text: 'Cold start' }], workedBlocks: [] }],
+    ]),
+  };
+  const coldStartHtml = buildDetailStreamItems(coldStartState, t).items.map((i) => i.html).join('\n');
+  assert.match(coldStartHtml, /data-testid="live-indicator"><span class="live-ind-label"><span class="shimmer-text">[^<]+<\/span><span class="thinking-dots"/);
+
+  const milestoneEvents = [
+    { seq: 1, kind: 'prompt', phase_id: '', text: 'Audit' },
+    { seq: 2, kind: 'step', phase_id: 'p1', title: 'Reasoning', raw_type: 'item.completed:reasoning', text: '**Testing a single write**' },
+    { seq: 3, kind: 'command', phase_id: 'p1', title: 'read', raw_type: 'tool_call', command: '{"file_path":"a.ts"}' },
+    { seq: 4, kind: 'step', phase_id: 'p2', title: 'Reasoning', raw_type: 'item.completed:reasoning', text: '**Created external build link...**' },
+    { seq: 5, kind: 'command', phase_id: 'p2', title: 'pwsh', raw_type: 'tool_call', command: 'npm test' },
+  ];
   const milestoneState = {
     ...baseTreeState,
     detailCache: new Map([
-      ['r-run', {
-        run: runningRun,
-        events: [
-          { seq: 1, kind: 'prompt', phase_id: '', text: 'Audit' },
-          { seq: 2, kind: 'step', phase_id: 'p1', title: 'Reasoning', raw_type: 'item.completed:reasoning', text: '**Testing a single write**' },
-          { seq: 3, kind: 'step', phase_id: 'p2', title: 'Reasoning', raw_type: 'item.updated', text: '**Checking workbook lock**' },
-        ],
-        workedBlocks: computeWorkedBlocks([
-          { seq: 1, kind: 'prompt', phase_id: '', text: 'Audit' },
-          { seq: 2, kind: 'step', phase_id: 'p1', title: 'Reasoning', raw_type: 'item.completed:reasoning', text: '**Testing a single write**' },
-          { seq: 3, kind: 'step', phase_id: 'p2', title: 'Reasoning', raw_type: 'item.updated', text: '**Checking workbook lock**' },
-        ]),
-      }],
+      ['r-run', { run: runningRun, events: milestoneEvents, workedBlocks: computeWorkedBlocks(milestoneEvents) }],
     ]),
   };
   const milestoneHtml = buildDetailStreamItems(milestoneState, t).items.map((i) => i.html).join('\n');
-  assert.match(milestoneHtml, /<div class="work-thought reasoning-block"[^>]*>\s*<div class="work-thought-row"><span class="work-thought-text">Testing a single write<\/span><\/div>/);
-  assert.match(milestoneHtml, /<div class="work-thought reasoning-block is-streaming"[^>]*>\s*<div class="work-thought-row"><span class="work-thought-text shimmer-text">Checking workbook lock<\/span><\/div>/);
+  assert.match(milestoneHtml, /<div class="work-thought-row"><span class="work-thought-text">Testing a single write\.<\/span><\/div>/);
+  assert.match(milestoneHtml, /<div class="work-thought-row"><span class="work-thought-text"><span class="shimmer-text">Created external build link<\/span><span class="thinking-dots"/);
+  assert.doesNotMatch(milestoneHtml, /data-testid="live-indicator"/);
+
+  const afterReplyEvents = [...milestoneEvents, { seq: 6, kind: 'message', phase_id: 'p2', text: 'Done!' }];
+  const afterReplyHtml = buildDetailStreamItems({
+    ...baseTreeState,
+    detailCache: new Map([
+      ['r-run', { run: runningRun, events: afterReplyEvents, workedBlocks: computeWorkedBlocks(afterReplyEvents) }],
+    ]),
+  }, t).items.map((i) => i.html).join('\n');
+  assert.match(afterReplyHtml, /<div class="work-thought-row"><span class="work-thought-text">Created external build link\.<\/span><\/div>/);
+  assert.doesNotMatch(afterReplyHtml, /class="work-thought-text"><span class="shimmer-text"/);
 });
