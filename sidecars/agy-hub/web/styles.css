@@ -2421,6 +2421,11 @@ h2 .hint {
   align-items: center;
 }
 .session-row:hover { background: var(--raise); }
+.session-row:focus-visible {
+  outline: none;
+  background: var(--raise);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--fg) 14%, transparent);
+}
 .session-row.is-active {
   background: color-mix(in srgb, var(--accent) 13%, transparent);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 30%, transparent);

@@ -296,8 +296,9 @@ function renderSessionItemHtml(
   const runs = Array.isArray(sess.runs) ? sess.runs : [];
   const multiTurn = runs.length > 1;
   const targetRunId = sess.latest_run_id || runs[runs.length - 1]?.run_id || '';
-  const isActive = state.selectedRunId === targetRunId
-    || runs.some((r) => r.run_id === state.selectedRunId);
+  const isActive = state.mobilePane === 'detail'
+    && (state.selectedRunId === targetRunId
+      || runs.some((r) => r.run_id === state.selectedRunId));
 
   const latestTurn = runs[runs.length - 1];
   const backendId = sess.backend || latestTurn?.backend || '';

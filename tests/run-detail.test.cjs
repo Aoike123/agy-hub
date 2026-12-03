@@ -532,9 +532,11 @@ test('shimmer-text marks scoped sessions tab, running titles, and active reasoni
     ]),
   };
 
-  const treeHtml = renderSessionTree(baseTreeState, t);
+  const treeHtml = renderSessionTree({ ...baseTreeState, mobilePane: 'master' }, t);
   assert.match(treeHtml, /class="row-title ellipsis shimmer-text">Implementing shimmer<\/span>/);
   assert.match(treeHtml, /class="row-title ellipsis">Finished job<\/span>/);
+  assert.doesNotMatch(treeHtml, /session-row is-active/);
+  assert.match(renderSessionTree({ ...baseTreeState, mobilePane: 'detail' }, t), /session-row is-active/);
 
   const headerRunning = renderDetailHeader(baseTreeState, t);
   assert.match(headerRunning, /class="detail-bar-title ellipsis shimmer-text">Implementing shimmer<\/span>/);
