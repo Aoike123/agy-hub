@@ -658,3 +658,56 @@ test('auto-collapse keeps only active worked-block and active tool-group open, a
   const afterReplyHtml = buildDetailStreamItems(makeState(withReply, 'running'), createTranslator('zh')).items.map((item) => item.html).join('\n');
   assert.match(afterReplyHtml, /<details class="worked-block" data-key="wb:auto-collapse:2" data-testid="worked-block">/);
 });
+
+test('detail stream removes response label and renders structured prompt toggle and warning/error callouts', async () => {
+  const { buildDetailStreamItems, renderDetailHeader } = await import('../sidecars/agy-hub/dist/web/views/run-detail.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+
+  const longPrompt = 'Line 1\nLine 2\nLine 3\nLine 4 with details.';
+  const makeState = (expanded = false, withSummaryFallback = false) => {
+    const run = {
+      run_id: 'callouts',
+      timestamp: '2026-12-03T09:00:00Z',
+      status: 'error',
+      duration_ms: 1000,
+      session_id: 'sid-callouts',
+      title: 'Callouts',
+      prompt_preview: longPrompt,
+      summary: withSummaryFallback ? 'Fallback summary reply.' : '',
+      error: 'Execution failed cleanly.',
+    };
+    const events = [
+      { seq: 1, kind: 'prompt', text: longPrompt },
+      { seq: 2, kind: 'warning', text: 'To suppress this warning, set `suppress_unstable_features_warning = true`.' },
+      ...(withSummaryFallback ? [] : [{ seq: 3, kind: 'message', text: 'Live stream reply.' }]),
+    ];
+    return {
+      lang: 'zh',
+      selectedRunId: 'callouts',
+      gateways: [],
+      expandedPrompts: expanded ? new Set(['callouts:1']) : new Set(),
+      openKeys: new Set(),
+      closedKeys: new Set(),
+      sessions: [{ session_key: 'session:codex:sid-callouts', latest_run_id: 'callouts', runs: [run] }],
+      detailCache: new Map([['callouts', { run, events, workedBlocks: [] }]]),
+    };
+  };
+
+  const t = createTranslator('zh');
+  const collapsedState = makeState(false, false);
+  const headerHtml = renderDetailHeader(collapsedState, t);
+  assert.match(headerHtml, /<span title="Callouts" class="detail-bar-title ellipsis">Callouts<\/span>/);
+
+  const collapsedHtml = buildDetailStreamItems(collapsedState, t).items.map((i) => i.html).join('\n');
+  assert.doesNotMatch(collapsedHtml, /detail-title/);
+  assert.doesNotMatch(collapsedHtml, /stream-lbl|引擎回复|Assistant/);
+  assert.match(collapsedHtml, /<div class="stream-prompt-body is-clamped">/);
+  assert.match(collapsedHtml, /data-testid="toggle-prompt-btn" aria-expanded="false"/);
+  assert.match(collapsedHtml, /class="stream-banner is-warn"[\s\S]*class="stream-banner-ico"[\s\S]*data-testid="stream-warning"[\s\S]*<code class="inline-pill">suppress_unstable_features_warning = true<\/code>/);
+  assert.match(collapsedHtml, /class="stream-banner is-crit"[\s\S]*class="stream-banner-ico"[\s\S]*data-testid="stream-error">Execution failed cleanly\./);
+
+  const expandedHtml = buildDetailStreamItems(makeState(true, true), t).items.map((i) => i.html).join('\n');
+  assert.doesNotMatch(expandedHtml, /stream-lbl|引擎回复|Assistant/);
+  assert.doesNotMatch(expandedHtml, /stream-prompt-body is-clamped/);
+  assert.match(expandedHtml, /data-testid="toggle-prompt-btn" aria-expanded="true"/);
+});

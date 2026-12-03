@@ -121,3 +121,10 @@ export const FILE_SVG =
   + '<path d="M4 2.5h5.2L12.5 5.8V13a1 1 0 0 1-1 1h-7.5a1 1 0 0 1-1-1V3.5a1 1 0 0 1 1-1z"/>'
   + '<path d="M9 2.5v3.5h3.5"/>'
   + '</svg>';
+
+export const ERR_SVG =
+  '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+  + '<circle cx="8" cy="8" r="6"/>'
+  + '<path d="M8 5.2v3.3"/>'
+  + '<circle cx="8" cy="11.1" r=".55" fill="currentColor"/>'
+  + '</svg>';

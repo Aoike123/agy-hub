@@ -22,6 +22,7 @@ import {
   COPY_SVG,
   CROSS_SVG,
   EDIT_SVG,
+  ERR_SVG,
   FILE_SVG,
   FOLDER_SVG,
   SEARCH_SVG,
@@ -30,6 +31,7 @@ import {
   STOP_SVG,
   TERMINAL_SVG,
   TODO_SVG,
+  WARN_SVG,
 } from '../icons.js';
 import {
   SANDBOX_MODES,
@@ -791,6 +793,16 @@ function renderWorkedBlock(
   return { key, sig: html, html };
 }
 
+function renderStreamBanner(kind: 'warn' | 'crit', testId: string, text: string): string {
+  const ico = kind === 'crit' ? ERR_SVG : WARN_SVG;
+  return [
+    `<div class="stream-banner is-${kind}">`,
+    `  <span class="stream-banner-ico" aria-hidden="true">${ico}</span>`,
+    `  <div class="stream-banner-body" data-testid="${esc(testId)}">${formatInlineCodeHtml(text)}</div>`,
+    '</div>',
+  ].join('\n');
+}
+
 function renderResponse(runId: string, seq: number, ev: StreamEvent, state: AppState, t: Translator): ReconcileItem {
   const txt = String(ev.text || '');
   return {
@@ -798,7 +810,6 @@ function renderResponse(runId: string, seq: number, ev: StreamEvent, state: AppS
     sig: `${state.lang}:${txt}`,
     html: [
       '<div class="stream-response" data-testid="stream-message">',
-      `  <div class="stream-lbl">${esc(t('responseLabel'))}</div>`,
       `  <div class="stream-message md-body">${formatMessageMarkdownHtml(txt, t('copyCmd'))}</div>`,
       '</div>',
     ].join('\n'),
@@ -822,10 +833,12 @@ function renderSingleEvent(
     const key = `ev:${runId}:prompt:${ev.seq}`;
     const sig = `${rawText.length}:${expanded ? '1' : '0'}:${state.lang}`;
     const html = [
-      '<div class="stream-prompt" data-testid="stream-prompt">',
-      `  <div class="stream-prompt-text md-body${isLong && !expanded ? ' is-clamped' : ''}">${formatMessageMarkdownHtml(rawText, t('copyCmd'))}</div>`,
+      `<div class="stream-prompt${isLong ? (expanded ? ' is-expanded' : ' is-collapsible') : ''}" data-testid="stream-prompt">`,
+      `  <div class="stream-prompt-body${isLong && !expanded ? ' is-clamped' : ''}">`,
+      `    <div class="stream-prompt-text md-body">${formatMessageMarkdownHtml(rawText, t('copyCmd'))}</div>`,
+      '  </div>',
       isLong
-        ? `  <div class="stream-prompt-foot"><button type="button" class="quiet-btn prompt-toggle-btn" data-action="toggle-prompt" data-run-id="${esc(promptKey)}" data-testid="toggle-prompt-btn">${esc(expanded ? t('collapsePrompt') : t('expandPrompt'))}</button></div>`
+        ? `  <div class="stream-prompt-foot"><button type="button" class="prompt-toggle-btn" data-action="toggle-prompt" data-run-id="${esc(promptKey)}" data-testid="toggle-prompt-btn" aria-expanded="${expanded}"><span>${esc(expanded ? t('collapsePrompt') : t('expandPrompt'))}</span>${CHEV_DOWN_SVG}</button></div>`
         : '',
       '</div>',
     ].filter(Boolean).join('\n');
@@ -841,15 +854,16 @@ function renderSingleEvent(
     return {
       key: `ev:${runId}:${ev.kind}:${ev.seq}`,
       sig: message,
-      html: `<div class="stream-banner is-warn" data-testid="stream-${ev.kind}">${esc(message)}</div>`,
+      html: renderStreamBanner('warn', `stream-${ev.kind}`, message),
     };
   }
 
   if (ev.kind === 'error') {
+    const message = ev.text || ev.title || '';
     return {
       key: `ev:${runId}:err:${ev.seq}`,
       sig: `${ev.text || ''}`,
-      html: `<div class="stream-banner is-crit" data-testid="stream-error">${esc(ev.text || ev.title || '')}</div>`,
+      html: renderStreamBanner('crit', 'stream-error', message),
     };
   }
 
@@ -897,7 +911,7 @@ function appendTurnStreamItems(
     items.push({
       key: `fb:${turnRun.run_id}:prompt`,
       sig: `${turnRun.prompt_preview}:${state.lang}`,
-      html: `<div class="stream-prompt" data-testid="stream-prompt"><div class="stream-prompt-text md-body">${formatMessageMarkdownHtml(turnRun.prompt_preview, t('copyCmd'))}</div></div>`,
+      html: `<div class="stream-prompt" data-testid="stream-prompt"><div class="stream-prompt-body"><div class="stream-prompt-text md-body">${formatMessageMarkdownHtml(turnRun.prompt_preview, t('copyCmd'))}</div></div></div>`,
     });
   }
 
@@ -972,7 +986,7 @@ function appendTurnStreamItems(
     items.push({
       key: `fb:${turnRun.run_id}:msg`,
       sig: `${turnRun.summary}:${state.lang}`,
-      html: `<div class="stream-response" data-testid="stream-message"><div class="stream-lbl">${esc(t('responseLabel'))}</div><div class="stream-message md-body">${formatMessageMarkdownHtml(turnRun.summary, t('copyCmd'))}</div></div>`,
+      html: `<div class="stream-response" data-testid="stream-message"><div class="stream-message md-body">${formatMessageMarkdownHtml(turnRun.summary, t('copyCmd'))}</div></div>`,
     });
   }
   const errorLines = Array.from(new Set(
@@ -984,14 +998,14 @@ function appendTurnStreamItems(
     items.push({
       key: `outcome:${turnRun.run_id}`,
       sig: normalizedTurnError,
-      html: `<div class="stream-banner is-crit" data-testid="stream-error">${esc(normalizedTurnError)}</div>`,
+      html: renderStreamBanner('crit', 'stream-error', normalizedTurnError),
     });
   }
   if (turnCached?.error) {
     items.push({
       key: `turn-err:${turnRun.run_id}`,
       sig: `warn:${turnCached.error}`,
-      html: `<div class="stream-banner is-warn" data-testid="detail-load-error">${esc(turnCached.error)}</div>`,
+      html: renderStreamBanner('warn', 'detail-load-error', turnCached.error),
     });
   }
 }
@@ -1303,7 +1317,6 @@ export function buildDetailStreamItems(state: AppState, t: Translator): {
   const introKey = `intro:${sess?.session_key || latestRun.run_id}`;
   const introHtml = [
     '<div class="detail-intro">',
-    `  <h1 class="detail-title" title="${esc(title)}">${esc(title)}</h1>`,
     `  <div class="detail-meta num" data-testid="detail-meta">${metaItems.map((m) => `<span class="meta-item">${esc(m)}</span>`).join('')}${durHtml}</div>`,
     (convChipHtml || sidBtnHtml || cdBtnHtml) ? `  <div class="detail-sid-row">${convChipHtml}${sidBtnHtml}${cdBtnHtml}</div>` : '',
     '</div>',
@@ -1416,7 +1429,7 @@ export function renderDetailHeader(state: AppState, t: Translator): string {
 
   return [
     `  <button type="button" class="icon-btn back-btn" data-action="back-master" data-testid="back-sessions-btn" aria-label="${esc(t('backSessionsLabel'))}" title="${esc(t('backSessionsLabel'))}">${CHEV_LEFT_SVG}</button>`,
-    `  <span class="detail-bar-title ellipsis${status === 'running' ? ' shimmer-text' : ''}">${esc(runTitle)}</span>`,
+    `  <span title="${esc(runTitle)}" class="detail-bar-title ellipsis${status === 'running' ? ' shimmer-text' : ''}">${esc(runTitle)}</span>`,
     `  <span class="detail-bar-status"><span class="${statusLiveCls}" aria-hidden="true"></span><span>${esc(fmtRunStatus(status, state.lang))}</span></span>`,
   ].join('\n');
 }

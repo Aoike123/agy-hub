@@ -4532,6 +4532,50 @@ async function boot(): Promise<void> {
       }
     }, true);
 
+    if (typeof CSS === 'undefined' || typeof CSS.supports !== 'function' || !CSS.supports('selector(::details-content)')) {
+      const detailsAnims = new WeakMap<HTMLDetailsElement, Animation>();
+      document.addEventListener('click', (ev: Event) => {
+        const target = ev.target as HTMLElement | null;
+        if (!target || typeof target.closest !== 'function') return;
+        if (target.closest('button, a')) return;
+        const summary = target.closest('summary') as HTMLElement | null;
+        const details = summary?.parentElement as HTMLDetailsElement | null;
+        if (!summary || !details || details.tagName !== 'DETAILS') return;
+        if (!details.matches('details.worked-block, details.work-tool-group, details.work-sub, details.work-cmd')) return;
+        if (typeof details.animate !== 'function') return;
+        if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+
+        ev.preventDefault();
+        detailsAnims.get(details)?.cancel();
+
+        const isClosing = details.open;
+        const startHeight = details.offsetHeight;
+        details.style.overflow = 'hidden';
+        details.style.height = `${startHeight}px`;
+        if (!isClosing) details.open = true;
+        const endHeight = isClosing ? summary.offsetHeight : details.scrollHeight;
+
+        const anim = details.animate(
+          { height: [`${startHeight}px`, `${endHeight}px`] },
+          { duration: isClosing ? 200 : 220, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' },
+        );
+        detailsAnims.set(details, anim);
+        anim.onfinish = () => {
+          if (detailsAnims.get(details) !== anim) return;
+          detailsAnims.delete(details);
+          if (isClosing) details.open = false;
+          details.style.height = '';
+          details.style.overflow = '';
+        };
+        anim.oncancel = () => {
+          if (detailsAnims.get(details) !== anim) return;
+          detailsAnims.delete(details);
+          details.style.height = '';
+          details.style.overflow = '';
+        };
+      });
+    }
+
     document.addEventListener('click', (ev: Event) => {
       const target = ev.target as HTMLElement | null;
       if (state.quickMenu && (!target || typeof target.closest !== 'function' || !target.closest('.quick-field'))) {
