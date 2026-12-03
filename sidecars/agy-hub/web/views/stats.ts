@@ -136,11 +136,15 @@ function findCurrentCycleKey(cycles: QuotaCycle[], current: QuotaLimit | null): 
     (c) => c.resets_at === current.resets_at && c.start_at === current.start_at && c.ended_at == null
   );
   if (exact) return cycleKeyOf(exact);
+  const sameStartOpen = [...cycles]
+    .reverse()
+    .find((c) => c.start_at === current.start_at && c.ended_at == null);
+  if (sameStartOpen) return cycleKeyOf(sameStartOpen);
   const openMatch = [...cycles]
     .reverse()
-    .find((c) => c.resets_at === current.resets_at && c.ended_at == null && !c.early_reset);
+    .find((c) => Math.abs(c.resets_at - current.resets_at) <= 120_000 && c.ended_at == null && !c.early_reset);
   if (openMatch) return cycleKeyOf(openMatch);
-  const fallback = [...cycles].reverse().find((c) => c.resets_at === current.resets_at);
+  const fallback = [...cycles].reverse().find((c) => Math.abs(c.resets_at - current.resets_at) <= 120_000);
   return fallback ? cycleKeyOf(fallback) : '';
 }
 
@@ -844,7 +848,7 @@ function renderCyclesSection(
   const deltaVal = deltaSrc ? deltaSrc.previous_change_pct : null;
   let prevValued: QuotaCycle | null = null;
   if (deltaSrc) {
-    const srcKey = cycleKeyOf(deltaSrc);
+    const srcKey = (deltaSrc === current && curKey) ? curKey : cycleKeyOf(deltaSrc);
     const srcIdx = q.cycles.findIndex((c) => cycleKeyOf(c) === srcKey);
     const scanEnd = srcIdx >= 0 ? srcIdx : q.cycles.length;
     for (let i = scanEnd - 1; i >= 0; i -= 1) {

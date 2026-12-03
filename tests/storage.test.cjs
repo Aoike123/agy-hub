@@ -404,6 +404,18 @@ test('codex quota migrates legacy snapshots and clears the ledger when the accou
   assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), { version: 2, account_id: 'second', snapshots: [] });
 });
 
+test('codex quota keeps weekly resets_at aligned with active cycle despite 1s reset drift', async (t) => {
+  const { read } = await quotaFixture(t);
+  const start = Date.parse('2026-12-03T07:38:03.000Z');
+  const end = start + week;
+  await read(start, weeklySnapshot(start, end, 0));
+  await read(start + 30_000, weeklySnapshot(start + 30_000, end + 1000, 0));
+  const q = await read(start + 60_000, weeklySnapshot(start + 60_000, end, 3));
+  assert.equal(q.cycles.length, 1);
+  assert.equal(q.weekly.start_at, q.cycles.at(-1).start_at);
+  assert.equal(q.weekly.resets_at, q.cycles.at(-1).resets_at);
+});
+
 test('compileAgentsRoutingBlock avoids duplicate name: name cells and preserves distinct trigger descriptions', async () => {
   const { buildPresetConfig, compileAgentsRoutingBlock } = await import('../dist/core/responsibilities.js');
   const cfg = buildPresetConfig('flagship');

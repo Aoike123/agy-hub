@@ -1020,8 +1020,8 @@ function summarize(
     const cycle = list.at(-1);
     if (!cycle || !w) return null;
     return {
-      ...cycle, ...w, remaining_percent: 100 - w.used_percent,
-      reset_in_seconds: Math.max(0, Math.ceil((w.resets_at - now) / 1000)),
+      ...cycle, ...w, resets_at: cycle.resets_at, remaining_percent: 100 - w.used_percent,
+      reset_in_seconds: Math.max(0, Math.ceil((cycle.resets_at - now) / 1000)),
     };
   }
   return {
