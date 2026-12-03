@@ -289,3 +289,46 @@ test('codex quota merges host sessions for the same account, isolates different 
   assert.equal(isolated.cycles[0].spend_usd, 8);
   assert.equal(isolated.cycles[0].capacity_usd, 400);
 });
+
+test('compileAgentsRoutingBlock avoids duplicate name: name cells and preserves distinct trigger descriptions', async () => {
+  const { buildPresetConfig, compileAgentsRoutingBlock } = await import('../dist/core/responsibilities.js');
+  const cfg = buildPresetConfig('flagship');
+  cfg.rules.push(
+    {
+      id: 'same-desc',
+      name: '非视觉逻辑实现',
+      enabled: true,
+      priority: 40,
+      match_description: '非视觉逻辑实现',
+      path_globs: [],
+      owner: 'subagent',
+      backend: 'codex',
+      gateway_id: '',
+      model: '',
+      sandbox: 'workspace-write',
+      reasoning_effort: 'high',
+      strict_guard: false,
+      notes: '局部检查',
+    },
+    {
+      id: 'distinct-desc',
+      name: '非视觉逻辑',
+      enabled: true,
+      priority: 50,
+      match_description: '所有非界面视觉的功能代码与数据处理',
+      path_globs: [],
+      owner: 'subagent',
+      backend: 'codex',
+      gateway_id: '',
+      model: '',
+      sandbox: 'workspace-write',
+      reasoning_effort: 'high',
+      strict_guard: false,
+      notes: '',
+    },
+  );
+  const compiled = compileAgentsRoutingBlock(cfg);
+  assert.ok(compiled.includes('| `same-desc` | 非视觉逻辑实现 (局部检查) |'));
+  assert.ok(!compiled.includes('非视觉逻辑实现: 非视觉逻辑实现'));
+  assert.ok(compiled.includes('| `distinct-desc` | 非视觉逻辑: 所有非界面视觉的功能代码与数据处理 |'));
+});

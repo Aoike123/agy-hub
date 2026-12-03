@@ -1615,8 +1615,10 @@ async function boot(): Promise<void> {
     const form = getElById('resp-rule-form') as HTMLFormElement | null;
     if (!form) return;
     const nameInp = form.querySelector('input[name="name"]') as HTMLInputElement | null;
+    const descInp = form.querySelector('textarea[name="match_description"], input[name="match_description"]') as HTMLTextAreaElement | HTMLInputElement | null;
     const notesInp = form.querySelector('input[name="notes"]') as HTMLInputElement | null;
     if (nameInp) state.respEditingRule.name = nameInp.value;
+    if (descInp) state.respEditingRule.match_description = descInp.value;
     if (notesInp) state.respEditingRule.notes = notesInp.value;
   }
 
@@ -4084,6 +4086,7 @@ async function boot(): Promise<void> {
         ev.preventDefault();
         const fd = new FormData(form);
         const nameVal = String(fd.get('name') || '').trim();
+        const descVal = String(fd.get('match_description') || '').trim();
         const routeRaw = fd.has('route_target') ? String(fd.get('route_target') || 'antigravity') : '';
         const routed = routeRaw ? decodeRouteTarget(routeRaw) : null;
         const roCheck = form.querySelector('input[name="read_only"]') as HTMLInputElement | null;
@@ -4097,7 +4100,7 @@ async function boot(): Promise<void> {
         const updatedRule: ResponsibilityRule = {
           ...state.respEditingRule,
           name: nameVal,
-          match_description: nameVal || state.respEditingRule.match_description,
+          match_description: descVal || nameVal || state.respEditingRule.match_description,
           path_globs: state.respEditingRule.path_globs || [],
           ...(routed || {}),
           sandbox: resolvedSandbox,

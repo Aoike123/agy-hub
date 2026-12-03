@@ -215,3 +215,48 @@ test('worked block collapses consecutive tools including legacy DSH JSON while k
   assert.match(html, /class="work-sub reasoning-block" data-item-key="2" data-key="reason:stream-dsh:2" data-testid="reasoning-block">/);
   assert.match(html, /class="work-sub reasoning-block is-streaming" data-item-key="7" data-key="reason:stream-dsh:7" open data-rendered-open/);
 });
+
+test('responsibility rule editor displays and binds match_description field', async () => {
+  const { renderConfigPane } = await import('../sidecars/agy-hub/dist/web/views/controls.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+  const rule = {
+    id: 'non-ui',
+    name: '非视觉逻辑',
+    enabled: true,
+    priority: 25,
+    match_description: '除前端视觉界面以外的所有逻辑开发',
+    path_globs: [],
+    owner: 'subagent',
+    backend: 'codex',
+    gateway_id: '',
+    model: 'gpt-6.2-astra',
+    sandbox: 'workspace-write',
+    reasoning_effort: 'high',
+    strict_guard: false,
+    notes: '局部验收',
+  };
+  const state = {
+    lang: 'zh',
+    activeTab: 'config',
+    doctor: { ok: true, mode: 'windows', defaults: { timeout_seconds: 600, auto_update_engines: true }, models_catalog: [], issues: [] },
+    gateways: [],
+    enginesOverview: { engine_models: [] },
+    sessions: [],
+    detailCache: new Map(),
+    filesCache: new Map(),
+    expandedPrompts: new Set(),
+    workspaceUris: [],
+    responsibilities: {
+      schema_version: 1,
+      preset: 'custom',
+      usage_priority: 'matrix',
+      default_delegation_model: 'flash_lite',
+      default_wait_mode: 'native_wait',
+      fallback_owner: 'antigravity',
+      rules: [rule],
+    },
+    respEditingRule: { ...rule },
+  };
+  const html = renderConfigPane(state, createTranslator('zh'));
+  assert.match(html, /data-testid="resp-rule-desc">除前端视觉界面以外的所有逻辑开发<\/textarea>/);
+});

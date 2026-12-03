@@ -626,7 +626,12 @@ export function compileAgentsRoutingBlock(config: ResponsibilityConfig, _dataDir
   const sanitizeCell = (s: string) => s.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ').trim();
 
   for (const r of activeRules) {
-    const desc = sanitizeCell(r.match_description + (r.notes ? ` (${r.notes})` : ''));
+    const nameCell = sanitizeCell(r.name);
+    const matchCell = sanitizeCell(r.match_description);
+    const notesPart = r.notes ? ` (${sanitizeCell(r.notes)})` : '';
+    const fullDesc = matchCell && matchCell !== nameCell
+      ? `${nameCell}: ${matchCell}${notesPart}`
+      : `${nameCell || matchCell}${notesPart}`;
     let route: string;
     let execOpts: string;
     if (r.owner === 'antigravity') {
@@ -648,9 +653,9 @@ export function compileAgentsRoutingBlock(config: ResponsibilityConfig, _dataDir
     }
     if (hasAnyGlobs) {
       const globs = r.path_globs.length ? sanitizeCell(r.path_globs.join(', ')) : '—';
-      lines.push(`| \`${r.id}\` | ${sanitizeCell(r.name)}: ${desc} | ${globs} | ${route} | ${execOpts} |`);
+      lines.push(`| \`${r.id}\` | ${fullDesc} | ${globs} | ${route} | ${execOpts} |`);
     } else {
-      lines.push(`| \`${r.id}\` | ${sanitizeCell(r.name)}: ${desc} | ${route} | ${execOpts} |`);
+      lines.push(`| \`${r.id}\` | ${fullDesc} | ${route} | ${execOpts} |`);
     }
   }
 
