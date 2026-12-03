@@ -91,39 +91,25 @@ resolve_node_runtime() {
   if [ -n "${AGY_HUB_NODE_BIN:-}" ]; then
     candidates+=("${AGY_HUB_NODE_BIN}")
   fi
-  candidates+=(
-    "/Applications/Antigravity.app/Contents/MacOS/Antigravity"
-    "${HOME}/Applications/Antigravity.app/Contents/MacOS/Antigravity"
-    "/usr/share/antigravity/antigravity"
-    "/opt/antigravity/antigravity"
-    "${HOME}/.local/share/antigravity/antigravity"
-  )
-  if command -v antigravity >/dev/null 2>&1; then
-    candidates+=("$(command -v antigravity)")
-  fi
   if command -v node >/dev/null 2>&1; then
     candidates+=("$(command -v node)")
   fi
+  for fixed in /usr/local/bin/node /opt/homebrew/bin/node /usr/bin/node; do
+    if [ -x "$fixed" ]; then
+      candidates+=("$fixed")
+    fi
+  done
 
-  local cand ver major is_elec
+  local cand ver major base
   for cand in "${candidates[@]}"; do
     [ -x "$cand" ] || continue
-    case "$(basename "$cand" | tr '[:upper:]' '[:lower:]')" in
-      *antigravity*|*electron*) is_elec=1 ;;
-      *) is_elec=0 ;;
+    base="$(basename "$cand" | tr '[:upper:]' '[:lower:]')"
+    case "$base" in
+      *antigravity*|*electron*) continue ;;
     esac
-    if [ "$is_elec" -eq 1 ]; then
-      ver="$(ELECTRON_RUN_AS_NODE=1 "$cand" -p 'process.versions.node' 2>/dev/null || true)"
-    else
-      ver="$(env -u ELECTRON_RUN_AS_NODE "$cand" -p 'process.versions.node' 2>/dev/null || true)"
-    fi
+    ver="$(env -u ELECTRON_RUN_AS_NODE "$cand" -p 'process.versions.node' 2>/dev/null || true)"
     major="${ver%%.*}"
-    if [ -n "$major" ] && [ "$major" -ge 24 ] 2>/dev/null; then
-      NODE_BIN="$cand"
-      NODE_IS_ELECTRON="$is_elec"
-      return 0
-    fi
-    if [ "$is_elec" -eq 0 ] && [ -n "$major" ] && [ "$major" -ge 20 ] 2>/dev/null; then
+    if [ -n "$major" ] && [ "$major" -ge 20 ] 2>/dev/null; then
       NODE_BIN="$cand"
       NODE_IS_ELECTRON=0
       return 0
@@ -133,11 +119,7 @@ resolve_node_runtime() {
 }
 
 run_node() {
-  if [ "$NODE_IS_ELECTRON" -eq 1 ]; then
-    ELECTRON_RUN_AS_NODE=1 "$NODE_BIN" "$@"
-  else
-    env -u ELECTRON_RUN_AS_NODE "$NODE_BIN" "$@"
-  fi
+  env -u ELECTRON_RUN_AS_NODE "$NODE_BIN" "$@"
 }
 
 if [ -n "$VERSION" ]; then
@@ -162,9 +144,9 @@ elif [ "$LOCAL_MODE" -eq 1 ]; then
 fi
 
 if [ "$DRY_RUN" -eq 1 ]; then
-  echo "[dry-run] Agy Hub installer (Antigravity Node 24 first, zero legacy baggage)"
+  echo "[dry-run] Agy Hub installer (standard Node.js >= 20)"
   if resolve_node_runtime; then
-    echo "[dry-run] Runtime:      ${NODE_BIN} (electron=${NODE_IS_ELECTRON})"
+    echo "[dry-run] Runtime:      ${NODE_BIN}"
   fi
   if [ "$LOCAL_MODE" -eq 1 ]; then
     echo "[dry-run] Mode:         local (${REPO_ROOT})"
@@ -179,10 +161,10 @@ if [ "$DRY_RUN" -eq 1 ]; then
 fi
 
 if ! resolve_node_runtime; then
-  echo "Error: unable to locate Antigravity built-in Node 24 or system Node >= 20." >&2
+  echo "Error: unable to locate standard Node.js >= 20. Install Node.js >= 20 or set AGY_HUB_NODE_BIN." >&2
   exit 1
 fi
-echo "Using runtime: ${NODE_BIN} (electron=${NODE_IS_ELECTRON})"
+echo "Using runtime: ${NODE_BIN}"
 
 if [ "$LOCAL_MODE" -eq 0 ]; then
   for cmd in curl unzip; do
@@ -300,36 +282,20 @@ else
   exit 1
 fi
 
-if [ "$NODE_IS_ELECTRON" -eq 1 ] || [ "$PREV_HOOK_ENABLED" -eq 1 ]; then
+if [ "$PREV_HOOK_ENABLED" -eq 1 ]; then
   run_node -e '
     const fs = require("node:fs");
     const path = require("node:path");
-    const [targetDir, nodeBin, isElec, prevHook] = process.argv.slice(1);
-    if (isElec === "1") {
-      try {
-        const mcpPath = path.join(targetDir, "mcp_config.json");
-        const mcp = JSON.parse(fs.readFileSync(mcpPath, "utf8"));
-        mcp.mcpServers["agy-hub"].command = nodeBin;
-        mcp.mcpServers["agy-hub"].args = ["${PLUGIN_ROOT}/dist/mcp/server.mjs"];
-        mcp.mcpServers["agy-hub"].env = Object.assign({}, mcp.mcpServers["agy-hub"].env, { ELECTRON_RUN_AS_NODE: "1" });
-        fs.writeFileSync(mcpPath, JSON.stringify(mcp, null, 2) + "\n", "utf8");
-      } catch {}
-    }
+    const [targetDir, prevHook] = process.argv.slice(1);
     try {
       const hooksPath = path.join(targetDir, "hooks.json");
       const hooks = JSON.parse(fs.readFileSync(hooksPath, "utf8"));
       if (prevHook === "1" && hooks["agy-hub-path-guard"]) {
         hooks["agy-hub-path-guard"].enabled = true;
       }
-      if (isElec === "1" && Array.isArray(hooks["agy-hub-path-guard"]?.PreToolUse)) {
-        const cmd = `ELECTRON_RUN_AS_NODE=1 ${JSON.stringify(nodeBin)} ${JSON.stringify(path.join(targetDir, "dist/hooks/guard-paths.mjs"))}`;
-        for (const r of hooks["agy-hub-path-guard"].PreToolUse) {
-          for (const hk of (r.hooks || [])) hk.command = cmd;
-        }
-      }
       fs.writeFileSync(hooksPath, JSON.stringify(hooks, null, 2) + "\n", "utf8");
     } catch {}
-  ' "$TARGET_DIR" "$NODE_BIN" "$NODE_IS_ELECTRON" "$PREV_HOOK_ENABLED" || true
+  ' "$TARGET_DIR" "$PREV_HOOK_ENABLED" || true
 fi
 
 chmod +x "${TARGET_DIR}/scripts/install.sh" || true

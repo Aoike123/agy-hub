@@ -201,73 +201,20 @@ function collectSystemNodeCandidates(minMajor) {
 }
 
 function findNode24() {
-  var checked = {};
-  function tryCandidate(candidate, minMajor) {
-    if (!candidate) return null;
-    var key = path.resolve(expandHome(candidate));
-    if (process.platform === 'win32') key = key.toLowerCase();
-    var cacheKey = key + '@' + String(minMajor);
-    if (checked[cacheKey]) return null;
-    checked[cacheKey] = true;
-    return probeNodeVersion(candidate, minMajor);
-  }
-
-  // 1. Explicit override
+  // 1. Explicit override (must be a standard non-Electron Node.js >= 20 binary)
   var explicitRaw = process.env.AGY_HUB_NODE_BIN || '';
   if (explicitRaw && explicitRaw.trim()) {
-    var explicit = tryCandidate(explicitRaw.trim(), 20);
-    if (explicit) return explicit;
-    throw new Error('AGY_HUB_NODE_BIN is set to "' + explicitRaw + '" but does not resolve to Node >= 20.');
+    var explicit = probeNodeVersion(explicitRaw.trim(), 20);
+    if (explicit && !explicit.isElectron) return explicit;
+    throw new Error('AGY_HUB_NODE_BIN is set to "' + explicitRaw + '" but does not resolve to a standard Node.js >= 20 binary.');
   }
 
-  var curVer = process.versions && process.versions.node ? parseSemver(process.versions.node) : null;
-  var curIsElectron = Boolean(process.versions && process.versions.electron);
-
-  // 2. Current process if already running inside Antigravity Electron Node >= 24
-  if (curIsElectron && curVer && curVer[0] >= 24) {
-    return {
-      bin: process.execPath,
-      version: curVer,
-      isElectron: true,
-    };
-  }
-
-  // 3. Antigravity built-in Electron Node >= 24 (zero external Node dependency)
-  var agyNode = findAntigravityNode(24);
-  if (agyNode) return agyNode;
-
-  // 4. Current process if Node >= 24
-  if (curVer && curVer[0] >= 24) {
-    return {
-      bin: process.execPath,
-      version: curVer,
-      isElectron: curIsElectron,
-    };
-  }
-
-  // 5. System PATH / NVM / fnm Node >= 24
-  var nodes24 = collectSystemNodeCandidates(24);
-  for (var i = 0; i < nodes24.length; i += 1) {
-    var found24 = tryCandidate(nodes24[i], 24);
-    if (found24) return found24;
-  }
-
-  // 6. Fallback to Node >= 20 (for CI / legacy test runners)
-  if (curVer && curVer[0] >= 20) {
-    return {
-      bin: process.execPath,
-      version: curVer,
-      isElectron: curIsElectron,
-    };
-  }
-  var nodes20 = collectSystemNodeCandidates(20);
-  for (var j = 0; j < nodes20.length; j += 1) {
-    var found20 = tryCandidate(nodes20[j], 20);
-    if (found20) return found20;
-  }
+  // 2. Standard system Node.js >= 20 (preferring >= 24; never hijack Antigravity/Electron)
+  var standard = findStandardNode(20);
+  if (standard) return standard;
 
   throw new Error(
-    'Unable to locate Antigravity built-in Node 24 or system Node.js >= 20 (checked AGY_HUB_NODE_BIN, Antigravity binary, process.execPath, PATH, NVM, and ProgramFiles).'
+    'Unable to locate a standard Node.js >= 20 binary (checked AGY_HUB_NODE_BIN, process.execPath, PATH, NVM, fnm, and ProgramFiles). Install Node.js >= 20 or set AGY_HUB_NODE_BIN.'
   );
 }
 

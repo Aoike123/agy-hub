@@ -101,3 +101,17 @@ test('MCP background wait command survives shell quoting and returns a receipt; 
   const inherited = await exec(process.execPath, [cli, 'wait', started.run_id, '--data-dir', dataDir], options);
   assert.equal(JSON.parse(inherited.stdout).agent_messages, report);
 });
+
+test('buildWaitCommand always uses standard Node.js even inside an Electron host', async () => {
+  const { buildWaitCommand } = await import('../dist/core/wait-command.js');
+  const prevElectron = process.versions.electron;
+  Object.defineProperty(process.versions, 'electron', { value: '35.0.0', configurable: true });
+  try {
+    const cmd = buildWaitCommand('20261203T014944Z-test01', os.tmpdir(), repo);
+    assert.doesNotMatch(cmd, /ELECTRON_RUN_AS_NODE|antigravity/i);
+    assert.match(cmd, /node(?:\.exe)?['"]?\s+['"].*dist[\\/]cli\.mjs/i);
+  } finally {
+    if (prevElectron === undefined) delete process.versions.electron;
+    else Object.defineProperty(process.versions, 'electron', { value: prevElectron, configurable: true });
+  }
+});

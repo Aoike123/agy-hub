@@ -561,11 +561,16 @@ function appendTurnStreamItems(
 
   let skipUntilSeq = -1;
   let draft: { seq: number; index: number; latest: StreamEvent } | undefined;
+  const seenErrorTexts = new Set<string>();
+  let lastErrorText = '';
   for (const ev of mergeReasoning(events)) {
     const block = blockByStart.get(ev.seq);
     if (block) {
       const rendered = renderWorkedBlock(turnRun.run_id, block, state, t, turnRunning);
-      if (rendered) items.push(rendered);
+      if (rendered) {
+        items.push(rendered);
+        lastErrorText = '';
+      }
       skipUntilSeq = block.end_seq;
     }
     if (isDraft(ev)) {
@@ -576,9 +581,21 @@ function appendTurnStreamItems(
       const response = renderResponse(turnRun.run_id, draft?.seq ?? ev.seq, ev, state, t);
       items.splice(draft?.index ?? items.length, 0, response);
       draft = undefined;
+      lastErrorText = '';
     } else if (ev.seq > skipUntilSeq) {
+      if (ev.kind === 'error') {
+        const errText = (ev.text || ev.title || '').trim();
+        if (errText && errText === lastErrorText) continue;
+        if (errText) {
+          lastErrorText = errText;
+          seenErrorTexts.add(errText);
+        }
+      }
       const single = renderSingleEvent(turnRun.run_id, ev, state, t, turnRunning);
-      if (single) items.push(single);
+      if (single) {
+        items.push(single);
+        if (ev.kind !== 'error') lastErrorText = '';
+      }
     }
   }
   if (draft) {
@@ -590,12 +607,16 @@ function appendTurnStreamItems(
       html: `<div class="stream-response" data-testid="stream-message"><div class="stream-lbl">${esc(t('responseLabel'))}</div><div class="stream-message md-body">${formatMessageMarkdownHtml(turnRun.summary, t('copyCmd'))}</div></div>`,
     });
   }
-  if (turnRun.error && !turnRunning && turnRun.status !== 'completed' &&
-      !events.some((ev) => ev.kind === 'error' && (ev.text || ev.title) === turnRun.error)) {
+  const errorLines = Array.from(new Set(
+    String(turnRun.error || '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean),
+  ));
+  const normalizedTurnError = errorLines.join('\n') || turnRun.error;
+  const alreadyShown = errorLines.length > 0 && errorLines.every((line) => seenErrorTexts.has(line));
+  if (normalizedTurnError && !turnRunning && turnRun.status !== 'completed' && !alreadyShown) {
     items.push({
       key: `outcome:${turnRun.run_id}`,
-      sig: turnRun.error,
-      html: `<div class="stream-banner is-crit" data-testid="stream-error">${esc(turnRun.error)}</div>`,
+      sig: normalizedTurnError,
+      html: `<div class="stream-banner is-crit" data-testid="stream-error">${esc(normalizedTurnError)}</div>`,
     });
   }
   if (turnCached?.error) {

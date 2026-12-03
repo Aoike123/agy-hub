@@ -41,6 +41,32 @@ test('a resumed session displays each warning, timeout and response in its own t
   assert.equal(render().split(timeout).length - 1, 1, 'a terminal error already in the stream appears once');
 });
 
+test('consecutive identical error events and doubled legacy errors render a single error banner', async () => {
+  const { buildDetailStreamItems } = await import('../sidecars/agy-hub/dist/web/views/run-detail.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+  const policyMsg = 'This content was flagged for possible cybersecurity risk.';
+  const run = {
+    run_id: 'refused', timestamp: '2026-12-03T01:49:44Z', status: 'error', duration_ms: 1000,
+    session_id: 'refused-session', title: 'Audit', prompt_preview: 'Audit', error: `${policyMsg}\n${policyMsg}`,
+  };
+  const state = {
+    lang: 'en', selectedRunId: 'refused', gateways: [], expandedPrompts: new Set(),
+    sessions: [{ session_key: 'session:codex:refused-session', latest_run_id: 'refused', runs: [run] }],
+    detailCache: new Map([['refused', {
+      run,
+      events: [
+        { seq: 1, kind: 'prompt', text: 'Audit' },
+        { seq: 2, kind: 'error', raw_type: 'error', text: policyMsg },
+        { seq: 3, kind: 'error', raw_type: 'turn.failed', text: policyMsg },
+      ],
+      workedBlocks: [],
+    }]]),
+  };
+  const html = buildDetailStreamItems(state, createTranslator('en')).items.map((item) => item.html).join('\n');
+  assert.equal(html.split('data-testid="stream-error"').length - 1, 1);
+  assert.equal(html.split(policyMsg).length - 1, 1);
+});
+
 test('new session uses harness composer bound to host workspace, config omits unified sandbox, and roles show scheme switcher', async () => {
   const { buildDetailStreamItems, renderDetailFooter, renderDetailHeader } = await import('../sidecars/agy-hub/dist/web/views/run-detail.js');
   const { renderConfigPane } = await import('../sidecars/agy-hub/dist/web/views/controls.js');

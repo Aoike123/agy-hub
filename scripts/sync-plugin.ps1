@@ -25,25 +25,28 @@ if (-not $TargetDir) {
 $RunNodeScript = Join-Path $RepoRoot "bin\run-node.cjs"
 
 function Get-SyncNodeBin {
-    foreach ($ap in @(
-        (Join-Path $env:LOCALAPPDATA "Programs\antigravity\Antigravity.exe"),
-        (Join-Path $env:LOCALAPPDATA "Programs\Antigravity\Antigravity.exe"),
-        (Join-Path $env:ProgramFiles "Antigravity\Antigravity.exe"),
-        "D:\Programs\Antigravity\Antigravity.exe"
-    )) {
-        if ($ap -and (Test-Path -LiteralPath $ap)) {
-            return @{ Bin = $ap; IsElectron = $true }
-        }
+    $candidates = @()
+    if ($env:AGY_HUB_NODE_BIN) {
+        $candidates += $env:AGY_HUB_NODE_BIN
     }
     $cmd = Get-Command node -ErrorAction SilentlyContinue
     if ($cmd -and $cmd.Source) {
-        return @{ Bin = $cmd.Source; IsElectron = $false }
+        $candidates += $cmd.Source
     }
-    throw "Unable to locate Antigravity binary or system node."
+    if ($env:ProgramFiles) {
+        $candidates += (Join-Path $env:ProgramFiles "nodejs\node.exe")
+    }
+    foreach ($cand in $candidates) {
+        if (-not $cand -or -not (Test-Path -LiteralPath $cand)) { continue }
+        $base = [System.IO.Path]::GetFileName($cand).ToLowerInvariant()
+        if ($base -match 'antigravity|electron') { continue }
+        return @{ Bin = $cand; IsElectron = $false }
+    }
+    throw "Unable to locate a standard Node.js binary (>= 20). Install Node.js or set AGY_HUB_NODE_BIN."
 }
 
 if ($DryRun) {
-    Write-Output "[dry-run] Agy Hub plugin sync (Antigravity Node 24 first)"
+    Write-Output "[dry-run] Agy Hub plugin sync (standard Node.js >= 20)"
     Write-Output "[dry-run] Source repo: $RepoRoot"
     Write-Output "[dry-run] Target dir:  $TargetDir"
     if (-not $SkipBuild) {
@@ -61,7 +64,7 @@ if (-not $SkipBuild) {
     }
     $prevElec = $env:ELECTRON_RUN_AS_NODE
     try {
-        if ($SyncRuntime.IsElectron) { $env:ELECTRON_RUN_AS_NODE = "1" } else { Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue }
+        Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
         & $SyncRuntime.Bin $RunNodeScript --build
         if ($LASTEXITCODE -ne 0) {
             throw "Workspace build failed with exit code $LASTEXITCODE"

@@ -831,8 +831,7 @@ async function runProcessExecution(
       ? diffGitSnapshots(gitBefore, await captureGitSnapshot(cdStr), cdStr)
       : [];
     const combinedMessages = explicitFinalOutput ?? finalMessages.join('\n\n');
-    const combinedErrors = [...errors, ...stderrLines]
-      .filter(Boolean)
+    const combinedErrors = Array.from(new Set([...errors, ...stderrLines].filter(Boolean)))
       .join('\n');
 
     let status: RunStatus = 'completed';

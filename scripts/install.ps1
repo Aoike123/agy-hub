@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-Install or update Agy Hub (agy-hub) for Antigravity on Windows using Antigravity's built-in Node 24 runtime.
+Install or update Agy Hub (agy-hub) for Antigravity on Windows using standard Node.js (>= 20).
 
 .DESCRIPTION
 Usage (PowerShell):
@@ -64,50 +64,59 @@ for ($i = 0; $i -lt $argsList.Count; $i += 1) {
 function Resolve-NodeRuntime {
     $candidates = @()
     if ($env:AGY_HUB_NODE_BIN) {
-        $candidates += @{ Bin = $env:AGY_HUB_NODE_BIN; IsElectron = ($env:AGY_HUB_NODE_BIN -match 'antigravity|electron') }
-    }
-    $agyPaths = @(
-        (Join-Path $env:LOCALAPPDATA "Programs\antigravity\Antigravity.exe"),
-        (Join-Path $env:LOCALAPPDATA "Programs\Antigravity\Antigravity.exe"),
-        (Join-Path $env:ProgramFiles "Antigravity\Antigravity.exe"),
-        "D:\Programs\Antigravity\Antigravity.exe"
-    ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
-    foreach ($ap in $agyPaths) {
-        $candidates += @{ Bin = $ap; IsElectron = $true }
+        $candidates += $env:AGY_HUB_NODE_BIN
     }
     $cmdNode = Get-Command node -ErrorAction SilentlyContinue
     if ($cmdNode -and $cmdNode.Source) {
-        $candidates += @{ Bin = $cmdNode.Source; IsElectron = $false }
+        $candidates += $cmdNode.Source
+    }
+    $nvmBases = @()
+    if ($env:NVM_HOME) { $nvmBases += (Join-Path $env:NVM_HOME "installs"), $env:NVM_HOME }
+    if ($env:LOCALAPPDATA) {
+        $nvmBases += (Join-Path $env:LOCALAPPDATA "Author Software\nvm\installs"),
+                     (Join-Path $env:LOCALAPPDATA "Author Software\nvm"),
+                     (Join-Path $env:LOCALAPPDATA "nvm"),
+                     (Join-Path $env:LOCALAPPDATA "fnm_multishells")
+    }
+    if ($env:APPDATA) { $nvmBases += (Join-Path $env:APPDATA "nvm") }
+    foreach ($base in $nvmBases) {
+        if ($base -and (Test-Path -LiteralPath $base)) {
+            Get-ChildItem -LiteralPath $base -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | ForEach-Object {
+                $candidates += (Join-Path $_.FullName "node.exe")
+            }
+        }
+    }
+    if ($env:ProgramFiles) {
+        $candidates += (Join-Path $env:ProgramFiles "nodejs\node.exe")
     }
 
-    foreach ($cand in $candidates) {
+    foreach ($cand in ($candidates | Select-Object -Unique)) {
+        if (-not $cand -or -not (Test-Path -LiteralPath $cand)) { continue }
+        $baseName = [System.IO.Path]::GetFileName($cand).ToLowerInvariant()
+        if ($baseName -match 'antigravity|electron') { continue }
         try {
             $psi = New-Object System.Diagnostics.ProcessStartInfo
-            $psi.FileName = $cand.Bin
+            $psi.FileName = $cand
             $psi.Arguments = "-p `"process.versions.node`""
             $psi.UseShellExecute = $false
             $psi.RedirectStandardOutput = $true
             $psi.RedirectStandardError = $true
             $psi.CreateNoWindow = $true
-            if ($cand.IsElectron) {
-                $psi.EnvironmentVariables["ELECTRON_RUN_AS_NODE"] = "1"
-            } else {
-                $psi.EnvironmentVariables.Remove("ELECTRON_RUN_AS_NODE") | Out-Null
-            }
+            $psi.EnvironmentVariables.Remove("ELECTRON_RUN_AS_NODE") | Out-Null
             $proc = [System.Diagnostics.Process]::Start($psi)
             $out = $proc.StandardOutput.ReadToEnd().Trim()
             $proc.WaitForExit(4000) | Out-Null
             if ($proc.ExitCode -eq 0 -and $out -match '^(\d+)\.') {
                 $major = [int]$Matches[1]
-                if ($major -ge 24 -or (-not $cand.IsElectron -and $major -ge 20)) {
-                    return @{ Bin = $cand.Bin; Version = $out; Major = $major; IsElectron = $cand.IsElectron }
+                if ($major -ge 20) {
+                    return @{ Bin = $cand; Version = $out; Major = $major; IsElectron = $false }
                 }
             }
         } catch {
             # try next candidate
         }
     }
-    throw "Unable to locate Antigravity built-in Node 24 or system Node.js >= 20."
+    throw "Unable to locate a standard Node.js >= 20 binary. Install Node.js >= 20 or set AGY_HUB_NODE_BIN."
 }
 
 function Invoke-NodeRuntime {
@@ -187,9 +196,9 @@ Options:
 
 if ($DryRun) {
     $rtPreview = try { Resolve-NodeRuntime } catch { $null }
-    Write-Output "[dry-run] Agy Hub installer (Antigravity Node 24 first, zero legacy baggage)"
+    Write-Output "[dry-run] Agy Hub installer (standard Node.js >= 20)"
     if ($rtPreview) {
-        Write-Output "[dry-run] Runtime:      $($rtPreview.Bin) (Node $($rtPreview.Version), electron=$($rtPreview.IsElectron))"
+        Write-Output "[dry-run] Runtime:      $($rtPreview.Bin) (Node $($rtPreview.Version))"
     }
     Write-Output "[dry-run] Repository:   $Repo"
     if ($Local) {
@@ -294,37 +303,12 @@ try {
         Copy-Item -LiteralPath $_.FullName -Destination $dest -Force
     }
 
-    # Bind Antigravity built-in Node 24 directly into installed mcp_config.json & hooks.json when available
-    if ($Runtime.IsElectron) {
-        $InstalledMcp = Join-Path $TargetDir "mcp_config.json"
-        if (Test-Path -LiteralPath $InstalledMcp) {
-            try {
-                $mcp = Get-Content -LiteralPath $InstalledMcp -Raw -Encoding UTF8 | ConvertFrom-Json
-                $mcp.mcpServers.'agy-hub'.command = $Runtime.Bin
-                $mcp.mcpServers.'agy-hub'.args = @('${PLUGIN_ROOT}/dist/mcp/server.mjs')
-                $mcp.mcpServers.'agy-hub'.env | Add-Member -MemberType NoteProperty -Name "ELECTRON_RUN_AS_NODE" -Value "1" -Force
-                $mcp | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $InstalledMcp -Encoding UTF8
-            } catch {
-                Write-Host "Warning: Failed to bind Node 24 into mcp_config.json: $($_.Exception.Message)" -ForegroundColor Yellow
-            }
-        }
-    }
-
     $TargetHooks = Join-Path $TargetDir "hooks.json"
     if (Test-Path -LiteralPath $TargetHooks) {
         try {
             $hooks = Get-Content -LiteralPath $TargetHooks -Raw -Encoding UTF8 | ConvertFrom-Json
             if ($PrevHookEnabled -and $hooks.'agy-hub-path-guard') {
                 $hooks.'agy-hub-path-guard'.enabled = $true
-            }
-            if ($Runtime.IsElectron -and $hooks.'agy-hub-path-guard'.PreToolUse) {
-                $guardScript = Join-Path $TargetDir "dist\hooks\guard-paths.mjs"
-                $hookCmd = "cmd /d /c `"set ELECTRON_RUN_AS_NODE=1&& `"`"$($Runtime.Bin)`"`" `"`"$guardScript`"`"`""
-                foreach ($rule in $hooks.'agy-hub-path-guard'.PreToolUse) {
-                    foreach ($hk in $rule.hooks) {
-                        $hk.command = $hookCmd
-                    }
-                }
             }
             $hooks | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $TargetHooks -Encoding UTF8
         } catch {

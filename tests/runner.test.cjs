@@ -17,7 +17,7 @@ function fixture(t) {
   fs.writeFileSync(path.join(pkg, 'fake.cjs'), `
     let task = '';
     process.stdin.setEncoding('utf8').on('data', text => task += text).on('end', () => {
-      const { message, phase, commentary, failure, code, delay, marker, completed, holdPipesMs } = JSON.parse(task);
+      const { message, phase, commentary, failure, duplicateError, code, delay, marker, completed, holdPipesMs } = JSON.parse(task);
       const args = process.argv.slice(2);
       if (args[args.indexOf('--sandbox') + 1] !== 'read-only') process.exit(13);
       if (holdPipesMs) {
@@ -31,6 +31,7 @@ function fixture(t) {
         const lines = [];
         if (commentary) lines.push({ type: 'item.completed', item: { type: 'agent_message', phase: 'commentary', text: commentary } });
         if (message) lines.push({ type: 'item.completed', item: { type: 'agent_message', phase, text: message } });
+        if (duplicateError) lines.push({ type: 'error', message: duplicateError });
         if (failure) lines.push({ type: 'turn.failed', error: { message: failure } });
         if (completed) lines.push({ type: 'turn.completed' });
         process.stdout.write(lines.map(line => JSON.stringify(line)).join('\\n'));
@@ -248,4 +249,14 @@ test('a deadline missed while the host was unavailable reports both the limit an
   assert.equal(result.status, 'timeout');
   assert.equal(result.timed_out, true);
   assert.match(result.error, /5s.*6\ds/);
+});
+
+test('identical error and turn.failed events are deduplicated in final result.error', async t => {
+  const { options, request } = fixture(t);
+  const { executeRun } = await runner;
+  const msg = 'This content was flagged for possible cybersecurity risk.';
+  const result = await executeRun(request({ duplicateError: msg, failure: msg }), options);
+  assert.equal(result.status, 'error');
+  assert.equal(result.error, msg);
+  assert.equal(result.retryable, false);
 });
