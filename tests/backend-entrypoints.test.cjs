@@ -82,7 +82,8 @@ test('MCP rejects incomplete tasks before recording them and refuses new work on
     return msg.result;
   }
   for (const args of [{ cd: root, title: 'only a title' }, { PROMPT: ' \n ', cd: root },
-    { PROMPT: 'read', cd: root, yolo: 'false' }]) {
+    { PROMPT: 'read', cd: root, yolo: 'false' }, { PROMPT: 'read', cd: root, browser: 'false' },
+    { PROMPT: 'read', cd: root, approval_policy: 'unknown' }]) {
     const result = await call('delegate_start', args);
     assert.equal(result.isError, true);
     assert.equal(result.structuredContent.error_code, 'invalid_arguments');
@@ -155,6 +156,36 @@ test('MCP stays connected after an on-disk plugin upgrade instead of self-exitin
     child.stdin.end();
     await closed;
   }
+});
+
+test('CLI worker validates and forwards native browser and approval settings from stdin', t => {
+  const dir = tempDir(t);
+  const pkg = path.join(dir, 'runtimes', 'dsh', 'node_modules', '@deepseek-ai', 'dsh');
+  fs.mkdirSync(pkg, { recursive: true });
+  fs.writeFileSync(path.join(pkg, 'package.json'), '{"bin":"dsh.cjs"}');
+  fs.writeFileSync(path.join(pkg, 'dsh.cjs'), `
+    const patch = require('node:fs').readFileSync(process.argv[process.argv.indexOf('--patch') + 1], 'utf8');
+    if (process.argv[process.argv.indexOf('--approval-policy') + 1] !== 'ask' ||
+        !patch.includes('id: mcp-chrome') || !patch.includes('id: agy-hub-approval-bridge')) process.exit(2);
+    console.log(JSON.stringify({ type: 'final', text: 'done' }));
+  `);
+  fs.writeFileSync(path.join(dir, 'gateways.json'), JSON.stringify({ gateways: [{
+    id: 'local', protocol: 'openai-completions', base_url: 'http://localhost', auth_type: 'env', secret_ref: 'TEST_KEY',
+  }] }));
+  function worker(fields) {
+    return spawnSync(process.execPath, [path.join(__dirname, '../dist/cli.mjs'), 'worker'], {
+      env: { ...process.env, AGY_HUB_DATA_DIR: dir, AGY_HUB_PLUGIN_ROOT: dir, TEST_KEY: 'test-worker-key', AGY_HUB_DSH_BIN: '', DSH_BIN: '' },
+      input: JSON.stringify({ run_id: 'worker-test', cd: dir, prompt: 'inspect', backend: 'dsh', gateway_id: 'local', ...fields }),
+      encoding: 'utf8', timeout: 10000, windowsHide: true,
+    });
+  }
+  for (const [field, value] of [['browser', 'false'], ['approval_policy', 'always']]) {
+    const invalid = worker({ [field]: value });
+    assert.equal(invalid.status, 1);
+    assert.match(invalid.stderr, new RegExp(field));
+  }
+  const valid = worker({ browser: true, approval_policy: 'ask' });
+  assert.equal(valid.status, 0, valid.stderr);
 });
 
 test('CLI wait distinguishes an expired wait from task completion', t => {

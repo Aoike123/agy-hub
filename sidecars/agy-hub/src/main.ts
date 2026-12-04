@@ -56,12 +56,16 @@ import {
   updateRuntimeConfig,
 } from '../../../dist/core/config.js';
 import { compareModelSlugs, invalidateDoctorCache, patchCachedDoctor, readCodexModelsCatalog, runDoctor } from '../../../dist/core/doctor.js';
-import { collectAvailableModelPool } from '../../../dist/core/model-pool.js';
+import { approvalDirForRun, assertApprovalId, listPendingApprovals, writeApprovalDecision } from '../../../dist/core/approvals.js';
+import { describeToolSurface } from '../../../dist/core/dsh-capabilities.js';
+import { collectAvailableModelPool, dshImageModels } from '../../../dist/core/model-pool.js';
 import {
   deleteGatewayProfile,
   listAvailableEngineModels,
   listMaskedGateways,
+  loadGatewaysStore,
   probeGatewayEndpoint,
+  resolveRoute,
   saveGatewayProfile,
   setDefaultGateway,
   testGateway,
@@ -117,6 +121,8 @@ import {
 import { decodeProcessOutput } from '../../../dist/core/subprocess.js';
 import {
   BACKEND_IDS,
+  DSH_SESSION_MODES,
+  SANDBOX_MODES,
   type BackendId,
   type CodexLoginStatus,
   type ConfigPatch,
@@ -331,6 +337,10 @@ function mergePayload(data: Record<string, unknown>, ctx?: { body?: unknown }): 
   return data || {};
 }
 
+function isChoice<T extends string>(choices: readonly T[], value: unknown): value is T {
+  return choices.some(choice => choice === value);
+}
+
 export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof import('sidecar_sdk')) {
   const { Response, SidecarApp } = sdk ?? await import('sidecar_sdk');
   const app = new SidecarApp();
@@ -417,6 +427,8 @@ export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof im
             auto_update_engines: DEFAULT_RUNTIME_CONFIG.auto_update_engines,
             engine_enabled: DEFAULT_RUNTIME_CONFIG.engine_enabled,
             dsh_session_mode: DEFAULT_RUNTIME_CONFIG.dsh_session_mode,
+            dsh_approval_policy: DEFAULT_RUNTIME_CONFIG.dsh_approval_policy,
+            browser_path: DEFAULT_RUNTIME_CONFIG.browser_path,
             model_params: DEFAULT_RUNTIME_CONFIG.model_params,
           },
           hook: { name: 'agy-hub-path-guard', enabled: false, config_path: '', guard_dirs: DEFAULT_RUNTIME_CONFIG.guard_dirs },
@@ -813,6 +825,36 @@ export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof im
     }
   }, 'POST');
 
+  app.api('/api/tool-surface', (data) => {
+    const dataDir = resolveDataDir();
+    const config = loadRuntimeConfig({ dataDir });
+    const store = loadGatewaysStore(dataDir);
+    const gatewayId = data?.gateway_id || config.default_gateway_id || store.default_gateway_id;
+    const gateway = store.gateways.find(g => g.id === gatewayId);
+    const backend = data?.backend;
+    const sessionMode = data?.session_mode ?? config.dsh_session_mode;
+    const sandbox = data?.sandbox ?? config.default_sandbox;
+    const approvalPolicy = data?.approval_policy ?? config.dsh_approval_policy ?? 'never';
+    if ((backend !== undefined && !isChoice(BACKEND_IDS, backend)) || !isChoice(DSH_SESSION_MODES, sessionMode) || !isChoice(SANDBOX_MODES, sandbox)
+      || !isChoice(['never', 'ask'] as const, approvalPolicy) || typeof gatewayId !== 'string'
+      || (data?.model !== undefined && typeof data.model !== 'string')) {
+      return jsonResponse({ ok: false, error: 'invalid_tool_surface' }, 400);
+    }
+    try {
+      const route = backend === undefined ? resolveRoute({
+        dataDir, config, requestedGatewayId: typeof data?.gateway_id === 'string' ? data.gateway_id : undefined,
+        requestedModel: data?.model,
+      }) : undefined;
+      return jsonResponse({ ok: true, tools: describeToolSurface({
+        backend: backend ?? route?.backend, dataDir, gatewayId: route?.gateway.id ?? gatewayId,
+        model: data?.model || (route?.gateway ?? gateway)?.default_model || config.default_model,
+        sessionMode, sandbox, browserEnabled: truthy(data?.browser), approvalPolicy,
+      }) });
+    } catch (err) {
+      return jsonResponse({ ok: false, error: 'invalid_tool_surface', message: (err as Error).message }, 400);
+    }
+  }, 'GET');
+
   app.api('/api/engines/overview', async (data) => {
     const dataDir = resolveDataDir();
     const rt = await checkAllRuntimesStatus({
@@ -858,6 +900,8 @@ export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof im
       codex_accounts_strategy: pool.strategy,
       codex_active_account_id: pool.active_account_id,
       gateways: gw.gateways,
+      dsh_image_models: Object.fromEntries(gw.gateways.filter(g => g.protocol !== 'native-oauth')
+        .map(g => [g.id, [...dshImageModels(dataDir, g.id)]])),
       engine_models: engineModels,
       running_counts: {
         total: runningByEngine.dsh + runningByEngine.codex,
@@ -1064,6 +1108,8 @@ export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof im
   // --- Quota, Stats, Runs & Direct Actions ---
   const configFor = (dataDir: string) => loadRuntimeConfig({ dataDir });
   const liveRuns = (dataDir: string) => applyLiveness(readRunsWithPending(dataDir), dataDir, configFor(dataDir).timeout_seconds);
+  const approvalsForRuns = (dataDir: string, ids: string[]) => ids.flatMap(id => listPendingApprovals(dataDir, id))
+    .sort((a, b) => a.created_at.localeCompare(b.created_at));
 
   const quotaDataDir = resolveDataDir();
   let cachedQuota: QuotaSnapshot | null = null;
@@ -1243,6 +1289,11 @@ export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof im
       const snapshot = readRunsSnapshot(dataDir);
       const runs = applyLiveness(snapshot.runs, dataDir, configFor(dataDir).timeout_seconds);
       const runningIds = runs.filter((run) => run.status === 'running').map((run) => run.run_id);
+      const pendingApprovals = approvalsForRuns(dataDir, runningIds);
+      const approvalStamps = runningIds.map(id => {
+        const dir = approvalDirForRun(dataDir, id);
+        return [id, statSync(dir, { throwIfNoEntry: false })?.mtimeMs, directoryFileStamps(dir)];
+      });
       const limit = data?.limit !== undefined ? Number(data.limit) : 100;
       const lite = truthy(data?.lite);
       const queryCid = typeof data?.conversationId === 'string' ? data.conversationId.trim() : '';
@@ -1251,6 +1302,7 @@ export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof im
       const db = agyDir && join(agyDir, 'conversation_summaries.db');
       const inputs = [
         dataDir, snapshot.stamp, pending, active, limit, lite, queryCid, cfgCid,
+        statSync(join(dataDir, 'approvals'), { throwIfNoEntry: false })?.mtimeMs, approvalStamps, pendingApprovals,
         fileStamp(join(dataDir, 'conversations.json')), db && fileStamp(db), db && fileStamp(db + '-wal'),
         runningIds, runningIds.length ? Math.floor(Date.now() / 15000) : null,
       ];
@@ -1258,7 +1310,7 @@ export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof im
         .update(JSON.stringify([...inputs, fileStamp(join(dataDir, 'conversation-cache.json'))])).digest('base64url');
       if (typeof data?.since === 'string') {
         const version = versionWithTitleCache();
-        if (data.since === version) return jsonResponse({ unchanged: true, version });
+        if (data.since === version) return jsonResponse({ unchanged: true, version, pending_approvals: pendingApprovals });
       }
       const sessions = buildSessionTree(runs, limit, lite);
       const stats = computeStats(runs, { limit: 20 });
@@ -1287,6 +1339,7 @@ export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof im
         sessions,
         stats,
         active_count: runningIds.length,
+        pending_approvals: pendingApprovals,
         data_dir: dataDir,
         conversations,
       };
@@ -1321,7 +1374,7 @@ export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof im
         return jsonResponse(detail, detail.error === 'invalid_run_id' ? 400 : 404);
       }
       if (detail.run) [detail.run] = applyLiveness([detail.run], dataDir, configFor(dataDir).timeout_seconds);
-      return jsonResponse(detail, 200);
+      return jsonResponse({ ...detail, pending_approvals: detail.run?.status === 'running' ? listPendingApprovals(dataDir, id) : [] });
     } catch (err) {
       return jsonResponse(
         {
@@ -1357,6 +1410,46 @@ export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof im
       const run = readRunsWithPending(dataDir).find((item) => item.run_id === id);
       return run ? handler(run, dataDir) : failure(404, 'not_found', `Run not found: ${id}`);
     });
+
+  app.api('/api/approvals', (data) => {
+    if (data?.runId !== undefined) {
+      return withId(data.runId, async (id, dir) => {
+        const running = liveRuns(dir).some(run => run.run_id === id && run.status === 'running');
+        return jsonResponse({ ok: true, approvals: running ? listPendingApprovals(dir, id) : [] });
+      });
+    }
+    const dir = resolveDataDir();
+    const running = liveRuns(dir).filter(run => run.status === 'running').map(run => run.run_id);
+    return jsonResponse({ ok: true, approvals: approvalsForRuns(dir, running) });
+  }, 'GET');
+
+  app.api('/api/approvals/decide', (data, ctx) => {
+    const { run_id, approval_id, decision } = mergePayload(data, ctx);
+    if (decision !== 'allowed-once' && decision !== 'rejected') {
+      return failure(400, 'invalid_decision', 'Decision must be allowed-once or rejected.');
+    }
+    let approvalId: string;
+    try {
+      approvalId = assertApprovalId(typeof approval_id === 'string' ? approval_id : '');
+    } catch (err) {
+      return failure(400, 'invalid_approval_id', (err as Error).message);
+    }
+    return withRun(run_id, async (run, dir) => {
+      if (applyLiveness([run], dir, configFor(dir).timeout_seconds)[0].status !== 'running') {
+        return failure(409, 'not_running', 'Run is no longer running.');
+      }
+      try {
+        writeApprovalDecision(dir, run.run_id, approvalId, decision);
+      } catch (err) {
+        const error = err as NodeJS.ErrnoException;
+        if (error.message === 'Approval is not pending' || error.code === 'EEXIST' || error.code === 'ENOENT') {
+          return failure(409, 'not_pending', 'Approval is no longer pending.');
+        }
+        throw err;
+      }
+      return jsonResponse({ ok: true });
+    });
+  }, 'POST');
 
   function mediaResponse(result: ReturnType<typeof saveUploadedImage | typeof readAllowedImageAsDataUrl>) {
     const statuses = {

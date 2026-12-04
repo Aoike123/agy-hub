@@ -1,4 +1,3 @@
-import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ALLOWED_REASONING_EFFORTS, ALLOWED_SANDBOXES } from '../../../dist/core/config.js';
@@ -8,6 +7,7 @@ import { validateAttachmentImagePaths } from '../../../dist/core/media.js';
 import { assertSafeRunId } from '../../../dist/core/paths.js';
 import { cancelRun, prepareRunSetup } from '../../../dist/core/runner.js';
 import { resolveModernNodeAndNpm } from '../../../dist/core/runtimes.js';
+import { spawnDetachedWorker } from '../../../dist/core/spawn-worker.js';
 import type { DirectRequest, HistoryRecord, ReasoningEffort, SandboxMode } from '../../../dist/core/types.js';
 
 export { cancelRun, readPendingRun };
@@ -48,13 +48,7 @@ const launchDirect: DirectLauncher = async (request, pluginRoot, dataDir) => {
   } else {
     delete childEnv.ELECTRON_RUN_AS_NODE;
   }
-  const child = spawn(resolvedNode.nodeBin, [cliPath, 'worker'], {
-    cwd: pluginRoot,
-    detached: true,
-    windowsHide: true,
-    stdio: ['pipe', 'ignore', 'ignore'],
-    env: childEnv,
-  });
+  const child = spawnDetachedWorker(resolvedNode.nodeBin, cliPath, pluginRoot, childEnv);
 
   await new Promise<void>((resolvePromise, rejectPromise) => {
     child.once('error', rejectPromise);
@@ -130,8 +124,15 @@ function validateCommonDirectFields(body: Record<string, unknown>) {
   }
 
   const gateway_id = typeof body.gateway_id === 'string' ? body.gateway_id.trim() : '';
+  const { browser, approval_policy } = body;
+  if (browser !== undefined && typeof browser !== 'boolean') {
+    return { ok: false as const, error: 'invalid_browser', message: 'Browser must be a boolean.' };
+  }
+  if (approval_policy !== undefined && approval_policy !== 'never' && approval_policy !== 'ask') {
+    return { ok: false as const, error: 'invalid_approval_policy', message: 'Approval policy must be never or ask.' };
+  }
 
-  return { ok: true as const, model, effort, sandbox, backend, gateway_id };
+  return { ok: true, model, effort, sandbox, backend, gateway_id, browser, approval_policy } as const;
 }
 
 export async function startDirectRun(
@@ -159,6 +160,8 @@ export async function startDirectRun(
     run_id: makeRunId(),
     prompt,
     cd,
+    browser: fields.browser,
+    approval_policy: fields.approval_policy,
     ...(images.paths.length ? { image: images.paths } : {}),
     backend: (fields.backend || 'auto') as DirectRequest['backend'],
     gateway_id: fields.gateway_id,
@@ -292,6 +295,8 @@ export async function followup(
     run_id: makeRunId(),
     prompt,
     cd: run.cd,
+    browser: fields.browser,
+    approval_policy: fields.approval_policy,
     ...(images.paths.length ? { image: images.paths } : {}),
     backend: effectiveBackend,
     gateway_id: effectiveGateway,

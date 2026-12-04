@@ -3,6 +3,22 @@ import { exposedGatewayModels, loadGatewaysStore, readGatewayModelsCache } from 
 import { getCodexModelsCachePath } from './paths.js';
 import type { AvailableModelPool } from './responsibilities.js';
 
+export const KNOWN_DSH_IMAGE_MODELS = [
+  'deepseek-v4.1-flash', 'glm-5.3-flash', 'kimi-k3-1', 'minimax-m4', 'kimi-k3.1-pro', 'step-5',
+] as const;
+
+export function dshImageModels(dataDir: string, gatewayId: string): Set<string> {
+  const cached = readGatewayModelsCache(dataDir)[gatewayId]?.image_models;
+  return new Set([
+    ...KNOWN_DSH_IMAGE_MODELS,
+    ...(Array.isArray(cached) ? cached.filter(m => typeof m === 'string').map(m => m.trim().toLowerCase()) : []),
+  ]);
+}
+
+export function isDshImageModel(dataDir: string, gatewayId: string, model: string): boolean {
+  return dshImageModels(dataDir, gatewayId).has(model.trim().toLowerCase());
+}
+
 export function collectAvailableModelPool(dataDir: string): AvailableModelPool {
   const cache = readGatewayModelsCache(dataDir);
   return {

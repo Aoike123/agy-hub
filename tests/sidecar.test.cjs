@@ -158,7 +158,8 @@ test('media upload, scoped reads and image-only direct, followup and retry reque
   assert.equal((await upload({ base64: Buffer.from('<svg/>').toString('base64'), mime: 'image/png' })).status, 415);
   assert.equal((await upload({ base64: Buffer.alloc(10 * 1024 * 1024 + 1).toString('base64') })).status, 413);
 
-  const { run_id } = await post('action/direct', { cd, images: [saved.path], session_id: 'session' });
+  const { run_id } = await post('action/direct', { cd, images: [saved.path], session_id: 'session', browser: true, approval_policy: 'ask' });
+  assert.deepEqual([launched[0].browser, launched[0].approval_policy], [true, 'ask']);
   assert.ok(launched[0].prompt.trim());
   assert.deepEqual(launched[0].image, [saved.path]);
   const ref = { path: saved.path, source: 'prompt' };
@@ -182,11 +183,93 @@ test('media upload, scoped reads and image-only direct, followup and retry reque
   for (const images of [outside, [outside], ['fake.png'], Array(9).fill(saved.path)]) {
     assert.equal((await direct({ cd, prompt: 'Inspect', images })).status, 400);
   }
-  await post('action/followup', { run_id, action: 'resume', images: ['local.png'] });
+  for (const invalid of [{ browser: 'false' }, { approval_policy: 'always' }]) {
+    assert.equal((await direct({ cd, prompt: 'Inspect', ...invalid })).status, 400);
+  }
+  await post('action/followup', { run_id, action: 'resume', images: ['local.png'], browser: false, approval_policy: 'never' });
+  assert.deepEqual([launched[1].browser, launched[1].approval_policy], [false, 'never']);
   await post('action/followup', { run_id, action: 'retry' });
   await post('action/followup', { run_id, action: 'retry', images: ['local.png'] });
   assert.deepEqual(launched.slice(1).map(req => req.image), [[join(cd, 'local.png')], [saved.path], [join(cd, 'local.png')]]);
   assert.equal(launched[2].prompt, 'Inspect');
+});
+
+test('sidecar describes configured DSH tools and persists gateway, rule and doctor settings', async t => {
+  const { get, post } = await scopeSidecar(t);
+  const gateway = { id: 'vision', protocol: 'openai-completions', base_url: 'https://api.deepseek.com', default_model: 'camera' };
+  assert.equal((await post('gateways/save', { ...gateway, deepseek_official: true, api_key: 'test-search-key' })).saved.deepseek_official, true);
+  await post('gateways/save', gateway);
+  assert.equal((await get('gateways')).gateways.find(g => g.id === 'vision').deepseek_official, true);
+  const probe = t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.equal(url, gateway.base_url + '/v1/models');
+    assert.equal(init.headers.Authorization, 'Bearer test-search-key');
+    return Response.json({ data: [{ id: 'camera', input_modalities: ['text', 'image'] }] });
+  });
+  assert.equal((await post('gateways/probe', gateway)).ok, true);
+  probe.mock.restore();
+  const overview = await get('engines/overview');
+  assert.equal(overview.gateways.find(g => g.id === 'vision').deepseek_official, true);
+  for (const id of ['minimax-m4', 'camera']) assert.ok(overview.dsh_image_models.vision.includes(id));
+  const config = { dsh_approval_policy: 'ask', browser_path: 'test/chrome' };
+  await post('config', config);
+  const doctor = await get('doctor');
+  for (const [key, value] of Object.entries(config)) assert.equal(doctor.defaults[key], value);
+  assert.ok((await get('tool-surface')).ok);
+  const tools = (await get('tool-surface', { backend: 'dsh', gateway_id: 'vision', model: 'camera',
+    session_mode: 'compact', sandbox: 'read-only', browser: 'true', approval_policy: 'ask' })).tools;
+  const row = name => tools.find(t => t.tool === name);
+  assert.equal(row('read_image').status, 'available');
+  assert.equal(row('edit').status, 'blocked_by_sandbox');
+  assert.equal(row('subagent').status, 'disabled_by_mode');
+  assert.equal(row('web_search').status, 'available');
+  assert.equal(row('mcp__chrome__navigate_page').status, 'available');
+  assert.match(row('pwsh').reason, /per-command approval/);
+  const rule = { id: 'browse', name: 'Browser', match_description: 'browser tasks', backend: 'dsh', browser: false, approval_policy: 'never' };
+  const mainRule = { id: 'main', owner: 'antigravity', name: 'Main', match_description: 'main tasks' };
+  const saved = await post('responsibilities/save', { preset: 'custom', rules: [rule, mainRule] });
+  const templates = await post('responsibilities/templates/save', { custom_templates: [{ id: 'custom-1', name: 'Test', rules: [rule] }] });
+  for (const result of [saved.config.rules[0], templates.config.custom_templates[0].rules[0]]) {
+    assert.deepEqual([result.browser, result.approval_policy], [false, 'never']);
+  }
+});
+
+test('approval decisions update runs polling immediately and only live requests can be decided', async t => {
+  const { dir, routes, get, post } = await scopeSidecar(t);
+  const now = new Date().toISOString();
+  const history = ['working', 'finished'].map((run_id, i) => ({
+    run_id, timestamp: now, started_at: now, status: i ? 'completed' : 'running', event: i ? 'run.finished' : 'run.started',
+  }));
+  writeFileSync(join(dir, 'history.jsonl'), history.map(JSON.stringify).join('\n') + '\n');
+  const first = await get('runs');
+  const id = 'approve-build';
+  function createRequest(run_id) {
+    const req = { id, run_id, tool_name: 'pwsh', session_id: 'root', created_at: now, expires_at: new Date(Date.now() + 60000).toISOString() };
+    const folder = join(dir, 'approvals', run_id);
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, id + '.request.json'), JSON.stringify(req));
+    return req;
+  }
+  const request = createRequest('working');
+  createRequest('finished');
+  const pending = await get('runs', { since: first.version });
+  assert.deepEqual(pending.pending_approvals, [request]);
+  assert.notEqual(pending.version, first.version);
+  assert.deepEqual((await get('approvals')).approvals, [request]);
+  for (const [runId, expected] of [['working', [request]], ['finished', []]]) {
+    assert.deepEqual((await get('approvals', { runId })).approvals, expected);
+    assert.deepEqual((await get('runs/detail', { id: runId })).pending_approvals, expected);
+  }
+  const body = { run_id: 'working', approval_id: id, decision: 'allowed-once' };
+  const decide = routes.get('POST /api/approvals/decide');
+  for (const [fields, status] of [[{ approval_id: '../bad' }, 400], [{ run_id: '../bad' }, 400], [{ decision: 'always' }, 400],
+    [{ run_id: 'unknown' }, 404], [{ run_id: 'finished' }, 409]]) {
+    assert.equal((await decide({}, { body: { ...body, ...fields } })).status, status);
+  }
+  assert.deepEqual(await post('approvals/decide', body), { ok: true });
+  assert.equal(JSON.parse(readFileSync(join(dir, 'approvals', 'working', id + '.decision.json'))).outcome, 'allowed-once');
+  assert.equal((await decide({}, { body })).status, 409);
+  assert.deepEqual((await get('runs', { since: pending.version })).pending_approvals, []);
+  assert.deepEqual((await get('approvals')).approvals, []);
 });
 
 test('sidecar manages scope bindings, account imports, pool settings and per-account quota', async t => {
@@ -572,7 +655,7 @@ test('sidecar /api/gateways/probe migrates legacy secret_ref and edit-save witho
     protocol: 'openai-completions',
     base_url: baseUrl,
   });
-  assert.equal(probed.ok, true);
+  assert.equal(probed.ok, true, probed.error);
   assert.deepEqual(probed.models, ['deepseek-v4.1-flash']);
   assert.equal(receivedAuth, 'Bearer wbk_testSecretPgxg');
 

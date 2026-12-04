@@ -1,0 +1,105 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const test = require('node:test');
+
+async function fixture(t, timeout = 3000) {
+  const store = await import('../dist/core/approvals.js');
+  const { installApprovalBridge } = await import('../dist/backends/dsh-approval-bridge.js');
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-approval-'));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const runId = 'test-run';
+  const dir = store.approvalDirForRun(dataDir, runId);
+  const env = { AGY_HUB_APPROVAL_DIR: dir, AGY_HUB_DATA_DIR: dataDir, AGY_HUB_RUN_ID: runId, AGY_HUB_APPROVAL_TIMEOUT_MS: String(timeout) };
+  const listeners = new Map();
+  const events = [];
+  function install(overrides = {}) {
+    installApprovalBridge({ on: (name, fn) => listeners.set(name, fn) }, { ...env, ...overrides }, line => {
+      assert.equal(line.trim().split('\n').length, 1);
+      events.push(JSON.parse(line));
+    });
+  }
+  install();
+  const req = { agent: { session: { id: 'session' } }, toolName: 'pwsh', callId: 'call', reason: 'execute', displayReason: 'Run the build' };
+  function record(session, callId, command) {
+    listeners.get('session/event')({ id: session }, { type: 'tool/call', data: { callId, arguments: JSON.stringify({ command }) } });
+  }
+  function decide(overrides = {}, next = () => assert.fail('Unexpected fallback')) {
+    return listeners.get('approval/request')({ ...req, ...overrides }, next);
+  }
+  return { store, dataDir, runId, dir, install, events, record, decide };
+}
+
+for (const outcome of ['allowed-once', 'rejected']) {
+  test('host decision ' + outcome + ' is consumed once and the files are cleaned up', async t => {
+    const f = await fixture(t);
+    f.record('session', 'call', 'npm run build');
+    f.record('other-session', 'call', 'other command');
+    const decision = f.decide();
+    const [req] = f.store.listPendingApprovals(f.dataDir);
+    assert.equal(req.command, 'npm run build');
+    assert.equal(req.reason, 'Run the build');
+    assert.equal(req.tool_name, 'pwsh');
+    assert.equal(req.call_id, 'call');
+    assert.equal(req.session_id, 'session');
+    assert.equal(req.run_id, f.runId);
+    assert.ok(Date.parse(req.expires_at) > Date.parse(req.created_at));
+    if (process.platform !== 'win32') assert.equal(fs.statSync(path.join(f.dir, req.id + '.request.json')).mode & 0o777, 0o600);
+    f.store.writeApprovalDecision(f.dataDir, f.runId, req.id, outcome);
+    assert.throws(() => f.store.writeApprovalDecision(f.dataDir, f.runId, req.id, 'allowed-once'), /not pending/);
+    assert.equal(await decision, outcome);
+    assert.deepEqual(f.events, [
+      { type: 'approval_requested', approval_id: req.id, tool: 'pwsh', call_id: 'call', reason: req.reason, command: req.command, expires_at: req.expires_at },
+      { type: 'approval_decided', approval_id: req.id, tool: 'pwsh', outcome },
+    ]);
+    assert.deepEqual(fs.readdirSync(f.dir), []);
+    f.store.cleanupRunApprovals(f.dataDir, f.runId);
+    assert.equal(fs.existsSync(f.dir), false);
+  });
+}
+
+test('abort cancels, expiry rejects, and both remove the pending request', async t => {
+  const f = await fixture(t, 75);
+  const controller = new AbortController();
+  const aborting = f.decide({ signal: controller.signal });
+  const expiring = f.decide();
+  controller.abort();
+  assert.equal(await aborting, 'cancelled');
+  assert.equal(await expiring, 'rejected');
+  assert.deepEqual(fs.readdirSync(f.dir), []);
+});
+
+test('invalid IDs, missing requests, invalid decisions and mismatched directories fail closed', async t => {
+  const f = await fixture(t);
+  assert.throws(() => f.store.listPendingApprovals(f.dataDir, '../outside'), /Invalid run_id/);
+  assert.throws(() => f.store.cleanupRunApprovals(f.dataDir, '..'), /Invalid run_id/);
+  for (const id of ['../outside', 'a/bcdefghi', 'short', 'A'.repeat(81)]) {
+    assert.throws(() => f.store.writeApprovalDecision(f.dataDir, f.runId, id, 'allowed-once'), /Invalid approval ID/);
+  }
+  assert.throws(() => f.store.writeApprovalDecision(f.dataDir, f.runId, 'unknown_id', 'allowed-once'), /not pending/);
+  const decision = f.decide();
+  const [req] = f.store.listPendingApprovals(f.dataDir, f.runId);
+  assert.throws(() => f.store.writeApprovalDecision(f.dataDir, f.runId, req.id, 'always'), /Invalid approval decision/);
+  fs.writeFileSync(path.join(f.dir, req.id + '.decision.json'), '{"outcome":"always"}');
+  assert.equal(await decision, 'unavailable');
+  assert.deepEqual(fs.readdirSync(f.dir), []);
+  f.install({ AGY_HUB_APPROVAL_DIR: path.join(f.dataDir, 'elsewhere', f.runId) });
+  assert.equal(await f.decide(), 'unavailable');
+  f.install({ AGY_HUB_RUN_ID: undefined });
+  assert.equal(await f.decide({}, async () => 'cancelled'), 'cancelled');
+});
+
+test('command snapshots are bounded across sessions and concurrent approvals retain their own ids', async t => {
+  const f = await fixture(t);
+  for (let i = 0; i <= 64; i++) f.record('session', String(i), 'x'.repeat(2100));
+  const first = f.decide({ callId: '0' });
+  const second = f.decide({ callId: '64' });
+  const [old, recent] = ['0', '64'].map(call => f.store.listPendingApprovals(f.dataDir).find(req => req.call_id === call));
+  assert.notEqual(old.id, recent.id);
+  assert.equal(old.command, undefined);
+  assert.equal(recent.command.length, 2000);
+  f.store.writeApprovalDecision(f.dataDir, f.runId, recent.id, 'allowed-once');
+  f.store.writeApprovalDecision(f.dataDir, f.runId, old.id, 'rejected');
+  assert.deepEqual(await Promise.all([first, second]), ['rejected', 'allowed-once']);
+});

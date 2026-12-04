@@ -147,7 +147,7 @@ test('image references round-trip through prompt and tool history alongside lega
   const tool = { path: 'preview.png', source: 'tool', width: 2, height: 3, mime: 'image/png', bytes: 40 };
   try {
     recorder.start({ prompt: 'inspect', cd: dir, images: [prompt] });
-    recorder.emitEvent({ kind: 'command_output', images: [tool] });
+    recorder.emitEvent({ kind: 'command_output', images: [tool], tool: 'read_image', agent_id: 'child', parent_agent_id: 'root' });
     recorder.emitEvent({ kind: 'message', images: [] });
     recorder.emitEvent({ kind: 'message', text: 'legacy' });
   } finally {
@@ -155,6 +155,7 @@ test('image references round-trip through prompt and tool history alongside lega
   }
   const events = readRunEvents(dir, 'images');
   assert.deepEqual(events.map(ev => ev.images), [[prompt], [tool], undefined, undefined]);
+  assert.deepEqual([events[1].tool, events[1].agent_id, events[1].parent_agent_id], ['read_image', 'child', 'root']);
   assert.ok(events.slice(2).every(ev => !Object.hasOwn(ev, 'images')));
 });
 

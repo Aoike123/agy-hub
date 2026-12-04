@@ -30,6 +30,20 @@ export type RunStatus = 'running' | 'completed' | 'error' | 'timeout' | 'cancell
 export type ResponseMode = 'summary' | 'full';
 export type HostMode = 'windows' | 'posix';
 export type DshSessionMode = 'compact' | 'standard' | 'ptc';
+export type ApprovalPolicy = 'never' | 'ask';
+export type ApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable';
+
+export interface PendingApproval {
+  id: string;
+  run_id: string;
+  session_id: string;
+  tool_name: string;
+  call_id?: string;
+  reason?: string;
+  command?: string;
+  created_at: string;
+  expires_at: string;
+}
 
 export const BACKEND_IDS: readonly BackendId[] = ['dsh', 'codex'] as const;
 export const DSH_SESSION_MODES: readonly DshSessionMode[] = ['compact', 'standard', 'ptc'] as const;
@@ -57,6 +71,7 @@ export const REASONING_EFFORT_VALUES: readonly ReasoningEffort[] = [
 ] as const;
 
 export interface GatewayProfile {
+  deepseek_official?: boolean;
   id: string;
   name: string;
   protocol: GatewayProtocol;
@@ -85,6 +100,8 @@ export interface GatewaysStore {
 }
 
 export interface ResponsibilityRule {
+  browser?: boolean;
+  approval_policy?: ApprovalPolicy;
   id: string;
   exclusive_group?: string;
   name: string;
@@ -176,6 +193,8 @@ export interface ModelParamConfig {
 }
 
 export interface RuntimeConfig {
+  dsh_approval_policy?: ApprovalPolicy;
+  browser_path?: string;
   schema_version: 2;
   default_backend: BackendSelection;
   default_gateway_id: string;
@@ -198,6 +217,8 @@ export interface RuntimeConfig {
 }
 
 export interface ConfigPatch {
+  dsh_approval_policy?: ApprovalPolicy;
+  browser_path?: string;
   default_backend?: BackendSelection;
   default_gateway_id?: string;
   default_model?: string;
@@ -250,6 +271,10 @@ export interface StreamImageRef {
 
 export interface StreamEvent {
   images?: StreamImageRef[];
+  approval_id?: string;
+  tool?: string;
+  agent_id?: string;
+  parent_agent_id?: string;
   seq: number;
   ts: string;
   kind: StreamEventKind;
@@ -346,6 +371,8 @@ export interface HistoryRecord {
 
 export interface DirectRequest {
   image?: string[];
+  browser?: boolean;
+  approval_policy?: ApprovalPolicy;
   codex_account_id?: string;
   run_id: string;
   prompt: string;
@@ -483,6 +510,8 @@ export interface DoctorReport {
     auto_update_engines?: boolean;
     engine_enabled?: Record<BackendId, boolean>;
     dsh_session_mode?: DshSessionMode;
+    dsh_approval_policy?: ApprovalPolicy;
+    browser_path?: string;
     model_params?: Record<string, ModelParamConfig>;
   };
   hook: {

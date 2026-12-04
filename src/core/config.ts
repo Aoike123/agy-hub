@@ -53,7 +53,8 @@ export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = {
   param_priority: 'panel',
   auto_update_engines: true,
   engine_enabled: { dsh: true, codex: true },
-  dsh_session_mode: 'compact',
+  dsh_session_mode: 'standard',
+  dsh_approval_policy: 'never',
   model_params: {},
   updated_at: '',
 };
@@ -326,6 +327,9 @@ export function loadRuntimeConfig(options: LoadConfigOptions = {}): RuntimeConfi
     auto_update_engines: parseBool(stored.auto_update_engines, parseBool(env.AGY_HUB_AUTO_UPDATE_ENGINES, true)),
     engine_enabled: normalizeEngineEnabled(stored.engine_enabled),
     dsh_session_mode,
+    dsh_approval_policy: stored.dsh_approval_policy === 'ask' ? 'ask' : 'never',
+    ...(typeof stored.browser_path === 'string' && stored.browser_path.trim()
+      ? { browser_path: stored.browser_path.trim() } : {}),
     model_params: normalizeModelParams(stored.model_params),
     updated_at: typeof stored.updated_at === 'string' ? stored.updated_at : '',
   };
@@ -496,6 +500,16 @@ function applyConfigPatch(
       throw new Error(`Unsupported dsh_session_mode: ${patch.dsh_session_mode}`);
     }
     next.dsh_session_mode = val as DshSessionMode;
+  }
+  if (patch.browser_path !== undefined) {
+    if (typeof patch.browser_path !== 'string') throw new Error('browser_path must be a string');
+    next.browser_path = patch.browser_path.trim() || undefined;
+  }
+  if (patch.dsh_approval_policy !== undefined) {
+    if (patch.dsh_approval_policy !== 'ask' && patch.dsh_approval_policy !== 'never') {
+      throw new Error('dsh_approval_policy must be ask or never');
+    }
+    next.dsh_approval_policy = patch.dsh_approval_policy;
   }
   if (patch.model_params && typeof patch.model_params === 'object') {
     const merged: Record<string, ModelParamConfig> = { ...next.model_params };

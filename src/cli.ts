@@ -130,6 +130,11 @@ async function cmdWorker(): Promise<number> {
     throw new Error('timeout_seconds must be a finite non-negative number or null');
   }
   const images = request.image;
+  const { browser, approval_policy } = request;
+  if (browser !== undefined && typeof browser !== 'boolean') throw new Error('browser must be a boolean');
+  if (approval_policy !== undefined && approval_policy !== 'never' && approval_policy !== 'ask') {
+    throw new Error('approval_policy must be never or ask');
+  }
   if (images !== undefined && !(Array.isArray(images) && images.every(image => typeof image === 'string'))) {
     throw new Error('image must be an array of strings');
   }
@@ -160,6 +165,8 @@ async function cmdWorker(): Promise<number> {
       timeout_seconds: timeout,
       yolo: request.yolo === true,
       image: images,
+      browser,
+      approval_policy,
       ...(typeof request.codex_account_id === 'string' ? { codex_account_id: request.codex_account_id } : {}),
     }, { dataDir, parentOverrides });
     return result.success ? 0 : 1;

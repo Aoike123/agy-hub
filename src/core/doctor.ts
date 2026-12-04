@@ -70,6 +70,8 @@ export function patchCachedDoctor(
         auto_update_engines: patch.config.auto_update_engines,
         engine_enabled: patch.config.engine_enabled,
         dsh_session_mode: patch.config.dsh_session_mode,
+        dsh_approval_policy: patch.config.dsh_approval_policy,
+        browser_path: patch.config.browser_path,
         model_params: patch.config.model_params,
       },
     };
@@ -446,6 +448,8 @@ export async function runDoctor(options: {
       auto_update_engines: config.auto_update_engines,
       engine_enabled: config.engine_enabled,
       dsh_session_mode: config.dsh_session_mode,
+      dsh_approval_policy: config.dsh_approval_policy,
+      browser_path: config.browser_path,
       model_params: config.model_params,
     },
     hook: {
@@ -479,6 +483,8 @@ export async function runDoctor(options: {
       auto_update_engines: latestCfg.auto_update_engines,
       engine_enabled: latestCfg.engine_enabled,
       dsh_session_mode: latestCfg.dsh_session_mode,
+      dsh_approval_policy: latestCfg.dsh_approval_policy,
+      browser_path: latestCfg.browser_path,
       model_params: latestCfg.model_params,
     };
   }
