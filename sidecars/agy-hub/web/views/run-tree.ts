@@ -7,7 +7,14 @@ import {
   shortSessionId,
   type Translator,
 } from '../i18n.js';
-import { CHECK_SVG, CHEV_SVG, CROSS_SVG, FOLDER_SVG, STOP_SVG } from '../icons.js';
+import {
+  CHECK_SVG,
+  CHEV_DOWN_SVG,
+  CHEV_SVG,
+  CROSS_SVG,
+  FOLDER_SVG,
+  STOP_SVG,
+} from '../icons.js';
 import {
   normalizeWorkspacePath,
   resolveRootConversationId,
@@ -15,7 +22,15 @@ import {
   sessionInWorkspaces,
   sessionMatchesFilters,
 } from '../scope.js';
-import type { AppState, Lang, RunStatus, SessionTreeNode } from '../types.js';
+import type {
+  AppState,
+  Lang,
+  RunStatus,
+  ScopeBinding,
+  ScopeTemplateOption,
+  ScopeType,
+  SessionTreeNode,
+} from '../types.js';
 
 const UNLINKED_GROUP_KEY = '__unlinked__';
 const UNLINKED_PROJECT_KEY = '__no_project__';
@@ -383,16 +398,207 @@ function renderSessionItemHtml(
   ].filter(Boolean).join('\n');
 }
 
+const PRESET_LABEL_KEYS: Record<string, 'rolesPresetFlagship' | 'rolesPresetBalanced' | 'rolesPresetBudget' | 'rolesPresetMainDsh'> = {
+  flagship: 'rolesPresetFlagship',
+  balanced: 'rolesPresetBalanced',
+  budget: 'rolesPresetBudget',
+  'main-dsh': 'rolesPresetMainDsh',
+};
+
+function getTemplateOptions(state: AppState, t: Translator): ScopeTemplateOption[] {
+  if (Array.isArray(state.scopeTemplates) && state.scopeTemplates.length > 0) {
+    return state.scopeTemplates;
+  }
+  const builtins: ScopeTemplateOption[] = [
+    { id: 'flagship', name: t('rolesPresetFlagship'), kind: 'builtin' },
+    { id: 'balanced', name: t('rolesPresetBalanced'), kind: 'builtin' },
+    { id: 'budget', name: t('rolesPresetBudget'), kind: 'builtin' },
+    { id: 'main-dsh', name: t('rolesPresetMainDsh'), kind: 'builtin' },
+  ];
+  const customs: ScopeTemplateOption[] = (state.responsibilities?.custom_templates || []).map((tpl) => ({
+    id: tpl.id,
+    name: tpl.name,
+    kind: 'custom',
+    description: tpl.description,
+    usage_priority: tpl.usage_priority,
+  }));
+  return [...builtins, ...customs];
+}
+
+function resolveTemplateLabel(id: string | undefined, templates: ScopeTemplateOption[], t: Translator): string {
+  const target = String(id || '').trim();
+  if (!target) return '';
+  const hit = templates.find((item) => item.id === target);
+  if (hit) {
+    const key = PRESET_LABEL_KEYS[hit.id];
+    return hit.kind === 'builtin' && key ? t(key) : hit.name;
+  }
+  const key = PRESET_LABEL_KEYS[target];
+  return key ? t(key) : t('scopeMissingTpl');
+}
+
+function resolveGlobalTemplateLabel(state: AppState, templates: ScopeTemplateOption[], t: Translator): string {
+  const resp = state.responsibilities;
+  if (!resp) return t('scopeGlobalLabel');
+  if (resp.active_template_id) {
+    return resolveTemplateLabel(resp.active_template_id, templates, t) || t('scopeGlobalLabel');
+  }
+  if (resp.preset && resp.preset !== 'custom') {
+    return resolveTemplateLabel(resp.preset, templates, t) || t('scopeGlobalLabel');
+  }
+  return t('scopeGlobalLabel');
+}
+
+function findMatchingWorkspaceBinding(
+  rawPath: string,
+  workspaces: Record<string, ScopeBinding> | undefined,
+): { key: string; binding: ScopeBinding } | null {
+  const norm = normalizeWorkspacePath(rawPath);
+  if (!norm || !workspaces) return null;
+  let bestKey = '';
+  let bestBinding: ScopeBinding | null = null;
+  for (const [k, binding] of Object.entries(workspaces)) {
+    const ws = normalizeWorkspacePath(k);
+    if (!ws) continue;
+    const prefix = ws.endsWith('/') ? ws : `${ws}/`;
+    if (norm === ws || norm.startsWith(prefix)) {
+      if (ws.length > bestKey.length) {
+        bestKey = ws;
+        bestBinding = binding;
+      }
+    }
+  }
+  return bestBinding ? { key: bestKey, binding: bestBinding } : null;
+}
+
+function resolveCanonicalWorkspaceKey(
+  rawCd: string,
+  workspaceUris: string[] | undefined,
+): string {
+  const normCd = normalizeWorkspacePath(rawCd);
+  for (const ws of workspaceUris || []) {
+    const normWs = normalizeWorkspacePath(ws);
+    if (!normWs) continue;
+    if (normCd && (normCd === normWs || normCd.startsWith(normWs.endsWith('/') ? normWs : `${normWs}/`))) {
+      return normWs;
+    }
+  }
+  if (normCd) return normCd;
+  const firstWs = (workspaceUris || [])[0];
+  return firstWs ? normalizeWorkspacePath(firstWs) : '';
+}
+
+function renderScopeBindControl(opts: {
+  scopeType: ScopeType;
+  scopeKey: string;
+  title: string;
+  anchorId: string;
+  workspaceKey?: string;
+  state: AppState;
+  t: Translator;
+}): string {
+  const { scopeType, scopeKey, title, anchorId, workspaceKey, state, t } = opts;
+  if (!scopeKey) return '';
+
+  const templates = getTemplateOptions(state, t);
+  const scopes = state.scopes;
+  const direct: ScopeBinding | undefined = scopeType === 'workspace'
+    ? scopes?.workspaces?.[scopeKey]
+    : scopes?.sessions?.[scopeKey];
+
+  const wsMatch = workspaceKey
+    ? findMatchingWorkspaceBinding(workspaceKey, scopes?.workspaces)
+    : null;
+
+  const inheritedTplName = scopeType === 'session' && wsMatch?.binding.template_id
+    ? resolveTemplateLabel(wsMatch.binding.template_id, templates, t)
+    : resolveGlobalTemplateLabel(state, templates, t);
+
+  const directTplId = direct?.template_id || '';
+  const isOverridden = Boolean(directTplId);
+  const directTplLabel = directTplId ? resolveTemplateLabel(directTplId, templates, t) : '';
+  const pillLabel = directTplLabel || t('scopeInheritLabel');
+
+  const isOpen = state.scopePopover?.anchorId === anchorId;
+  const isBusy = state.scopeSavingKey === `${scopeType}:${scopeKey}`;
+  const scopeRoleLbl = scopeType === 'workspace' ? t('scopeWorkspaceLabel') : t('scopeSessionLabel');
+
+  const popoverHtml = isOpen
+    ? [
+        `<div class="hub-popover-menu is-right scope-popover" data-testid="scope-popover">`,
+        `  <div class="scope-popover-head"><span class="scope-popover-kind">${esc(scopeRoleLbl)}</span><span class="ellipsis">${esc(title)}</span></div>`,
+        `  <div class="hub-menu-subgroup">${esc(t('scopeTplSection'))}</div>`,
+        `  <button type="button" class="hub-menu-item${!directTplId ? ' is-selected' : ''}" data-action="scope-bind-template" data-scope-type="${scopeType}" data-scope-key="${esc(scopeKey)}" data-scope-label="${esc(title)}" data-template-id=""${isBusy ? ' disabled' : ''}>${esc(t('scopeRestoreInherit', inheritedTplName))}</button>`,
+        ...templates.map((tpl) => {
+          const tplLabel = resolveTemplateLabel(tpl.id, templates, t);
+          return `<button type="button" class="hub-menu-item${directTplId === tpl.id ? ' is-selected' : ''}" data-action="scope-bind-template" data-scope-type="${scopeType}" data-scope-key="${esc(scopeKey)}" data-scope-label="${esc(title)}" data-template-id="${esc(tpl.id)}"${isBusy ? ' disabled' : ''}>${esc(tplLabel)}</button>`;
+        }),
+        '</div>',
+      ].join('\n')
+    : '';
+
+  return [
+    '<div class="hub-popover-wrap scope-bind-wrap">',
+    `  <button type="button" class="scope-bind-btn${isOverridden ? ' is-bound' : ' is-inherited'}" data-action="open-scope-popover" data-scope-type="${scopeType}" data-scope-key="${esc(scopeKey)}" data-scope-title="${esc(title)}" data-scope-anchor="${esc(anchorId)}" data-scope-workspace-key="${esc(workspaceKey || '')}" data-testid="scope-bind-${esc(anchorId)}" aria-expanded="${isOpen}" title="${esc(t('scopeBindBtnAria'))}">`,
+    `    <span class="ellipsis">${esc(pillLabel)}</span>`,
+    `    ${CHEV_DOWN_SVG}`,
+    '  </button>',
+    popoverHtml,
+    '</div>',
+  ].filter(Boolean).join('\n');
+}
+
+function renderActiveWorkspaceBar(state: AppState, t: Translator): string {
+  const rawWs = (state.workspaceUris || [])[0];
+  if (state.scopeFilter !== 'workspace' || !rawWs) return '';
+  const wsKey = normalizeWorkspacePath(rawWs);
+  if (!wsKey) return '';
+  const title = pathBasename(wsKey) || t('scopeCurrentWorkspaceFallback');
+  const bindHtml = renderScopeBindControl({
+    scopeType: 'workspace',
+    scopeKey: wsKey,
+    title,
+    anchorId: `active-ws-${wsKey}`,
+    state,
+    t,
+  });
+  return [
+    '<div class="project-group-head-row agy-ws-row">',
+    `  <div class="project-group-head agy-ws-bar is-static" data-testid="agy-ws-context" title="${esc(wsKey)}">`,
+    '    <span class="tree-chev-spacer" aria-hidden="true"></span>',
+    `    ${FOLDER_SVG}`,
+    `    <span class="project-group-title ellipsis">${esc(title)}</span>`,
+    `    <span class="project-group-meta num">${esc(t('agyCurrentProjectBadge'))}</span>`,
+    '  </div>',
+    bindHtml,
+    '</div>',
+  ].join('\n');
+}
+
 function renderActiveConversationBar(state: AppState, t: Translator): string {
   if (state.scopeFilter !== 'conversation' || !state.conversationId) return '';
   const meta = resolveConversationDisplay(state.conversationId, state, t);
-  const tip = `${meta.title} (${state.conversationId})`;
+  const currentCid = state.conversationId.trim();
+  const wsKey = resolveCanonicalWorkspaceKey('', state.workspaceUris);
+  const tip = `${meta.title} (${currentCid})`;
+  const bindHtml = renderScopeBindControl({
+    scopeType: 'session',
+    scopeKey: currentCid,
+    title: meta.title,
+    anchorId: `active-conv-${currentCid}`,
+    workspaceKey: wsKey,
+    state,
+    t,
+  });
   return [
-    `<div class="conv-group-head agy-conv-bar is-static" data-testid="agy-conv-context" title="${esc(tip)}">`,
-    '  <span class="tree-chev-spacer" aria-hidden="true"></span>',
-    '  <span class="agy-conv-dot" aria-hidden="true"></span>',
-    `  <span class="conv-group-title ellipsis">${esc(meta.title)}</span>`,
-    `  <span class="conv-group-meta num">${esc(t('agyCurrentBadge'))}</span>`,
+    '<div class="conv-group-head-row">',
+    `  <div class="conv-group-head agy-conv-bar is-static" data-testid="agy-conv-context" title="${esc(tip)}">`,
+    '    <span class="tree-chev-spacer" aria-hidden="true"></span>',
+    '    <span class="agy-conv-dot" aria-hidden="true"></span>',
+    `    <span class="conv-group-title ellipsis">${esc(meta.title)}</span>`,
+    `    <span class="conv-group-meta num">${esc(t('agyCurrentBadge'))}</span>`,
+    '  </div>',
+    bindHtml,
     '</div>',
   ].join('\n');
 }
@@ -401,7 +607,8 @@ function renderConversationGroupsHtml(
   groups: ConversationGroup[],
   state: AppState,
   t: Translator,
-  keyPrefix = ''
+  keyPrefix = '',
+  projectWsKey = '',
 ): string {
   return groups.map((grp) => {
     const collapseKey = keyPrefix ? `${keyPrefix}${grp.key}` : grp.key;
@@ -413,14 +620,29 @@ function renderConversationGroupsHtml(
     const itemsHtml = isGroupCollapsed
       ? ''
       : grp.sessions.map((sess) => renderSessionItemHtml(sess, state, t)).join('\n');
+    const sessWsKey = projectWsKey || resolveCanonicalWorkspaceKey(resolveSessionCd(grp.sessions[0] || ({} as SessionTreeNode)), state.workspaceUris);
+    const bindHtml = grp.rootId
+      ? renderScopeBindControl({
+          scopeType: 'session',
+          scopeKey: grp.rootId,
+          title: grp.title,
+          anchorId: `conv-${collapseKey}`,
+          workspaceKey: sessWsKey,
+          state,
+          t,
+        })
+      : '';
     return [
       `<div class="conv-group${grp.isCurrent ? ' is-current' : ''}${isGroupCollapsed ? ' is-collapsed' : ''}" data-testid="conv-group-${esc(grp.key)}">`,
-      `  <button type="button" class="conv-group-head" data-action="toggle-conv-group" data-conv-group="${esc(collapseKey)}" aria-expanded="${!isGroupCollapsed}" title="${esc(tip)}">`,
-      `    ${CHEV_SVG}`,
-      grp.isCurrent ? '    <span class="agy-conv-dot" aria-hidden="true"></span>' : '',
-      `    <span class="conv-group-title ellipsis">${esc(grp.title)}</span>`,
-      `    <span class="conv-group-meta num">${esc(metaParts.join(' · '))}</span>`,
-      '  </button>',
+      '  <div class="conv-group-head-row">',
+      `    <button type="button" class="conv-group-head" data-action="toggle-conv-group" data-conv-group="${esc(collapseKey)}" aria-expanded="${!isGroupCollapsed}" title="${esc(tip)}">`,
+      `      ${CHEV_SVG}`,
+      grp.isCurrent ? '      <span class="agy-conv-dot" aria-hidden="true"></span>' : '',
+      `      <span class="conv-group-title ellipsis">${esc(grp.title)}</span>`,
+      `      <span class="conv-group-meta num">${esc(metaParts.join(' · '))}</span>`,
+      '    </button>',
+      bindHtml,
+      '  </div>',
       !isGroupCollapsed ? `  <ul class="session-list is-nested">${itemsHtml}</ul>` : '',
       '</div>',
     ].filter(Boolean).join('\n');
@@ -431,6 +653,7 @@ export function renderSessionTree(state: AppState, t: Translator): string {
   const filtered = getFilteredSessions(state);
   const count = filtered.length;
   const activeConvBar = renderActiveConversationBar(state, t);
+  const activeWsBar = renderActiveWorkspaceBar(state, t);
 
   if (count === 0) {
     const hasAnySessions = state.sessions.length > 0;
@@ -442,6 +665,7 @@ export function renderSessionTree(state: AppState, t: Translator): string {
       '<section class="pane-sec session-sec" data-testid="session-tree">',
       `  <h2><span class="sec-title-group"><span>${esc(t('sessions'))}</span><span class="hint num">0</span></span><button type="button" class="btn-xs" data-action="open-direct-composer" data-testid="open-direct-btn">${esc(t('directBtn'))}</button></h2>`,
       activeConvBar ? `<div class="conv-groups"><div class="conv-group is-current" data-testid="conv-group-active">${activeConvBar}</div></div>` : '',
+      activeWsBar ? `<div class="project-groups"><div class="project-group is-current" data-testid="project-group-active">${activeWsBar}</div></div>` : '',
       '  <div class="empty-block">',
       `    <p class="empty-title">${esc(emptyTitle)}</p>`,
       !hasAnySessions ? `    <p class="empty-sub">${esc(t('sessionsEmptyHint'))}</p>` : '',
@@ -482,17 +706,33 @@ export function renderSessionTree(state: AppState, t: Translator): string {
         if (proj.isCurrent) projMeta.push(t('agyCurrentProjectBadge'));
         projMeta.push(String(proj.sessionCount));
         const tip = [proj.title, proj.cd].filter(Boolean).join(' · ');
+        const projWsKey = proj.key !== UNLINKED_PROJECT_KEY
+          ? resolveCanonicalWorkspaceKey(proj.cd, proj.isCurrent ? state.workspaceUris : [])
+          : '';
+        const bindHtml = projWsKey
+          ? renderScopeBindControl({
+              scopeType: 'workspace',
+              scopeKey: projWsKey,
+              title: proj.title,
+              anchorId: `proj-${proj.key}`,
+              state,
+              t,
+            })
+          : '';
         const convHtml = isProjCollapsed
           ? ''
-          : renderConversationGroupsHtml(proj.convGroups, state, t, `${proj.key}::`);
+          : renderConversationGroupsHtml(proj.convGroups, state, t, `${proj.key}::`, projWsKey);
         return [
           `<div class="project-group${proj.isCurrent || proj.hasCurrentConv ? ' is-current' : ''}${isProjCollapsed ? ' is-collapsed' : ''}" data-testid="project-group-${esc(proj.key)}">`,
-          `  <button type="button" class="project-group-head" data-action="toggle-project-group" data-project-group="${esc(proj.key)}" aria-expanded="${!isProjCollapsed}" title="${esc(tip)}">`,
-          `    ${CHEV_SVG}`,
-          `    ${FOLDER_SVG}`,
-          `    <span class="project-group-title ellipsis">${esc(proj.title)}</span>`,
-          `    <span class="project-group-meta num">${esc(projMeta.join(' · '))}</span>`,
-          '  </button>',
+          '  <div class="project-group-head-row">',
+          `    <button type="button" class="project-group-head" data-action="toggle-project-group" data-project-group="${esc(proj.key)}" aria-expanded="${!isProjCollapsed}" title="${esc(tip)}">`,
+          `      ${CHEV_SVG}`,
+          `      ${FOLDER_SVG}`,
+          `      <span class="project-group-title ellipsis">${esc(proj.title)}</span>`,
+          `      <span class="project-group-meta num">${esc(projMeta.join(' · '))}</span>`,
+          '    </button>',
+          bindHtml,
+          '  </div>',
           !isProjCollapsed ? `  <div class="project-group-body">${convHtml}</div>` : '',
           '</div>',
         ].filter(Boolean).join('\n');
@@ -501,11 +741,22 @@ export function renderSessionTree(state: AppState, t: Translator): string {
     ].join('\n');
   } else {
     const groups = groupSessionsByConversation(filtered, state, t);
-    bodyHtml = [
+    const activeWsKey = resolveCanonicalWorkspaceKey('', state.workspaceUris);
+    const convGroupsHtml = [
       '<div class="conv-groups">',
-      renderConversationGroupsHtml(groups, state, t),
+      renderConversationGroupsHtml(groups, state, t, '', activeWsKey),
       '</div>',
     ].join('\n');
+    bodyHtml = activeWsBar
+      ? [
+          '<div class="project-groups">',
+          '  <div class="project-group is-current" data-testid="project-group-active">',
+          activeWsBar,
+          `    <div class="project-group-body">${convGroupsHtml}</div>`,
+          '  </div>',
+          '</div>',
+        ].join('\n')
+      : convGroupsHtml;
   }
 
   return [

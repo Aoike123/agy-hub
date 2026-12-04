@@ -1,11 +1,15 @@
 import {
   applyResponsibilityPresetApi,
+  bindScopeApi,
   cancelCodexLoginApi,
   cancelRunApi,
   checkRuntimeUpdatesApi,
+  clearScopeApi,
   copyText,
+  deleteCodexAccountApi,
   deleteGatewayApi,
   esc,
+  fetchCodexAccountsApi,
   fetchCodexLoginStatusApi,
   fetchDoctor,
   fetchEnginesOverviewApi,
@@ -17,12 +21,14 @@ import {
   fetchRuns,
   fetchRuntimeProgress,
   fetchRuntimes,
+  fetchScopesApi,
   fetchStats,
   fetchQuota,
   fetchUpdateProgress,
   fetchUpdateStatus,
   fetchCodexWakeStatus,
-  importHostCodexLoginApi,
+  importCodexAuthJsonApi,
+  importHostCodexAccountApi,
   installRuntimeApi,
   installUpdateApi,
   probeGatewayApi,
@@ -35,6 +41,7 @@ import {
   setCodexAutoWakeApi,
   startCodexLoginApi,
   testGatewayApi,
+  updateCodexAccountApi,
   updateConfigApi,
   upgradeAllRuntimesApi,
   upgradeRuntimeApi,
@@ -58,6 +65,7 @@ import {
   type AppState,
   type BackendId,
   type BackendSelection,
+  type CodexAccountStrategy,
   type ConfigPatch,
   type CustomResponsibilityTemplate,
   type DelegationModel,
@@ -75,6 +83,7 @@ import {
   type ResponsibilityRule,
   type SandboxMode,
   type ScopeFilter,
+  type ScopeType,
   type SessionTreeNode,
   type SessionTurnNode,
   type SourceFilter,
@@ -358,6 +367,19 @@ async function boot(): Promise<void> {
     enginesNoteErr: false,
     codexImporting: false,
     codexLogin: null,
+    codexAccounts: [],
+    codexAccountsStrategy: 'sequential',
+    codexActiveAccountId: '',
+    codexAccountsRefreshing: false,
+    codexAccountsBusyId: '',
+    codexImportJsonOpen: false,
+    codexImportJsonText: '',
+    codexImportJsonLabel: '',
+    selectedQuotaAccountId: '',
+    scopes: null,
+    scopeTemplates: [],
+    scopePopover: null,
+    scopeSavingKey: '',
     stripIssuesOpen: false,
     dshProviderDraft: null,
     directComposerOpen: false,
@@ -1307,6 +1329,37 @@ async function boot(): Promise<void> {
     }
   }
 
+  async function loadCodexAccounts(refresh = false): Promise<void> {
+    if (refresh) state.codexAccountsRefreshing = true;
+    try {
+      const res = await fetchCodexAccountsApi(refresh);
+      if (res?.ok) {
+        state.codexAccounts = Array.isArray(res.accounts) ? res.accounts : [];
+        state.codexAccountsStrategy = res.strategy || 'sequential';
+        state.codexActiveAccountId = res.active_account_id || '';
+        if (state.selectedQuotaAccountId && !state.codexAccounts.some((a) => a.id === state.selectedQuotaAccountId)) {
+          state.selectedQuotaAccountId = '';
+        }
+      }
+    } catch {
+      // Ignore transient error
+    } finally {
+      if (refresh) state.codexAccountsRefreshing = false;
+    }
+  }
+
+  async function loadScopes(): Promise<void> {
+    try {
+      const res = await fetchScopesApi();
+      if (res?.ok) {
+        state.scopes = res.scopes;
+        if (Array.isArray(res.templates)) state.scopeTemplates = res.templates;
+      }
+    } catch {
+      // Ignore transient error
+    }
+  }
+
   function stopRuntimeProgressPoll(): void {
     if (runtimeProgressTimer !== null && typeof clearInterval === 'function') {
       clearInterval(runtimeProgressTimer);
@@ -1404,7 +1457,7 @@ async function boot(): Promise<void> {
             if (res.login.status === 'done') {
               state.enginesNote = t('codexLoginDone');
               state.enginesNoteErr = false;
-              await Promise.all([loadDoctor(true), loadEnginesOverview()]);
+              await Promise.all([loadDoctor(true), loadEnginesOverview(), loadCodexAccounts(false)]);
               if (state.activeTab === 'stats') void loadTabStats(true, true);
             } else if (res.login.status === 'error') {
               state.enginesNote = res.login.error || res.login.message;
@@ -1456,6 +1509,11 @@ async function boot(): Promise<void> {
         if (res.codex_login) {
           state.codexLogin = res.codex_login;
           if (res.codex_login.active) startCodexLoginPoll();
+        }
+        if (Array.isArray(res.codex_accounts)) {
+          state.codexAccounts = res.codex_accounts;
+          if (res.codex_accounts_strategy) state.codexAccountsStrategy = res.codex_accounts_strategy;
+          if (res.codex_active_account_id !== undefined) state.codexActiveAccountId = res.codex_active_account_id;
         }
         if (res.progress) {
           const stillActive = applyRuntimeProgressPayload({
@@ -1745,6 +1803,7 @@ async function boot(): Promise<void> {
         state.responsibilities = res.config;
         state.respPreview = res.compiled_preview || '';
         showRespToast(options.customNote || t('rolesSavedNote'), false);
+        void loadScopes().then(() => render());
       }
     } catch (err) {
       if (seq === respSaveSeq) {
@@ -1991,7 +2050,7 @@ async function boot(): Promise<void> {
   let quotaRequest: Promise<void> | null = null;
   function loadQuota(forceRefresh = false): Promise<void> {
     if (forceRefresh) quotaRequest = null;
-    quotaRequest ??= fetchQuota(forceRefresh).then(quota => {
+    quotaRequest ??= fetchQuota(forceRefresh, state.selectedQuotaAccountId || '').then(quota => {
       state.quota = quota;
       state.quotaFailed = false;
       const wasPaused = Boolean(state.doctor?.quota_guard?.paused);
@@ -2665,6 +2724,10 @@ async function boot(): Promise<void> {
         state.openHubMenu = '';
         render(true);
       }
+      if (state.scopePopover && !target.closest('.scope-bind-wrap')) {
+        state.scopePopover = null;
+        render(true);
+      }
 
       const tabBtn = target.closest('[data-tab]') as HTMLElement | null;
       if (tabBtn && tabBtn.dataset.tab) {
@@ -2676,13 +2739,14 @@ async function boot(): Promise<void> {
           state.dshProviderDraft = null;
           state.directComposerOpen = false;
           state.openHubMenu = '';
+          state.scopePopover = null;
           writeStorage('agyHub.tab', nextTab);
           render(true);
           if (nextTab === 'stats') {
-            const needQuota = Boolean(state.doctor?.backends?.codex?.authenticated && (!state.quota || state.quota.logged_in === false));
+            const needQuota = Boolean((state.doctor?.backends?.codex?.authenticated || (state.codexAccounts?.length ?? 0) > 0) && (!state.quota || state.quota.logged_in === false));
             void loadTabStats(needQuota).then(() => render());
           } else if (nextTab === 'engines') {
-            void Promise.all([loadEnginesOverview(), loadGateways()]).then(() => render());
+            void Promise.all([loadEnginesOverview(), loadGateways(), loadCodexAccounts(false)]).then(() => render());
           } else if (nextTab === 'config' && !state.responsibilities) {
             void loadResponsibilities().then(() => render(true));
           }
@@ -2800,6 +2864,63 @@ async function boot(): Promise<void> {
         state.dismissedUpdateVersion = 'cli-engines';
         writeStorage('agyHub.dismissedUpdate', state.dismissedUpdateVersion);
         renderUpdateBanner();
+        return;
+      }
+
+      const openScopeBtn = target.closest('[data-action="open-scope-popover"]') as HTMLElement | null;
+      if (openScopeBtn) {
+        const scopeType = (openScopeBtn.dataset.scopeType === 'workspace' ? 'workspace' : 'session') as ScopeType;
+        const key = openScopeBtn.dataset.scopeKey || '';
+        const title = openScopeBtn.dataset.scopeTitle || '';
+        const anchorId = openScopeBtn.dataset.scopeAnchor || '';
+        const workspaceKey = openScopeBtn.dataset.scopeWorkspaceKey || '';
+        if (state.scopePopover?.anchorId === anchorId) {
+          state.scopePopover = null;
+        } else if (key && anchorId) {
+          state.scopePopover = { scopeType, key, title, anchorId, workspaceKey };
+        }
+        render(true);
+        return;
+      }
+
+      const bindTplBtn = target.closest('[data-action="scope-bind-template"]') as HTMLElement | null;
+      if (bindTplBtn) {
+        const scopeType = (bindTplBtn.dataset.scopeType === 'workspace' ? 'workspace' : 'session') as ScopeType;
+        const key = bindTplBtn.dataset.scopeKey || '';
+        const label = bindTplBtn.dataset.scopeLabel || '';
+        const templateId = bindTplBtn.dataset.templateId ?? '';
+        if (key) {
+          state.scopeSavingKey = `${scopeType}:${key}`;
+          state.scopePopover = null;
+          render(true);
+          void bindScopeApi({
+            scope_type: scopeType,
+            key,
+            template_id: templateId || null,
+            ...(label ? { label } : {}),
+          })
+            .then((res) => {
+              if (res?.ok && res.scopes) state.scopes = res.scopes;
+            })
+            .catch(() => {
+              // ignore transient error
+            })
+            .finally(() => {
+              state.scopeSavingKey = '';
+              render(true);
+            });
+        }
+        return;
+      }
+
+      const selectQuotaAcctBtn = target.closest('[data-action="select-quota-account"]') as HTMLElement | null;
+      if (selectQuotaAcctBtn) {
+        const aid = selectQuotaAcctBtn.dataset.accountId || '';
+        if (aid && aid !== state.selectedQuotaAccountId) {
+          state.selectedQuotaAccountId = aid;
+          render();
+          void loadQuota(true);
+        }
         return;
       }
 
@@ -2971,8 +3092,10 @@ async function boot(): Promise<void> {
             loadGateways(),
             loadRuntimes(true),
             loadEnginesOverview(),
+            loadCodexAccounts(state.activeTab === 'engines'),
+            loadScopes(),
             loadRuns(),
-            state.activeTab === 'stats' ? loadTabStats(Boolean(state.doctor?.backends?.codex?.authenticated), true) : Promise.resolve(),
+            state.activeTab === 'stats' ? loadTabStats(Boolean(state.doctor?.backends?.codex?.authenticated || (state.codexAccounts?.length ?? 0) > 0), true) : Promise.resolve(),
           ]);
           render();
           if (state.selectedRunId) await loadSessionDetails(state.selectedRunId, true);
@@ -3639,10 +3762,13 @@ async function boot(): Promise<void> {
         state.enginesNote = '';
         state.enginesNoteErr = false;
         render(true);
-        void importHostCodexLoginApi()
+        void importHostCodexAccountApi()
           .then(async (res) => {
-            if (!res?.ok) throw new Error(res?.error || 'Import failed');
-            state.enginesNote = t('codexImportedOk');
+            if (!res?.ok) throw new Error(res?.message || res?.error || 'Import failed');
+            state.codexAccounts = Array.isArray(res.accounts) ? res.accounts : state.codexAccounts;
+            state.codexAccountsStrategy = res.strategy || state.codexAccountsStrategy;
+            state.codexActiveAccountId = res.active_account_id || state.codexActiveAccountId;
+            state.enginesNote = t('codexAcctImportedOk');
             state.enginesNoteErr = false;
             state.codexLogin = null;
             await Promise.all([loadEnginesOverview(), loadDoctor(true)]);
@@ -3655,6 +3781,138 @@ async function boot(): Promise<void> {
             state.codexImporting = false;
             render(true);
           });
+        return;
+      }
+
+      if (target.closest('[data-action="codex-toggle-import-json"]')) {
+        state.codexImportJsonOpen = !state.codexImportJsonOpen;
+        render(true);
+        return;
+      }
+
+      if (target.closest('[data-action="codex-refresh-accounts"]')) {
+        if (state.codexAccountsRefreshing) return;
+        state.enginesNote = '';
+        state.enginesNoteErr = false;
+        render(true);
+        void loadCodexAccounts(true)
+          .then(async () => {
+            state.enginesNote = t('codexAcctQuotaRefreshed');
+            state.enginesNoteErr = false;
+            await loadDoctor(true);
+          })
+          .catch((err) => {
+            state.enginesNote = err instanceof Error ? err.message : String(err);
+            state.enginesNoteErr = true;
+          })
+          .finally(() => {
+            render(true);
+          });
+        return;
+      }
+
+      const codexStrategyBtn = target.closest('[data-action="codex-strategy"]') as HTMLElement | null;
+      if (codexStrategyBtn) {
+        const rawStrategy = codexStrategyBtn.dataset.strategy;
+        const strategy: CodexAccountStrategy = rawStrategy === 'most_remaining'
+          ? 'most_remaining'
+          : rawStrategy === 'expiring_soon'
+            ? 'expiring_soon'
+            : 'sequential';
+        if (strategy !== state.codexAccountsStrategy) {
+          state.codexAccountsStrategy = strategy;
+          render(true);
+          void updateCodexAccountApi({ strategy })
+            .then((res) => {
+              if (res?.ok) {
+                state.codexAccounts = res.accounts;
+                state.codexAccountsStrategy = res.strategy;
+              }
+            })
+            .catch((err) => {
+              state.enginesNote = err instanceof Error ? err.message : String(err);
+              state.enginesNoteErr = true;
+              render(true);
+            });
+        }
+        return;
+      }
+
+      const codexAcctToggle = target.closest('[data-action="codex-acct-toggle"]') as HTMLElement | null;
+      if (codexAcctToggle) {
+        const id = codexAcctToggle.dataset.accountId || '';
+        const acct = (state.codexAccounts || []).find((a) => a.id === id);
+        if (id && acct) {
+          state.codexAccountsBusyId = id;
+          render(true);
+          void updateCodexAccountApi({ id, enabled: !acct.enabled })
+            .then(async (res) => {
+              if (res?.ok) {
+                state.codexAccounts = res.accounts;
+                state.codexActiveAccountId = res.active_account_id;
+              }
+              await loadDoctor(true);
+            })
+            .catch((err) => {
+              state.enginesNote = err instanceof Error ? err.message : String(err);
+              state.enginesNoteErr = true;
+            })
+            .finally(() => {
+              state.codexAccountsBusyId = '';
+              render(true);
+            });
+        }
+        return;
+      }
+
+      const codexAcctClearBtn = target.closest('[data-action="codex-acct-clear-cooldown"]') as HTMLElement | null;
+      if (codexAcctClearBtn) {
+        const id = codexAcctClearBtn.dataset.accountId || '';
+        if (id) {
+          state.codexAccountsBusyId = id;
+          render(true);
+          void updateCodexAccountApi({ id, clear_cooldown: true })
+            .then(async (res) => {
+              if (res?.ok) state.codexAccounts = res.accounts;
+              await loadDoctor(true);
+            })
+            .catch((err) => {
+              state.enginesNote = err instanceof Error ? err.message : String(err);
+              state.enginesNoteErr = true;
+            })
+            .finally(() => {
+              state.codexAccountsBusyId = '';
+              render(true);
+            });
+        }
+        return;
+      }
+
+      const codexAcctDelBtn = target.closest('[data-action="codex-acct-delete"]') as HTMLElement | null;
+      if (codexAcctDelBtn) {
+        const id = codexAcctDelBtn.dataset.accountId || '';
+        if (id) {
+          state.codexAccountsBusyId = id;
+          render(true);
+          void deleteCodexAccountApi(id)
+            .then(async (res) => {
+              if (res?.ok) {
+                state.codexAccounts = res.accounts;
+                state.codexActiveAccountId = res.active_account_id;
+                state.enginesNote = t('codexAcctDeletedOk');
+                state.enginesNoteErr = false;
+              }
+              await Promise.all([loadEnginesOverview(), loadDoctor(true)]);
+            })
+            .catch((err) => {
+              state.enginesNote = err instanceof Error ? err.message : String(err);
+              state.enginesNoteErr = true;
+            })
+            .finally(() => {
+              state.codexAccountsBusyId = '';
+              render(true);
+            });
+        }
         return;
       }
 
@@ -4085,6 +4343,41 @@ async function boot(): Promise<void> {
     root.addEventListener('submit', (ev: Event) => {
       const form = (ev.target as HTMLElement | null)?.closest('form') as HTMLFormElement | null;
       if (!form) return;
+      if (form.id === 'codex-import-json-form') {
+        ev.preventDefault();
+        if (state.codexImporting) return;
+        const textEl = form.querySelector('#codex-import-json-text') as HTMLTextAreaElement | null;
+        const labelEl = form.querySelector('#codex-import-json-label') as HTMLInputElement | null;
+        const rawJson = (textEl?.value ?? state.codexImportJsonText ?? '').trim();
+        const label = (labelEl?.value ?? state.codexImportJsonLabel ?? '').trim();
+        if (!rawJson) return;
+        state.codexImporting = true;
+        state.enginesNote = '';
+        state.enginesNoteErr = false;
+        render(true);
+        void importCodexAuthJsonApi(rawJson, label || undefined)
+          .then(async (res) => {
+            if (!res?.ok) throw new Error(res?.message || res?.error || 'Import failed');
+            state.codexAccounts = Array.isArray(res.accounts) ? res.accounts : state.codexAccounts;
+            state.codexAccountsStrategy = res.strategy || state.codexAccountsStrategy;
+            state.codexActiveAccountId = res.active_account_id || state.codexActiveAccountId;
+            state.codexImportJsonOpen = false;
+            state.codexImportJsonText = '';
+            state.codexImportJsonLabel = '';
+            state.enginesNote = t('codexAcctImportedOk');
+            state.enginesNoteErr = false;
+            await Promise.all([loadEnginesOverview(), loadDoctor(true)]);
+          })
+          .catch((err) => {
+            state.enginesNote = err instanceof Error ? err.message : String(err);
+            state.enginesNoteErr = true;
+          })
+          .finally(() => {
+            state.codexImporting = false;
+            render(true);
+          });
+        return;
+      }
       if (form.id === 'scheme-name-form' && state.responsibilities) {
         ev.preventDefault();
         const inp = form.querySelector('#scheme-name-input') as HTMLInputElement | null;
@@ -4274,12 +4567,23 @@ async function boot(): Promise<void> {
       }
     });
 
-    // Drag-and-drop nested Engine -> Model tree transfers for Config rules
+    // Drag-and-drop transfers for Config rules & Codex account pool ordering
     let dragRuleId = '';
+    let dragCodexAcctId = '';
     root.addEventListener('dragstart', (ev: DragEvent) => {
       const targetEl = ev.target as HTMLElement | null;
       if (targetEl?.closest?.('input, button, select, textarea, .lane-editor, .hub-popover-menu')) {
         ev.preventDefault();
+        return;
+      }
+      const acctRow = targetEl?.closest('[data-drag-codex-account]') as HTMLElement | null;
+      if (acctRow && acctRow.dataset.dragCodexAccount) {
+        dragCodexAcctId = acctRow.dataset.dragCodexAccount;
+        acctRow.classList.add('is-dragging');
+        if (ev.dataTransfer) {
+          ev.dataTransfer.effectAllowed = 'move';
+          ev.dataTransfer.setData('text/plain', dragCodexAcctId);
+        }
         return;
       }
       const row = targetEl?.closest('[data-drag-rule-id]') as HTMLElement | null;
@@ -4294,11 +4598,24 @@ async function boot(): Promise<void> {
     });
     root.addEventListener('dragend', () => {
       dragRuleId = '';
+      dragCodexAcctId = '';
       root.querySelectorAll('.is-dragging').forEach((el) => el.classList.remove('is-dragging'));
       root.querySelectorAll('.is-drag-over').forEach((el) => el.classList.remove('is-drag-over'));
     });
     root.addEventListener('dragover', (ev: DragEvent) => {
-      const dropEl = (ev.target as HTMLElement | null)?.closest('[data-drop-target]') as HTMLElement | null;
+      const targetEl = ev.target as HTMLElement | null;
+      if (dragCodexAcctId) {
+        const dropAcct = targetEl?.closest('[data-drop-codex-account]') as HTMLElement | null;
+        if (!dropAcct || dropAcct.dataset.dropCodexAccount === dragCodexAcctId) return;
+        ev.preventDefault();
+        if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
+        root.querySelectorAll('.is-drag-over').forEach((el) => {
+          if (el !== dropAcct) el.classList.remove('is-drag-over');
+        });
+        dropAcct.classList.add('is-drag-over');
+        return;
+      }
+      const dropEl = targetEl?.closest('[data-drop-target]') as HTMLElement | null;
       if (!dropEl || !dragRuleId) return;
       ev.preventDefault();
       if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
@@ -4308,13 +4625,52 @@ async function boot(): Promise<void> {
       dropEl.classList.add('is-drag-over');
     });
     root.addEventListener('dragleave', (ev: DragEvent) => {
-      const dropEl = (ev.target as HTMLElement | null)?.closest('[data-drop-target]') as HTMLElement | null;
+      const targetEl = ev.target as HTMLElement | null;
+      const dropAcct = targetEl?.closest('[data-drop-codex-account]') as HTMLElement | null;
+      if (dropAcct && !dropAcct.contains(ev.relatedTarget as Node | null)) {
+        dropAcct.classList.remove('is-drag-over');
+      }
+      const dropEl = targetEl?.closest('[data-drop-target]') as HTMLElement | null;
       if (dropEl && !dropEl.contains(ev.relatedTarget as Node | null)) {
         dropEl.classList.remove('is-drag-over');
       }
     });
     root.addEventListener('drop', (ev: DragEvent) => {
-      const dropEl = (ev.target as HTMLElement | null)?.closest('[data-drop-target]') as HTMLElement | null;
+      const targetEl = ev.target as HTMLElement | null;
+      if (dragCodexAcctId) {
+        const dropAcct = targetEl?.closest('[data-drop-codex-account]') as HTMLElement | null;
+        root.querySelectorAll('.is-drag-over').forEach((el) => el.classList.remove('is-drag-over'));
+        root.querySelectorAll('.is-dragging').forEach((el) => el.classList.remove('is-dragging'));
+        const srcId = dragCodexAcctId;
+        const dstId = dropAcct?.dataset.dropCodexAccount || '';
+        dragCodexAcctId = '';
+        if (!dstId || srcId === dstId) return;
+        ev.preventDefault();
+        const sorted = [...(state.codexAccounts || [])].sort((a, b) => a.order - b.order);
+        const fromIdx = sorted.findIndex((a) => a.id === srcId);
+        const toIdx = sorted.findIndex((a) => a.id === dstId);
+        if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
+        const [moved] = sorted.splice(fromIdx, 1);
+        sorted.splice(toIdx, 0, moved);
+        const nextIds = sorted.map((a) => a.id);
+        state.codexAccounts = sorted.map((a, idx) => ({ ...a, order: idx }));
+        state.codexAccountsBusyId = srcId;
+        render(true);
+        void updateCodexAccountApi({ reorder: nextIds })
+          .then((res) => {
+            if (res?.ok) state.codexAccounts = res.accounts;
+          })
+          .catch((err) => {
+            state.enginesNote = err instanceof Error ? err.message : String(err);
+            state.enginesNoteErr = true;
+          })
+          .finally(() => {
+            state.codexAccountsBusyId = '';
+            render(true);
+          });
+        return;
+      }
+      const dropEl = targetEl?.closest('[data-drop-target]') as HTMLElement | null;
       root.querySelectorAll('.is-drag-over').forEach((el) => el.classList.remove('is-drag-over'));
       root.querySelectorAll('.is-dragging').forEach((el) => el.classList.remove('is-dragging'));
       if (!dropEl || !dragRuleId || !state.responsibilities) {
@@ -4382,6 +4738,14 @@ async function boot(): Promise<void> {
           state.dshProviderDraft.api_key = val;
           scheduleDshAutoProbe(false);
         } else if (dshField === 'manual_model_input') state.dshProviderDraft.manual_model_input = val;
+        return;
+      }
+      if (target.id === 'codex-import-json-text') {
+        state.codexImportJsonText = (target as HTMLTextAreaElement).value;
+        return;
+      }
+      if (target.id === 'codex-import-json-label') {
+        state.codexImportJsonLabel = (target as HTMLInputElement).value;
         return;
       }
       if (target.id === 'settings-timeout-input') {
@@ -4641,6 +5005,11 @@ async function boot(): Promise<void> {
         return;
       }
       if (ev.key === 'Escape') {
+        if (state.scopePopover) {
+          state.scopePopover = null;
+          render(true);
+          return;
+        }
         if (state.expandedPrompts.size > 0) {
           state.expandedPrompts.clear();
           render();
@@ -4796,6 +5165,8 @@ async function boot(): Promise<void> {
       loadGateways(),
       loadRuntimes(false),
       loadEnginesOverview(),
+      loadCodexAccounts(false),
+      loadScopes(),
     ]);
     render();
   })();

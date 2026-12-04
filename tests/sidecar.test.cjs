@@ -104,6 +104,137 @@ test('SDK-only conversations resolve nested ancestors and retain their root titl
   }
 });
 
+async function scopeSidecar(t, explicitHome = false) {
+  const dir = tempDir(t);
+  setEnv(t, {
+    AGY_HUB_NO_SERVER: '1', AGY_HUB_DISABLE_UPSTREAM_CHECK: '1', AGY_HUB_NO_LIVE_QUOTA: '1',
+    AGY_HUB_PLUGIN_ROOT: dir, AGY_HUB_DATA_DIR: dir, CODEX_HOME: explicitHome ? join(dir, 'external') : '',
+    AGY_HUB_CODEX_BIN: '', CODEX_BIN: '',
+  });
+  const { startSidecarApp } = await import('../sidecars/agy-hub/dist/main.js');
+  const routes = new Map();
+  class SidecarApp {
+    api(path, handler, method) { routes.set(method + ' ' + path, handler); }
+    page() {}
+    async run() { t.after(() => this.close()); }
+    async close() {}
+  }
+  class Response {
+    constructor(body, { status }) { this.body = JSON.parse(body); this.status = status; }
+  }
+  await startSidecarApp(undefined, { SidecarApp, Response });
+  async function request(method, path, payload = {}) {
+    const route = routes.get(method + ' /api/' + path);
+    assert.ok(route, path);
+    const response = await route(payload, { body: method === 'POST' ? payload : undefined });
+    if (response instanceof Response) {
+      assert.equal(response.status, 200, JSON.stringify(response.body));
+      return response.body;
+    }
+    return response;
+  }
+  const get = (path, query) => request('GET', path, query);
+  const post = (path, body) => request('POST', path, body);
+  return { dir, routes, get, post };
+}
+
+test('sidecar manages scope bindings, account imports, pool settings and per-account quota', async t => {
+  const { routes, get, post } = await scopeSidecar(t);
+  const scope = { scope_type: 'workspace', key: '/mnt/D/Project' };
+  assert.deepEqual((await get('scopes')).templates.map(t => t.id), ['flagship', 'balanced', 'budget', 'main-dsh']);
+  const bound = await post('scopes/bind', { ...scope, template_id: 'budget' });
+  assert.equal(bound.scopes.workspaces['d:/project'].template_id, 'budget');
+  assert.deepEqual((await get('scopes')).scopes, bound.scopes);
+  assert.deepEqual((await post('scopes/clear', scope)).scopes.workspaces, {});
+  const invalid = await routes.get('POST /api/scopes/bind')({ scope_type: 'unknown', key: 'x' });
+  assert.equal(invalid.status, 400);
+
+  assert.deepEqual((await get('codex/accounts')).accounts, []);
+  for (const id of ['first', 'second']) {
+    const auth_json = JSON.stringify({ tokens: { account_id: id, access_token: 'fixture-only-token' } });
+    const imported = await post('codex/accounts/import-json', { auth_json, label: 'Account ' + id });
+    assert.equal(imported.account.id, id);
+    assert.doesNotMatch(JSON.stringify(imported), /fixture-only-token/);
+  }
+  assert.equal((await get('codex/accounts', { refresh: '1' })).accounts.length, 2);
+  assert.equal((await post('codex/accounts/update', { strategy: 'most_remaining' })).strategy, 'most_remaining');
+  assert.equal((await post('codex/accounts/update', { strategy: 'expiring_soon' })).strategy, 'expiring_soon');
+  assert.deepEqual((await post('codex/accounts/update', { reorder: ['second', 'first'] })).accounts.map(a => a.id), ['second', 'first']);
+  const updated = await post('codex/accounts/update', { id: 'second', label: 'Active', set_active: true, clear_cooldown: true });
+  assert.equal(updated.active_account_id, 'second');
+  const overview = await get('engines/overview');
+  assert.equal(overview.codex_active_account_id, 'second');
+  assert.equal(overview.codex_accounts_strategy, 'expiring_soon');
+  assert.deepEqual(overview.codex_accounts, updated.accounts);
+  assert.equal((await get('quota')).account_id, 'second');
+  assert.equal((await get('quota', { accountId: 'first' })).account_id, 'first');
+  assert.deepEqual((await post('codex/accounts/delete', { id: 'second' })).accounts.map(a => a.id), ['first']);
+});
+
+test('both login routes isolate staging homes and clean up on success, error and cancellation', async t => {
+  const { dir, get, post } = await scopeSidecar(t);
+  const pkg = join(dir, 'runtimes', 'codex', 'node_modules', '@openai', 'codex');
+  mkdirSync(pkg, { recursive: true });
+  writeFileSync(join(pkg, 'package.json'), JSON.stringify({ bin: 'login.cjs' }));
+  writeFileSync(join(pkg, 'login.cjs'), [
+    "const fs = require('node:fs'), path = require('node:path');",
+    "const home = process.env.CODEX_HOME;",
+    "fs.writeFileSync(path.join(process.env.AGY_HUB_DATA_DIR, 'staging'), home);",
+    "if (process.argv.includes('--device-auth')) setInterval(() => {}, 1000);",
+    "else if (process.argv.includes('--with-api-key')) process.exitCode = 1;",
+    "else fs.writeFileSync(path.join(home, 'auth.json'), JSON.stringify({ tokens: { account_id: 'cli', access_token: 'fixture-token' } }));",
+  ].join('\n'));
+  async function waitFor(check) {
+    const deadline = Date.now() + 5000;
+    while (!(await check())) {
+      assert.ok(Date.now() < deadline, 'timed out waiting for the login fixture');
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+  }
+  const status = async () => (await get('engines/codex/login/status')).login.status;
+  const marker = join(dir, 'staging');
+  for (const [path, payload, outcome] of [
+    ['engines/codex/login', { label: 'legacy login' }, 'done'],
+    ['codex/accounts/login', { label: 'pool login' }, 'done'],
+    ['codex/accounts/login', { mode: 'api_key', api_key: 'fixture' }, 'error'],
+    ['engines/codex/login', { mode: 'device' }, 'idle'],
+  ]) {
+    assert.equal((await post(path, payload)).login.status, 'pending');
+    await waitFor(() => existsSync(marker) && readFileSync(marker, 'utf8'));
+    const home = readFileSync(marker, 'utf8');
+    assert.ok(home.startsWith(join(tmpdir(), 'agy-codex-login-')));
+    if (outcome === 'idle') await post('engines/codex/login/cancel', {});
+    await waitFor(async () => (await status()) === outcome);
+    assert.equal(existsSync(home), false);
+    if (outcome === 'done') assert.equal((await get('codex/accounts')).accounts[0].label, payload.label);
+    rmSync(marker);
+  }
+  assert.equal((await get('codex/accounts')).accounts.length, 1);
+});
+
+test('explicit CODEX_HOME owns sidecar login and quota with a configured pool', async t => {
+  const { dir, get, post } = await scopeSidecar(t, true);
+  const { importCodexAuthJson, loadCodexAccountsStore } = await import('../dist/core/codex-accounts.js');
+  importCodexAuthJson(dir, JSON.stringify({ tokens: { account_id: 'pool', access_token: 'fixture-pool' } }));
+  const pkg = join(dir, 'runtimes', 'codex', 'node_modules', '@openai', 'codex');
+  mkdirSync(pkg, { recursive: true });
+  writeFileSync(join(pkg, 'package.json'), JSON.stringify({ bin: 'login.cjs' }));
+  writeFileSync(join(pkg, 'login.cjs'),
+    "require('node:fs').writeFileSync(require('node:path').join(process.env.CODEX_HOME, 'auth.json'), JSON.stringify({ OPENAI_API_KEY: 'fixture-external' }));");
+  await post('engines/codex/login', {});
+  const deadline = Date.now() + 5000;
+  while ((await get('engines/codex/login/status')).login.active) {
+    assert.ok(Date.now() < deadline, 'login timed out');
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.ok(existsSync(join(dir, 'external', 'auth.json')));
+  assert.deepEqual(loadCodexAccountsStore(dir).accounts.map(a => a.id), ['pool']);
+  const quota = await get('quota', { accountId: 'pool', refresh: '1' });
+  assert.equal(quota.account_id, '');
+  assert.equal(quota.logged_in, true);
+  assert.equal(loadCodexAccountsStore(dir).accounts[0].last_quota, null);
+});
+
 function installedFixture(dir) {
   const rootDir = join(dir, 'plugin');
   mkdirSync(join(rootDir, 'sidecars', 'agy-hub', 'dist'), { recursive: true });

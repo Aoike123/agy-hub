@@ -1062,6 +1062,7 @@ function stripAnsi(s: string): string {
 export function startCodexLoginProcess(options: {
   mode: 'browser' | 'device' | 'api_key';
   apiKey?: string;
+  codexHomeOverride?: string;
   dataDir?: string;
   pluginRoot?: string;
   env?: NodeJS.ProcessEnv;
@@ -1071,7 +1072,7 @@ export function startCodexLoginProcess(options: {
   const env = options.env || process.env;
   const dataDir = options.dataDir || resolveDataDir(env);
   const pluginRoot = options.pluginRoot || resolvePluginRoot(env);
-  const codexHome = resolveCodexHome(env, dataDir);
+  const codexHome = options.codexHomeOverride || resolveCodexHome(env, dataDir);
   try {
     mkdirSync(codexHome, { recursive: true });
   } catch { /* ignore */ }

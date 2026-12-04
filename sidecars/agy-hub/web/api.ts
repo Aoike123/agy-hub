@@ -3,6 +3,8 @@ import type {
   BackendId,
   BackendSelection,
   CancelRunResponse,
+  CodexAccountsPayload,
+  CodexAccountStrategy,
   CodexQuota,
   ConfigApiResponse,
   ConfigPatch,
@@ -22,6 +24,8 @@ import type {
   RuntimeBackendInfo,
   RuntimeInstallProgress,
   SandboxMode,
+  ScopeType,
+  ScopesPayload,
   StatsSummary,
   UpdateInstallResponse,
   UpdateProgressResponse,
@@ -223,8 +227,11 @@ export function fetchRuns(limit = 100, conversationId = '', since = ''): Promise
   });
 }
 
-export function fetchQuota(refresh = false): Promise<CodexQuota> {
-  return getJson<CodexQuota>('/api/quota', refresh ? { refresh: '1' } : undefined);
+export function fetchQuota(refresh = false, accountId = ''): Promise<CodexQuota> {
+  return getJson<CodexQuota>('/api/quota', {
+    ...(refresh ? { refresh: '1' } : {}),
+    ...(accountId.trim() ? { accountId: accountId.trim() } : {}),
+  });
 }
 
 export function fetchStats(params: {
@@ -386,6 +393,58 @@ export function fetchEnginesOverviewApi(refresh = false): Promise<EnginesOvervie
 
 export function importHostCodexLoginApi(): Promise<{ ok: boolean; imported_files?: string[]; error?: string }> {
   return postJson<{ ok: boolean; imported_files?: string[]; error?: string }>('/api/engines/codex/import-login', {});
+}
+
+export function fetchCodexAccountsApi(refresh = false): Promise<CodexAccountsPayload> {
+  return getJson<CodexAccountsPayload>('/api/codex/accounts', refresh ? { refresh: '1' } : undefined);
+}
+
+export function importHostCodexAccountApi(): Promise<CodexAccountsPayload> {
+  return postJson<CodexAccountsPayload>('/api/codex/accounts/import-host', {});
+}
+
+export function importCodexAuthJsonApi(auth_json: string, label?: string): Promise<CodexAccountsPayload> {
+  return postJson<CodexAccountsPayload>('/api/codex/accounts/import-json', {
+    auth_json,
+    ...(label?.trim() ? { label: label.trim() } : {}),
+  });
+}
+
+export function updateCodexAccountApi(payload: {
+  strategy?: CodexAccountStrategy;
+  reorder?: string[];
+  id?: string;
+  label?: string;
+  enabled?: boolean;
+  clear_cooldown?: boolean;
+  set_active?: boolean;
+}): Promise<CodexAccountsPayload> {
+  return postJson<CodexAccountsPayload>('/api/codex/accounts/update', payload);
+}
+
+export function deleteCodexAccountApi(id: string): Promise<CodexAccountsPayload> {
+  return postJson<CodexAccountsPayload>('/api/codex/accounts/delete', { id });
+}
+
+export function fetchScopesApi(): Promise<ScopesPayload> {
+  return getJson<ScopesPayload>('/api/scopes');
+}
+
+export function bindScopeApi(payload: {
+  scope_type: ScopeType;
+  key: string;
+  template_id?: string | null;
+  codex_account_id?: string | null;
+  label?: string;
+}): Promise<ScopesPayload> {
+  return postJson<ScopesPayload>('/api/scopes/bind', payload);
+}
+
+export function clearScopeApi(payload: {
+  scope_type: ScopeType;
+  key: string;
+}): Promise<ScopesPayload> {
+  return postJson<ScopesPayload>('/api/scopes/clear', payload);
 }
 
 export function startCodexLoginApi(payload: {

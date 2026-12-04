@@ -8,6 +8,7 @@ import {
   SCOPE_FILTERS,
   STATS_WINDOWS,
   type AppState,
+  type CodexAccountEntry,
   type CodexQuota,
   type DailyActivity,
   type HourlyActivity,
@@ -501,6 +502,34 @@ function renderModelChip(m: ModelCatalogEntry): string {
   return `<span class="tag" title="${esc(m.slug)}">${esc(m.display_name || m.slug)}${hint ? `<span class="dim">${esc(hint)}</span>` : ''}</span>`;
 }
 
+function getCodexAccountDotClass(acct: CodexAccountEntry, now: number): string {
+  if (!acct.enabled) return '';
+  if (acct.cooldown_until && acct.cooldown_until > now) return 'is-warn';
+  const q = acct.last_quota;
+  if (q && !q.unlimited && !q.has_credits) {
+    const fhExhausted = q.five_hour && q.five_hour.used_percent >= 100 && q.five_hour.resets_at > now;
+    const wkExhausted = q.weekly && q.weekly.used_percent >= 100 && q.weekly.resets_at > now;
+    if (fhExhausted || wkExhausted) return 'is-err';
+  }
+  return 'is-ok';
+}
+
+function renderCodexAccountPills(state: AppState, selectedAcctId: string): string {
+  const poolAccounts = [...(state.codexAccounts ?? [])].sort((a, b) => a.order - b.order);
+  if (poolAccounts.length <= 1) return '';
+  const now = Date.now();
+  return [
+    '<div class="scheme-pills stats-acct-pills" role="tablist" data-testid="stats-codex-account-switcher">',
+    ...poolAccounts.map((acct) => {
+      const name = acct.label || acct.email || acct.account_id || acct.id;
+      const active = acct.id === selectedAcctId;
+      const dotCls = getCodexAccountDotClass(acct, now);
+      return `  <button type="button" class="scheme-pill stats-acct-pill" role="tab" data-action="select-quota-account" data-account-id="${esc(acct.id)}" aria-pressed="${active}" aria-selected="${active}" title="${esc(acct.email || name)}"><span class="conc-dot ${dotCls}" aria-hidden="true"></span><span class="ellipsis">${esc(name)}</span></button>`;
+    }),
+    '</div>',
+  ].join('\n');
+}
+
 function renderQuotaSection(
   q: CodexQuota,
   state: AppState,
@@ -508,6 +537,7 @@ function renderQuotaSection(
   lang: AppState['lang'],
   isFirst = true,
   customTitle?: string,
+  showAccountPills = false,
 ): string {
   const plan = q.plan_type
     ? (Object.hasOwn(PLAN_NAMES, q.plan_type) ? PLAN_NAMES[q.plan_type] : q.plan_type)
@@ -580,6 +610,9 @@ function renderQuotaSection(
       + '</div>'
     : '';
 
+  const selectedAcctId = q.account_id || state.selectedQuotaAccountId || state.codexActiveAccountId || (state.codexAccounts ?? [])[0]?.id || '';
+  const accountPillsHtml = showAccountPills ? renderCodexAccountPills(state, selectedAcctId) : '';
+
   const sectionTitle = customTitle || t('quotaTitle');
   return [
     `<section class="${isFirst ? 'stats-sec stats-sec-first pool' : 'stats-sec pool'}" aria-label="${esc(sectionTitle)}">`,
@@ -587,6 +620,7 @@ function renderQuotaSection(
     `    <div class="pool-label ellipsis">${esc(sectionTitle)}</div>`,
     headRight ? `    ${headRight}` : '',
     '  </div>',
+    accountPillsHtml,
     limitsHtml || `<p class="meta" style="margin-top:12px">${esc(t('noQuota'))}</p>`,
     wakeErrHtml,
     modelsHtml,
@@ -1304,7 +1338,7 @@ export function renderStatsPane(state: AppState, t: Translator): string {
     `<button type="button" class="pill" data-scope="${esc(sc)}" data-testid="stats-scope-${esc(sc)}" aria-selected="${state.scopeFilter === sc}">${esc(scopeLabels[sc] || sc)}</button>`
   )).join('');
 
-  const codexAuthed = Boolean(state.doctor?.backends?.codex?.authenticated);
+  const codexAuthed = Boolean(state.doctor?.backends?.codex?.authenticated || (state.codexAccounts ?? []).some((a) => a.enabled));
   const hasQuota = Boolean(
     codexAuthed
     && state.quota
@@ -1327,12 +1361,15 @@ export function renderStatsPane(state: AppState, t: Translator): string {
       ].join('\n');
     }
     if (hasQuota && state.quota) {
+      const selectedAcctId = state.quota.account_id || state.selectedQuotaAccountId || state.codexActiveAccountId || (state.codexAccounts ?? [])[0]?.id || '';
+      const accountPillsHtml = renderCodexAccountPills(state, selectedAcctId);
       return [
         engSwitchHtml,
-        renderQuotaSection(state.quota, state, t, state.lang, true, t('quotaTitleShort')),
+        accountPillsHtml ? `<div class="stats-acct-strip">${accountPillsHtml}</div>` : '',
+        renderQuotaSection(state.quota, state, t, state.lang, true, t('quotaTitleShort'), false),
         renderAccountUsageSection(state.quota, state, winBtns, t, t('accountUsageShort')),
         renderCyclesSection(state.quota, state, t, t('cycleTitleShort')),
-      ].join('\n');
+      ].filter(Boolean).join('\n');
     }
     return [
       engSwitchHtml,
@@ -1357,7 +1394,7 @@ export function renderStatsPane(state: AppState, t: Translator): string {
     localOverviewHtml,
     codexAuthed && state.quotaFailed ? `<p class="meta" style="padding:8px 14px;">${esc(t('quotaFailed'))}</p>` : '',
     hasQuota && state.quota ? [
-      renderQuotaSection(state.quota, state, t, state.lang, false),
+      renderQuotaSection(state.quota, state, t, state.lang, false, undefined, true),
       renderCyclesSection(state.quota, state, t),
     ].join('\n') : '',
   ].filter(Boolean).join('\n');

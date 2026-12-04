@@ -1,9 +1,11 @@
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import { createAdapterStreamState, getBackendAdapter } from '../backends/index.js';
+import { bindSessionToCodexAccount, loadCodexAccountsStore, markCodexAccountCooldown, selectCodexAccount } from './codex-accounts.js';
 import { ALLOWED_DSH_SESSION_MODES, loadRuntimeConfig } from './config.js';
 import { atomicWriteJson, atomicWriteText, readJsonSafe } from './fs-atomic.js';
 import { redactSecrets, resolveGatewaySecret, resolveRoute } from './gateways.js';
@@ -14,6 +16,7 @@ import {
   makeRunId,
   readHistoryRuns,
   readPendingRun,
+  type RunStartParams,
   RunStreamRecorder,
 } from './history.js';
 import {
@@ -25,15 +28,18 @@ import {
   resolveDataDir,
   resolvePluginRoot,
 } from './paths.js';
-import { readQuotaGuard, writeQuotaGuard } from './quota-guard.js';
-import { findResponsibilityRule, loadResponsibilities } from './responsibilities.js';
-import { buildBackendSpawnSpec, buildModernCliEnv, installOrUpgradeBackend, resolveBackendBinary } from './runtimes.js';
+import { readQuotaGuard, syncPoolQuotaGuard, writeQuotaGuard } from './quota-guard.js';
+import { quotaGuardPath } from './quota-state.js';
+import { findResponsibilityRule } from './responsibilities.js';
+import { resolveEffectiveScope } from './scopes.js';
+import { buildBackendSpawnSpec, buildModernCliEnv, installOrUpgradeBackend, resolveBackendBinary, resolveModernNodeAndNpm } from './runtimes.js';
 import { drainAfterExit, killProcessTree } from './subprocess.js';
 import { buildWaitCommand } from './wait-command.js';
 import type {
   BackendId,
   DshSessionMode,
   GatewayProtocol,
+  HistoryRecord,
   ReasoningEffort,
   ResponseMode,
   ResponsibilityConfig,
@@ -65,9 +71,13 @@ export interface ExecuteRequest {
   conversation_id?: string;
   title?: string;
   run_id?: string;
+  codex_account_id?: string;
 }
 
 export interface ExecutionResult {
+  codex_account_id?: string;
+  account_switched?: boolean;
+  previous_session_id?: string;
   success: boolean;
   run_id: string;
   status: RunStatus | 'not_found';
@@ -105,31 +115,9 @@ export interface ExecutionResult {
   resets_at?: string;
 }
 
-interface AsyncRunState {
-  responseMode: ResponseMode;
-  promise: Promise<ExecutionResult>;
-  result: ExecutionResult | null;
-  recorder: RunStreamRecorder;
-}
-
-const MAX_FINISHED_ASYNC_RUNS = 64;
-const activeAsyncRuns = new Map<string, AsyncRunState>();
-const finishedAsyncQueue: string[] = [];
-
-/** Return true if any background async run in this process has not finished yet. */
+/** Background runs are owned by detached workers, never by this process. */
 export function hasActiveAsyncRuns(): boolean {
-  for (const entry of activeAsyncRuns.values()) {
-    if (!entry.result) return true;
-  }
   return false;
-}
-
-function trackFinishedAsyncRun(runId: string): void {
-  finishedAsyncQueue.push(runId);
-  while (finishedAsyncQueue.length > MAX_FINISHED_ASYNC_RUNS) {
-    const oldest = finishedAsyncQueue.shift();
-    if (oldest) activeAsyncRuns.delete(oldest);
-  }
 }
 
 export function truncateSummaryText(text: string, responseMode: ResponseMode, eventsFile: string): {
@@ -164,9 +152,9 @@ function writeResultExtras(recorder: RunStreamRecorder, extras: Record<string, u
 }
 
 function parseQuotaResetMs(message: string, nowMs = Date.now()): number {
-  const match = /\btry\s+again\s+at\s+([0-9T:+-]+(?:\s*UTC)?)/i.exec(message);
+  const match = /\btry\s+again\s+at\s+(\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2}|\s*UTC)?)?)/i.exec(message);
   if (match && match[1]) {
-    const parsed = Date.parse(match[1].replace(' UTC', '+00:00'));
+    const parsed = Date.parse(match[1].replace(/\s*UTC$/i, 'Z').replace(' ', 'T'));
     if (Number.isFinite(parsed) && parsed > nowMs) return parsed;
   }
   return nowMs + 3_600_000;
@@ -176,11 +164,12 @@ function isRunCancelled(dataDir: string, runId: string): boolean {
   return existsSync(join(getActiveDirPath(dataDir), `${runId}.cancel`));
 }
 
-function registerActiveMarker(dataDir: string, runId: string, pid: number, startedAt: string): string {
+function registerActiveMarker(dataDir: string, runId: string, pid: number, startedAt: string,
+  accountRouting: RunStreamRecorder['accountRouting']): string {
   const activeDir = getActiveDirPath(dataDir);
   mkdirSync(activeDir, { recursive: true });
   const markerPath = join(activeDir, `${runId}.json`);
-  atomicWriteJson(markerPath, { run_id: runId, pid, owner_pid: process.pid, started_at: startedAt });
+  atomicWriteJson(markerPath, { run_id: runId, pid, owner_pid: process.pid, started_at: startedAt, ...accountRouting });
   return markerPath;
 }
 
@@ -269,7 +258,8 @@ export function prepareRunSetup(
   const dataDir = options.dataDir || resolveDataDir(env);
   const pluginRoot = options.pluginRoot || resolvePluginRoot(env);
   const config = loadRuntimeConfig({ dataDir, env });
-  const respConfig = loadResponsibilities(dataDir);
+  const scope = resolveEffectiveScope({ dataDir, conversationId: req.conversation_id || env.ANTIGRAVITY_CONVERSATION_ID, cd: req.cd });
+  const respConfig = scope.responsibilities;
   const responsibility = req.responsibility_id
     ? findResponsibilityRule(respConfig, req.responsibility_id)
     : undefined;
@@ -377,6 +367,7 @@ export function prepareRunSetup(
     pluginRoot,
     config,
     responsibility,
+    pinnedAccountId: req.codex_account_id || scope.codex_account_id,
     backend: route.backend,
     gateway: route.gateway,
     effectiveSandbox,
@@ -467,7 +458,7 @@ function buildRecoveryHint(
   };
 }
 
-async function prepareBackendProcess(req: ExecuteRequest, setup: ReturnType<typeof prepareRunSetup>) {
+async function prepareBackendProcess(req: ExecuteRequest, setup: ReturnType<typeof prepareRunSetup>, codexHomeOverride?: string) {
   const { dataDir, pluginRoot, env } = setup;
   let binInfo = resolveBackendBinary(setup.backend, { dataDir, pluginRoot, env });
   const disableAutoPull = env.AGY_HUB_DISABLE_AUTO_PULL === '1'
@@ -500,40 +491,97 @@ async function prepareBackendProcess(req: ExecuteRequest, setup: ReturnType<type
     reasoningEffort: setup.effectiveEffort,
     dshSessionMode: setup.effectiveDshSessionMode,
     baseEnv,
+    codexHomeOverride,
   });
 
-  const { args, stdinText } = adapter.buildCommand(
-    {
-      prompt: req.prompt,
-      cd: req.cd.trim(),
-      bin: binInfo.bin,
-      sandbox: setup.reportedSandbox,
-      sessionId: String(req.session_id || '').trim(),
-      model: setup.effectiveModel,
-      reasoningEffort: setup.effectiveEffort,
-      reasoningSummary: setup.config.reasoning_summary,
-      skipGitRepoCheck: req.skip_git_repo_check !== false,
-      yolo: Boolean(req.yolo && setup.reportedSandbox === 'danger-full-access'),
-      image: req.image || [],
-      gateway: setup.gateway,
-      secret,
-    },
-    prepared,
-  );
+  try {
+    const { args, stdinText } = adapter.buildCommand(
+      {
+        prompt: req.prompt,
+        cd: req.cd.trim(),
+        bin: binInfo.bin,
+        sandbox: setup.reportedSandbox,
+        sessionId: String(req.session_id || '').trim(),
+        model: setup.effectiveModel,
+        reasoningEffort: setup.effectiveEffort,
+        reasoningSummary: setup.config.reasoning_summary,
+        skipGitRepoCheck: req.skip_git_repo_check !== false,
+        yolo: Boolean(req.yolo && setup.reportedSandbox === 'danger-full-access'),
+        image: req.image || [],
+        gateway: setup.gateway,
+        secret,
+      },
+      prepared,
+    );
 
-  const spec = buildBackendSpawnSpec(binInfo.bin, args, {
+    const spec = buildBackendSpawnSpec(binInfo.bin, args, {
+      backend: setup.backend,
+      source: binInfo.source,
+      dataDir,
+      pluginRoot,
+      env: prepared.env,
+    });
+    return { adapter, prepared, stdinText, spec };
+  } catch (err) {
+    if (prepared.patchFilePath) removeRunFile(prepared.patchFilePath);
+    throw err;
+  }
+}
+
+async function launchDetachedWorker(
+  req: ExecuteRequest,
+  setup: ReturnType<typeof prepareRunSetup>,
+  pending: HistoryRecord,
+): Promise<void> {
+  const { pluginRoot, dataDir, env } = setup;
+  const installedCli = join(pluginRoot, 'dist', 'cli.mjs');
+  const cliPath = existsSync(installedCli) ? installedCli : resolve(dirname(fileURLToPath(import.meta.url)), '..', 'cli.mjs');
+  const resolvedNode = resolveModernNodeAndNpm(pluginRoot, dataDir);
+  const childEnv: NodeJS.ProcessEnv = { ...env, AGY_HUB_DATA_DIR: dataDir, AGY_HUB_PLUGIN_ROOT: pluginRoot };
+  if (resolvedNode.isElectron) childEnv.ELECTRON_RUN_AS_NODE = '1';
+  else delete childEnv.ELECTRON_RUN_AS_NODE;
+  const payload = JSON.stringify({
+    ...req,
     backend: setup.backend,
-    source: binInfo.source,
-    dataDir,
-    pluginRoot,
-    env: prepared.env,
+    gateway_id: setup.gateway.id,
+    sandbox: setup.effectiveSandbox,
+    yolo: Boolean(req.yolo && setup.reportedSandbox === 'danger-full-access'),
+    model: setup.effectiveModel,
+    reasoning_effort: setup.effectiveEffort,
+    dsh_session_mode: setup.effectiveDshSessionMode,
+    overrides_applied: setup.overridesApplied,
   });
-  return { adapter, prepared, stdinText, spec };
+  const child = spawn(resolvedNode.nodeBin, [cliPath, 'worker'], {
+    cwd: pluginRoot, detached: true, windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'], env: childEnv,
+  });
+  child.once('exit', (code, signal) => {
+    try {
+      const path = join(getPendingDirPath(dataDir), pending.run_id + '.json');
+      if (!existsSync(path) && (code === 0 || !existsSync(dataDir))) return;
+      if (readHistoryRuns(dataDir).some(run => run.run_id === pending.run_id)) {
+        removeRunFile(path);
+      } else {
+        atomicWriteJson(path, {
+          ...pending, status: 'error', finished_at: new Date().toISOString(),
+          error: `Agy Hub worker exited before recording the run (${code ?? signal}).`,
+        });
+      }
+    } catch (err) {
+      console.error('Failed to finalize Agy Hub worker startup:', err);
+    }
+  });
+  await new Promise<void>((resolveWrite, reject) => {
+    child.once('error', reject);
+    child.stdin.once('error', reject);
+    child.once('spawn', () => {
+      child.stdin.end(payload, 'utf8', (err?: Error | null) => err ? reject(err) : resolveWrite());
+    });
+  }).finally(() => child.unref());
 }
 
 async function runProcessExecution(
   req: ExecuteRequest,
-  options: { dataDir?: string; pluginRoot?: string; env?: NodeJS.ProcessEnv; background?: boolean; signal?: AbortSignal } = {},
+  options: { dataDir?: string; pluginRoot?: string; env?: NodeJS.ProcessEnv; background?: boolean; signal?: AbortSignal; parentOverrides?: string[] } = {},
 ): Promise<ExecutionResult> {
   const env = options.env || process.env;
   const dataDir = options.dataDir || resolveDataDir(env);
@@ -543,24 +591,51 @@ async function runProcessExecution(
   const runId = req.run_id ? assertSafeRunId(req.run_id) : makeRunId();
   const recorder = new RunStreamRecorder({ dataDir, runId });
   const artifactPaths = { events_path: recorder.eventsPath, final_output_path: getRunFinalOutputPath(dataDir, runId) };
-  if (req.run_id) {
+  if (req.run_id && options.background) {
+    if (existsSync(recorder.eventsPath) || existsSync(join(getPendingDirPath(dataDir), runId + '.json'))) {
+      throw new Error(`Run already exists: ${runId}`);
+    }
+  } else if (req.run_id) {
     recorder.openEvents(true);
   }
 
   const mode = process.platform === 'win32' ? 'windows' : 'posix';
-  const resolvedSource = resolveCallSource(req.source, req.prompt);
+  const prompt = typeof req.prompt === 'string' ? req.prompt : '';
+  const resolvedSource = resolveCallSource(req.source, prompt);
   const conversationId = String(req.conversation_id || env.ANTIGRAVITY_CONVERSATION_ID || '').trim();
   const cleanedSession = String(req.session_id || '').trim();
-  const cdStr = String(req.cd || '').trim();
+  const cdStr = typeof req.cd === 'string' ? req.cd.trim() : '';
 
+  let selection: ReturnType<typeof selectCodexAccount> | undefined;
+  let enabledCount = 0;
+  let poolGuard: ReturnType<typeof syncPoolQuotaGuard> = null;
   let setup: ReturnType<typeof prepareRunSetup>;
   try {
     setup = prepareRunSetup(req, { dataDir, pluginRoot, env });
+    if (options.parentOverrides) {
+      // The detached parent already applied role and model settings, including empty defaults.
+      setup.effectiveModel = req.model ?? '';
+      setup.effectiveEffort = req.reasoning_effort ?? '';
+      setup.effectiveDshSessionMode = req.dsh_session_mode ?? undefined;
+      setup.overridesApplied = options.parentOverrides;
+    }
+    if (setup.backend === 'codex' && setup.gateway.protocol === 'native-oauth' && !env.CODEX_HOME?.trim()) {
+      const routing = { pinnedAccountId: setup.pinnedAccountId, sessionId: cleanedSession };
+      selection = selectCodexAccount(dataDir, routing);
+      if (!selection.poolEmpty && !selection.noAccountsConfigured) {
+        enabledCount = loadCodexAccountsStore(dataDir).accounts.filter(account => account.enabled).length;
+        if (!selection.account || existsSync(quotaGuardPath(dataDir))) {
+          poolGuard = syncPoolQuotaGuard(dataDir, pluginRoot);
+          // An import or quota reset can make an account available between these two snapshots.
+          if (!poolGuard && !selection.account) selection = selectCodexAccount(dataDir, routing);
+        }
+      }
+    }
   } catch (err) {
     const errMsg = redactSecrets((err as Error).message, dataDir);
     recorder.start({
       responseMode,
-      prompt: req.prompt,
+      prompt,
       cd: cdStr,
       source: resolvedSource,
       backend: (req.backend === 'dsh' ? 'dsh' : 'codex'),
@@ -576,15 +651,16 @@ async function runProcessExecution(
       conversationId,
       title: req.title,
     });
-    recorder.finish({ status: 'error', sessionId: cleanedSession, error: errMsg });
-    recorder.close();
-    cleanupRunMarkers(dataDir, recorder.runId);
     const hintInfo = buildRecoveryHint(errMsg, {
       status: 'error',
       backend: req.backend === 'dsh' ? 'dsh' : 'codex',
       sessionId: cleanedSession,
       eventsFile: recorder.eventsFile,
     });
+    writeResultExtras(recorder, hintInfo);
+    recorder.finish({ status: 'error', sessionId: cleanedSession, error: errMsg });
+    recorder.close();
+    cleanupRunMarkers(dataDir, recorder.runId);
     return {
       success: false,
       run_id: recorder.runId,
@@ -600,9 +676,19 @@ async function runProcessExecution(
     };
   }
 
-  recorder.start({
+  let currentAccount = selection?.account;
+  let effectiveSessionId = cleanedSession;
+  if (currentAccount) {
+    recorder.accountRouting.codex_account_id = currentAccount.id;
+    if (selection?.stickyExhausted) {
+      recorder.accountRouting.account_switched = true;
+      recorder.accountRouting.previous_session_id = cleanedSession;
+      effectiveSessionId = '';
+    }
+  }
+  const startParams: RunStartParams = {
     responseMode,
-    prompt: req.prompt,
+    prompt,
     cd: cdStr,
     source: resolvedSource,
     backend: setup.backend,
@@ -614,11 +700,13 @@ async function runProcessExecution(
     model: setup.effectiveModel,
     reasoningEffort: setup.effectiveEffort,
     sandbox: setup.reportedSandbox,
-    parentSessionId: cleanedSession,
-    isContinuation: Boolean(cleanedSession),
+    parentSessionId: effectiveSessionId,
+    isContinuation: Boolean(effectiveSessionId),
     conversationId,
     title: req.title,
-  });
+  };
+  const pending = options.background ? recorder.stage(startParams) : undefined;
+  if (!pending) recorder.start(startParams);
 
   const dshExposedModels = setup.backend === 'dsh' && setup.gateway.protocol !== 'native-oauth'
     ? [...new Set(
@@ -633,11 +721,12 @@ async function runProcessExecution(
     status: RunStatus = 'error',
     extra: Partial<ExecutionResult> = {},
   ): ExecutionResult => {
+    if (!recorder.started) recorder.start(startParams);
     const safeError = redactSecrets(error, dataDir);
     const hintInfo = buildRecoveryHint(safeError, {
       status,
       backend: setup.backend,
-      sessionId: extra.SESSION_ID || cleanedSession,
+      sessionId: extra.SESSION_ID || effectiveSessionId,
       eventsFile: recorder.eventsFile,
       exposedModels: dshExposedModels,
       defaultModel: setup.gateway.default_model || dshExposedModels[0],
@@ -650,12 +739,13 @@ async function runProcessExecution(
     if (setup.overridesApplied.length) {
       earlyExtras.overrides_applied = setup.overridesApplied;
     }
-    writeResultExtras(recorder, earlyExtras);
+    writeResultExtras(recorder, { ...earlyExtras, ...recorder.accountRouting });
     recorder.finish({
       status,
-      sessionId: extra.SESSION_ID || cleanedSession,
+      sessionId: extra.SESSION_ID || effectiveSessionId,
       changedFiles: extra.changed_files || [],
       summary: extra.agent_messages || '',
+      ...(recorder.accountRouting.account_switched ? { finalOutput: extra.agent_messages || '' } : {}),
       error: safeError,
     });
     recorder.close();
@@ -684,65 +774,94 @@ async function runProcessExecution(
       title: recorder.title,
       title_source: recorder.titleSource,
       ...(setup.overridesApplied.length ? { overrides_applied: setup.overridesApplied } : {}),
+      ...recorder.accountRouting,
       ...extra,
     };
   };
 
-  if (!String(req.prompt || '').trim()) {
-    return makeFailure('`PROMPT` must be a non-empty task description.');
-  }
-  if (!cdStr) {
-    return makeFailure('`cd` must be a non-empty directory path.');
-  }
-  if (!existsSync(cdStr) || !statSync(cdStr).isDirectory()) {
-    return makeFailure(`Workspace directory does not exist or is not a directory: ${cdStr}`);
-  }
-
-  if (setup.backend === 'codex' && setup.gateway.protocol === 'native-oauth') {
-    const guard = readQuotaGuard(dataDir);
-    if (guard) {
-      const resetIso = new Date(guard.resets_at).toISOString();
-      const local = new Date(guard.resets_at).toLocaleString();
-      return makeFailure(
-        `Codex 订阅额度已耗尽，预计 ${local} 重置。native-oauth 委派已暂停。`,
-        'error',
-        { quota_exhausted: true, resets_at: resetIso },
-      );
-    }
-  }
-
-  if (setup.config.engine_enabled && setup.config.engine_enabled[setup.backend] === false) {
-    return makeFailure(`Engine "${setup.backend}" is currently disabled in Agy Hub settings.`);
-  }
-
-  if (setup.backend === 'dsh' && setup.gateway.protocol !== 'native-oauth') {
-    if (dshExposedModels.length > 0 && setup.effectiveModel && !dshExposedModels.includes(setup.effectiveModel)) {
-      const defaultHint = setup.gateway.default_model || dshExposedModels[0];
-      return makeFailure(
-        `Model "${setup.effectiveModel}" is not exposed on DSH gateway "${setup.gateway.name}" (${setup.gateway.id}). Exposed models: ${dshExposedModels.join(', ')} (or omit \`model\` to use default "${defaultHint}").`,
-      );
-    }
-  }
-
   const cancelledFailure = () => makeFailure('Run cancelled by user.', 'cancelled', { cancelled: true });
-  if (options.signal?.aborted || isRunCancelled(dataDir, recorder.runId)) return cancelledFailure();
   let launch: Awaited<ReturnType<typeof prepareBackendProcess>>;
   try {
-    launch = await prepareBackendProcess(req, setup);
+    if (!prompt.trim()) {
+      return makeFailure('`PROMPT` must be a non-empty task description.');
+    }
+    if (!cdStr) {
+      return makeFailure('`cd` must be a non-empty directory path.');
+    }
+    if (!statSync(cdStr, { throwIfNoEntry: false })?.isDirectory()) {
+      return makeFailure(`Workspace directory does not exist or is not a directory: ${cdStr}`);
+    }
+
+    if (setup.backend === 'codex' && setup.gateway.protocol === 'native-oauth') {
+      if (selection?.noAccountsConfigured) {
+        return makeFailure('No Codex accounts configured in pool. Add or import an account in Agy Hub -> Engines.');
+      }
+      const guard = selection && !selection.poolEmpty ? poolGuard : readQuotaGuard(dataDir);
+      const applicableGuard = !env.CODEX_HOME?.trim() || guard?.source === 'mcp' ? guard : null;
+      const resetsAt = applicableGuard?.resets_at ?? (selection && !selection.poolEmpty && !currentAccount ? selection.earliest_resets_at : null);
+      if (resetsAt) {
+        const resetIso = new Date(resetsAt).toISOString();
+        if (selection && !selection.poolEmpty && enabledCount === 0) {
+          return makeFailure('No Codex accounts are enabled.', 'error', { quota_exhausted: true, resets_at: resetIso });
+        }
+        const local = new Date(resetsAt).toLocaleString();
+        return makeFailure(
+          `Codex 订阅额度已耗尽，预计 ${local} 重置。native-oauth 委派已暂停。`,
+          'error',
+          { quota_exhausted: true, resets_at: resetIso },
+        );
+      }
+    }
+
+    if (setup.config.engine_enabled && setup.config.engine_enabled[setup.backend] === false) {
+      return makeFailure(`Engine "${setup.backend}" is currently disabled in Agy Hub settings.`);
+    }
+
+    if (setup.backend === 'dsh' && setup.gateway.protocol !== 'native-oauth') {
+      if (dshExposedModels.length > 0 && setup.effectiveModel && !dshExposedModels.includes(setup.effectiveModel)) {
+        const defaultHint = setup.gateway.default_model || dshExposedModels[0];
+        return makeFailure(
+          `Model "${setup.effectiveModel}" is not exposed on DSH gateway "${setup.gateway.name}" (${setup.gateway.id}). Exposed models: ${dshExposedModels.join(', ')} (or omit \`model\` to use default "${defaultHint}").`,
+        );
+      }
+    }
+
+    if (options.signal?.aborted || isRunCancelled(dataDir, recorder.runId)) return cancelledFailure();
+    launch = await prepareBackendProcess({ ...req, session_id: effectiveSessionId }, setup, currentAccount ? selection?.homeDir : undefined);
   } catch (err) {
     return makeFailure((err as Error).message);
   }
-  const { adapter, prepared, stdinText, spec } = launch;
+  if (pending) {
+    if (launch.prepared.patchFilePath) removeRunFile(launch.prepared.patchFilePath);
+    try {
+      await launchDetachedWorker({ ...req, run_id: runId, cd: resolve(cdStr), source: resolvedSource, response_mode: responseMode }, setup, pending);
+    } catch (err) {
+      return makeFailure((err as Error).message);
+    }
+    return {
+      success: true, run_id: runId, status: 'running',
+      backend: setup.backend, gateway_id: setup.gateway.id, protocol: setup.gateway.protocol,
+      ...(setup.effectiveDshSessionMode ? { dsh_session_mode: setup.effectiveDshSessionMode } : {}),
+      ...(pending.responsibility_id ? { responsibility_id: pending.responsibility_id } : {}),
+      ...recorder.accountRouting,
+      SESSION_ID: effectiveSessionId, events_file: recorder.eventsFile, ...artifactPaths,
+      model: setup.effectiveModel, reasoning_effort: setup.effectiveEffort, mode, sandbox: setup.reportedSandbox,
+      source: resolvedSource, title: recorder.title, title_source: recorder.titleSource,
+      latest_activity: 'Started in background', wait_command: buildWaitCommand(runId, dataDir, pluginRoot),
+    };
+  }
 
-  const execPromise = (async (): Promise<ExecutionResult> => {
-    const gitBefore = setup.reportedSandbox === 'read-only' ? null : await captureGitSnapshot(cdStr);
-    if (options.signal?.aborted || isRunCancelled(dataDir, recorder.runId)) return cancelledFailure();
+  async function runAttempt() {
+    const { adapter, prepared, stdinText, spec } = launch;
+    const redact = (value: string) => redactSecrets(value, dataDir, prepared.secrets);
     let timedOut = false;
     let cancelled = false;
     let timeoutElapsedMs = 0;
     let spawnErr = '';
     let exitCode: number | null = null;
-    let resolvedSessionId = cleanedSession;
+    let resolvedSessionId = effectiveSessionId;
+    let sessionConfirmed = false;
+    let hadAttemptSideEffects = false;
     let completedTurn = false;
     const allMessages: string[] = [];
     const finalMessages: string[] = [];
@@ -750,6 +869,13 @@ async function runProcessExecution(
     const errors: string[] = [];
     const stderrLines: string[] = [];
     const streamState = createAdapterStreamState();
+
+    function confirmSession(id: string) {
+      if (!id || (sessionConfirmed && id === resolvedSessionId)) return;
+      resolvedSessionId = id;
+      sessionConfirmed = true;
+      if (currentAccount) bindSessionToCodexAccount(dataDir, id, currentAccount.id);
+    }
 
     await new Promise<void>((resolveChild) => {
       let child;
@@ -769,7 +895,7 @@ async function runProcessExecution(
 
       if (child.pid) {
         try {
-          registerActiveMarker(dataDir, recorder.runId, child.pid, recorder.startedAt);
+          registerActiveMarker(dataDir, recorder.runId, child.pid, recorder.startedAt, recorder.accountRouting);
         } catch (err) {
           spawnErr = (err as Error).message;
           killProcessTree(child.pid);
@@ -828,38 +954,45 @@ async function runProcessExecution(
 
       rlOut.on('line', (rawLine) => {
         if (rawLine.trim()) touchActivity();
-        const safeLine = redactSecrets(rawLine, dataDir, prepared.secrets);
-        const parsed = adapter.parseStreamLine(safeLine, streamState);
+        const parsed = adapter.parseStreamLine(rawLine, streamState);
         if (parsed.completed) completedTurn = true;
-        if (parsed.sessionId) resolvedSessionId = parsed.sessionId;
+        if (parsed.sessionId) {
+          try { confirmSession(redact(parsed.sessionId)); }
+          catch (err) { spawnErr = (err as Error).message; killProcessTree(child.pid); }
+        }
         if (parsed.usage) recorder.addUsage(parsed.usage);
         if (parsed.finalOutput !== undefined) explicitFinalOutput = parsed.finalOutput;
         for (const msg of parsed.finalMessages) {
           finalMessages.push(msg);
         }
         for (const errText of parsed.errors) {
-          errors.push(errText);
+          errors.push(redact(errText));
         }
         for (const ev of parsed.events) {
+          if (setup.reportedSandbox !== 'read-only' &&
+            (ev.kind === 'command' || ev.kind === 'command_output' || ev.raw_type === 'item.completed:file_change')) {
+            hadAttemptSideEffects = true;
+          }
           if (req.return_all_messages && ev.kind === 'message' && ev.text) allMessages.push(ev.text);
           if (ev.advance_phase) {
             recorder.advancePhase();
           }
+          const text = redact(ev.text || '');
           recorder.emitEvent({
             kind: ev.kind,
-            title: ev.title,
-            text: ev.text ? redactSecrets(ev.text, dataDir, prepared.secrets) : '',
-            command: ev.command ? redactSecrets(ev.command, dataDir, prepared.secrets) : '',
+            title: ev.title && redact(ev.title),
+            text: ev.kind === 'command_output' && text.length > 8000 ? text.slice(0, 8000) + '\n... [truncated]' : text,
+            command: redact(ev.command || ''),
             exit_code: ev.exit_code ?? null,
             duration_ms: ev.duration_ms ?? 0,
-            raw_type: ev.raw_type,
+            raw_type: ev.raw_type && redact(ev.raw_type),
             is_final_message: ev.is_final_message,
           });
         }
       });
 
       rlErr.on('line', (rawLine) => {
-        const safeLine = redactSecrets(rawLine, dataDir, prepared.secrets).trim();
+        const safeLine = redact(rawLine).trim();
         if (safeLine) {
           touchActivity();
           stderrLines.push(safeLine);
@@ -885,13 +1018,10 @@ async function runProcessExecution(
       });
     });
 
-    if (!timedOut && isRunCancelled(dataDir, recorder.runId)) {
+    if (!timedOut && (options.signal?.aborted || isRunCancelled(dataDir, recorder.runId))) {
       cancelled = true;
     }
 
-    const changedFiles = gitBefore
-      ? diffGitSnapshots(gitBefore, await captureGitSnapshot(cdStr), cdStr)
-      : [];
     const combinedMessages = explicitFinalOutput ?? finalMessages.join('\n\n');
     const combinedErrors = Array.from(new Set([...errors, ...stderrLines].filter(Boolean)))
       .join('\n');
@@ -924,9 +1054,61 @@ async function runProcessExecution(
       errorMsg = combinedErrors || `${setup.backend} exited without a response or a completed turn.`;
     }
 
+    if (completedTurn || success) confirmSession(resolvedSessionId);
+    return { status, success, errorMsg, timedOut, cancelled, resolvedSessionId, hadAttemptSideEffects, combinedMessages, allMessages };
+  }
+
+  const execPromise = (async (): Promise<ExecutionResult> => {
+    const gitBefore = setup.reportedSandbox === 'read-only' ? null : await captureGitSnapshot(cdStr);
+    if (options.signal?.aborted || isRunCancelled(dataDir, recorder.runId)) return cancelledFailure();
+    const triedAccountIds = new Set<string>();
+    const maxAttempts = Math.max(1, enabledCount);
+    let outcome = await runAttempt();
+    let poolReset: number | null = null;
+    let stoppedAfterSideEffects = false;
+    while (currentAccount && outcome.status === 'error' && QUOTA_ERROR_RE.test(outcome.errorMsg)) {
+      const reason = outcome.errorMsg;
+      markCodexAccountCooldown(dataDir, currentAccount.id, parseQuotaResetMs(reason), reason.slice(0, 200));
+      poolReset = syncPoolQuotaGuard(dataDir, pluginRoot, Date.now(), 'mcp')?.resets_at ?? null;
+      if (outcome.hadAttemptSideEffects) {
+        stoppedAfterSideEffects = true;
+        break;
+      }
+      if (options.signal?.aborted || isRunCancelled(dataDir, recorder.runId)) return cancelledFailure();
+      triedAccountIds.add(currentAccount.id);
+      if (triedAccountIds.size >= maxAttempts) break;
+      const next = selectCodexAccount(dataDir, { excludeIds: triedAccountIds });
+      if (!next.account) break;
+      poolReset = null;
+      recorder.accountRouting.account_switched = true;
+      if (cleanedSession) recorder.accountRouting.previous_session_id = cleanedSession;
+      effectiveSessionId = '';
+      recorder.parentSessionId = '';
+      recorder.isContinuation = false;
+      recorder.emitEvent({
+        kind: 'reconnect', title: 'Switching Codex account',
+        text: 'Codex account ' + (currentAccount.label || currentAccount.id) + ' hit quota limit; switching to '
+          + (next.account.label || next.account.id) + '...',
+      });
+      currentAccount = next.account;
+      recorder.accountRouting.codex_account_id = currentAccount.id;
+      launch = await prepareBackendProcess({ ...req, session_id: effectiveSessionId }, setup, next.homeDir);
+      if (options.signal?.aborted || isRunCancelled(dataDir, recorder.runId)) return cancelledFailure();
+      outcome = await runAttempt();
+    }
+    const { status, success, errorMsg, timedOut, cancelled, resolvedSessionId, combinedMessages, allMessages } = outcome;
+    const { prepared } = launch;
+    const quotaExtras = {
+      ...(poolReset || stoppedAfterSideEffects ? { quota_exhausted: true } : {}),
+      ...(poolReset ? { resets_at: new Date(poolReset).toISOString() } : {}),
+    };
+    const changedFiles = gitBefore
+      ? diffGitSnapshots(gitBefore, await captureGitSnapshot(cdStr), cdStr)
+      : [];
+
     // Auto-engage Codex native quota guard if native-oauth hit usage limit
     if (
-      !success
+      !currentAccount && !success
       && setup.backend === 'codex'
       && setup.gateway.protocol === 'native-oauth'
       && QUOTA_ERROR_RE.test(errorMsg)
@@ -946,7 +1128,10 @@ async function runProcessExecution(
 
     const safeAgentMsg = redactSecrets(combinedMessages, dataDir, prepared.secrets);
     const safeErrorMsg = redactSecrets(errorMsg, dataDir, prepared.secrets);
-    const hintInfo = !success
+    const hintInfo = stoppedAfterSideEffects ? {
+      retryable: true,
+      recovery_hint: 'The account was marked in cooldown after partial workspace side effects. Inspect the workspace state before retrying on the next healthy account.',
+    } : !success
       ? buildRecoveryHint(safeErrorMsg, {
           status,
           backend: setup.backend,
@@ -957,7 +1142,7 @@ async function runProcessExecution(
         })
       : null;
 
-    const extras: Record<string, unknown> = {};
+    const extras: Record<string, unknown> = { ...recorder.accountRouting, ...quotaExtras };
     if (req.return_all_messages) {
       extras.all_messages = allMessages.map((m) => redactSecrets(m, dataDir, prepared.secrets));
     }
@@ -983,6 +1168,8 @@ async function runProcessExecution(
     cleanupRunMarkers(dataDir, recorder.runId);
 
     const finalResult: ExecutionResult = {
+      ...recorder.accountRouting,
+      ...quotaExtras,
       success,
       run_id: recorder.runId,
       status,
@@ -1014,54 +1201,15 @@ async function runProcessExecution(
 
     return finalResult;
   })().catch((err: Error) => makeFailure(err.message)).finally(() => {
-    if (prepared.patchFilePath) removeRunFile(prepared.patchFilePath);
+    if (launch.prepared.patchFilePath) removeRunFile(launch.prepared.patchFilePath);
   });
-
-  if (options.background) {
-    const state: AsyncRunState = {
-      responseMode,
-      promise: execPromise,
-      result: null,
-      recorder,
-    };
-    activeAsyncRuns.set(recorder.eventsPath, state);
-    execPromise.then((res) => {
-      state.result = res;
-      trackFinishedAsyncRun(recorder.eventsPath);
-    }, () => {
-      // Persistence itself failed. Waiters on this promise receive that failure.
-      activeAsyncRuns.delete(recorder.eventsPath);
-    });
-
-    return {
-      success: true,
-      run_id: recorder.runId,
-      status: 'running',
-      backend: setup.backend,
-      gateway_id: setup.gateway.id,
-      protocol: setup.gateway.protocol,
-      ...(setup.effectiveDshSessionMode ? { dsh_session_mode: setup.effectiveDshSessionMode } : {}),
-      ...(setup.responsibility?.id ? { responsibility_id: setup.responsibility.id } : {}),
-      SESSION_ID: cleanedSession,
-      events_file: recorder.eventsFile,
-      ...artifactPaths,
-      model: setup.effectiveModel,
-      reasoning_effort: setup.effectiveEffort,
-      mode,
-      sandbox: setup.reportedSandbox,
-      source: resolvedSource,
-      title: recorder.title,
-      title_source: recorder.titleSource,
-      latest_activity: 'Started in background',
-    };
-  }
 
   return applyResponseMode(await execPromise, responseMode);
 }
 
 export async function executeRun(
   req: ExecuteRequest,
-  options: { dataDir?: string; pluginRoot?: string; env?: NodeJS.ProcessEnv; signal?: AbortSignal } = {},
+  options: { dataDir?: string; pluginRoot?: string; env?: NodeJS.ProcessEnv; signal?: AbortSignal; parentOverrides?: string[] } = {},
 ): Promise<ExecutionResult> {
   return runProcessExecution(req, { ...options, background: false });
 }
@@ -1070,11 +1218,7 @@ export async function startRunBackground(
   req: ExecuteRequest,
   options: { dataDir?: string; pluginRoot?: string; env?: NodeJS.ProcessEnv } = {},
 ): Promise<ExecutionResult> {
-  const result = await runProcessExecution(req, { ...options, background: true });
-  if (result.status !== 'running') return result;
-  const dataDir = options.dataDir || resolveDataDir(options.env);
-  const pluginRoot = options.pluginRoot || resolvePluginRoot(options.env);
-  return { ...result, wait_command: buildWaitCommand(result.run_id, dataDir, pluginRoot) };
+  return runProcessExecution(req, { ...options, background: true });
 }
 
 function readLatestActivityLine(eventsPath: string): string {
@@ -1109,39 +1253,10 @@ export async function waitForRun(
   const safeId = assertSafeRunId(runId);
   const dataDir = options.dataDir || resolveDataDir(options.env);
   const clampedWaitMs = Math.max(100, Math.min(1800, Number(waitSeconds) || 120) * 1000);
-  const pollMs = Math.max(50, options.pollIntervalMs ?? 250);
+  const pollMs = Math.max(50, options.pollIntervalMs ?? 100);
 
   const eventsPath = getRunEventsFilePath(dataDir, safeId);
   const artifactPaths = { events_path: eventsPath, final_output_path: getRunFinalOutputPath(dataDir, safeId) };
-  const memState = activeAsyncRuns.get(eventsPath);
-  if (memState) {
-    const responseMode = options.responseMode ?? memState.responseMode;
-    if (memState.result) {
-      return applyResponseMode(memState.result, responseMode);
-    }
-    const timer = new AbortController();
-    const stopWaiting = () => timer.abort();
-    options.signal?.addEventListener('abort', stopWaiting, { once: true });
-    const raced = await Promise.race([
-      memState.promise,
-      delay(clampedWaitMs, 'timeout' as const, { signal: timer.signal }),
-    ]).finally(() => {
-      timer.abort();
-      options.signal?.removeEventListener('abort', stopWaiting);
-    });
-    if (raced !== 'timeout') {
-      return applyResponseMode(raced, responseMode);
-    }
-    return {
-      success: true,
-      run_id: safeId,
-      status: 'running',
-      elapsed_ms: Math.max(0, Math.round(performance.now() - memState.recorder.startedMono)),
-      latest_activity: readLatestActivityLine(memState.recorder.eventsPath),
-      events_file: memState.recorder.eventsFile,
-      ...artifactPaths,
-    };
-  }
 
   const deadline = Date.now() + clampedWaitMs;
   const activePath = join(getActiveDirPath(dataDir), `${safeId}.json`);
@@ -1150,7 +1265,7 @@ export async function waitForRun(
   while (true) {
     // Read the staging record first so its removal cannot race publication to history.
     const pending = readPendingRun(dataDir, safeId);
-    const active = readJsonSafe<{ started_at?: string }>(activePath);
+    const active = readJsonSafe<RunStreamRecorder['accountRouting'] & { started_at?: string }>(activePath);
     let record = readHistoryRuns(dataDir).find((r) => r.run_id === safeId) || pending;
     if (record?.status === 'running') {
       timeoutSeconds ??= loadRuntimeConfig({ dataDir, env: options.env, includeToml: false }).timeout_seconds;
@@ -1186,7 +1301,11 @@ export async function waitForRun(
         backend: record.backend,
         gateway_id: record.gateway_id,
         protocol: record.protocol,
+        ...(record.dsh_session_mode ? { dsh_session_mode: record.dsh_session_mode } : {}),
         ...(record.responsibility_id ? { responsibility_id: record.responsibility_id } : {}),
+        ...(record.codex_account_id ? { codex_account_id: record.codex_account_id } : {}),
+        ...(record.account_switched ? { account_switched: true } : {}),
+        ...(record.previous_session_id ? { previous_session_id: record.previous_session_id } : {}),
         SESSION_ID: record.session_id,
         agent_messages: record.summary,
         changed_files: record.changed_files,
@@ -1224,10 +1343,14 @@ export async function waitForRun(
 
     if (Date.now() >= deadline) {
       const startedMs = Date.parse(active?.started_at || record?.timestamp || '') || Date.now();
+      const routing = active?.codex_account_id ? active : record;
       return {
         success: true,
         run_id: safeId,
         status: 'running',
+        ...(routing?.codex_account_id ? { codex_account_id: routing.codex_account_id } : {}),
+        ...(routing?.account_switched ? { account_switched: true } : {}),
+        ...(routing?.previous_session_id ? { previous_session_id: routing.previous_session_id } : {}),
         elapsed_ms: Math.max(0, Date.now() - startedMs),
         latest_activity: readLatestActivityLine(eventsPath),
         events_file: `runs/${safeId}.jsonl`,

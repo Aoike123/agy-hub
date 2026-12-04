@@ -601,11 +601,9 @@ export function compileAgentsRoutingBlock(config: ResponsibilityConfig, _dataDir
   const baselineCallout = '> **Execution Baseline**: Route by task nature (never rigid paths) · minimal edits (avoid unsolicited refactors or extra abstraction layers) · **risk-targeted tests only**: skip unit tests for pure UI/config/docs (close with typecheck, build, and live smoke); add 1 minimal Red->Green behavior test for non-obvious bugs or core/state/concurrency changes; avoid over-mocking, testing internals, or relaxing existing assertions; fail fast via `typecheck/lint -> affected tests -> build` with concise output (`--only-failures`); run narrow checks in inner loop, full fast suite once at handoff or shared-core changes, and avoid slow E2E/live paid API tests unless requested; parallel workers run only assigned local checks while the main assistant runs cross-module/full and live verification after merging; report unrelated pre-existing failures without out-of-scope edits · pause and report root cause plus options after 2 blocked/rework rounds.';
   const priorityCallout = usagePriority === 'antigravity'
     ? '> **Temporary Usage Priority: Antigravity Main Assistant**. When neither the call nor matched rule specifies an engine, prefer handling routine development, edits, and debugging in the main assistant.'
-    : usagePriority === 'codex'
-      ? '> **Temporary Usage Priority: Codex**. When neither the call nor matched rule specifies an engine, prefer routing backend, refactoring, debugging, and review tasks to `codex`.'
-      : usagePriority === 'dsh'
-        ? '> **Temporary Usage Priority: DSH**. When neither the call nor matched rule specifies an engine, prefer routing background, research, and routine implementation tasks to `dsh`.'
-        : '';
+    : usagePriority === 'codex' || usagePriority === 'dsh'
+      ? `> **Usage Priority Override: ${usagePriority === 'codex' ? 'Codex' : 'DSH'}**. Overrides routine \`antigravity\` rules (e.g. \`main-daily\`) for backend/core implementation, cross-module refactoring, bug root-cause investigation, read-only codebase audits, and diff review—dispatch these via \`delegate_start\` with \`backend="${usagePriority}"\` (using \`sandbox="read-only"\` for read-only investigation/planning). Explicit \`backend="${usagePriority === 'codex' ? 'dsh' : 'codex'}"\`/gateway/model calls and pure UI visual layout, live browser verification, or trivial one-line edits remain honored on their respective owners.`
+      : '';
   const fallbackLabel = config.fallback_owner === 'subagent' ? 'concurrent engine subagent' : 'Antigravity main assistant';
   const dispatchCallout = `> **Dispatch Contract**: Honor explicit \`backend\` and role assignments; prefer \`delegate_start\` (uppercase \`PROMPT\`, absolute \`cd\`, \`responsibility_id\`) for tasks matching an external-engine role, leaving small straightforward tweaks and unmatched tasks on ${fallbackLabel}. Write concise English \`PROMPT\`s using precise engineering terms (\`concurrency race\`, \`state consistency\`, \`resource lifecycle\`, \`error handling\`; append \`Reply in Chinese.\` for Chinese chats). Run each returned \`wait_command\` once in host background shell—once \`task_id\` is returned, wait for the exit notification and avoid polling (\`schedule\`, \`manage_task\`, duplicate waits, or heartbeats; use \`delegate_wait\` only with no shell and no active waiter). Read \`final_output_path\` or \`cli.mjs result <run_id>\` on demand for full output, reuse \`SESSION_ID\` for follow-ups, and use a relay subagent only if host constraints require it (returning solely \`run_id\`, \`SESSION_ID\`, \`final_output_path\`). On an upstream policy decline for a benign local task, clarify technical scope and narrow target files (at most 2 attempts); pause and report if still declined (read-only audits may fall back locally).`;
   const hasAnyGlobs = activeRules.some((r) => r.path_globs.length > 0);
@@ -767,8 +765,8 @@ export function findResponsibilityRule(
 export function collectStrictGuardPatterns(
   dataDir: string,
   fallbackGuardDirs: string[] = [],
+  config = loadResponsibilities(dataDir),
 ): string[] {
-  const config = loadResponsibilities(dataDir);
   const out = new Set<string>();
   for (const rule of config.rules) {
     if (!rule.enabled || rule.owner !== 'subagent' || !rule.strict_guard) continue;

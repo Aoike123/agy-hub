@@ -730,3 +730,201 @@ test('detail stream removes response label, uses clickable prompt capsule, rende
   assert.doesNotMatch(expandedHtml, /stream-prompt-body is-clamped/);
   assert.match(expandedHtml, /data-testid="prompt-bubble" aria-expanded="true"/);
 });
+
+test('session tree renders active workspace/conversation scope bindings & popover, and engines/stats render multi-account pool', async () => {
+  const { renderSessionTree } = await import('../sidecars/agy-hub/dist/web/views/run-tree.js');
+  const { renderEnginesPane } = await import('../sidecars/agy-hub/dist/web/views/engines.js');
+  const { renderStatsPane } = await import('../sidecars/agy-hub/dist/web/views/stats.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+
+  const t = createTranslator('zh');
+  const accounts = [
+    {
+      id: 'acct-1',
+      account_id: 'org-1',
+      email: 'one@example.com',
+      label: '主力号',
+      plan_type: 'pro',
+      enabled: true,
+      order: 0,
+      cooldown_until: null,
+      cooldown_reason: '',
+      last_quota: {
+        observed_at: Date.now(),
+        plan_type: 'pro',
+        five_hour: { used_percent: 20, remaining_percent: 80, resets_at: Date.now() + 3600_000, window_minutes: 300 },
+        weekly: { used_percent: 40, remaining_percent: 60, resets_at: Date.now() + 86400_000, window_minutes: 10080 },
+      },
+      created_at: '2026-12-03T00:00:00Z',
+      updated_at: '2026-12-03T00:00:00Z',
+    },
+    {
+      id: 'acct-2',
+      account_id: 'org-2',
+      email: 'two@example.com',
+      label: '备用号',
+      plan_type: 'plus',
+      enabled: true,
+      order: 1,
+      cooldown_until: Date.now() + 1800_000,
+      cooldown_reason: 'quota',
+      last_quota: null,
+      created_at: '2026-12-03T00:00:00Z',
+      updated_at: '2026-12-03T00:00:00Z',
+    },
+  ];
+
+  // 0-record workspace bar with open scope popover
+  const zeroWsHtml = renderSessionTree({
+    lang: 'zh',
+    sessions: [],
+    gateways: [],
+    scopeFilter: 'workspace',
+    sourceFilter: '',
+    onlyErrors: false,
+    searchQuery: '',
+    conversationId: '',
+    conversations: {},
+    workspaceUris: ['d:\\Code\\Plugin\\agy-hub'],
+    collapsedConvGroups: new Set(),
+    collapsedProjectGroups: new Set(),
+    codexAccounts: accounts,
+    scopes: {
+      schema_version: 1,
+      workspaces: { 'd:/code/plugin/agy-hub': { template_id: 'budget', codex_account_id: 'acct-1', updated_at: '' } },
+      sessions: {},
+      updated_at: '',
+    },
+    scopePopover: {
+      scopeType: 'workspace',
+      key: 'd:/code/plugin/agy-hub',
+      title: 'agy-hub',
+      anchorId: 'active-ws-d:/code/plugin/agy-hub',
+    },
+  }, t);
+  assert.match(zeroWsHtml, /data-testid="agy-ws-context"/);
+  assert.match(zeroWsHtml, /data-testid="scope-popover"/);
+  assert.match(zeroWsHtml, /data-action="scope-bind-template" data-scope-type="workspace"/);
+  assert.doesNotMatch(zeroWsHtml, /data-action="scope-bind-account"/);
+  assert.doesNotMatch(zeroWsHtml, /<button\b(?:(?!<\/button>).)*<button\b/s);
+
+  // 0-record active sub-conversation bar binds exact conversationId (not parent rootId)
+  const zeroConvHtml = renderSessionTree({
+    lang: 'zh',
+    sessions: [],
+    gateways: [],
+    scopeFilter: 'conversation',
+    sourceFilter: '',
+    onlyErrors: false,
+    searchQuery: '',
+    conversationId: 'conv-abc',
+    conversations: {
+      'conv-abc': { conversation_id: 'conv-abc', title: 'Subtask', parent_conversation_id: 'root-parent', root_conversation_id: 'root-parent', project_name: 'agy-hub', is_subagent: true },
+    },
+    workspaceUris: ['d:\\Code\\Plugin\\agy-hub'],
+    collapsedConvGroups: new Set(),
+    collapsedProjectGroups: new Set(),
+  }, t);
+  assert.match(zeroConvHtml, /data-testid="agy-conv-context"/);
+  assert.match(zeroConvHtml, /data-testid="scope-bind-active-conv-conv-abc"/);
+  assert.match(zeroConvHtml, /data-scope-key="conv-abc"/);
+
+  // Engines pane multi-account pool
+  const enginesHtml = renderEnginesPane({
+    lang: 'zh',
+    gateways: [],
+    codexAccounts: accounts,
+    codexAccountsStrategy: 'most_remaining',
+    enginesOverview: {
+      ok: true,
+      checked_at: '',
+      registry: '',
+      backends: { codex: { id: 'codex', found: true, installed_version: '1.0.0' }, dsh: { id: 'dsh', found: true, installed_version: '0.2.2' } },
+      gateways: [],
+      engine_models: [],
+      running_counts: { total: 0, by_engine: { codex: 0, dsh: 0 }, by_gateway: {}, by_model: {} },
+      host_codex_login_available: true,
+      auto_update_engines: true,
+      engine_enabled: { codex: true, dsh: true },
+    },
+  }, t);
+  assert.match(enginesHtml, /data-testid="codex-strategy-most_remaining" aria-selected="true"/);
+  assert.match(enginesHtml, /data-testid="codex-strategy-expiring_soon"/);
+  assert.match(enginesHtml, /data-testid="codex-strategy-desc"/);
+  assert.match(enginesHtml, /data-testid="codex-account-acct-1"/);
+  assert.match(enginesHtml, /data-drag-codex-account="acct-1"/);
+  assert.match(enginesHtml, /lane-grip/);
+  assert.doesNotMatch(enginesHtml, /data-action="codex-acct-up"/);
+  assert.match(enginesHtml, /80%/);
+  assert.match(enginesHtml, /data-testid="codex-account-acct-2"/);
+
+  // Stats pane account switcher
+  const statsHtml = renderStatsPane({
+    lang: 'zh',
+    statsWindow: '7d',
+    statsEngine: 'all',
+    scopeFilter: 'all',
+    sourceFilter: '',
+    onlyErrors: false,
+    searchQuery: '',
+    conversationId: '',
+    workspaceUris: [],
+    codexAccounts: accounts,
+    selectedQuotaAccountId: 'acct-1',
+    quota: {
+      account_id: 'acct-1',
+      logged_in: true,
+      observed_at: Date.now(),
+      plan_type: 'pro',
+      credits: null,
+      five_hour: { used_percent: 20, remaining_percent: 80, resets_at: Date.now() + 3600_000, window_minutes: 300, start_at: Date.now() - 60_000, spend_usd: null, capacity_usd: null, cost_partial: false, previous_change_pct: null, peak_change_pct: null },
+      weekly: { used_percent: 40, remaining_percent: 60, resets_at: Date.now() + 86400_000, window_minutes: 10080, start_at: Date.now() - 60_000, spend_usd: null, capacity_usd: null, cost_partial: false, previous_change_pct: null, peak_change_pct: null },
+      cycles: [],
+      overview: {
+        today: { total_tokens: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, reasoning_output_tokens: 0, calls: 0, sessions: 0, spend_usd: null, cost_partial: false, weekly_percent: null },
+        '7d': { total_tokens: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, reasoning_output_tokens: 0, calls: 0, sessions: 0, spend_usd: null, cost_partial: false, weekly_percent: null },
+        '30d': { total_tokens: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, reasoning_output_tokens: 0, calls: 0, sessions: 0, spend_usd: null, cost_partial: false, weekly_percent: null },
+        all: { total_tokens: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, reasoning_output_tokens: 0, calls: 0, sessions: 0, spend_usd: null, cost_partial: false, weekly_percent: null },
+      },
+      heatmap: { weeks: [], active_days: 0 },
+      models_catalog: [],
+    },
+  }, t);
+  assert.match(statsHtml, /data-testid="stats-codex-account-switcher"/);
+  assert.match(statsHtml, /class="scheme-pills stats-acct-pills"/);
+  assert.match(statsHtml, /data-action="select-quota-account" data-account-id="acct-1" aria-pressed="true"/);
+
+  const codexStatsHtml = renderStatsPane({
+    lang: 'zh',
+    statsWindow: '7d',
+    statsEngine: 'codex',
+    scopeFilter: 'all',
+    sourceFilter: '',
+    onlyErrors: false,
+    searchQuery: '',
+    conversationId: '',
+    workspaceUris: [],
+    codexAccounts: accounts,
+    selectedQuotaAccountId: 'acct-1',
+    quota: {
+      account_id: 'acct-1',
+      logged_in: true,
+      observed_at: Date.now(),
+      plan_type: 'pro',
+      credits: null,
+      five_hour: { used_percent: 20, remaining_percent: 80, resets_at: Date.now() + 3600_000, window_minutes: 300, start_at: Date.now() - 60_000, spend_usd: null, capacity_usd: null, cost_partial: false, previous_change_pct: null, peak_change_pct: null },
+      weekly: { used_percent: 40, remaining_percent: 60, resets_at: Date.now() + 86400_000, window_minutes: 10080, start_at: Date.now() - 60_000, spend_usd: null, capacity_usd: null, cost_partial: false, previous_change_pct: null, peak_change_pct: null },
+      cycles: [],
+      overview: {
+        today: { total_tokens: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, reasoning_output_tokens: 0, calls: 0, sessions: 0, spend_usd: null, cost_partial: false, weekly_percent: null },
+        '7d': { total_tokens: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, reasoning_output_tokens: 0, calls: 0, sessions: 0, spend_usd: null, cost_partial: false, weekly_percent: null },
+        '30d': { total_tokens: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, reasoning_output_tokens: 0, calls: 0, sessions: 0, spend_usd: null, cost_partial: false, weekly_percent: null },
+        all: { total_tokens: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, reasoning_output_tokens: 0, calls: 0, sessions: 0, spend_usd: null, cost_partial: false, weekly_percent: null },
+      },
+      heatmap: { weeks: [], active_days: 0 },
+      models_catalog: [],
+    },
+  }, t);
+  assert.match(codexStatsHtml, /class="stats-acct-strip"/);
+  assert.match(codexStatsHtml, /class="scheme-pill stats-acct-pill"/);
+});

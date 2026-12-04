@@ -51,7 +51,7 @@ async function cmdWait(rest: string[]): Promise<number> {
   const { flags, positionals } = parseArgs(rest);
   const runId = positionals[0];
   if (!runId) {
-    process.stderr.write('Usage: agyhub wait <run_id> [--timeout seconds] [--poll-ms 250] [--full | --receipt] [--data-dir path]\n');
+    process.stderr.write('Usage: agyhub wait <run_id> [--timeout seconds] [--poll-ms milliseconds] [--full | --receipt] [--data-dir path]\n');
     return 1;
   }
   const timeoutSec = flags.timeout === undefined ? Infinity : Number(flags.timeout);
@@ -60,17 +60,19 @@ async function cmdWait(rest: string[]): Promise<number> {
   }
   const deadline = Date.now() + timeoutSec * 1000;
   const dataDir = cliDataDir(flags);
-  const pollMs = Number(flags['poll-ms'] ?? 250);
+  const pollMs = Number(flags['poll-ms']);
   let result;
   do {
     result = await waitForRun(runId, Math.min(1800, (deadline - Date.now()) / 1000), {
       dataDir,
       responseMode: flags.receipt ? 'summary' : flags.full ? 'full' : undefined,
-      pollIntervalMs: Number.isFinite(pollMs) ? pollMs : 250,
+      pollIntervalMs: Number.isFinite(pollMs) ? pollMs : undefined,
     });
   } while (result.status === 'running' && Date.now() < deadline);
   const output = flags.receipt ? {
     success: result.success, run_id: result.run_id, status: result.status,
+    codex_account_id: result.codex_account_id, account_switched: result.account_switched, previous_session_id: result.previous_session_id,
+    ...(result.quota_exhausted ? { quota_exhausted: true, resets_at: result.resets_at } : {}),
     SESSION_ID: result.SESSION_ID, final_output_path: result.final_output_path, events_path: result.events_path,
     ...(result.error ? { error: result.error, retryable: result.retryable, recovery_hint: result.recovery_hint } : {}),
   } : result;
@@ -123,27 +125,47 @@ async function cmdWorker(): Promise<number> {
   if (sandbox && !ALLOWED_SANDBOXES.has(sandbox)) throw new Error('Invalid sandbox');
   if (dshSessionMode && !ALLOWED_DSH_SESSION_MODES.has(dshSessionMode)) throw new Error('Invalid dsh_session_mode');
 
+  const timeout = request.timeout_seconds;
+  if (timeout != null && (typeof timeout !== 'number' || !Number.isFinite(timeout) || timeout < 0)) {
+    throw new Error('timeout_seconds must be a finite non-negative number or null');
+  }
+  const images = request.image;
+  if (images !== undefined && !(Array.isArray(images) && images.every(image => typeof image === 'string'))) {
+    throw new Error('image must be an array of strings');
+  }
+  const gateway = request.gateway_id || request.gateway;
+  const parentOverrides = Array.isArray(request.overrides_applied) && request.overrides_applied.every(value => typeof value === 'string')
+    ? request.overrides_applied : undefined;
   const dataDir = resolveDataDir();
-  const result = await executeRun({
-    run_id: String(request.run_id),
-    prompt: String(request.prompt),
-    cd: String(request.cd),
-    backend: typeof request.backend === 'string' ? request.backend : undefined,
-    gateway: typeof request.gateway_id === 'string' ? request.gateway_id : undefined,
-    dsh_session_mode: (dshSessionMode as DshSessionMode) || null,
-    responsibility_id: typeof request.responsibility_id === 'string' ? request.responsibility_id : undefined,
-    session_id: typeof request.session_id === 'string' ? request.session_id : '',
-    model: typeof request.model === 'string' ? request.model : '',
-    reasoning_effort: (effort as ReasoningEffort) || null,
-    sandbox: (sandbox as SandboxMode) || null,
-    source: typeof request.source === 'string' && request.source ? request.source : 'direct',
-    conversation_id: typeof request.conversation_id === 'string' ? request.conversation_id : '',
-    title: typeof request.title === 'string' ? request.title : '',
-    response_mode: 'full',
-  }, { dataDir });
-
-  rmSync(join(getPendingDirPath(dataDir), `${result.run_id}.json`), { force: true });
-  return result.success ? 0 : 1;
+  const runId = assertSafeRunId(String(request.run_id));
+  try {
+    const result = await executeRun({
+      run_id: runId,
+      prompt: String(request.prompt),
+      cd: String(request.cd),
+      backend: typeof request.backend === 'string' ? request.backend : undefined,
+      gateway: typeof gateway === 'string' ? gateway : undefined,
+      dsh_session_mode: (dshSessionMode as DshSessionMode) || null,
+      responsibility_id: typeof request.responsibility_id === 'string' ? request.responsibility_id : undefined,
+      session_id: typeof request.session_id === 'string' ? request.session_id : '',
+      model: typeof request.model === 'string' ? request.model : '',
+      reasoning_effort: (effort as ReasoningEffort) || null,
+      sandbox: (sandbox as SandboxMode) || null,
+      source: typeof request.source === 'string' && request.source ? request.source : 'direct',
+      conversation_id: typeof request.conversation_id === 'string' ? request.conversation_id : '',
+      title: typeof request.title === 'string' ? request.title : '',
+      response_mode: request.response_mode === 'summary' ? 'summary' : 'full',
+      return_all_messages: request.return_all_messages === true,
+      skip_git_repo_check: request.skip_git_repo_check !== false,
+      timeout_seconds: timeout,
+      yolo: request.yolo === true,
+      image: images,
+      ...(typeof request.codex_account_id === 'string' ? { codex_account_id: request.codex_account_id } : {}),
+    }, { dataDir, parentOverrides });
+    return result.success ? 0 : 1;
+  } finally {
+    rmSync(join(getPendingDirPath(dataDir), `${runId}.json`), { force: true });
+  }
 }
 
 async function cmdRuntime(rest: string[]): Promise<number> {

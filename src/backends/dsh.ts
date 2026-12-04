@@ -664,7 +664,7 @@ export const dshAdapter: BackendAdapter = {
         kind: 'command_output',
         title: activeCall?.title || String(payload.tool || 'Tool output'),
         command: activeCall?.command || String(payload.command || payload.tool || ''),
-        text: resultText.length > 8000 ? `${resultText.slice(0, 8000)}\n... [truncated]` : resultText,
+        text: resultText,
         exit_code: exitCode,
         duration_ms: durationMs,
         raw_type: evType,

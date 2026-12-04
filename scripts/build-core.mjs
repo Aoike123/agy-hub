@@ -80,31 +80,21 @@ writeFileSync(
   'utf8',
 );
 
-writeFileSync(
-  join(distDir, 'hooks', 'guard-paths.mjs'),
-  [
-    "import { main } from './guard-paths.js';",
-    'main().then(',
-    '  (code) => {',
-    "    if (typeof code === 'number' && code !== 0) process.exit(code);",
-    '  },',
-    '  (err) => {',
-    "    process.stderr.write((err && err.stack ? err.stack : String(err)) + '\\n');",
-    '    process.exit(1);',
-    '  },',
-    ');',
+const hooks = ['guard-paths', 'scope-context', 'inject-conversation'];
+for (const hook of hooks) {
+  writeFileSync(join(distDir, 'hooks', hook + '.mjs'), [
+    `import { main } from './${hook}.js';`,
+    'process.exitCode = (await main()) ?? 0;',
     '',
-  ].join('\n'),
-  'utf8',
-);
+  ].join('\n'), 'utf8');
+}
 
 const requiredOutputs = [
   'dist/cli.js',
   'dist/cli.mjs',
   'dist/mcp/server.js',
   'dist/mcp/server.mjs',
-  'dist/hooks/guard-paths.js',
-  'dist/hooks/guard-paths.mjs',
+  ...hooks.flatMap(hook => [`dist/hooks/${hook}.js`, `dist/hooks/${hook}.mjs`]),
 ];
 
 for (const rel of requiredOutputs) {

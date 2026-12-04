@@ -82,7 +82,7 @@ export function writeSecretsMap(dataDir: string, secrets: Record<string, string>
 export function redactSecrets(text: string, dataDir?: string, extraSecrets: string[] = []): string {
   let out = String(text ?? '');
   if (!out) return out;
-  const secrets = new Set<string>(extraSecrets.filter((s) => typeof s === 'string' && s.trim().length >= 6));
+  const secrets = new Set<string>(extraSecrets.filter((s) => typeof s === 'string' && s.trim()));
   if (dataDir) {
     for (const val of Object.values(readSecretsMap(dataDir))) {
       if (val.length >= 6) secrets.add(val);

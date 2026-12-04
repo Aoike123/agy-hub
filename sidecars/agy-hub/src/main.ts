@@ -1,7 +1,8 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { extname, join, posix, resolve } from 'node:path';
 import { isDeepStrictEqual, promisify } from 'node:util';
 
@@ -36,7 +37,11 @@ async function fetchConversationMetadataHidden(
   }
   return null;
 }
-import { readCodexQuota, type CodexQuota } from '../../../dist/core/codex-quota.js';
+import {
+  deleteCodexAccount, importCodexAuthJson, importHostCodexAccount, isCodexAccountStrategy, loadCodexAccountsStore,
+  reorderCodexAccounts, setActiveCodexAccount, setCodexAccountStrategy, updateCodexAccount, upsertCodexAccountFromHome,
+} from '../../../dist/core/codex-accounts.js';
+import { readAllCodexAccountsQuota, readCodexAccountQuota, readCodexQuota, type CodexQuota } from '../../../dist/core/codex-quota.js';
 import {
   buildCodexWakePayload,
   isCodexWeeklyPendingStart,
@@ -73,13 +78,17 @@ import {
 } from '../../../dist/core/history.js';
 import {
   assertSafeRunId,
+  getCodexAccountHomeDir,
+  getCodexAccountsFilePath,
   getCodexModelsCachePath,
   getUpdateCacheFilePath,
   resolveCodexHome,
   resolveDataDir,
+  resolveHostCodexHome,
   resolvePluginRoot,
 } from '../../../dist/core/paths.js';
-import { readQuotaGuard, resumeQuotaGuard, syncQuotaGuard, type QuotaSnapshot } from '../../../dist/core/quota-guard.js';
+import { readQuotaGuard, resumeQuotaGuard, syncPoolQuotaGuard, syncQuotaGuard, type QuotaSnapshot } from '../../../dist/core/quota-guard.js';
+import { clearScopeBinding, listAvailableScopeTemplates, loadScopesStore, saveScopeBinding } from '../../../dist/core/scopes.js';
 import {
   applyResponsibilityPreset,
   compileAgentsRoutingBlock,
@@ -90,7 +99,6 @@ import {
 import { checkAllRuntimesStatus } from '../../../dist/core/runtime-updater.js';
 import {
   hasHostCodexLogin,
-  importHostCodexLogin,
   installOrUpgradeBackend,
   removeManagedBackend,
   resolveModernNodeAndNpm,
@@ -412,6 +420,31 @@ export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof im
   }, 'GET');
 
   // --- Responsibilities API ---
+  app.api('/api/scopes', () => {
+    const dir = resolveDataDir();
+    return jsonResponse({ ok: true, scopes: loadScopesStore(dir), templates: listAvailableScopeTemplates(dir) });
+  }, 'GET');
+
+  for (const action of ['bind', 'clear']) {
+    app.api('/api/scopes/' + action, (data, ctx) => {
+      try {
+        const { scope_type, key, template_id, codex_account_id, label } = mergePayload(data, ctx);
+        if ((scope_type !== 'workspace' && scope_type !== 'session') || typeof key !== 'string' || !key.trim()) {
+          throw new Error('Expected a workspace or session scope and a non-empty key.');
+        }
+        const dir = resolveDataDir();
+        if (action === 'clear') return jsonResponse({ ok: true, scopes: clearScopeBinding(dir, { scope_type, key }) });
+        if ((template_id != null && typeof template_id !== 'string') ||
+            (codex_account_id != null && typeof codex_account_id !== 'string') ||
+            (label !== undefined && typeof label !== 'string')) throw new Error('Invalid scope binding fields.');
+        const scopes = saveScopeBinding(dir, { scope_type, key, template_id, codex_account_id, label });
+        return jsonResponse({ ok: true, scopes });
+      } catch (err) {
+        return jsonResponse({ ok: false, error: 'invalid_scope', message: (err as Error).message }, 400);
+      }
+    }, 'POST');
+  }
+
   app.api('/api/responsibilities', async () => {
     const dataDir = resolveDataDir();
     const config = loadResponsibilities(dataDir);
@@ -527,17 +560,79 @@ export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof im
     return jsonResponse(res, 200);
   }, 'POST');
 
-  app.api('/api/engines/codex/import-login', async () => {
-    const dataDir = resolveDataDir();
-    const res = importHostCodexLogin(dataDir);
-    if (res.ok) {
+  function accountPoolPayload(dataDir: string) {
+    const { strategy, active_account_id, accounts } = loadCodexAccountsStore(dataDir);
+    return { ok: true, strategy, active_account_id, accounts,
+      host_codex_login_available: hasHostCodexLogin(), quota_guard: readQuotaGuard(dataDir) };
+  }
+
+  function invalidateAccountCaches(clearQuota = true) {
+    if (clearQuota) {
       lastFullQuota = null;
       lastQuotaAt = 0;
       cachedQuota = null;
+      quotaRefreshPromise = null;
     }
     invalidateDoctorCache();
-    return jsonResponse(res, res.ok ? 200 : 400);
-  }, 'POST');
+  }
+
+  function accountsChanged(dataDir: string, clearQuota = true) {
+    if (!process.env.CODEX_HOME?.trim()) syncPoolQuotaGuard(dataDir, PLUGIN_ROOT);
+    invalidateAccountCaches(clearQuota);
+  }
+
+  app.api('/api/codex/accounts', async (data) => {
+    const dataDir = resolveDataDir();
+    if (truthy(data?.refresh)) {
+      await readAllCodexAccountsQuota(dataDir, { pluginRoot: PLUGIN_ROOT, forceRefresh: true });
+      accountsChanged(dataDir, false);
+    }
+    return jsonResponse(accountPoolPayload(dataDir));
+  }, 'GET');
+
+  function accountMutation(path: string, mutate: (dir: string, payload: Record<string, unknown>) => void | object, clearQuota = true) {
+    app.api(path, (data, ctx) => {
+      try {
+        const dir = resolveDataDir();
+        const result = mutate(dir, mergePayload(data, ctx));
+        accountsChanged(dir, clearQuota);
+        return jsonResponse({ ...accountPoolPayload(dir), ...result });
+      } catch (err) {
+        return jsonResponse({ ok: false, error: 'invalid_account', message: (err as Error).message }, 400);
+      }
+    }, 'POST');
+  }
+
+  for (const path of ['/api/codex/accounts/import-host', '/api/engines/codex/import-login']) {
+    accountMutation(path, (dir) => {
+      const { account } = importHostCodexAccount(dir);
+      const imported_files = ['auth.json', 'config.toml', 'models_cache.json'].filter(file => existsSync(join(resolveHostCodexHome(), file)));
+      return { account, imported_files, target_home: getCodexAccountHomeDir(dir, account.id) };
+    });
+  }
+  accountMutation('/api/codex/accounts/import-json', (dir, { auth_json, label }) => {
+    const raw = typeof auth_json === 'string' ? auth_json : JSON.stringify(auth_json);
+    const { account } = importCodexAuthJson(dir, raw, typeof label === 'string' ? label : undefined);
+    return { account };
+  });
+  accountMutation('/api/codex/accounts/update', (dir, payload) => {
+    if (payload.strategy !== undefined) {
+      if (!isCodexAccountStrategy(payload.strategy)) throw new Error('Invalid Codex account strategy.');
+      setCodexAccountStrategy(dir, payload.strategy);
+    } else if (payload.reorder !== undefined) {
+      if (!Array.isArray(payload.reorder) || !payload.reorder.every(id => typeof id === 'string')) throw new Error('Expected an array of account IDs.');
+      reorderCodexAccounts(dir, payload.reorder);
+    } else {
+      const id = String(payload.id || '');
+      const { label, enabled } = payload;
+      if ((enabled !== undefined && typeof enabled !== 'boolean') || (label !== undefined && typeof label !== 'string')) throw new Error('Invalid account fields.');
+      updateCodexAccount(dir, id, { label, enabled, ...(payload.clear_cooldown === true ? { cooldown_until: null } : {}) });
+      if (payload.set_active === true) setActiveCodexAccount(dir, id);
+    }
+  }, false);
+  accountMutation('/api/codex/accounts/delete', (dir, { id }) => {
+    deleteCodexAccount(dir, String(id || ''));
+  });
 
   let codexLoginState: CodexLoginStatus = {
     active: false,
@@ -550,8 +645,7 @@ export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof im
   };
   let codexLoginHandle: { cancel: () => void } | null = null;
 
-  app.api('/api/engines/codex/login', async (data, ctx) => {
-    const payload = mergePayload(data, ctx);
+  function startAccountLogin(payload: Record<string, unknown>) {
     const rawMode = String(payload.mode || 'browser').trim().toLowerCase();
     const mode: 'browser' | 'device' | 'api_key' =
       rawMode === 'device' ? 'device' : rawMode === 'api_key' ? 'api_key' : 'browser';
@@ -563,24 +657,46 @@ export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof im
       try { codexLoginHandle.cancel(); } catch { /* ignore */ }
       codexLoginHandle = null;
     }
-    codexLoginHandle = startCodexLoginProcess({
-      mode,
-      apiKey,
-      dataDir: resolveDataDir(),
-      pluginRoot: PLUGIN_ROOT,
-      onUpdate: (st) => {
-        codexLoginState = st;
-      },
-      onComplete: () => {
-        codexLoginHandle = null;
-        lastFullQuota = null;
-        lastQuotaAt = 0;
-        cachedQuota = null;
-        invalidateDoctorCache();
-      },
-    });
+    const dataDir = resolveDataDir();
+    const label = typeof payload.label === 'string' ? payload.label : undefined;
+    const stagingDir = process.env.CODEX_HOME?.trim() ? undefined : mkdtempSync(join(tmpdir(), 'agy-codex-login-'));
+    function cleanup() {
+      codexLoginHandle = null;
+      if (stagingDir) rmSync(stagingDir, { recursive: true, force: true, maxRetries: 3 });
+    }
+    try {
+      const handle = startCodexLoginProcess({
+        mode, apiKey, dataDir, pluginRoot: PLUGIN_ROOT, codexHomeOverride: stagingDir,
+        onUpdate: (status) => {
+          codexLoginState = status;
+          if (status.status === 'error' || status.status === 'idle') cleanup();
+        },
+        onComplete: () => {
+          try {
+            if (stagingDir) {
+              upsertCodexAccountFromHome(dataDir, stagingDir, { label });
+              accountsChanged(dataDir);
+            } else {
+              invalidateAccountCaches();
+            }
+          } catch (err) {
+            const message = (err as Error).message;
+            codexLoginState = { ...codexLoginState, status: 'error', error: message, message };
+          } finally {
+            cleanup();
+          }
+        },
+      });
+      if (codexLoginState.active) codexLoginHandle = handle;
+    } catch (err) {
+      cleanup();
+      return jsonResponse({ ok: false, error: 'login_failed', message: (err as Error).message }, 400);
+    }
     return jsonResponse({ ok: true, login: codexLoginState });
-  }, 'POST');
+  }
+  for (const path of ['/api/codex/accounts/login', '/api/engines/codex/login']) {
+    app.api(path, (data, ctx) => startAccountLogin(mergePayload(data, ctx)), 'POST');
+  }
 
   app.api('/api/engines/codex/login/status', async () => {
     return jsonResponse({ ok: true, login: codexLoginState });
@@ -675,12 +791,16 @@ export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof im
       }
     }
     const nodeInfo = resolveModernNodeAndNpm(PLUGIN_ROOT, dataDir);
+    const pool = loadCodexAccountsStore(dataDir);
     return jsonResponse({
       ok: true,
       ...rt,
       progress: summarizeRuntimeProgress(),
       progress_by_backend: runtimeProgressByBackend,
       codex_login: codexLoginState,
+      codex_accounts: pool.accounts,
+      codex_accounts_strategy: pool.strategy,
+      codex_active_account_id: pool.active_account_id,
       gateways: gw.gateways,
       engine_models: engineModels,
       running_counts: {
@@ -915,6 +1035,7 @@ export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof im
     };
     return {
       logged_in: false,
+      account_id: '',
       plan_type: null,
       observed_at: null,
       live_synced: false,
@@ -964,6 +1085,7 @@ export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof im
     if (!forceRefresh && quotaRefreshPromise) return quotaRefreshPromise;
     const p = readCodexQuota(Date.now(), { dataDir: quotaDataDir, pluginRoot: PLUGIN_ROOT, forceRefresh })
       .then((quota) => {
+        if (quotaRefreshPromise !== p) return quota;
         lastFullQuota = quota;
         lastQuotaAt = Date.now();
         if (quota.observed_at !== null && quota.observed_at > resumedAt
@@ -981,10 +1103,23 @@ export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof im
   }
 
   app.api('/api/quota', async (data) => {
-    if (!isCodexAuthedFast()) {
+    const pool = process.env.CODEX_HOME?.trim() ? undefined : loadCodexAccountsStore(quotaDataDir);
+    const force = truthy(data?.refresh);
+    if (pool?.accounts.length) {
+      const id = String(data?.accountId || pool.active_account_id || pool.accounts.find(a => a.enabled)?.id || '');
+      if (!id) return emptyQuotaResponse();
+      if (!pool.accounts.some(a => a.id === id)) {
+        return jsonResponse({ ok: false, error: 'unknown_account', message: 'Unknown Codex account.' }, 404);
+      }
+      const quota = await readCodexAccountQuota(quotaDataDir, id, { pluginRoot: PLUGIN_ROOT, forceRefresh: force });
+      const previous = readQuotaGuard(quotaDataDir, -Infinity);
+      const quota_guard = syncPoolQuotaGuard(quotaDataDir, PLUGIN_ROOT);
+      if (!isDeepStrictEqual(previous, quota_guard)) invalidateDoctorCache();
+      return { ...quota, account_id: id, logged_in: true, quota_guard };
+    }
+    if ((pool && existsSync(getCodexAccountsFilePath(quotaDataDir))) || !isCodexAuthedFast()) {
       return emptyQuotaResponse();
     }
-    const force = truthy(data?.refresh);
     let quota: CodexQuota;
     if (!force && lastFullQuota && Date.now() - lastQuotaAt < 60_000) {
       quota = lastFullQuota;
@@ -1002,7 +1137,7 @@ export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof im
       invalidateDoctorCache();
     }
     scheduleCodexAutoWake(quota);
-    return { ...quota, logged_in: true, quota_guard: readQuotaGuard(quotaDataDir) };
+    return { ...quota, account_id: '', logged_in: true, quota_guard: readQuotaGuard(quotaDataDir) };
   }, 'GET');
 
   app.api('/api/quota/guard/resume', () => {
@@ -1412,6 +1547,7 @@ export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof im
 
   const close = app.close.bind(app);
   app.close = async () => {
+    codexLoginHandle?.cancel();
     clearInterval(timer);
     clearTimeout(runtimeBootTimer);
     clearInterval(runtimeTimer);

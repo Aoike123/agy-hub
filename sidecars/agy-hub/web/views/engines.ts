@@ -1,10 +1,12 @@
 import { esc } from '../api.js';
-import { type Translator } from '../i18n.js';
-import { CROSS_SVG, REFRESH_SVG } from '../icons.js';
+import { localeFor, type Translator } from '../i18n.js';
+import { CROSS_SVG, GRIP_SVG, REFRESH_SVG } from '../icons.js';
 import {
   DSH_SESSION_MODES,
   type AppState,
   type BackendId,
+  type CodexAccountEntry,
+  type CodexAccountQuotaWindow,
   type DshProviderDraft,
   type DshSessionMode,
   type GatewayProtocol,
@@ -138,6 +140,108 @@ function renderDshProviderRow(gw: MaskedGatewayProfile, state: AppState, t: Tran
   ].filter(Boolean).join('\n');
 }
 
+function fmtResetCountdown(resetsAt: number, lang: AppState['lang'], now = Date.now()): string {
+  const diffSec = Math.max(0, Math.round((resetsAt - now) / 1000));
+  if (diffSec < 60) return lang === 'zh' ? `${diffSec}秒` : `${diffSec}s`;
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return lang === 'zh' ? `${mins}分` : `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 48) return lang === 'zh' ? `${hrs}小时` : `${hrs}h`;
+  const days = Math.floor(hrs / 24);
+  return lang === 'zh' ? `${days}天` : `${days}d`;
+}
+
+function renderCodexQuotaWindowMini(
+  label: string,
+  win: CodexAccountQuotaWindow | null,
+  lang: AppState['lang'],
+  now: number,
+): string {
+  if (!win) return '';
+  const rem = Math.max(0, Math.min(100, Math.round(win.remaining_percent)));
+  const fillCls = rem <= 5 ? 'is-err' : rem <= 25 ? 'is-warn' : 'is-ok';
+  const resetHint = win.resets_at > now ? fmtResetCountdown(win.resets_at, lang, now) : '';
+  return [
+    '<div class="codex-acct-bar-row">',
+    `  <span class="codex-acct-bar-lbl">${esc(label)}</span>`,
+    '  <div class="codex-acct-bar-track">',
+    `    <div class="codex-acct-bar-fill ${fillCls}" style="width:${rem}%"></div>`,
+    '  </div>',
+    `  <span class="codex-acct-bar-pct num">${rem}%${resetHint ? ` · ${esc(resetHint)}` : ''}</span>`,
+    '</div>',
+  ].join('');
+}
+
+function getCodexAccountHealth(acct: CodexAccountEntry, now: number): 'disabled' | 'cooldown' | 'exhausted' | 'healthy' {
+  if (!acct.enabled) return 'disabled';
+  if (acct.cooldown_until && acct.cooldown_until > now) return 'cooldown';
+  const q = acct.last_quota;
+  if (q && !q.unlimited && !q.has_credits) {
+    const fhExhausted = q.five_hour && q.five_hour.used_percent >= 100 && q.five_hour.resets_at > now;
+    const wkExhausted = q.weekly && q.weekly.used_percent >= 100 && q.weekly.resets_at > now;
+    if (fhExhausted || wkExhausted) return 'exhausted';
+  }
+  return 'healthy';
+}
+
+function renderCodexAccountRow(
+  acct: CodexAccountEntry,
+  state: AppState,
+  t: Translator,
+  now: number,
+): string {
+  const health = getCodexAccountHealth(acct, now);
+  const dotCls = health === 'healthy'
+    ? 'is-ok'
+    : health === 'cooldown'
+      ? 'is-warn'
+      : health === 'exhausted'
+        ? 'is-err'
+        : '';
+  const statusText = health === 'disabled'
+    ? t('codexAcctDisabled')
+    : health === 'cooldown' && acct.cooldown_until
+      ? t('codexAcctCooldown', new Date(acct.cooldown_until).toLocaleTimeString(localeFor(state.lang), { hour: '2-digit', minute: '2-digit' }))
+      : health === 'exhausted'
+        ? t('codexAcctExhausted')
+        : '';
+  const busy = state.codexAccountsBusyId === acct.id;
+  const q = acct.last_quota;
+  const barsHtml = q?.unlimited
+    ? `<div class="codex-acct-meta-empty">${esc(t('codexAcctUnlimited'))}</div>`
+    : q && (q.five_hour || q.weekly)
+      ? `<div class="codex-acct-bars">${renderCodexQuotaWindowMini(t('codexAcct5h'), q.five_hour, state.lang, now)}${renderCodexQuotaWindowMini(t('codexAcctWeekly'), q.weekly, state.lang, now)}</div>`
+      : `<div class="codex-acct-meta-empty">${esc(t('codexAcctNoQuota'))}</div>`;
+
+  const displayName = acct.label || acct.email || acct.account_id || acct.id;
+  const subEmail = acct.email && acct.email !== displayName ? acct.email : '';
+  const planBadge = acct.plan_type ? `<span class="eng-ver">${esc(acct.plan_type)}</span>` : '';
+
+  return [
+    `<article class="codex-acct-item${acct.enabled ? '' : ' is-disabled'}" draggable="true" data-drag-codex-account="${esc(acct.id)}" data-drop-codex-account="${esc(acct.id)}" data-testid="codex-account-${esc(acct.id)}">`,
+    '  <div class="codex-acct-top">',
+    '    <div class="codex-acct-id-wrap">',
+    `      <span class="lane-grip" aria-hidden="true">${GRIP_SVG}</span>`,
+    `      <span class="conc-dot ${dotCls}" aria-hidden="true"></span>`,
+    `      <span class="codex-acct-name ellipsis">${esc(displayName)}</span>`,
+    planBadge,
+    statusText ? `      <span class="codex-acct-status is-${health} num">${esc(statusText)}</span>` : '',
+    '    </div>',
+    '    <div class="codex-acct-acts">',
+    health === 'cooldown'
+      ? `      <button type="button" class="quiet-btn" data-action="codex-acct-clear-cooldown" data-account-id="${esc(acct.id)}"${busy ? ' disabled' : ''}>${esc(t('codexAcctClearCooldown'))}</button>`
+      : '',
+    `      <button type="button" class="wake-toggle" role="switch" aria-checked="${acct.enabled}" data-action="codex-acct-toggle" data-account-id="${esc(acct.id)}" data-testid="codex-acct-toggle-${esc(acct.id)}"${busy ? ' disabled' : ''}><span class="switch-track" aria-hidden="true"></span></button>`,
+    `      <button type="button" class="quiet-btn danger-text" data-action="codex-acct-delete" data-account-id="${esc(acct.id)}" data-testid="codex-acct-delete-${esc(acct.id)}" title="${esc(t('codexAcctDelete'))}" aria-label="${esc(t('codexAcctDelete'))}"${busy ? ' disabled' : ''}>${CROSS_SVG}</button>`,
+    '    </div>',
+    '  </div>',
+    subEmail || barsHtml
+      ? `  <div class="codex-acct-body">${subEmail ? `<div class="codex-acct-email ellipsis">${esc(subEmail)}</div>` : ''}${barsHtml}</div>`
+      : '',
+    '</article>',
+  ].filter(Boolean).join('\n');
+}
+
 export function renderEnginesPane(state: AppState, t: Translator): string {
   const overview = state.enginesOverview;
   const codexInfo = overview?.backends?.codex ?? state.runtimes?.codex;
@@ -148,11 +252,14 @@ export function renderEnginesPane(state: AppState, t: Translator): string {
   const codexBusy = Boolean(codexProg?.active);
   const dshBusy = Boolean(dshProg?.active);
 
+  const codexAccounts = [...(state.codexAccounts ?? overview?.codex_accounts ?? [])].sort((a, b) => a.order - b.order);
+  const codexStrategy = state.codexAccountsStrategy ?? overview?.codex_accounts_strategy ?? 'sequential';
   const codexDoc = state.doctor?.backends?.codex;
-  const codexAuthed = Boolean(codexDoc?.authenticated);
+  const codexAuthed = codexAccounts.some((a) => a.enabled) || Boolean(codexDoc?.authenticated);
   const hostLoginAvail = Boolean(overview?.host_codex_login_available);
   const codexLogin = state.codexLogin;
   const codexLoginBusy = Boolean(codexLogin?.active);
+  const now = Date.now();
   const dshModelSet = new Set(
     state.gateways
       .filter((g) => g.protocol !== 'native-oauth')
@@ -210,9 +317,18 @@ export function renderEnginesPane(state: AppState, t: Translator): string {
 
   const codexAcctActs = codexAuthed
     ? [
-        `<button type="button" class="quiet-btn" data-action="codex-login" data-mode="browser" data-testid="codex-login-btn"${codexLoginBusy ? ' disabled' : ''}>${esc(t('codexSwitchAccountBtn'))}</button>`,
+        codexInfo?.found
+          ? `<button type="button" class="quiet-btn" data-action="codex-login" data-mode="browser" data-testid="codex-login-btn"${codexLoginBusy ? ' disabled' : ''}>${esc(codexAccounts.length > 0 ? t('codexAddAccountBtn') : t('codexSwitchAccountBtn'))}</button>`
+          : '',
+        codexInfo?.found
+          ? `<button type="button" class="quiet-btn" data-action="codex-login" data-mode="device" data-testid="codex-device-login-btn"${codexLoginBusy ? ' disabled' : ''}>${esc(t('codexDeviceLoginBtn'))}</button>`
+          : '',
         hostLoginAvail
           ? `<button type="button" class="quiet-btn" data-action="import-codex-login" data-testid="import-codex-login-btn"${state.codexImporting ? ' disabled' : ''}>${esc(state.codexImporting ? t('codexImportingBtn') : t('codexImportLoginBtn'))}</button>`
+          : '',
+        `<button type="button" class="quiet-btn" data-action="codex-toggle-import-json" data-testid="codex-import-json-btn">${esc(t('codexImportJsonBtn'))}</button>`,
+        codexAccounts.length > 0
+          ? `<button type="button" class="quiet-btn" data-action="codex-refresh-accounts" data-testid="codex-refresh-accounts-btn"${state.codexAccountsRefreshing ? ' disabled' : ''}>${REFRESH_SVG}<span>${esc(t('codexRefreshQuotaBtn'))}</span></button>`
           : '',
       ].filter(Boolean).join('')
     : [
@@ -225,7 +341,46 @@ export function renderEnginesPane(state: AppState, t: Translator): string {
         hostLoginAvail
           ? `<button type="button" class="quiet-btn" data-action="import-codex-login" data-testid="import-codex-login-btn"${state.codexImporting ? ' disabled' : ''}>${esc(state.codexImporting ? t('codexImportingBtn') : t('codexImportLoginBtn'))}</button>`
           : '',
+        `<button type="button" class="quiet-btn" data-action="codex-toggle-import-json" data-testid="codex-import-json-btn">${esc(t('codexImportJsonBtn'))}</button>`,
       ].filter(Boolean).join('');
+
+  const importJsonBoxHtml = state.codexImportJsonOpen
+    ? [
+        '<form id="codex-import-json-form" class="codex-import-box" data-testid="codex-import-json-form">',
+        `  <input id="codex-import-json-label" type="text" class="ctrl-input" value="${esc(state.codexImportJsonLabel || '')}" placeholder="${esc(t('codexImportJsonLabelPh'))}">`,
+        `  <textarea id="codex-import-json-text" class="ctrl-input mono" rows="4" required placeholder="${esc(t('codexImportJsonPh'))}" data-testid="codex-import-json-text">${esc(state.codexImportJsonText || '')}</textarea>`,
+        '  <div class="codex-import-acts">',
+        `    <button type="button" class="quiet-btn" data-action="codex-toggle-import-json">${esc(t('codexLoginCancel'))}</button>`,
+        `    <button type="submit" class="btn-xs btn-primary" data-testid="codex-import-json-submit"${state.codexImporting ? ' disabled' : ''}>${esc(state.codexImporting ? t('codexImportingBtn') : t('codexImportJsonSubmit'))}</button>`,
+        '  </div>',
+        '</form>',
+      ].join('\n')
+    : '';
+
+  const codexStrategyDescKey = codexStrategy === 'most_remaining'
+    ? 'codexStrategyRemainingDesc'
+    : codexStrategy === 'expiring_soon'
+      ? 'codexStrategyExpiringDesc'
+      : 'codexStrategySeqDesc';
+  const codexStrategyBarHtml = codexAccounts.length > 0
+    ? [
+        '<div class="codex-pool-row" data-testid="codex-pool-bar">',
+        '  <div class="codex-pool-bar">',
+        `    <span class="codex-pool-lbl">${esc(t('codexStrategyLbl'))}</span>`,
+        '    <div class="seg seg-3 codex-strategy-seg" role="group">',
+        `      <button type="button" class="seg-btn" data-action="codex-strategy" data-strategy="sequential" data-testid="codex-strategy-sequential" aria-selected="${codexStrategy === 'sequential'}">${esc(t('codexStrategySeq'))}</button>`,
+        `      <button type="button" class="seg-btn" data-action="codex-strategy" data-strategy="most_remaining" data-testid="codex-strategy-most_remaining" aria-selected="${codexStrategy === 'most_remaining'}">${esc(t('codexStrategyRemaining'))}</button>`,
+        `      <button type="button" class="seg-btn" data-action="codex-strategy" data-strategy="expiring_soon" data-testid="codex-strategy-expiring_soon" aria-selected="${codexStrategy === 'expiring_soon'}">${esc(t('codexStrategyExpiring'))}</button>`,
+        '    </div>',
+        '  </div>',
+        `  <p class="dsh-mode-desc" data-testid="codex-strategy-desc">${esc(t(codexStrategyDescKey))}</p>`,
+        '</div>',
+      ].join('\n')
+    : '';
+
+  const codexPoolListHtml = codexAccounts.length > 0
+    ? `<div class="dsh-nested codex-acct-nested" data-testid="codex-accounts-list">${codexAccounts.map((acct) => renderCodexAccountRow(acct, state, t, now)).join('\n')}</div>`
+    : '';
 
   const codexLoginBoxHtml = codexLogin && (codexLogin.active || codexLogin.status === 'error')
     ? [
@@ -266,10 +421,13 @@ export function renderEnginesPane(state: AppState, t: Translator): string {
     '    </div>',
     renderEngineProgress('codex', state, t),
     '    <div class="eng-acct-row">',
-    `      <span>${esc(codexAuthed ? t('codexAccountSignedIn') : t('codexAccountSignedOut'))}</span>`,
+    `      <span>${esc(codexAccounts.length > 0 ? `${t('codexPoolTitle')} (${codexAccounts.length})` : (codexAuthed ? t('codexAccountSignedIn') : t('codexAccountSignedOut')))}</span>`,
     `      <div class="codex-acct-acts">${codexAcctActs}</div>`,
     '    </div>',
     codexLoginBoxHtml,
+    importJsonBoxHtml,
+    codexStrategyBarHtml,
+    codexPoolListHtml,
     codexModels.length > 0
       ? `<div class="eng-model-tags">${codexModels.map((m) => `<span class="eng-model-tag">${esc(m)}</span>`).join('')}</div>`
       : '',

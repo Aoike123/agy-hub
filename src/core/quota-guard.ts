@@ -1,5 +1,7 @@
-import { unlinkSync } from 'node:fs';
+import { existsSync, unlinkSync } from 'node:fs';
 import { atomicWriteJson, withFileLock } from './fs-atomic.js';
+import { earliestCodexAccountReset, isCodexAccountHealthy, loadCodexAccountsStore } from './codex-accounts.js';
+import { getCodexAccountsFilePath } from './paths.js';
 import { quotaGuardPath, readQuotaGuard } from './quota-state.js';
 import { applyQuotaRoutingPolicy, loadResponsibilities, syncResponsibilitiesToPlugin } from './responsibilities.js';
 import type { QuotaGuard } from './types.js';
@@ -70,6 +72,10 @@ export function syncQuotaGuard(
   snapshot: QuotaSnapshot | null,
   now = Date.now(),
 ): QuotaGuard | null {
+  if (!process.env.CODEX_HOME?.trim() && existsSync(getCodexAccountsFilePath(dataDir))) {
+    const guard = syncPoolGuardIfConfigured(dataDir, pluginRoot, now);
+    if (guard !== undefined) return guard;
+  }
   return withFileLock(quotaGuardPath(dataDir), () => updateQuotaGuard(dataDir, pluginRoot, snapshot, now));
 }
 
@@ -100,4 +106,31 @@ function updateQuotaGuard(dataDir: string, pluginRoot: string, snapshot: QuotaSn
     return null;
   }
   return guard ? applyQuotaRoutingPolicy(dataDir, pluginRoot, guard) : null;
+}
+
+function syncPoolGuardIfConfigured(dataDir: string, pluginRoot: string, now: number, source: QuotaGuard['source'] = 'sidecar'): QuotaGuard | null | undefined {
+  const path = quotaGuardPath(dataDir);
+  return withFileLock(path, () => {
+    const { accounts } = loadCodexAccountsStore(dataDir);
+    if (!accounts.length) return undefined;
+    const enabled = accounts.filter(account => account.enabled);
+    const previous = readQuotaGuard(dataDir, -Infinity);
+    if (!enabled.length || enabled.some(account => isCodexAccountHealthy(account, now))) {
+      if (enabled.length || previous) restoreResponsibilities(dataDir, pluginRoot);
+      return null;
+    }
+    const resetsAt = earliestCodexAccountReset(enabled, now);
+    if (previous?.resets_at === resetsAt) return applyQuotaRoutingPolicy(dataDir, pluginRoot, previous);
+    const guard: QuotaGuard = {
+      schema_version: 1, paused: true, reason: 'quota_exhausted', window: 'unknown',
+      resets_at: resetsAt, paused_at: new Date(now).toISOString(), source, policy_applied: false,
+    };
+    atomicWriteJson(path, guard);
+    return applyQuotaRoutingPolicy(dataDir, pluginRoot, guard);
+  });
+}
+
+export function syncPoolQuotaGuard(dataDir: string, pluginRoot: string, now = Date.now(), source: QuotaGuard['source'] = 'sidecar'): QuotaGuard | null {
+  const guard = syncPoolGuardIfConfigured(dataDir, pluginRoot, now, source);
+  return guard === undefined ? readQuotaGuard(dataDir, now) : guard;
 }

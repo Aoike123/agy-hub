@@ -155,6 +155,39 @@ test('a read-only global setting applies to the actual backend command', async t
   assert.equal(result.sandbox, 'read-only');
 });
 
+test('detached worker retains the parent sandbox and model after config changes', async t => {
+  const { root, options, request } = fixture(t);
+  const config = path.join(options.dataDir, 'config.json');
+  fs.writeFileSync(config, JSON.stringify({ default_sandbox: 'read-only', default_model: 'parent-model' }));
+  fs.writeFileSync(path.join(options.dataDir, 'gateways.json'), JSON.stringify({
+    gateways: [
+      { id: 'codex-native', protocol: 'native-oauth', auth_type: 'native' },
+      { id: 'worker-gateway', protocol: 'anthropic-messages', base_url: 'http://localhost' },
+    ],
+  }));
+  const workerConfig = {
+    default_sandbox: 'danger-full-access', default_model: 'worker-model', default_gateway_id: 'worker-gateway',
+    model_params: { 'codex:parent-model': { reasoning_effort: 'high', override_caller: true } },
+  };
+  fs.mkdirSync(path.join(root, 'dist'));
+  const cli = require('node:url').pathToFileURL(path.resolve(__dirname, '../dist/cli.mjs')).href;
+  fs.writeFileSync(path.join(root, 'dist', 'cli.mjs'), [
+    "import { writeFileSync } from 'node:fs';",
+    'writeFileSync(' + JSON.stringify(config) + ', ' + JSON.stringify(JSON.stringify(workerConfig)) + ');',
+    'await import(' + JSON.stringify(cli) + ');',
+  ].join('\n'));
+  const { startRunBackground, waitForRun } = await runner;
+  const started = await startRunBackground({ ...request({ message: 'checked' }), backend: 'auto',
+    sandbox: 'workspace-write', yolo: true }, options);
+  assert.equal(started.status, 'running', started.error);
+  assert.equal(started.sandbox, 'read-only');
+  const result = await waitForRun(started.run_id, 5, options);
+  assert.equal(result.status, 'completed', result.error);
+  for (const field of ['backend', 'gateway_id', 'model', 'reasoning_effort', 'sandbox']) {
+    assert.equal(result[field], started[field], field);
+  }
+});
+
 test('legacy global default_reasoning_effort and lock_reasoning_effort do not override unspecified or caller effort', async t => {
   const { options, request } = fixture(t);
   const { prepareRunSetup } = await runner;

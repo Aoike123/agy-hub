@@ -126,6 +126,44 @@ export interface ResponsibilityConfig {
 }
 
 export type ParamPriority = 'panel' | 'role' | 'call';
+
+export type ScopeType = 'workspace' | 'session';
+
+export interface ScopeBinding {
+  template_id?: string;
+  codex_account_id?: string;
+  label?: string;
+  updated_at: string;
+}
+
+export interface ScopesStore {
+  schema_version: 1;
+  workspaces: Record<string, ScopeBinding>;
+  sessions: Record<string, ScopeBinding>;
+  updated_at: string;
+}
+
+export interface ScopeTemplateOption {
+  id: string;
+  name: string;
+  kind: 'builtin' | 'custom';
+  description?: string;
+  usage_priority?: UsagePriority;
+}
+
+export interface ResolvedScope {
+  source: ScopeType | 'global';
+  template_source: ScopeType | 'global';
+  template_id: string;
+  template_name: string;
+  codex_account_source: ScopeType | 'global';
+  codex_account_id: string;
+  matched_workspace_key: string;
+  responsibilities: ResponsibilityConfig;
+  has_override: boolean;
+  missing_template?: boolean;
+}
+
 export interface ModelParamConfig {
   reasoning_effort?: ReasoningEffort;
   override_caller?: boolean;
@@ -208,7 +246,53 @@ export interface StreamEvent {
   is_final_message?: boolean;
 }
 
+export type CodexAccountStrategy = 'sequential' | 'most_remaining' | 'expiring_soon';
+
+export interface CodexAccountQuotaWindow {
+  used_percent: number;
+  remaining_percent: number;
+  resets_at: number;
+  window_minutes: number;
+}
+
+export interface CodexAccountQuotaSummary {
+  observed_at: number | null;
+  plan_type: string | null;
+  unlimited?: boolean;
+  has_credits?: boolean;
+  five_hour: CodexAccountQuotaWindow | null;
+  weekly: CodexAccountQuotaWindow | null;
+}
+
+export interface CodexAccountEntry {
+  id: string;
+  account_id: string;
+  email: string;
+  label: string;
+  plan_type: string | null;
+  enabled: boolean;
+  order: number;
+  cooldown_until: number | null;
+  cooldown_reason: string;
+  last_quota: CodexAccountQuotaSummary | null;
+  created_at: string;
+  updated_at: string;
+  last_used_at?: string;
+}
+
+export interface CodexAccountsStore {
+  schema_version: 1;
+  strategy: CodexAccountStrategy;
+  active_account_id: string;
+  accounts: CodexAccountEntry[];
+  session_bindings: Record<string, string>;
+  updated_at: string;
+}
+
 export interface HistoryRecord {
+  codex_account_id?: string;
+  account_switched?: boolean;
+  previous_session_id?: string;
   schema_version: number;
   event: string;
   run_id: string;
@@ -244,6 +328,7 @@ export interface HistoryRecord {
 }
 
 export interface DirectRequest {
+  codex_account_id?: string;
   run_id: string;
   prompt: string;
   cd: string;

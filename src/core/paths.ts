@@ -158,6 +158,14 @@ export function getResponsibilitiesFilePath(dataDir: string): string {
   return join(resolve(dataDir), 'responsibilities.json');
 }
 
+export function getScopesFilePath(dataDir: string): string {
+  return join(resolve(dataDir), 'scopes.json');
+}
+
+export function getScopeInjectCachePath(dataDir: string): string {
+  return join(resolve(dataDir), 'scope-inject-cache.json');
+}
+
 export function getUpdateCacheFilePath(dataDir: string): string {
   return join(resolve(dataDir), 'update-cache.json');
 }
@@ -176,6 +184,22 @@ export function getBackendRuntimeDir(dataDir: string, backend: BackendId): strin
 
 export function getHomesDir(dataDir: string): string {
   return join(resolve(dataDir), 'homes');
+}
+
+export function getCodexAccountsFilePath(dataDir: string): string {
+  return join(resolve(dataDir), 'codex-accounts.json');
+}
+
+export function getCodexAccountsHomesDir(dataDir: string): string {
+  return join(getHomesDir(dataDir), 'codex-accounts');
+}
+
+export function getCodexAccountHomeDir(dataDir: string, id: string): string {
+  return join(getCodexAccountsHomesDir(dataDir), assertSafeId(id, 'codex_account_id'));
+}
+
+export function getCodexAccountLedgerDir(dataDir: string, id: string): string {
+  return join(resolve(dataDir), 'codex-account-ledgers', assertSafeId(id, 'codex_account_id'));
 }
 
 export function getBackendHomeDir(dataDir: string, backend: BackendId): string {

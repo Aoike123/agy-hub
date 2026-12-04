@@ -8,6 +8,7 @@ import {
   readFileSync,
   readSync,
   statSync,
+  writeFileSync,
 } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -47,6 +48,9 @@ export interface WorkedBlock {
 }
 
 export interface SessionTurnNode {
+  codex_account_id?: string;
+  account_switched?: boolean;
+  previous_session_id?: string;
   run_id: string;
   timestamp: string;
   finished_at: string;
@@ -332,6 +336,9 @@ function normalizeHistoryRecord(raw: Record<string, unknown>): HistoryRecord {
     backend: normalizeBackend(raw.backend),
     gateway_id: normalizeString(raw.gateway_id, 'codex-native').trim() || 'codex-native',
     protocol: normalizeProtocol(raw.protocol),
+    codex_account_id: normalizeString(raw.codex_account_id) || undefined,
+    account_switched: raw.account_switched === true || undefined,
+    previous_session_id: normalizeString(raw.previous_session_id) || undefined,
     ...(dshSessionMode ? { dsh_session_mode: dshSessionMode } : {}),
     responsibility_id: normalizeString(raw.responsibility_id, '').trim() || undefined,
     title: normalizeString(raw.title),
@@ -381,6 +388,9 @@ function mergeHistoryRecords(prev: HistoryRecord, next: HistoryRecord): HistoryR
     backend: next.backend || prev.backend,
     gateway_id: pickNonEmpty(prev.gateway_id, next.gateway_id),
     protocol: next.protocol || prev.protocol,
+    codex_account_id: next.codex_account_id ?? prev.codex_account_id,
+    account_switched: next.account_switched ?? prev.account_switched,
+    previous_session_id: next.previous_session_id ?? prev.previous_session_id,
     ...(next.dsh_session_mode ?? prev.dsh_session_mode ? { dsh_session_mode: next.dsh_session_mode ?? prev.dsh_session_mode } : {}),
     responsibility_id: pickNonEmpty(prev.responsibility_id || '', next.responsibility_id || '') || undefined,
     title: pickNonEmpty(prev.title, next.title),
@@ -389,9 +399,9 @@ function mergeHistoryRecords(prev: HistoryRecord, next: HistoryRecord): HistoryR
     cd: pickNonEmpty(prev.cd, next.cd),
     conversation_id: pickNonEmpty(prev.conversation_id ?? '', next.conversation_id ?? ''),
     usage: next.usage ?? prev.usage ?? null,
-    session_id: pickNonEmpty(prev.session_id, next.session_id),
-    parent_session_id: pickNonEmpty(prev.parent_session_id, next.parent_session_id),
-    is_continuation: prev.is_continuation || next.is_continuation,
+    session_id: next.account_switched ? next.session_id : pickNonEmpty(prev.session_id, next.session_id),
+    parent_session_id: next.account_switched ? next.parent_session_id : pickNonEmpty(prev.parent_session_id, next.parent_session_id),
+    is_continuation: next.account_switched ? next.is_continuation : prev.is_continuation || next.is_continuation,
     mode: pickNonEmpty(prev.mode, next.mode),
     model: pickNonEmpty(prev.model, next.model),
     reasoning_effort: pickNonEmpty(prev.reasoning_effort, next.reasoning_effort),
@@ -515,7 +525,8 @@ export function applyLiveness(runs: HistoryRecord[], dataDir: string, timeoutSec
   const now = Date.now();
   return runs.map((run) => {
     if (run.status !== 'running') return run;
-    const age = now - Date.parse(run.timestamp);
+    const startedMs = Date.parse(run.timestamp);
+    const age = now - startedMs;
     let pid: number | null;
     try {
       // The backend may have closed while the worker is still collecting the diff.
@@ -534,7 +545,24 @@ export function applyLiveness(runs: HistoryRecord[], dataDir: string, timeoutSec
         if ((err as NodeJS.ErrnoException).code === 'EPERM' || !(age > 30_000)) return run;
       }
     }
-    return { ...run, status: 'error', error: run.error || 'Run did not report completion (worker may have exited).' };
+    let durationMs = run.duration_ms;
+    if (!(durationMs > 0)) {
+      const snapshot = readEventSnapshot(getRunEventsFilePath(dataDir, run.run_id));
+      let lastActivity = snapshot?.lastEventMs ?? snapshot?.mtimeMs ?? startedMs;
+      if (snapshot?.remainder.length) {
+        try {
+          const ts = JSON.parse(snapshot.remainder.toString('utf8'))?.ts;
+          const ms = typeof ts === 'string' ? Date.parse(ts) : NaN;
+          if (Number.isFinite(ms)) lastActivity = ms;
+        } catch { /* A crash can leave a partial final line. */ }
+      }
+      durationMs = Math.max(0, Math.min(Math.round(lastActivity - startedMs), Math.max(0, age)));
+    }
+    return {
+      ...run, status: 'error', duration_ms: durationMs,
+      finished_at: run.finished_at || new Date(startedMs + durationMs).toISOString(),
+      error: run.error || 'Run did not report completion (worker may have exited).',
+    };
   });
 }
 
@@ -601,6 +629,9 @@ export function buildSessionTree(runs: HistoryRecord[], limit: number = 100, lit
       backend: r.backend,
       gateway_id: r.gateway_id,
       protocol: r.protocol,
+      codex_account_id: r.codex_account_id,
+      account_switched: r.account_switched,
+      previous_session_id: r.previous_session_id,
       ...(r.dsh_session_mode ? { dsh_session_mode: r.dsh_session_mode } : {}),
       responsibility_id: r.responsibility_id,
       title: displayTitle(r),
@@ -740,6 +771,7 @@ export function computeWorkedBlocks(events: StreamEvent[]): WorkedBlock[] {
 }
 
 interface EventSnapshot {
+  lastEventMs?: number;
   size: number;
   mtimeMs: number;
   ino: number;
@@ -767,6 +799,10 @@ function appendEventLines(snapshot: EventSnapshot, raw: string): void {
     }
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
     const obj = parsed as Record<string, unknown>;
+    if (typeof obj.ts === 'string') {
+      const ms = Date.parse(obj.ts);
+      if (Number.isFinite(ms)) snapshot.lastEventMs = ms;
+    }
     if (
       (obj.event === 'run.started' || obj.event === 'run.finished')
       && typeof obj.kind !== 'string'
@@ -1122,6 +1158,26 @@ export function computeStats(
   };
 }
 
+export interface RunStartParams {
+  prompt: string;
+  cd: string;
+  source: string;
+  backend: BackendId;
+  gatewayId: string;
+  protocol: GatewayProtocol;
+  dshSessionMode?: DshSessionMode;
+  responsibilityId?: string;
+  mode: 'windows' | 'posix';
+  model: string;
+  reasoningEffort: string;
+  sandbox: string;
+  parentSessionId?: string;
+  isContinuation?: boolean;
+  conversationId?: string;
+  title?: string;
+  responseMode?: ResponseMode;
+}
+
 export class RunStreamRecorder {
   readonly dataDir: string;
   readonly runId: string;
@@ -1145,6 +1201,7 @@ export class RunStreamRecorder {
   protocol: GatewayProtocol = 'native-oauth';
   dshSessionMode?: DshSessionMode;
   responsibilityId = '';
+  accountRouting: Pick<HistoryRecord, 'codex_account_id' | 'account_switched' | 'previous_session_id'> = {};
   title = 'Delegate run';
   titleSource = 'prompt';
   promptPreview = '';
@@ -1191,27 +1248,7 @@ export class RunStreamRecorder {
     appendFileSync(this.eventsFd!, JSON.stringify(record) + '\n', 'utf8');
   }
 
-  start(params: {
-    prompt: string;
-    cd: string;
-    source: string;
-    backend: BackendId;
-    gatewayId: string;
-    protocol: GatewayProtocol;
-    dshSessionMode?: DshSessionMode;
-    responsibilityId?: string;
-    mode: 'windows' | 'posix';
-    model: string;
-    reasoningEffort: string;
-    sandbox: string;
-    parentSessionId?: string;
-    isContinuation?: boolean;
-    conversationId?: string;
-    title?: string;
-    responseMode?: ResponseMode;
-  }): void {
-    if (this.started) return;
-    this.started = true;
+  private initialRecord(params: RunStartParams) {
     this.startedAt = utcIsoNow();
     this.phaseStartMono = performance.now();
 
@@ -1235,7 +1272,7 @@ export class RunStreamRecorder {
     this.reasoningEffort = params.reasoningEffort;
     this.sandbox = params.sandbox;
 
-    const startedRecord: Record<string, unknown> = {
+    return {
       schema_version: 2,
       event: 'run.started',
       run_id: this.runId,
@@ -1247,6 +1284,7 @@ export class RunStreamRecorder {
       source: this.source,
       backend: this.backend,
       gateway_id: this.gatewayId,
+      ...this.accountRouting,
       protocol: this.protocol,
       ...(this.dshSessionMode ? { dsh_session_mode: this.dshSessionMode } : {}),
       ...(this.responsibilityId ? { responsibility_id: this.responsibilityId } : {}),
@@ -1267,8 +1305,21 @@ export class RunStreamRecorder {
       summary: '',
       error: '',
       events_file: this.eventsFile,
-    };
+    } satisfies HistoryRecord;
+  }
 
+  stage(params: RunStartParams): HistoryRecord {
+    const pending = { ...this.initialRecord(params), event: 'pending' };
+    const dir = getPendingDirPath(this.dataDir);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(resolve(dir, this.runId + '.json'), JSON.stringify(pending), { flag: 'wx' });
+    return pending;
+  }
+
+  start(params: RunStartParams): void {
+    if (this.started) return;
+    this.started = true;
+    const startedRecord = this.initialRecord(params);
     appendJsonlRecord(this.historyPath, startedRecord);
     this.appendEventRecord(startedRecord);
 
@@ -1364,6 +1415,7 @@ export class RunStreamRecorder {
       source: this.source,
       backend: this.backend,
       gateway_id: this.gatewayId,
+      ...this.accountRouting,
       protocol: this.protocol,
       ...(this.dshSessionMode ? { dsh_session_mode: this.dshSessionMode } : {}),
       ...(this.responsibilityId ? { responsibility_id: this.responsibilityId } : {}),

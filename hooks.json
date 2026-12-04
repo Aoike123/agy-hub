@@ -13,5 +13,19 @@
         ]
       }
     ]
+  },
+  "agy-hub-scope-isolation": {
+    "enabled": true,
+    "PreInvocation": [
+      { "type": "command", "command": "node ./bin/run-node.cjs ./dist/hooks/scope-context.mjs", "timeout": 5 }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "call_mcp_tool|mcp_.*agy-hub.*_(delegate|delegate_start)|delegate|delegate_start",
+        "hooks": [
+          { "type": "command", "command": "node ./bin/run-node.cjs ./dist/hooks/inject-conversation.mjs", "timeout": 5 }
+        ]
+      }
+    ]
   }
 }

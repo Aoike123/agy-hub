@@ -4,6 +4,12 @@
 
 ---
 
+## [v1.2.0] - 2026-12-04
+
+- **Codex 多账号池与自动热切换**：支持通过浏览器登录、设备码、本机迁移或粘贴 `auth.json` 导入多套隔离 `CODEX_HOME`（按 JWT `account_id`/`email` 去重与老目录兼容迁移）；支持「顺位消耗 / 余量优先 / 临期优先」三种调度策略、同 `SESSION_ID` 粘滞绑定、全池耗尽才触发 `quota-guard` 熔断，以及运行期遇限额标冷却并采用策略 B 换号新开线程续跑；引擎页采用对齐 `.dsh-nested` 的拖拽排序账号列表，统计页复用多行胶囊展示各账号额度与切换。
+- **项目级与会话级作用域配置隔离（`Session > Workspace > Global`）**：通过 `dataDir/scopes.json` 实现零侵入的职责模板挂载；`PreInvocation` 按配置哈希增量注入或恢复全局矩阵，`PreToolUse` 自动补齐漏传的 `conversation_id` 与 `runner.ts` 路由对齐；会话页项目/对话分组头及 0 记录上下文条右侧新增轻量 Popover 一键挂载预设或恢复继承。
+- **独立 Worker 进程执行与引擎优先级强覆写**：`delegate_start` 改为与 CLI 共用 `cli.mjs worker` 独立后台子进程运行，彻底消除 MCP 短连接/进程生命周期导致的 `Run did not report completion (worker may have exited)` 报错并补充 liveness 耗时恢复；对称强化 `usage_priority`（`codex` / `dsh`）对常规职责矩阵的优先级覆写。
+
 ## [v1.1.30] - 2026-12-03
 
 - **修复单栏会话列表点击返回后永久高亮**：在 `run-tree.ts` 将 `.session-row` 的 `is-active` 状态限定为详情视图（`state.mobilePane === 'detail'`），避免鼠标点击进入会话并返回列表后持续保留蓝色选中高亮，同时在 `styles.css` 补充 `.session-row:focus-visible` 区分纯键盘焦点反馈。

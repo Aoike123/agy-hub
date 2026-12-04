@@ -47,6 +47,7 @@ const DELEGATE_INPUT_SCHEMA: Record<string, unknown> = {
     gateway: { type: 'string', description: 'Optional gateway ID from gateways.json.' },
     responsibility_id: { type: 'string', description: 'Optional responsibility rule ID to inherit backend/gateway/sandbox/effort.' },
     sandbox: { type: 'string', enum: ['read-only', 'workspace-write', 'danger-full-access'], description: 'Sandbox permission.' },
+    codex_account_id: { type: 'string', description: 'Preferred Codex account for native OAuth runs.' },
     SESSION_ID: { type: 'string', description: 'Optional previous SESSION_ID to resume and reuse context cache.' },
     model: {
       type: 'string',
@@ -151,6 +152,7 @@ function parseAndValidateDelegateArgs(
       gateway: typeof args.gateway === 'string' ? args.gateway : undefined,
       responsibility_id: typeof args.responsibility_id === 'string' ? args.responsibility_id : undefined,
       sandbox,
+      codex_account_id: typeof args.codex_account_id === 'string' ? args.codex_account_id : undefined,
       session_id: typeof rawSessionId === 'string' ? rawSessionId : '',
       skip_git_repo_check: args.skip_git_repo_check !== false,
       return_all_messages: args.return_all_messages === true,

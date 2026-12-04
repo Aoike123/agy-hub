@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const { spawn, spawnSync } = require('node:child_process');
-const { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
+const { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { once } = require('node:events');
@@ -138,6 +138,46 @@ test('old terminal runs restore saved summaries or assistant messages and empty 
   assert.equal(readFileSync(empty).length, 0);
   assert.throws(() => ensureRunFinalOutput(dir, { run_id: 'live', status: 'running', summary: '' }), /finishes/);
   assert.equal(existsSync(join(dir, 'runs', 'live.final.md')), false);
+});
+
+test('applyLiveness recovers the duration of a worker that stopped between events', async (t) => {
+  const { applyLiveness } = await import('../dist/core/history.js');
+  const dir = fixture(t);
+  const start = Math.floor(Date.now() / 1000) * 1000 - 3_600_000;
+  const finished = new Date(start + 12_345).toISOString();
+  const run = { event: 'run.started', run_id: 'interrupted', status: 'running',
+    timestamp: new Date(start).toISOString(), finished_at: '', duration_ms: 0, events_file: 'runs/interrupted.jsonl' };
+  mkdirSync(join(dir, 'runs'));
+  writeFileSync(join(dir, run.events_file), [
+    JSON.stringify({ ts: run.timestamp, kind: 'prompt' }),
+    JSON.stringify({ ts: finished, kind: 'message' }),
+    '{"ts":',
+  ].join('\n'));
+  const [result] = applyLiveness([run], dir, 60);
+  assert.equal(result.status, 'error');
+  assert.equal(result.duration_ms, 12_345);
+  assert.equal(result.finished_at, finished);
+
+  const eventsPath = join(dir, run.events_file);
+  writeFileSync(eventsPath, '{"kind":"status"}\n');
+  const modified = new Date(start + 8_000);
+  utimesSync(eventsPath, modified, modified);
+  assert.equal(applyLiveness([run], dir, 60)[0].duration_ms, 8_000);
+});
+
+test('engine usage priority overrides routine Antigravity rules symmetrically', async () => {
+  const { buildPresetConfig, compileAgentsRoutingBlock } = await import('../dist/core/responsibilities.js');
+  for (const [backend, other, label] of [['codex', 'dsh', 'Codex'], ['dsh', 'codex', 'DSH']]) {
+    const block = compileAgentsRoutingBlock({ ...buildPresetConfig('balanced'), usage_priority: backend });
+    const callout = block.split('\n').find(line => line.startsWith('> **Usage Priority Override: ' + label + '**.'));
+    assert.ok(callout, backend);
+    assert.match(callout, /Overrides routine `antigravity` rules \(e\.g\. `main-daily`\)/);
+    assert.match(callout, /backend\/core implementation, cross-module refactoring, bug root-cause investigation, read-only codebase audits, and diff review/);
+    assert.ok(callout.includes('via `delegate_start` with `backend="' + backend + '"`'));
+    assert.ok(callout.includes('`sandbox="read-only"`'));
+    assert.ok(callout.includes('Explicit `backend="' + other + '"`/gateway/model calls'));
+    assert.match(callout, /pure UI visual layout, live browser verification, or trivial one-line edits/);
+  }
 });
 
 test('migration retries when the legacy data arrives after a prior empty check', async (t) => {

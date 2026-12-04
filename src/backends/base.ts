@@ -72,6 +72,7 @@ export interface BackendAdapter {
   readonly supportedProtocols: ReadonlySet<GatewayProtocol>;
 
   prepareIsolation(options: {
+    codexHomeOverride?: string;
     dataDir: string;
     gateway: GatewayProfile;
     secret: string;

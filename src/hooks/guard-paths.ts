@@ -1,6 +1,8 @@
+import { posix, win32 } from 'node:path';
 import { loadRuntimeConfig } from '../core/config.js';
 import { resolveDataDir } from '../core/paths.js';
 import { collectStrictGuardPatterns } from '../core/responsibilities.js';
+import { normalizeScopeWorkspacePath, resolveEffectiveScope } from '../core/scopes.js';
 
 const EDIT_TOOL_NAMES = new Set([
   'edit_file',
@@ -49,19 +51,15 @@ export function normalizeRelativePath(
   cwd = '',
   workspacePaths: string[] = [],
 ): string {
-  const cleaned = targetPath.trim().replaceAll('\\', '/');
+  const cleaned = normalizeScopeWorkspacePath(targetPath);
   if (!cleaned) return '';
-  const roots = [cwd, ...workspacePaths].filter((r) => typeof r === 'string' && r.trim());
+  const roots = [cwd, ...workspacePaths].map(normalizeScopeWorkspacePath).filter(Boolean);
   const isWin = process.platform === 'win32';
+  const comparable = isWin ? cleaned.toLowerCase() : cleaned;
   for (const root of roots) {
-    const rootNorm = root.trim().replaceAll('\\', '/').replace(/\/+$/, '');
-    if (!rootNorm) continue;
-    if (isWin) {
-      if (cleaned.toLowerCase().startsWith(rootNorm.toLowerCase() + '/')) {
-        return cleaned.slice(rootNorm.length + 1).replace(/^\/+/, '');
-      }
-    } else if (cleaned.startsWith(rootNorm + '/')) {
-      return cleaned.slice(rootNorm.length + 1).replace(/^\/+/, '');
+    const prefix = root.endsWith('/') ? root : root + '/';
+    if (comparable.startsWith(isWin ? prefix.toLowerCase() : prefix)) {
+      return cleaned.slice(prefix.length).replace(/^\/+/, '');
     }
   }
   return cleaned.replace(/^[A-Za-z]:\//, '').replace(/^\/+/, '');
@@ -116,11 +114,21 @@ export function evaluateHookPayload(
   const env = options.env || process.env;
   const dataDir = options.dataDir || resolveDataDir(env);
   const cfg = loadRuntimeConfig({ dataDir, env, includeToml: false });
-  const patterns = options.patterns ?? collectStrictGuardPatterns(dataDir, cfg.guard_dirs);
+  const cwd = String(payload.cwd || '');
+  const workspacePaths = Array.isArray(payload.workspacePaths) ? payload.workspacePaths.map(String) : [];
+  const target = normalizeScopeWorkspacePath(targetPath);
+  const base = normalizeScopeWorkspacePath(cwd || workspacePaths[0] || '');
+  // Hooks can carry drive paths, WSL mounts and file URLs on either host OS.
+  const location = win32.isAbsolute(target) ? target : base;
+  const path = /^(?:[a-z]:\/|\/\/)/i.test(location) ? win32 : posix;
+  const absTarget = path.isAbsolute(target) ? path.normalize(target) : base ? path.resolve(base, target) : '';
+  const patterns = options.patterns ?? collectStrictGuardPatterns(dataDir, cfg.guard_dirs, resolveEffectiveScope({
+    dataDir, conversationId: String(payload.conversationId || ''), cd: absTarget ? path.dirname(absTarget) : cwd,
+    workspacePaths: absTarget ? [] : workspacePaths,
+  }).responsibilities);
 
-  const matched = matchGuardedPattern(targetPath, patterns, {
-    cwd: String(payload.cwd || ''),
-    workspacePaths: Array.isArray(payload.workspacePaths) ? payload.workspacePaths.map(String) : [],
+  const matched = matchGuardedPattern(absTarget || targetPath, patterns, {
+    cwd, workspacePaths,
     caseInsensitive: options.caseInsensitive,
   });
   if (!matched) return { decision: 'allow' };

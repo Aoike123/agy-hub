@@ -12,17 +12,43 @@ const test = require('node:test');
 const exec = promisify(execFile);
 const repo = path.resolve(__dirname, '..');
 
-test('MCP background wait command survives shell quoting and returns a receipt; CLI result preserves bytes', async (t) => {
+function mcpFixture(backendScript) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy hub's cli-"));
   const dataDir = path.join(root, "agent's data");
   const cli = path.join(root, 'dist', 'cli.mjs');
-  const release = path.join(root, 'continue');
   const pkg = path.join(dataDir, 'runtimes', 'codex', 'node_modules', '@openai', 'codex');
   fs.mkdirSync(path.dirname(cli), { recursive: true });
   fs.writeFileSync(cli, 'import ' + JSON.stringify(pathToFileURL(path.join(repo, 'dist', 'cli.mjs')).href) + ';\n');
   fs.mkdirSync(pkg, { recursive: true });
   fs.writeFileSync(path.join(pkg, 'package.json'), JSON.stringify({ bin: 'fixture.cjs' }));
-  fs.writeFileSync(path.join(pkg, 'fixture.cjs'), `
+  fs.writeFileSync(path.join(pkg, 'fixture.cjs'), backendScript);
+  const env = {
+    ...process.env, AGY_HUB_PLUGIN_ROOT: root, AGY_HUB_DATA_DIR: dataDir,
+    AGY_HUB_CODEX_BIN: '', CODEX_BIN: '', AGY_HUB_DISABLE_AUTO_PULL: '1',
+    CODEX_HOME: path.join(root, 'fixture-home'),
+  };
+  const server = spawn(process.execPath, [path.join(repo, 'dist', 'mcp', 'server.mjs')], {
+    cwd: root, env, windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'],
+  });
+  const closed = once(server, 'close');
+  const lines = createInterface({ input: server.stdout });
+  async function start(prompt) {
+    const startedLine = once(lines, 'line');
+    server.stdin.write(JSON.stringify({
+      jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'delegate_start', arguments: {
+        PROMPT: prompt, cd: root, backend: 'codex', sandbox: 'read-only', response_mode: 'full',
+      } },
+    }) + '\n');
+    const [line] = await startedLine;
+    const result = JSON.parse(line).result.structuredContent;
+    assert.equal(result.status, 'running', result.error);
+    return result;
+  }
+  return { root, dataDir, cli, env, server, closed, start };
+}
+
+test('MCP background wait command survives shell quoting and returns a receipt; CLI result preserves bytes', async (t) => {
+  const { root, dataDir, cli, env, server, closed, start } = mcpFixture(`
     const fs = require('node:fs');
     let input = '';
     process.stdin.setEncoding('utf8').on('data', chunk => input += chunk).on('end', () => {
@@ -44,32 +70,15 @@ test('MCP background wait command survives shell quoting and returns a receipt; 
       finish();
     });
   `);
-  const env = {
-    ...process.env, AGY_HUB_PLUGIN_ROOT: root, AGY_HUB_DATA_DIR: dataDir,
-    AGY_HUB_CODEX_BIN: '', CODEX_BIN: '', AGY_HUB_DISABLE_AUTO_PULL: '1',
-    CODEX_HOME: path.join(root, 'fixture-home'),
-  };
-  const server = spawn(process.execPath, [path.join(repo, 'dist', 'mcp', 'server.mjs')], {
-    cwd: root, env, windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'],
-  });
-  const closed = once(server, 'close');
+  const release = path.join(root, 'continue');
   t.after(async () => {
     fs.writeFileSync(release, '');
     server.stdin.end();
     await closed;
     fs.rmSync(root, { recursive: true, force: true });
   });
-  const lines = createInterface({ input: server.stdout });
-  const startedLine = once(lines, 'line');
   const report = ' \t审查结果 🧪\r\n' + 'Unicode Ω.\r\n'.repeat(240) + '  \r\n\r\n';
-  server.stdin.write(JSON.stringify({
-    jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'delegate_start', arguments: {
-      PROMPT: JSON.stringify({ report, release }), cd: root, backend: 'codex', sandbox: 'read-only', response_mode: 'full',
-    } },
-  }) + '\n');
-  const [line] = await startedLine;
-  const started = JSON.parse(line).result.structuredContent;
-  assert.equal(started.status, 'running', started.error);
+  const started = await start(JSON.stringify({ report, release }));
   assert.match(started.wait_command, /--receipt/);
   const options = { cwd: os.tmpdir(), env: { ...env, AGY_HUB_DATA_DIR: path.join(root, 'other') },
     encoding: 'buffer', windowsHide: true, timeout: 10000 };
@@ -100,6 +109,29 @@ test('MCP background wait command survives shell quoting and returns a receipt; 
   assert.deepEqual(result.stdout, Buffer.from(report));
   const inherited = await exec(process.execPath, [cli, 'wait', started.run_id, '--data-dir', dataDir], options);
   assert.equal(JSON.parse(inherited.stdout).agent_messages, report);
+});
+
+test('delegate_start survives immediate MCP server termination', async (t) => {
+  const { root, dataDir, cli, env, server, closed, start } = mcpFixture(`
+    setTimeout(() => console.log(JSON.stringify({
+      type: 'item.completed', item: { type: 'agent_message', phase: 'final_answer', text: 'survived' }
+    })), 200);
+  `);
+  t.after(async () => {
+    server.kill();
+    await closed;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const started = await start('Finish after the MCP server exits');
+  server.kill('SIGKILL');
+  await closed;
+  const { stdout } = await exec(process.execPath, [cli, 'wait', started.run_id, '--timeout', '5', '--data-dir', dataDir], {
+    env, windowsHide: true,
+  });
+  const result = JSON.parse(stdout);
+  assert.equal(result.status, 'completed', result.error);
+  assert.equal(result.agent_messages, 'survived');
+  assert.equal(fs.readFileSync(started.final_output_path, 'utf8'), 'survived');
 });
 
 test('buildWaitCommand always uses standard Node.js even inside an Electron host', async () => {

@@ -1,11 +1,14 @@
 import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { ALLOWED_REASONING_EFFORTS, loadRuntimeConfig, readHooksState } from './config.js';
+import { loadCodexAccountsStore } from './codex-accounts.js';
 import { readJsonSafe } from './fs-atomic.js';
 import {
   listMaskedGateways,
 } from './gateways.js';
 import {
+  getCodexAccountHomeDir,
+  getCodexAccountsFilePath,
   getCodexModelsCachePath,
   resolveCodexHome,
   resolveDataDir,
@@ -26,7 +29,7 @@ import type {
 } from './types.js';
 
 const DOCTOR_CACHE_TTL_MS = 10_000;
-let cachedDoctor: { key: string; at: number; report: DoctorReport } | null = null;
+let cachedDoctor: { key: string; codexHome: string; at: number; report: DoctorReport } | null = null;
 let doctorCacheEpoch = 0;
 
 export function invalidateDoctorCache(): void {
@@ -83,7 +86,7 @@ export function patchCachedDoctor(
       },
     };
   }
-  cachedDoctor = { key, at: cachedDoctor.at, report };
+  cachedDoctor = { ...cachedDoctor, report };
   return report;
 }
 
@@ -251,6 +254,7 @@ export async function runDoctor(options: {
     !options.forceRefresh
     && cachedDoctor
     && cachedDoctor.key === cacheKey
+    && cachedDoctor.codexHome === (env.CODEX_HOME?.trim() ?? '')
     && Date.now() - cachedDoctor.at < DOCTOR_CACHE_TTL_MS
   ) {
     return cachedDoctor.report;
@@ -281,7 +285,17 @@ export async function runDoctor(options: {
   let codexAuthed = Boolean(env.OPENAI_API_KEY?.trim());
   let codexAuthText = codexAuthed ? 'OPENAI_API_KEY set' : 'Not checked';
 
-  if (!codexAuthed) {
+  const pool = env.CODEX_HOME?.trim() ? undefined : loadCodexAccountsStore(dataDir);
+  const enabled = pool?.accounts.filter(account => account.enabled) ?? [];
+  const active = enabled.find(account => account.id === pool?.active_account_id) ?? enabled[0];
+  if (pool?.accounts.length) {
+    const authenticated = enabled.filter(account => existsSync(join(getCodexAccountHomeDir(dataDir, account.id), 'auth.json')));
+    codexAuthed ||= authenticated.length > 0;
+    codexAuthText = `Codex accounts: ${authenticated.length}/${enabled.length} enabled accounts authenticated; active: ${active?.id || 'none'}`;
+  } else if (pool && existsSync(getCodexAccountsFilePath(dataDir))) {
+    codexAuthed = false;
+    codexAuthText = 'No Codex accounts configured';
+  } else if (!codexAuthed) {
     const codexHome = resolveCodexHome(env, dataDir);
     try {
       mkdirSync(codexHome, { recursive: true });
@@ -351,7 +365,8 @@ export async function runDoctor(options: {
   };
 
   // Merge Codex models_cache.json + user-exposed models from enabled DSH/custom gateways
-  const codexCatalog = readCodexModelsCatalog(getCodexModelsCachePath(env, dataDir));
+  const poolCache = active && join(getCodexAccountHomeDir(dataDir, active.id), 'models_cache.json');
+  const codexCatalog = readCodexModelsCatalog(poolCache && existsSync(poolCache) ? poolCache : getCodexModelsCachePath(env, dataDir));
   const seenSlugs = new Set(codexCatalog.map((m) => m.slug));
   const combinedCatalog: ModelCatalogEntry[] = [...codexCatalog];
   for (const gw of gwList.gateways) {
@@ -444,7 +459,7 @@ export async function runDoctor(options: {
   };
 
   if (doctorCacheEpoch === startEpoch) {
-    cachedDoctor = { key: cacheKey, at: Date.now(), report };
+    cachedDoctor = { key: cacheKey, codexHome: env.CODEX_HOME?.trim() ?? '', at: Date.now(), report };
   } else {
     const latestCfg = loadRuntimeConfig({ dataDir, env });
     const latestResp = loadResponsibilities(dataDir);

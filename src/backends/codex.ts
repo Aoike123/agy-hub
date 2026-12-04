@@ -1,7 +1,8 @@
 import { existsSync, mkdirSync } from 'node:fs';
-import { join, relative } from 'node:path';
-import { atomicWriteText } from '../core/fs-atomic.js';
-import { getBackendHomeDir, getIsolatedHomeDir, resolveCodexHome } from '../core/paths.js';
+import { isAbsolute, join, relative, sep } from 'node:path';
+import { codexAuthSecrets } from '../core/codex-accounts.js';
+import { atomicWriteText, readJsonSafe } from '../core/fs-atomic.js';
+import { getBackendHomeDir, getCodexAccountsHomesDir, getIsolatedHomeDir, resolveCodexHome } from '../core/paths.js';
 import type { GatewayProtocol } from '../core/types.js';
 import type {
   AdapterExecutionInput,
@@ -57,21 +58,26 @@ export const codexAdapter: BackendAdapter = {
   id: 'codex',
   supportedProtocols: new Set<GatewayProtocol>(['native-oauth', 'openai-responses']),
 
-  prepareIsolation({ dataDir, gateway, secret, model, baseEnv }): PreparedIsolation {
+  prepareIsolation({ dataDir, gateway, secret, model, baseEnv, codexHomeOverride }): PreparedIsolation {
     const env: NodeJS.ProcessEnv = { ...baseEnv };
     const secrets: string[] = [];
 
     if (gateway.protocol === 'native-oauth') {
-      const managedHome = resolveCodexHome(baseEnv, dataDir);
+      const managedHome = codexHomeOverride || resolveCodexHome(baseEnv, dataDir);
+      const accountPath = relative(getCodexAccountsHomesDir(dataDir), managedHome);
+      const poolHome = accountPath !== '' && accountPath !== '..' && !accountPath.startsWith('..' + sep) && !isAbsolute(accountPath);
       mkdirSync(managedHome, { recursive: true });
       env.CODEX_HOME = managedHome;
+      try {
+        secrets.push(...codexAuthSecrets(readJsonSafe(join(managedHome, 'auth.json'))));
+      } catch { /* Codex can also authenticate without a readable auth.json. */ }
       return {
         env,
         isolatedHomeDir: managedHome,
         // Standalone Codex can select no Windows sandbox in a fresh plugin home.
         // An existing or user-supplied home retains its own sandbox preferences.
         preferWindowsMxc: process.platform === 'win32'
-          && relative(getBackendHomeDir(dataDir, 'codex'), managedHome) === ''
+          && (poolHome || relative(getBackendHomeDir(dataDir, 'codex'), managedHome) === '')
           && !existsSync(join(managedHome, 'config.toml')),
         secrets,
       };
@@ -300,7 +306,7 @@ export const codexAdapter: BackendAdapter = {
           kind: 'command_output',
           title: 'Command output',
           command: cmd,
-          text: agg.length > 8000 ? `${agg.slice(0, 8000)}\n... [truncated]` : agg,
+          text: agg,
           exit_code: exitCode,
           duration_ms: durationMs,
           raw_type: 'item.completed:command_execution',

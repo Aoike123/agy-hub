@@ -9,9 +9,10 @@ import type { Readable } from 'node:stream';
 import { isDeepStrictEqual } from 'node:util';
 import * as zlib from 'node:zlib';
 import { readCodexModelsCatalog } from './doctor.js';
-import { getCodexModelsCachePath, resolveCodexHome, resolveHostCodexHome } from './paths.js';
+import { extractCodexAuthIdentity, loadCodexAccountsStore, updateCodexAccountQuota } from './codex-accounts.js';
+import { getCodexAccountHomeDir, getCodexAccountLedgerDir, resolveCodexHome, resolveDataDir, resolveHostCodexHome } from './paths.js';
 import { buildBackendSpawnSpec, resolveBackendBinary } from './runtimes.js';
-import type { ModelCatalogEntry, UsageTotals } from './types.js';
+import type { CodexAccountQuotaSummary, ModelCatalogEntry, UsageTotals } from './types.js';
 
 export interface QuotaSegment {
   start_at: number;
@@ -136,6 +137,8 @@ export interface ReadCodexQuotaOptions {
   skipLive?: boolean;
   liveSnapshot?: LiveCodexRateLimits | null;
   hostCodexHome?: string;
+  codexHome?: string;
+  accountLedgerId?: string;
 }
 
 function readAuthAccountId(codexHome: string): string {
@@ -143,22 +146,7 @@ function readAuthAccountId(codexHome: string): string {
     const authPath = join(codexHome, 'auth.json');
     if (!existsSync(authPath)) return '';
     const auth = record(JSON.parse(readFileSync(authPath, 'utf8')));
-    const tokens = record(auth.tokens);
-    const direct = tokens.account_id ?? auth.account_id;
-    if (typeof direct === 'string' && direct.trim()) {
-      return direct.trim();
-    }
-    const idToken = typeof tokens.id_token === 'string' ? tokens.id_token : '';
-    const parts = idToken.split('.');
-    if (parts.length >= 2 && parts[1]) {
-      const payloadJson = Buffer.from(parts[1], 'base64url').toString('utf8');
-      const payload = record(JSON.parse(payloadJson));
-      const openaiAuth = record(payload['https://api.openai.com/auth']);
-      const claimId = openaiAuth.chatgpt_account_id;
-      if (typeof claimId === 'string' && claimId.trim()) {
-        return claimId.trim();
-      }
-    }
+    return extractCodexAuthIdentity(auth).account_id;
   } catch {
     // Missing or unreadable auth.json
   }
@@ -1199,11 +1187,13 @@ export async function readCodexQuota(now = Date.now(), options: ReadCodexQuotaOp
   const liveQuery = options.liveSnapshot !== undefined
     ? options.liveSnapshot
     : (options.skipLive ? null : readLiveCodexRateLimits(options));
-  const home = resolveCodexHome(process.env, options.dataDir);
+  const home = options.codexHome || resolveCodexHome(process.env, options.dataDir);
+  const ledgerDir = options.accountLedgerId === undefined ? options.dataDir
+    : getCodexAccountLedgerDir(options.dataDir ?? resolveDataDir(), options.accountLedgerId);
   const { dirs, accountId } = resolveQuotaSessionDirs(home, process.env, options.hostCodexHome);
-  const rollouts = options.dataDir ? readUsageLedger(options.dataDir, dirs, now, accountId) : readSessionFiles(dirs);
-  const ledgerRows: Promise<LiveCodexRateLimits[]> = options.dataDir
-    ? readLedger(options.dataDir, liveQuery, accountId)
+  const rollouts = ledgerDir ? readUsageLedger(ledgerDir, dirs, now, accountId) : readSessionFiles(dirs);
+  const ledgerRows: Promise<LiveCodexRateLimits[]> = ledgerDir
+    ? readLedger(ledgerDir, liveQuery, accountId)
     : Promise.resolve([]);
   const [found, live, snapshots] = await Promise.all([rollouts, liveQuery, ledgerRows]);
   if (live && !snapshots.some((s) => s.observed_at === live.observed_at && isDeepStrictEqual(s, live))) {
@@ -1212,4 +1202,33 @@ export async function readCodexQuota(now = Date.now(), options: ReadCodexQuotaOp
   }
   const effectiveNow = live && options.liveSnapshot === undefined ? Math.max(now, live.observed_at) : now;
   return summarize(found.values(), effectiveNow, home, snapshots, live !== null);
+}
+
+export function toCodexAccountQuotaSummary(quota: CodexQuota): CodexAccountQuotaSummary {
+  function window(limit: QuotaLimit | null) {
+    if (!limit) return null;
+    const { used_percent, remaining_percent, resets_at, window_minutes } = limit;
+    return { used_percent, remaining_percent, resets_at, window_minutes };
+  }
+  return {
+    observed_at: quota.observed_at, plan_type: quota.plan_type,
+    unlimited: quota.credits?.unlimited, has_credits: quota.credits?.has_credits,
+    five_hour: window(quota.five_hour), weekly: window(quota.weekly),
+  };
+}
+
+type AccountQuotaOptions = Omit<ReadCodexQuotaOptions, 'codexHome' | 'accountLedgerId' | 'dataDir'> & { now?: number };
+
+export async function readCodexAccountQuota(dataDir: string, accountId: string, opts: AccountQuotaOptions = {}) {
+  const quota = await readCodexQuota(opts.now, {
+    ...opts, dataDir, codexHome: getCodexAccountHomeDir(dataDir, accountId), accountLedgerId: accountId,
+  });
+  updateCodexAccountQuota(dataDir, accountId, toCodexAccountQuotaSummary(quota));
+  return quota;
+}
+
+export async function readAllCodexAccountsQuota(dataDir: string, opts: AccountQuotaOptions = {}): Promise<Record<string, CodexQuota>> {
+  const { accounts } = loadCodexAccountsStore(dataDir);
+  const entries = await Promise.all(accounts.map(async ({ id }) => [id, await readCodexAccountQuota(dataDir, id, opts)] as const));
+  return Object.fromEntries(entries);
 }

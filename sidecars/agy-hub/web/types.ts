@@ -162,7 +162,94 @@ export interface ActivityDay {
   level: number;
 }
 
+export interface CodexAccountQuotaWindow {
+  used_percent: number;
+  remaining_percent: number;
+  resets_at: number;
+  window_minutes: number;
+}
+
+export interface CodexAccountQuotaSummary {
+  observed_at: number | null;
+  plan_type: string | null;
+  unlimited?: boolean;
+  has_credits?: boolean;
+  five_hour: CodexAccountQuotaWindow | null;
+  weekly: CodexAccountQuotaWindow | null;
+}
+
+export type CodexAccountStrategy = 'sequential' | 'most_remaining' | 'expiring_soon';
+
+export interface CodexAccountEntry {
+  id: string;
+  account_id: string;
+  email: string;
+  label: string;
+  plan_type: string | null;
+  enabled: boolean;
+  order: number;
+  cooldown_until: number | null;
+  cooldown_reason: string;
+  last_quota: CodexAccountQuotaSummary | null;
+  created_at: string;
+  updated_at: string;
+  last_used_at?: string;
+}
+
+export interface CodexAccountsPayload {
+  ok: boolean;
+  strategy: CodexAccountStrategy;
+  active_account_id: string;
+  accounts: CodexAccountEntry[];
+  host_codex_login_available?: boolean;
+  quota_guard?: QuotaGuardState | null;
+  account?: CodexAccountEntry;
+  error?: string;
+  message?: string;
+}
+
+export type ScopeType = 'workspace' | 'session';
+
+export interface ScopeBinding {
+  template_id?: string;
+  codex_account_id?: string;
+  label?: string;
+  updated_at: string;
+}
+
+export interface ScopesStore {
+  schema_version: 1;
+  workspaces: Record<string, ScopeBinding>;
+  sessions: Record<string, ScopeBinding>;
+  updated_at: string;
+}
+
+export interface ScopeTemplateOption {
+  id: string;
+  name: string;
+  kind: 'builtin' | 'custom';
+  description?: string;
+  usage_priority?: UsagePriority;
+}
+
+export interface ScopesPayload {
+  ok: boolean;
+  scopes: ScopesStore;
+  templates?: ScopeTemplateOption[];
+  error?: string;
+  message?: string;
+}
+
+export interface ScopePopoverState {
+  scopeType: ScopeType;
+  key: string;
+  title: string;
+  anchorId: string;
+  workspaceKey?: string;
+}
+
 export interface CodexQuota {
+  account_id?: string;
   logged_in?: boolean;
   observed_at: number | null;
   plan_type: string | null;
@@ -454,6 +541,9 @@ export interface EnginesOverviewPayload {
   progress?: RuntimeInstallProgress & { progress_by_backend?: Partial<Record<BackendId, RuntimeInstallProgress>> };
   progress_by_backend?: Partial<Record<BackendId, RuntimeInstallProgress>>;
   codex_login?: CodexLoginStatus;
+  codex_accounts?: CodexAccountEntry[];
+  codex_accounts_strategy?: CodexAccountStrategy;
+  codex_active_account_id?: string;
   gateways: MaskedGatewayProfile[];
   engine_models: EngineModelSlot[];
   running_counts: {
@@ -913,6 +1003,19 @@ export interface AppState {
   enginesNoteErr: boolean;
   codexImporting: boolean;
   codexLogin: CodexLoginStatus | null;
+  codexAccounts?: CodexAccountEntry[];
+  codexAccountsStrategy?: CodexAccountStrategy;
+  codexActiveAccountId?: string;
+  codexAccountsRefreshing?: boolean;
+  codexAccountsBusyId?: string;
+  codexImportJsonOpen?: boolean;
+  codexImportJsonText?: string;
+  codexImportJsonLabel?: string;
+  selectedQuotaAccountId?: string;
+  scopes?: ScopesStore | null;
+  scopeTemplates?: ScopeTemplateOption[];
+  scopePopover?: ScopePopoverState | null;
+  scopeSavingKey?: string;
   stripIssuesOpen: boolean;
   dshProviderDraft: DshProviderDraft | null;
   directComposerOpen: boolean;
