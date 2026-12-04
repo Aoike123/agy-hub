@@ -5439,6 +5439,9 @@ select, option {
   justify-content: space-between;
   gap: 8px;
 }
+.role-exec-head .lane-add-btn {
+  padding-right: 0;
+}
 .role-exec-title {
   display: inline-flex;
   align-items: baseline;
@@ -5458,9 +5461,26 @@ select, option {
 }
 .role-exec-row {
   display: grid;
-  grid-template-columns: 16px minmax(0, 1fr) 92px auto;
+  grid-template-columns: 14px 16px minmax(0, 1fr) 92px 22px;
   align-items: center;
   column-gap: 8px;
+  border-radius: 6px;
+}
+.role-exec-row.is-single-exec {
+  grid-template-columns: 14px 16px minmax(0, 1fr) 92px;
+}
+.role-exec-row:hover .lane-grip:not(.is-locked) {
+  opacity: 0.92;
+  color: var(--fg);
+}
+.role-exec-row.is-dragging {
+  opacity: 0.45;
+}
+.role-exec-row.is-drop-before {
+  box-shadow: inset 0 2px 0 0 var(--accent);
+}
+.role-exec-row.is-drop-after {
+  box-shadow: inset 0 -2px 0 0 var(--accent);
 }
 .role-exec-rank {
   text-align: center;
@@ -5508,20 +5528,6 @@ select, option {
   min-width: 0;
   padding: 0 6px;
   font-size: var(--fs-micro);
-}
-.role-exec-acts {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-}
-.role-exec-act-btn {
-  padding: 2px 5px;
-  font-size: var(--fs-micro);
-  line-height: 1.2;
-}
-.role-exec-act-btn:disabled {
-  opacity: 0.25;
-  cursor: default;
 }
 .role-exec-agy {
   display: inline-flex;

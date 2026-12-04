@@ -4652,23 +4652,6 @@ async function boot(): Promise<void> {
         return;
       }
 
-      const roleExecMoveBtn = target.closest('[data-action="role-exec-move"]') as HTMLElement | null;
-      if (roleExecMoveBtn && state.respEditingRole && state.respEditingRole.executors.length > 1) {
-        const execId = roleExecMoveBtn.dataset.execId || '';
-        const delta = Number(roleExecMoveBtn.dataset.dir) < 0 ? -1 : 1;
-        syncRoleEditorInputsFromDom();
-        const list = [...state.respEditingRole.executors];
-        const idx = list.findIndex((ex) => ex.id === execId);
-        const dst = idx + delta;
-        if (idx >= 0 && dst >= 0 && dst < list.length) {
-          const [moved] = list.splice(idx, 1);
-          list.splice(dst, 0, moved);
-          state.respEditingRole.executors = list;
-          render(true);
-        }
-        return;
-      }
-
       const delUnitBtn = target.closest('[data-action="resp-delete-unit"]') as HTMLElement | null;
       if (delUnitBtn && delUnitBtn.dataset.unitKey && state.responsibilities && !state.respSaving) {
         const uKey = delUnitBtn.dataset.unitKey;
@@ -6002,10 +5985,11 @@ async function boot(): Promise<void> {
       }
     });
 
-    // Drag-and-drop ordering for Config roles (whole units + fallback sub-rows) & Codex account pool
+    // Drag-and-drop ordering for Config roles (whole units + fallback sub-rows + editor executors) & Codex account pool
     let dragRuleId = '';
     let dragRuleGroup = '';
     let dragUnitKey = '';
+    let dragExecId = '';
     let dragCodexAcctId = '';
     const clearDropIndicators = () => {
       root.querySelectorAll('.is-drag-over, .is-drop-before, .is-drop-after').forEach((el) => {
@@ -6025,6 +6009,20 @@ async function boot(): Promise<void> {
         if (ev.dataTransfer) {
           ev.dataTransfer.effectAllowed = 'move';
           ev.dataTransfer.setData('text/plain', dragCodexAcctId);
+        }
+        return;
+      }
+      const execRow = targetEl?.closest('[data-drag-exec-id]') as HTMLElement | null;
+      if (execRow && execRow.dataset.dragExecId && execRow.getAttribute('draggable') === 'true') {
+        dragExecId = execRow.dataset.dragExecId;
+        dragRuleId = '';
+        dragRuleGroup = '';
+        dragUnitKey = '';
+        state.openHubMenu = '';
+        execRow.classList.add('is-dragging');
+        if (ev.dataTransfer) {
+          ev.dataTransfer.effectAllowed = 'move';
+          ev.dataTransfer.setData('text/plain', dragExecId);
         }
         return;
       }
@@ -6057,6 +6055,7 @@ async function boot(): Promise<void> {
       dragRuleId = '';
       dragRuleGroup = '';
       dragUnitKey = '';
+      dragExecId = '';
       dragCodexAcctId = '';
       root.querySelectorAll('.is-dragging').forEach((el) => el.classList.remove('is-dragging'));
       clearDropIndicators();
@@ -6082,6 +6081,18 @@ async function boot(): Promise<void> {
         });
         dropAcct.classList.add('is-drag-over');
         return;
+      }
+      if (dragExecId) {
+        const dstExec = targetEl?.closest('[data-drag-exec-id]') as HTMLElement | null;
+        if (dstExec && dstExec.dataset.dragExecId && dstExec.dataset.dragExecId !== dragExecId) {
+          ev.preventDefault();
+          if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
+          const rect = dstExec.getBoundingClientRect();
+          const placeAfter = ev.clientY > rect.top + rect.height / 2;
+          clearDropIndicators();
+          dstExec.classList.add(placeAfter ? 'is-drop-after' : 'is-drop-before');
+          return;
+        }
       }
       if (dragRuleId && dragRuleGroup) {
         const dstRow = targetEl?.closest('[data-drag-rule-id]') as HTMLElement | null;
@@ -6123,6 +6134,10 @@ async function boot(): Promise<void> {
       const dropAcct = targetEl?.closest('[data-drop-codex-account]') as HTMLElement | null;
       if (dropAcct && !dropAcct.contains(ev.relatedTarget as Node | null)) {
         dropAcct.classList.remove('is-drag-over');
+      }
+      const dstExec = targetEl?.closest('[data-drag-exec-id]') as HTMLElement | null;
+      if (dstExec && !dstExec.contains(ev.relatedTarget as Node | null)) {
+        dstExec.classList.remove('is-drop-before', 'is-drop-after');
       }
       const dstRow = targetEl?.closest('[data-drag-rule-id]') as HTMLElement | null;
       if (dstRow && !dstRow.contains(ev.relatedTarget as Node | null)) {
@@ -6180,6 +6195,30 @@ async function boot(): Promise<void> {
             state.codexAccountsBusyId = '';
             render(true);
           });
+        return;
+      }
+      if (dragExecId) {
+        const dstExec = targetEl?.closest('[data-drag-exec-id]') as HTMLElement | null;
+        const srcId = dragExecId;
+        dragExecId = '';
+        const placeAfter = dstExec ? ev.clientY > dstExec.getBoundingClientRect().top + dstExec.getBoundingClientRect().height / 2 : false;
+        clearDropIndicators();
+        root.querySelectorAll('.is-dragging').forEach((el) => el.classList.remove('is-dragging'));
+        if (dstExec && dstExec.dataset.dragExecId && dstExec.dataset.dragExecId !== srcId && state.respEditingRole) {
+          ev.preventDefault();
+          syncRoleEditorInputsFromDom();
+          const list = [...state.respEditingRole.executors];
+          const srcIdx = list.findIndex((ex) => ex.id === srcId);
+          if (srcIdx >= 0) {
+            const [moved] = list.splice(srcIdx, 1);
+            const dstIdx = list.findIndex((ex) => ex.id === dstExec.dataset.dragExecId);
+            if (dstIdx >= 0) {
+              list.splice(placeAfter ? dstIdx + 1 : dstIdx, 0, moved);
+              state.respEditingRole.executors = list;
+              render(true);
+            }
+          }
+        }
         return;
       }
       if (dragRuleId && dragRuleGroup) {

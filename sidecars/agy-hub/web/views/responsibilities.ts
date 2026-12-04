@@ -1338,15 +1338,13 @@ function renderRoleUnitEditor(
             : (formatEditorModelLabel(fakeRule, state, t) || t('laneDefaultModel'));
           const effortInfo = collectRuleEffortChoices(fakeRule, state);
           const activeEffort = String(ex.reasoning_effort || '').trim().toLowerCase();
-          const moveBtns = draft.executors.length > 1
-            ? [
-                `<button type="button" class="quiet-btn role-exec-act-btn" data-action="role-exec-move" data-exec-id="${esc(ex.id)}" data-dir="-1" aria-label="${esc(t('respMoveUpAria'))}" title="${esc(t('respMoveUpAria'))}"${idx === 0 || state.respSaving ? ' disabled' : ''}>↑</button>`,
-                `<button type="button" class="quiet-btn role-exec-act-btn" data-action="role-exec-move" data-exec-id="${esc(ex.id)}" data-dir="1" aria-label="${esc(t('respMoveDownAria'))}" title="${esc(t('respMoveDownAria'))}"${idx >= draft.executors.length - 1 || state.respSaving ? ' disabled' : ''}>↓</button>`,
-              ].join('')
+          const canReorder = draft.executors.length > 1 && !state.respSaving;
+          const delExecBtn = draft.executors.length > 1
+            ? `<button type="button" class="row-del-btn" data-action="role-exec-remove" data-exec-id="${esc(ex.id)}" aria-label="${esc(t('rolesDeleteRule'))}" title="${esc(t('rolesDeleteRule'))}"${state.respSaving ? ' disabled' : ''}>${CROSS_SVG}</button>`
             : '';
-          const delExecBtn = `<button type="button" class="row-del-btn" data-action="role-exec-remove" data-exec-id="${esc(ex.id)}" aria-label="${esc(t('rolesDeleteRule'))}" title="${esc(t('rolesDeleteRule'))}"${draft.executors.length <= 1 || state.respSaving ? ' disabled' : ''}>${CROSS_SVG}</button>`;
           return [
-            `<div class="role-exec-row" data-testid="role-exec-row-${esc(ex.id)}">`,
+            `<div class="role-exec-row${draft.executors.length <= 1 ? ' is-single-exec' : ''}" draggable="${canReorder ? 'true' : 'false'}" data-drag-exec-id="${esc(ex.id)}" data-testid="role-exec-row-${esc(ex.id)}">`,
+            `  <span class="lane-grip is-sub${canReorder ? '' : ' is-locked'}" aria-hidden="true">${GRIP_SVG}</span>`,
             `  <span class="role-exec-rank num">${idx + 1}</span>`,
             '  <div class="hub-popover-wrap is-full">',
             `    <button type="button" class="role-exec-model-btn" data-action="toggle-hub-menu" data-menu="${esc(menuKey)}" aria-expanded="${menuOpen}"${state.respSaving ? ' disabled' : ''}>`,
@@ -1360,7 +1358,7 @@ function renderRoleUnitEditor(
               `<option value="${esc(ef)}"${activeEffort === ef ? ' selected' : ''}>${esc(fmtEffort(ef, state.lang))}</option>`
             )),
             '  </select>',
-            `  <div class="role-exec-acts">${moveBtns}${delExecBtn}</div>`,
+            delExecBtn ? `  ${delExecBtn}` : '',
             '</div>',
           ].filter(Boolean).join('\n');
         }),

@@ -1468,7 +1468,8 @@ test('fallback chain helpers, DSH effort filtering, and legacy main-dsh renderin
   }, t);
   assert.match(roleEditorHtml, /data-testid="resp-role-form"/);
   assert.doesNotMatch(roleEditorHtml, /name="exclusive_group"/);
-  assert.match(roleEditorHtml, /data-testid="role-exec-row-hard-fix"/);
+  assert.doesNotMatch(roleEditorHtml, /data-action="role-exec-move"/);
+  assert.match(roleEditorHtml, /data-drag-exec-id="hard-fix" data-testid="role-exec-row-hard-fix"[\s\S]*class="lane-grip is-sub"/);
   assert.match(roleEditorHtml, /data-testid="role-exec-row-hard-fix-kimi"/);
   assert.match(normalRolesHtml, /data-testid="resp-group-hard"/);
   assert.doesNotMatch(normalRolesHtml, /data-testid="lane-standalone"/);
