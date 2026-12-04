@@ -100,6 +100,10 @@ export function renderConfigPane(state: AppState, t: Translator): string {
 
   const currentTimeout = doc?.defaults?.timeout_seconds ?? 600;
   const autoUpdateEngines = doc?.defaults?.auto_update_engines !== false;
+  const dshApprovalPolicy = doc?.defaults?.dsh_approval_policy === 'ask' ? 'ask' : 'never';
+  const browserPathVal = state.browserPathDraft !== undefined
+    ? state.browserPathDraft
+    : (doc?.defaults?.browser_path || '');
   const isTimeoutPreset = TIMEOUT_PRESETS.includes(currentTimeout);
   const timeoutCustomVal = state.settingsTimeoutDraft !== null ? state.settingsTimeoutDraft : String(currentTimeout);
 
@@ -171,6 +175,20 @@ export function renderConfigPane(state: AppState, t: Translator): string {
     `        <button type="button" class="wake-toggle" role="switch" aria-checked="${autoUpdateEngines}" data-testid="auto-update-engines-toggle"${disabledAttr}>`,
     '          <span class="switch-track" aria-hidden="true"></span>',
     '        </button>',
+    '      </div>',
+    '      <div class="ctrl-stack">',
+    `        <span class="ctrl-lbl">${esc(t('dshApprovalPolicyLbl'))}</span>`,
+    '        <div class="seg seg-2" role="group">',
+    `          <button type="button" class="seg-btn" data-control-approval-policy="never" data-testid="cfg-approval-never" aria-selected="${dshApprovalPolicy === 'never'}"${disabledAttr}>${esc(t('dshApprovalNever'))}</button>`,
+    `          <button type="button" class="seg-btn" data-control-approval-policy="ask" data-testid="cfg-approval-ask" aria-selected="${dshApprovalPolicy === 'ask'}"${disabledAttr}>${esc(t('dshApprovalAsk'))}</button>`,
+    '        </div>',
+    '      </div>',
+    '      <div class="ctrl-stack">',
+    `        <label class="ctrl-lbl" for="cfg-browser-path-input">${esc(t('browserPathLbl'))}</label>`,
+    '        <div class="distro-row">',
+    `          <input id="cfg-browser-path-input" class="ctrl-input mono" type="text" data-testid="cfg-browser-path-input" value="${esc(browserPathVal)}" placeholder="${esc(t('browserPathPh'))}"${disabledAttr}>`,
+    `          <button type="button" class="btn-xs" data-action="apply-browser-path" data-testid="apply-browser-path-btn"${disabledAttr}>${esc(t('ctrlApply'))}</button>`,
+    '        </div>',
     '      </div>',
     '    </div>',
     noteHtml,

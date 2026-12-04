@@ -10,6 +10,9 @@ export function esc(raw: unknown): string {
 }
 
 const SAFE_LINK_RE = /^(?:https?:|mailto:)/i;
+const REMOTE_IMAGE_RE = /^https?:\/\//i;
+const DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|webp|gif|svg\+xml);base64,[A-Za-z0-9+/=\s]+$/i;
+const UNSAFE_SCHEME_RE = /^(?:javascript|vbscript|data):/i;
 
 let activeCopyLabel = 'Copy';
 
@@ -41,13 +44,36 @@ mdParser.use({
       const titleAttr = title ? ` title="${esc(title)}"` : '';
       return `<a href="${esc(rawHref)}" target="_blank" rel="noopener noreferrer"${titleAttr}>${label}</a>`;
     },
-    image({ href, text }: { href: string; text: string }): string {
+    image({ href, title, text }: { href: string; title?: string | null; text: string }): string {
       const rawHref = String(href || '').trim();
       const alt = String(text || rawHref || 'image');
-      if (SAFE_LINK_RE.test(rawHref)) {
-        return `<a href="${esc(rawHref)}" target="_blank" rel="noopener noreferrer">${esc(alt)}</a>`;
+      const titleAttr = title ? ` title="${esc(title)}"` : '';
+      if (!rawHref) {
+        return esc(alt);
       }
-      return esc(alt);
+      if (REMOTE_IMAGE_RE.test(rawHref)) {
+        return [
+          '<figure class="md-img-wrap" data-img-group="md">',
+          `  <img class="md-img" src="${esc(rawHref)}" alt="${esc(alt)}"${titleAttr} loading="lazy" referrerpolicy="no-referrer" data-action="open-lightbox" data-img-src="${esc(rawHref)}" data-img-alt="${esc(alt)}" data-img-path="${esc(rawHref)}">`,
+          '</figure>',
+        ].join('');
+      }
+      if (DATA_IMAGE_RE.test(rawHref)) {
+        const cleanDataUrl = rawHref.replace(/\s+/g, '');
+        return [
+          '<figure class="md-img-wrap" data-img-group="md">',
+          `  <img class="md-img" src="${esc(cleanDataUrl)}" alt="${esc(alt)}"${titleAttr} loading="lazy" data-action="open-lightbox" data-img-src="${esc(cleanDataUrl)}" data-img-alt="${esc(alt)}">`,
+          '</figure>',
+        ].join('');
+      }
+      if (UNSAFE_SCHEME_RE.test(rawHref)) {
+        return esc(alt);
+      }
+      return [
+        `<figure class="md-img-wrap is-local" data-img-group="md" data-img-variant="md" data-local-img-src="${esc(rawHref)}" data-img-alt="${esc(alt)}"${titleAttr}>`,
+        `  <div class="md-img-skeleton" aria-busy="true">${esc(alt)}</div>`,
+        '</figure>',
+      ].join('');
     },
     code({ text, lang }: { text: string; lang?: string }): string {
       const langTag = String(lang || '').trim().split(/\s+/)[0] || '';

@@ -1445,3 +1445,235 @@ test('fallback chain helpers, DSH effort filtering, and legacy main-dsh renderin
   assert.match(legacyScopeHtml, /class="scope-bind-btn is-tpl is-bound"[^>]*>\s*<span class="ellipsis">精兵攻坚<\/span>/);
   assert.doesNotMatch(legacyScopeHtml, /模板已删除/);
 });
+
+test('markdown & stream render remote, data-url, and local images, thinking thumbnails, and lightbox HTML', async () => {
+  const { renderMarkdownHtml } = await import('../sidecars/agy-hub/dist/web/markdown.js');
+  const { buildDetailStreamItems, renderLightboxHtml } = await import('../sidecars/agy-hub/dist/web/views/run-detail.js');
+  const { computeWorkedBlocks } = await import('../sidecars/agy-hub/dist/web/worked-blocks.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+
+  const t = createTranslator('zh');
+  const mdHtml = renderMarkdownHtml([
+    '![remote](https://example.com/a.png)',
+    '![data](data:image/png;base64,iVBOR)',
+    '![local](artifacts/shot.png)',
+  ].join('\n\n'));
+  assert.match(mdHtml, /class="md-img"[^>]*src="https:\/\/example\.com\/a\.png"[^>]*data-action="open-lightbox"/);
+  assert.match(mdHtml, /class="md-img"[^>]*src="data:image\/png;base64,iVBOR"[^>]*data-action="open-lightbox"/);
+  assert.match(mdHtml, /data-local-img-src="artifacts\/shot\.png"/);
+
+  const events = [
+    {
+      seq: 1,
+      kind: 'prompt',
+      phase_id: '',
+      text: 'Inspect this screenshot',
+      images: [{ path: 'media/in-1.png', name: 'in-1.png', mime: 'image/png', bytes: 120 }],
+    },
+    {
+      seq: 2,
+      kind: 'command',
+      phase_id: 'p1',
+      title: 'read_image',
+      tool: 'read_image',
+      command: 'read_image docs/ui.png',
+      exit_code: 0,
+      duration_ms: 40,
+      images: [{ path: 'docs/ui.png', name: 'ui.png', mime: 'image/png', bytes: 256 }],
+    },
+    {
+      seq: 3,
+      kind: 'response',
+      phase_id: 'p1',
+      text: 'Done: ![shot](docs/ui.png)',
+    },
+  ];
+  const run = {
+    run_id: 'img-run',
+    timestamp: '2026-12-04T09:00:00Z',
+    status: 'completed',
+    duration_ms: 1200,
+    session_id: 'sid-img',
+    mode: 'dsh',
+    model: 'deepseek-v4.1-flash',
+    title: 'Image test',
+    prompt_preview: 'Inspect',
+    error: '',
+  };
+  const state = {
+    lang: 'zh',
+    selectedRunId: 'img-run',
+    gateways: [],
+    expandedPrompts: new Set(),
+    openKeys: new Set(['wb:img-run:2', 'cmd:img-run:2']),
+    closedKeys: new Set(),
+    sessions: [{ session_key: 'session:dsh:sid-img', latest_run_id: 'img-run', runs: [run] }],
+    detailCache: new Map([['img-run', { run, events, workedBlocks: computeWorkedBlocks(events) }]]),
+  };
+  const html = buildDetailStreamItems(state, t).items.map((item) => item.html).join('\n');
+  assert.match(html, /class="prompt-images-grid" data-run-id="img-run"[^>]*data-testid="prompt-images-grid"/);
+  assert.match(html, /class="tool-image-strip" data-run-id="img-run"[^>]*data-testid="tool-image-strip"/);
+  assert.match(html, /class="worked-media-strip" data-run-id="img-run"[^>]*data-testid="worked-media-strip"/);
+  assert.match(html, /思考中查看了 1 张图片/);
+
+  const lbHtml = renderLightboxHtml({
+    copiedKey: '',
+    lightbox: {
+      items: [
+        { src: 'https://example.com/a.png', alt: 'a.png', path: 'docs/a.png', meta: '100 B' },
+        { src: 'https://example.com/b.png', alt: 'b.png', path: 'docs/b.png' },
+      ],
+      index: 0,
+    },
+  }, t);
+  assert.match(lbHtml, /data-testid="image-lightbox"/);
+  assert.match(lbHtml, /1 \/ 2/);
+  assert.match(lbHtml, /data-testid="lightbox-prev-btn"/);
+  assert.match(lbHtml, /data-testid="lightbox-next-btn"/);
+});
+
+test('DSH UI surfaces: approvals, tool timeline, subagent tree, composers, tool surface & 814b070 effort/ranking deltas', async () => {
+  const { buildDetailStreamItems, renderDetailFooter } = await import('../sidecars/agy-hub/dist/web/views/run-detail.js');
+  const { renderSessionTree } = await import('../sidecars/agy-hub/dist/web/views/run-tree.js');
+  const { renderStatusStrip } = await import('../sidecars/agy-hub/dist/web/views/status-strip.js');
+  const { renderRolesPane } = await import('../sidecars/agy-hub/dist/web/views/responsibilities.js');
+  const { compareModelSlugs, visibleModelCount } = await import('../sidecars/agy-hub/dist/web/api.js');
+  const { getEffortChoices } = await import('../sidecars/agy-hub/dist/web/model-efforts.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+
+  const t = createTranslator('zh');
+  const run = {
+    run_id: 'dsh-ui-1',
+    timestamp: '2026-12-04T09:10:00Z',
+    status: 'running',
+    duration_ms: 0,
+    session_id: 'sid-dsh-ui',
+    mode: 'dsh',
+    gateway_id: 'gw-ds',
+    model: 'deepseek-chat',
+    sandbox: 'workspace-write',
+    title: 'DSH approvals & subagents',
+    prompt_preview: 'Browse example.com',
+    error: '',
+  };
+  const events = [
+    { seq: 1, kind: 'prompt', phase_id: '', text: 'Browse example.com' },
+    { seq: 2, kind: 'command_output', phase_id: 'p1', tool: 'mcp__chrome__navigate_page', command: 'navigate_page https://example.com', exit_code: 0, duration_ms: 210 },
+    { seq: 3, kind: 'command_output', phase_id: 'p1', tool: 'pwsh', agent_id: 'agent-child-1', parent_agent_id: 'agent-root', command: 'echo ok', exit_code: 0, duration_ms: 35 },
+  ];
+  const pendingApprovals = [{
+    id: 'apr-1',
+    run_id: 'dsh-ui-1',
+    session_id: 'sid-dsh-ui',
+    tool_name: 'pwsh',
+    reason: 'Run outside sandbox',
+    command: 'curl https://example.com',
+    created_at: new Date().toISOString(),
+    expires_at: new Date(Date.now() + 60_000).toISOString(),
+  }];
+
+  const baseState = {
+    lang: 'zh',
+    activeTab: 'live',
+    selectedRunId: 'dsh-ui-1',
+    conversationId: 'conv-1',
+    conversations: {},
+    workspaceUris: ['d:\\Code\\Plugin\\agy-hub'],
+    scopeFilter: 'all',
+    sourceFilter: '',
+    onlyErrors: false,
+    searchQuery: '',
+    collapsedConvGroups: new Set(),
+    collapsedProjectGroups: new Set(),
+    gateways: [{ id: 'gw-ds', name: 'DeepSeek', protocol: 'openai-completions', base_url: 'https://api.deepseek.com/v1', auth_type: 'secret', secret_ref: 'gw:gw-ds', default_model: 'deepseek-chat', models: ['deepseek-chat', 'deepseek-v4.1-flash'], extra_headers: {}, preferred_backend: 'dsh', enabled: true, has_secret: true, secret_masked: 'sk-***', deepseek_official: true }],
+    defaultGatewayId: 'gw-ds',
+    enginesOverview: {
+      gateways: [],
+      engine_models: [],
+      running_counts: { total: 1, by_engine: { codex: 0, dsh: 1 }, by_gateway: {}, by_model: {} },
+      host_codex_login_available: false,
+      auto_update_engines: true,
+      engine_enabled: { codex: true, dsh: true },
+      dsh_image_models: { 'gw-ds': ['deepseek-v4.1-flash'] },
+    },
+    doctor: { ok: true, defaults: { backend: 'dsh', gateway_id: 'gw-ds', model: 'deepseek-v4.1-flash', reasoning_effort: 'high', sandbox: 'workspace-write', timeout_seconds: 600, engine_enabled: { codex: true, dsh: true }, dsh_session_mode: 'standard', dsh_approval_policy: 'ask' } },
+    sessions: [{ session_key: 'session:dsh:sid-dsh-ui', latest_run_id: 'dsh-ui-1', runs: [run], status: 'running' }],
+    detailCache: new Map([['dsh-ui-1', { run, events, workedBlocks: [] }]]),
+    expandedPrompts: new Set(),
+    openKeys: new Set(),
+    closedKeys: new Set(),
+    pendingApprovals,
+    approvalsDecidingIds: new Set(),
+    followupDraft: '',
+    followupModel: '',
+    followupEffort: '',
+    followupSandbox: '',
+    followupQueue: [],
+    followupImages: [{ id: 'att-1', path: 'media/in.png', name: 'in.png', mime: 'image/png', bytes: 100, previewUrl: 'data:image/png;base64,AA==' }],
+    followupBrowser: true,
+    followupApprovalPolicy: 'ask',
+    directComposerOpen: false,
+    directPrompt: '',
+    directCd: 'd:\\Code\\Plugin\\agy-hub',
+    directBackend: 'dsh',
+    directGatewayId: 'gw-ds',
+    directModel: 'deepseek-chat',
+    directEffort: 'high',
+    directSandbox: 'workspace-write',
+    directImages: [{ id: 'att-d1', path: 'media/d.png', name: 'd.png', mime: 'image/png', bytes: 80, previewUrl: 'data:image/png;base64,AA==' }],
+    directBrowser: true,
+    directApprovalPolicy: 'ask',
+    quickMenu: 'direct-effort',
+    toolSurfaceOpen: true,
+    toolSurfaceLoading: false,
+    toolSurfaceItems: [
+      { tool: 'read_image', category: 'filesystem', status: 'unsupported_model', reason: 'Model does not accept images' },
+      { tool: 'mcp__chrome__navigate_page', category: 'browser', status: 'disabled_by_mode', reason: 'Enable browser toggle' },
+    ],
+    responsibilities: { schema_version: 1, preset: 'flagship', auto_substitute: true, usage_priority: 'matrix', fallback_owner: 'antigravity', rules: [{ id: 'agy', name: 'Main', enabled: true, priority: 100, match_description: 'UI', path_globs: [], owner: 'antigravity', backend: 'auto', gateway_id: '', model: '', sandbox: 'workspace-write', reasoning_effort: '', strict_guard: false, notes: '' }, { id: 'dsh-1', name: 'DSH', enabled: true, priority: 50, match_description: 'Browser', path_globs: [], owner: 'subagent', backend: 'dsh', gateway_id: 'gw-ds', model: 'deepseek-v4.1-flash', sandbox: 'workspace-write', reasoning_effort: 'high', strict_guard: false, notes: '', browser: true, approval_policy: 'ask' }], updated_at: '' },
+    respBuiltinPresets: {},
+    respDraftRulesByKey: {},
+    respDraftPriorityByKey: {},
+    respViewingKey: 'preset:flagship',
+    respEditingRule: { id: 'dsh-1', name: 'DSH', enabled: true, priority: 50, match_description: 'Browser', path_globs: [], owner: 'subagent', backend: 'dsh', gateway_id: 'gw-ds', model: 'deepseek-v4.1-flash', sandbox: 'workspace-write', reasoning_effort: 'high', strict_guard: false, notes: '', browser: true, approval_policy: 'ask' },
+  };
+
+  const streamHtml = buildDetailStreamItems(baseState, t).items.map((i) => i.html).join('\n');
+  assert.match(streamHtml, /data-testid="approval-card-apr-1"/);
+  assert.match(streamHtml, /data-testid="approval-allow-apr-1"/);
+  assert.match(streamHtml, /data-testid="approval-reject-apr-1"/);
+  assert.match(streamHtml, /data-testid="tool-timeline"/);
+  assert.match(streamHtml, /tool-timeline-chip is-mcp/);
+  assert.match(streamHtml, /data-testid="subagent-tree"/);
+  assert.match(streamHtml, /data-agent-id="agent-child-1"/);
+
+  const treeHtml = renderSessionTree(baseState, t);
+  assert.match(treeHtml, /data-testid="session-approval-badge"/);
+  const stripHtml = renderStatusStrip(baseState, t);
+  assert.match(stripHtml, /待审批/);
+
+  const followupFooterHtml = renderDetailFooter(baseState, t);
+  assert.match(followupFooterHtml, /data-testid="followup-attachments"/);
+  assert.match(followupFooterHtml, /data-testid="followup-vision-hint"/);
+  assert.match(followupFooterHtml, /data-testid="followup-browser-toggle"[^>]*aria-pressed="true"/);
+  assert.match(followupFooterHtml, /data-testid="followup-approval-toggle"[^>]*aria-pressed="true"/);
+
+  const directFooterHtml = renderDetailFooter({ ...baseState, directComposerOpen: true }, t);
+  assert.match(directFooterHtml, /data-testid="direct-attachments"/);
+  assert.match(directFooterHtml, /data-testid="direct-vision-hint"/);
+  assert.match(directFooterHtml, /data-testid="direct-browser-toggle"[^>]*aria-pressed="true"/);
+  assert.match(directFooterHtml, /data-testid="direct-approval-toggle"[^>]*aria-pressed="true"/);
+  assert.match(directFooterHtml, /data-direct-effort="max"/);
+
+  const rolesHtml = renderRolesPane(baseState, t);
+  assert.match(rolesHtml, /data-testid="resp-rule-browser"/);
+  assert.match(rolesHtml, /data-testid="resp-rule-approval"/);
+  assert.match(rolesHtml, /data-testid="tool-surface-panel" open/);
+  assert.match(rolesHtml, /mcp__chrome__navigate_page/);
+
+  // 814b070 deltas: DSH model full effort list (including xhigh/max) & curated stats model ranking
+  assert.deepEqual(getEffortChoices('dsh', 'minimax-m4', baseState), ['low', 'medium', 'high', 'xhigh', 'max']);
+  const sorted = ['gpt-4o', 'kimi-k3.1-pro', 'deepseek-v4.1-flash', 'minimax-m4'].sort(compareModelSlugs);
+  assert.equal(sorted[0], 'kimi-k3.1-pro');
+  assert.equal(visibleModelCount(['kimi-k3.1-pro', 'minimax-m4', 'gpt-4o'], 5) <= 3, true);
+});

@@ -18,6 +18,7 @@ import {
   CHECK_SVG,
   CHEV_DOWN_SVG,
   CHEV_LEFT_SVG,
+  CHEV_RIGHT_SVG,
   CHEV_SVG,
   COPY_SVG,
   CROSS_SVG,
@@ -25,28 +26,37 @@ import {
   ERR_SVG,
   FILE_SVG,
   FOLDER_SVG,
+  GLOBE_SVG,
+  IMAGE_SVG,
   SEARCH_SVG,
   SEND_SVG,
+  SHIELD_SVG,
   SPARK_SVG,
   STOP_SVG,
   TERMINAL_SVG,
   TODO_SVG,
   WARN_SVG,
 } from '../icons.js';
+import { getCachedLocalImage } from '../media.js';
+import { getEffortChoices } from '../model-efforts.js';
 import {
   SANDBOX_MODES,
   type AppState,
+  type ApprovalPolicy,
   type CachedRunDetail,
+  type ComposerImageAttachment,
   type HistoryRecord,
+  type PendingApproval,
   type QueuedFollowup,
   type SessionTreeNode,
   type SessionTurnNode,
   type StreamEvent,
+  type StreamImageRef,
   type WorkedBlock,
 } from '../types.js';
 import { resolveConversationDisplay } from './run-tree.js';
 import { collectReadyModelSlots, type TreeSlotOption } from './responsibilities.js';
-import { collectEffortOptions, collectModelOptions } from './status-strip.js';
+import { collectModelOptions } from './status-strip.js';
 
 const LIFECYCLE_RAW_TYPES = new Set(['thread.started', 'turn.started', 'turn.completed']);
 
@@ -143,22 +153,136 @@ interface MergedCommandEvent {
   seq: number;
   title: string;
   command: string;
+  tool?: string;
   text: string;
   exit_code: number | null;
   duration_ms: number;
+  images: StreamImageRef[];
 }
 
 type BlockDisplayItem =
   | MergedCommandEvent
   | { type: 'event'; event: StreamEvent };
 
-type ToolCategory = 'read' | 'search' | 'edit' | 'cmd' | 'tool';
+type ToolCategory = 'read' | 'image' | 'search' | 'edit' | 'cmd' | 'browser' | 'tool';
 
 interface DescribedTool {
   category: ToolCategory;
   badge: string;
   label: string;
   copyText: string;
+}
+
+const KNOWN_CLIENT_DSH_VISION_MODELS = new Set([
+  'deepseek-v4.1-flash',
+  'glm-5.3-flash',
+  'kimi-k3-1',
+  'minimax-m4',
+  'kimi-k3.1-pro',
+  'step-5',
+]);
+
+function dedupStreamImages(lists: Array<readonly StreamImageRef[] | undefined>): StreamImageRef[] {
+  const seen = new Set<string>();
+  const out: StreamImageRef[] = [];
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const img of list) {
+      if (!img || typeof img.path !== 'string') continue;
+      const p = img.path.trim();
+      if (!p || seen.has(p)) continue;
+      seen.add(p);
+      out.push({ ...img, path: p });
+    }
+  }
+  return out;
+}
+
+function formatImageMetaBadge(img: StreamImageRef): string {
+  const parts: string[] = [];
+  if (img.width && img.height) parts.push(`${img.width}×${img.height}`);
+  if (img.bytes && img.bytes > 0) {
+    parts.push(img.bytes >= 1024 * 1024 ? `${(img.bytes / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round(img.bytes / 1024))} KB`);
+  }
+  return parts.join(' · ');
+}
+
+function renderMediaThumbHtml(runId: string, img: StreamImageRef, group: string, t: Translator): string {
+  const rawPath = String(img.path || '').trim();
+  const alt = img.name || shortenFilePath(rawPath) || 'image';
+  const meta = formatImageMetaBadge(img);
+  const metaTitle = meta ? `${alt} (${meta})` : alt;
+
+  const isInlineSrc = /^https?:\/\//i.test(rawPath) || /^data:image\//i.test(rawPath);
+  if (isInlineSrc) {
+    return [
+      `<div class="media-thumb" title="${esc(metaTitle)}">`,
+      `  <img class="media-thumb-img" src="${esc(rawPath)}" alt="${esc(alt)}" loading="lazy" referrerpolicy="no-referrer" data-action="open-lightbox" data-img-src="${esc(rawPath)}" data-img-alt="${esc(alt)}" data-img-path="${esc(rawPath)}" data-img-meta="${esc(meta)}" data-img-group="${esc(group)}">`,
+      meta ? `  <span class="media-thumb-meta">${esc(meta)}</span>` : '',
+      '</div>',
+    ].filter(Boolean).join('');
+  }
+
+  const cached = getCachedLocalImage(runId, rawPath);
+  if (cached?.status === 'loaded' && cached.dataUrl) {
+    return [
+      `<div class="media-thumb is-loaded" title="${esc(metaTitle)}">`,
+      `  <img class="media-thumb-img" src="${esc(cached.dataUrl)}" alt="${esc(alt)}" loading="lazy" data-action="open-lightbox" data-img-src="${esc(cached.dataUrl)}" data-img-alt="${esc(alt)}" data-img-path="${esc(cached.path || rawPath)}" data-img-meta="${esc(meta)}" data-img-group="${esc(group)}">`,
+      meta ? `  <span class="media-thumb-meta">${esc(meta)}</span>` : '',
+      '</div>',
+    ].filter(Boolean).join('');
+  }
+  if (cached?.status === 'error') {
+    return [
+      `<div class="media-thumb is-error" title="${esc(rawPath)}" data-img-state="error">`,
+      `  <span class="media-img-err">${esc(alt)}</span>`,
+      '</div>',
+    ].join('');
+  }
+
+  return [
+    `<div class="media-thumb is-local" title="${esc(metaTitle)}" data-run-id="${esc(runId)}" data-local-img-src="${esc(rawPath)}" data-img-alt="${esc(alt)}" data-img-variant="thumb" data-img-group="${esc(group)}" data-img-err-label="${esc(t('imageLoadFailed'))}">`,
+    `  <span class="media-thumb-skel">${IMAGE_SVG}<span class="ellipsis">${esc(alt)}</span></span>`,
+    meta ? `  <span class="media-thumb-meta">${esc(meta)}</span>` : '',
+    '</div>',
+  ].filter(Boolean).join('');
+}
+
+function isDshVisionModel(state: AppState, gatewayId: string, model: string): boolean {
+  const slug = model.trim().toLowerCase();
+  if (!slug) return true;
+  if (KNOWN_CLIENT_DSH_VISION_MODELS.has(slug)) return true;
+  const gwMap = state.enginesOverview?.dsh_image_models;
+  if (gwMap) {
+    if (gatewayId && Array.isArray(gwMap[gatewayId]) && gwMap[gatewayId].some((m) => m.toLowerCase() === slug)) {
+      return true;
+    }
+    for (const list of Object.values(gwMap)) {
+      if (Array.isArray(list) && list.some((m) => m.toLowerCase() === slug)) return true;
+    }
+    return false;
+  }
+  return true;
+}
+
+function renderComposerAttachmentsHtml(images: readonly ComposerImageAttachment[] | undefined, composer: 'direct' | 'followup', t: Translator): string {
+  if (!images || images.length === 0) return '';
+  const group = `composer:${composer}`;
+  const cards = images.map((img) => {
+    const statusCls = img.error ? ' is-err' : (img.uploading ? ' is-uploading' : '');
+    const title = img.error ? `${img.name}: ${img.error}` : img.name;
+    return [
+      `<div class="composer-att-item${statusCls}" title="${esc(title)}" data-testid="composer-att-${esc(img.id)}">`,
+      img.previewUrl
+        ? `  <img class="composer-att-img" src="${esc(img.previewUrl)}" alt="${esc(img.name)}" data-action="open-lightbox" data-img-src="${esc(img.previewUrl)}" data-img-alt="${esc(img.name)}" data-img-path="${esc(img.path || img.name)}" data-img-group="${esc(group)}">`
+        : `  <span class="composer-att-ph">${IMAGE_SVG}</span>`,
+      img.uploading ? `  <span class="composer-att-badge" aria-label="${esc(t('imageUploading'))}"><span class="spin" aria-hidden="true"></span></span>` : '',
+      img.error ? `  <span class="composer-att-badge is-err" title="${esc(img.error)}">!</span>` : '',
+      `  <button type="button" class="composer-att-del" data-action="remove-composer-image" data-composer="${composer}" data-img-id="${esc(img.id)}" aria-label="${esc(t('removeImage'))}" title="${esc(t('removeImage'))}">${CROSS_SVG}</button>`,
+      '</div>',
+    ].filter(Boolean).join('');
+  }).join('');
+  return `<div class="composer-attachments" data-testid="${composer}-attachments">${cards}</div>`;
 }
 
 function isDraft(ev: StreamEvent): boolean {
@@ -362,7 +486,12 @@ function describeToolEvent(command: string, title: string, t: Translator): Descr
       const clean = formatCommandLabel(cmd);
       return { category: 'cmd', badge: badgeFor('cmd'), label: clean, copyText: cmd };
     }
-    if (ttlLower === 'read' || ttlLower === 'read_image') {
+    if (ttlLower === 'read_image' || ttlLower === 'view_image' || ttlLower === 'generated image' || ttlLower === 'image_generation') {
+      const p = shortenToolPath(pickStr(jsonObj, ['file_path', 'path', 'saved_path', 'file', 'target_file']));
+      const lbl = p ? `${ttlLower} ${p}` : ttl || 'image';
+      return { category: 'image', badge: badgeFor('read'), label: lbl, copyText: lbl };
+    }
+    if (ttlLower === 'read') {
       const p = shortenToolPath(pickStr(jsonObj, ['file_path', 'path', 'file', 'target_file']));
       const lbl = p ? `read ${p}` : 'read';
       return { category: 'read', badge: badgeFor('read'), label: lbl, copyText: lbl };
@@ -387,7 +516,13 @@ function describeToolEvent(command: string, title: string, t: Translator): Descr
   }
 
   const lowerCmd = raw.toLowerCase();
-  if (ttlLower === 'read' || /^read(?:_image)?\b/.test(lowerCmd)) {
+  if (ttlLower === 'read image' || ttlLower === 'generated image' || /^(?:read_image|view_image|image_generation)\b/.test(lowerCmd)) {
+    return { category: 'image', badge: badgeFor('read'), label: raw || ttl || 'image', copyText: raw || ttl || 'image' };
+  }
+  if (/^mcp__chrome__/i.test(raw) || /^mcp__chrome__/i.test(ttl)) {
+    return { category: 'browser', badge: 'MCP', label: raw || ttl, copyText: raw || ttl };
+  }
+  if (ttlLower === 'read' || /^read\b/.test(lowerCmd)) {
     return { category: 'read', badge: badgeFor('read'), label: raw || 'read', copyText: raw || 'read' };
   }
   if (ttlLower === 'search' || /^(?:glob|grep)\b/.test(lowerCmd)) {
@@ -454,9 +589,11 @@ function mergeBlockEvents(events: StreamEvent[]): BlockDisplayItem[] {
         seq: ev.seq,
         title: String(ev.title || '').trim(),
         command: String(ev.command || ev.title || '').trim(),
+        tool: typeof ev.tool === 'string' ? ev.tool : undefined,
         text: String(ev.text || ''),
         exit_code: typeof ev.exit_code === 'number' ? ev.exit_code : null,
         duration_ms: typeof ev.duration_ms === 'number' ? ev.duration_ms : 0,
+        images: dedupStreamImages([ev.images]),
       };
       out.push(entry);
       enqueuePending(entry);
@@ -468,9 +605,13 @@ function mergeBlockEvents(events: StreamEvent[]): BlockDisplayItem[] {
       const target = takePending(cmdStr);
       if (target) {
         if (!target.title && ev.title) target.title = String(ev.title).trim();
+        if (!target.tool && typeof ev.tool === 'string') target.tool = ev.tool;
         if (ev.text) target.text = String(ev.text);
         if (typeof ev.exit_code === 'number') target.exit_code = ev.exit_code;
         if (typeof ev.duration_ms === 'number' && ev.duration_ms > 0) target.duration_ms = ev.duration_ms;
+        if (Array.isArray(ev.images) && ev.images.length > 0) {
+          target.images = dedupStreamImages([target.images, ev.images]);
+        }
         if (target.exit_code === null) enqueuePending(target);
       } else {
         out.push({
@@ -478,9 +619,11 @@ function mergeBlockEvents(events: StreamEvent[]): BlockDisplayItem[] {
           seq: ev.seq,
           title: String(ev.title || '').trim(),
           command: String(ev.command || ev.title || '').trim(),
+          tool: typeof ev.tool === 'string' ? ev.tool : undefined,
           text: String(ev.text || ''),
           exit_code: typeof ev.exit_code === 'number' ? ev.exit_code : null,
           duration_ms: typeof ev.duration_ms === 'number' ? ev.duration_ms : 0,
+          images: dedupStreamImages([ev.images]),
         });
       }
       continue;
@@ -576,6 +719,8 @@ function renderEditedFilesStepHtml(
 
 function toolCategoryIcon(category: ToolCategory): string {
   if (category === 'read') return FILE_SVG;
+  if (category === 'image') return IMAGE_SVG;
+  if (category === 'browser') return GLOBE_SVG;
   if (category === 'search') return SEARCH_SVG;
   if (category === 'edit') return EDIT_SVG;
   if (category === 'cmd') return TERMINAL_SVG;
@@ -609,6 +754,9 @@ function renderCompactToolItem(
   const bodyHtml = item.text
     ? `  <pre class="cmd-output">${esc(item.text)}</pre>`
     : `  <div class="cmd-output-empty dim">${esc(t('cmdNoOutput'))}</div>`;
+  const toolImagesHtml = item.images.length > 0
+    ? `<div class="tool-image-strip" data-run-id="${esc(runId)}" data-img-group="tool:${esc(runId)}:${item.seq}" data-testid="tool-image-strip">${item.images.map((img) => renderMediaThumbHtml(runId, img, `tool:${runId}:${item.seq}`, t)).join('')}</div>`
+    : '';
   return [
     `<details class="work-cmd is-compact${exitCode !== null && exitCode !== 0 ? ' is-failed' : ''}${isToolActive ? ' is-active' : ''}" data-item-key="${item.seq}" data-testid="merged-command" ${cmdDetailsAttrs(cmdKey, state)}>`,
     '  <summary class="work-cmd-head">',
@@ -617,7 +765,8 @@ function renderCompactToolItem(
     '  </summary>',
     bodyHtml,
     '</details>',
-  ].join('\n');
+    toolImagesHtml,
+  ].filter(Boolean).join('\n');
 }
 
 function renderToolGroup(
@@ -783,14 +932,30 @@ function renderWorkedBlock(
   }
 
   const innerItems = chunks.join('\n');
-  const html = [
+  const blockImages = dedupStreamImages(
+    displayItems.map((it) => (it.type === 'command' ? it.images : it.event.images)),
+  );
+  const blockHtml = [
     `<details class="worked-block" ${detailsAttrs(key, state, autoOpenBlock)} data-testid="worked-block">`,
     `  <summary class="worked-summary">${CHEV_SVG}<span>${esc(label)}</span></summary>`,
-    `  <div class="worked-body">${innerItems}</div>`,
+    `  <div class="worked-body" data-run-id="${esc(runId)}">${innerItems}</div>`,
     '</details>',
   ].join('\n');
 
-  return { key, sig: html, html };
+  if (blockImages.length === 0) {
+    return { key, sig: blockHtml, html: blockHtml };
+  }
+
+  const groupKey = `worked:${runId}:${block.start_seq}`;
+  const mediaStripHtml = [
+    `<div class="worked-media-strip" data-run-id="${esc(runId)}" data-img-group="${esc(groupKey)}" data-testid="worked-media-strip">`,
+    `  <span class="worked-media-lbl">${IMAGE_SVG}<span>${esc(t('workedViewedImages', blockImages.length))}</span></span>`,
+    `  <div class="worked-media-thumbs">${blockImages.map((img) => renderMediaThumbHtml(runId, img, groupKey, t)).join('')}</div>`,
+    '</div>',
+  ].join('\n');
+  const wrappedHtml = `<div class="worked-block-wrap" data-run-id="${esc(runId)}">\n${blockHtml}\n${mediaStripHtml}\n</div>`;
+
+  return { key, sig: wrappedHtml, html: wrappedHtml };
 }
 
 function renderStreamBanner(kind: 'warn' | 'crit', testId: string, text: string): string {
@@ -809,7 +974,7 @@ function renderResponse(runId: string, seq: number, ev: StreamEvent, state: AppS
     key: `ev:${runId}:msg:${seq}`,
     sig: `${state.lang}:${txt}`,
     html: [
-      '<div class="stream-response" data-testid="stream-message">',
+      `<div class="stream-response" data-run-id="${esc(runId)}" data-testid="stream-message">`,
       `  <div class="stream-message md-body">${formatMessageMarkdownHtml(txt, t('copyCmd'))}</div>`,
       '</div>',
     ].join('\n'),
@@ -827,23 +992,28 @@ function renderSingleEvent(
 ): { key: string; sig: string; html: string } | null {
   if (ev.kind === 'prompt') {
     const rawText = String(ev.text || '');
+    const promptImages = dedupStreamImages([ev.images]);
     const isLong = rawText.length > 180 || rawText.split(/\r?\n/).length > 3;
     const promptKey = `${runId}:${ev.seq}`;
     const expanded = state.expandedPrompts.has(promptKey) || state.expandedPrompts.has(runId);
     const key = `ev:${runId}:prompt:${ev.seq}`;
-    const sig = `${rawText.length}:${expanded ? '1' : '0'}:${state.lang}`;
+    const sig = `${rawText.length}:${promptImages.length}:${expanded ? '1' : '0'}:${state.lang}`;
     const interactiveAttrs = isLong
       ? ` tabindex="0" role="button" data-action="expand-prompt" data-run-id="${esc(promptKey)}" data-testid="prompt-bubble" aria-expanded="${expanded}"`
       : '';
+    const promptImagesHtml = promptImages.length > 0
+      ? `<div class="prompt-images-grid" data-run-id="${esc(runId)}" data-img-group="prompt:${esc(runId)}:${ev.seq}" data-testid="prompt-images-grid">${promptImages.map((img) => renderMediaThumbHtml(runId, img, `prompt:${runId}:${ev.seq}`, t)).join('')}</div>`
+      : '';
     const html = [
-      `<div class="stream-prompt${isLong ? (expanded ? ' is-expanded' : ' is-collapsible') : ''}" data-testid="stream-prompt">`,
+      `<div class="stream-prompt${isLong ? (expanded ? ' is-expanded' : ' is-collapsible') : ''}" data-run-id="${esc(runId)}" data-testid="stream-prompt">`,
       `  <div class="stream-prompt-bubble"${interactiveAttrs}>`,
+      promptImagesHtml,
       `    <div class="stream-prompt-body${isLong && !expanded ? ' is-clamped' : ''}">`,
       `      <div class="stream-prompt-text md-body">${formatMessageMarkdownHtml(rawText, t('copyCmd'))}</div>`,
       '    </div>',
       '  </div>',
       '</div>',
-    ].join('\n');
+    ].filter(Boolean).join('\n');
     return { key, sig, html };
   }
 
@@ -979,7 +1149,7 @@ function appendTurnStreamItems(
     items.push({
       key: `fb:${turnRun.run_id}:prompt`,
       sig: `${turnRun.prompt_preview}:${state.lang}`,
-      html: `<div class="stream-prompt" data-testid="stream-prompt"><div class="stream-prompt-bubble"><div class="stream-prompt-body"><div class="stream-prompt-text md-body">${formatMessageMarkdownHtml(turnRun.prompt_preview, t('copyCmd'))}</div></div></div></div>`,
+      html: `<div class="stream-prompt" data-run-id="${esc(turnRun.run_id)}" data-testid="stream-prompt"><div class="stream-prompt-bubble"><div class="stream-prompt-body"><div class="stream-prompt-text md-body">${formatMessageMarkdownHtml(turnRun.prompt_preview, t('copyCmd'))}</div></div></div></div>`,
     });
   }
 
@@ -1054,8 +1224,18 @@ function appendTurnStreamItems(
     items.push({
       key: `fb:${turnRun.run_id}:msg`,
       sig: `${turnRun.summary}:${state.lang}`,
-      html: `<div class="stream-response" data-testid="stream-message"><div class="stream-message md-body">${formatMessageMarkdownHtml(turnRun.summary, t('copyCmd'))}</div></div>`,
+      html: `<div class="stream-response" data-run-id="${esc(turnRun.run_id)}" data-testid="stream-message"><div class="stream-message md-body">${formatMessageMarkdownHtml(turnRun.summary, t('copyCmd'))}</div></div>`,
     });
+  }
+  const toolStatsCard = renderToolTimelineCard(turnRun.run_id, events, state, t);
+  if (toolStatsCard) items.push(toolStatsCard);
+  const subagentCard = renderSubagentTreeCard(turnRun.run_id, events, state, t);
+  if (subagentCard) items.push(subagentCard);
+  if (turnRunning && Array.isArray(state.pendingApprovals)) {
+    const runApprovals = state.pendingApprovals.filter((ap) => ap.run_id === turnRun.run_id);
+    for (const ap of runApprovals) {
+      items.push(renderPendingApprovalCard(ap, state, t));
+    }
   }
   const errorLines = Array.from(new Set(
     String(turnRun.error || '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean),
@@ -1243,7 +1423,7 @@ export function renderDirectFooter(state: AppState, t: Translator): string {
     ? renderDirectModelMenuHtml(state, t, route.backend, route.gatewayId, route.model)
     : '';
 
-  const effortOptions = collectEffortOptions(state, route.model, effectiveEffort);
+  const effortOptions = getEffortChoices(route.backend, route.model, state);
   const effortItems = [
     { value: '', label: t('followupEffortDefault') },
     ...effortOptions.map((v) => ({ value: v, label: fmtEffort(v, state.lang) })),
@@ -1270,12 +1450,23 @@ export function renderDirectFooter(state: AppState, t: Translator): string {
       ].join('')
     : '';
 
+  const directImages = state.directImages || [];
+  const directAttHtml = renderComposerAttachmentsHtml(directImages, 'direct', t);
+  const isDsh = route.backend === 'dsh';
+  const showVisionHint = isDsh && directImages.length > 0 && !isDshVisionModel(state, route.gatewayId, route.model);
+  const directBrowserOn = Boolean(state.directBrowser);
+  const directAskOn = state.directApprovalPolicy === 'ask';
+
   return [
     noteHtml,
-    '<div class="composer" data-testid="direct-composer-box">',
+    '<div class="composer" data-composer-drop="direct" data-testid="direct-composer-box">',
+    directAttHtml,
+    showVisionHint ? `<div class="composer-vision-hint" data-testid="direct-vision-hint">${esc(t('nonVisionModelHint'))}</div>` : '',
     `  <textarea id="direct-prompt-input" class="composer-input" rows="2" data-testid="direct-prompt-input" placeholder="${esc(t('directPromptPh'))}"${busyAttr}>${esc(state.directPrompt)}</textarea>`,
     '  <div class="composer-bar">',
     '    <div class="composer-tools">',
+    `      <input type="file" id="direct-image-input" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden data-composer-file="direct">`,
+    `      <button type="button" class="pill quick-trigger composer-img-btn" data-action="pick-composer-image" data-composer="direct" data-testid="direct-attach-image-btn" title="${esc(t('attachImage'))}" aria-label="${esc(t('attachImage'))}"${busyAttr}>${IMAGE_SVG}</button>`,
     '      <div class="quick-field">',
     `        <button type="button" class="pill quick-trigger" data-action="toggle-quick-menu" data-menu="direct-model" data-testid="direct-model-trigger" aria-haspopup="listbox" aria-expanded="${modelOpen}"${busyAttr}>`,
     `          <span class="conc-dot ${route.dotCls}" aria-hidden="true"></span>`,
@@ -1300,6 +1491,10 @@ export function renderDirectFooter(state: AppState, t: Translator): string {
     '        </button>',
     sandboxMenuHtml,
     '      </div>',
+    isDsh ? [
+      `      <button type="button" class="pill quick-trigger composer-opt-pill" data-action="toggle-composer-browser" data-composer="direct" data-testid="direct-browser-toggle" aria-pressed="${directBrowserOn}"${busyAttr}>${GLOBE_SVG}<span>${esc(t('dshBrowserMcpToggle'))}</span></button>`,
+      `      <button type="button" class="pill quick-trigger composer-opt-pill" data-action="toggle-composer-approval" data-composer="direct" data-testid="direct-approval-toggle" aria-pressed="${directAskOn}"${busyAttr}>${SHIELD_SVG}<span>${esc(t('dshApprovalAskToggle'))}</span></button>`,
+    ].join('\n') : '',
     '    </div>',
     '    <div class="composer-acts">',
     `      <button type="button" class="composer-send is-icon" data-action="send-direct-submit" data-testid="send-direct-btn" aria-label="${esc(state.directSending ? t('directLaunchingBtn') : t('directLaunchBtn'))}" title="${esc(t('sendHint'))}"${sendDisabledAttr}>${SEND_SVG}</button>`,
@@ -1555,7 +1750,8 @@ export function renderDetailFooter(state: AppState, t: Translator): string {
       ].join('')
     : '';
 
-  const effortOptions = collectEffortOptions(state, effectiveModel, effectiveEffort);
+  const runBackend = run.backend || (run.mode === 'dsh' || run.mode === 'codex' ? run.mode : 'auto');
+  const effortOptions = getEffortChoices(runBackend, effectiveModel, state);
   const effortMenuItems = effortOptions.map((v) => ({ value: v, label: fmtEffort(v, state.lang) }));
   const effortMenuHtml = effortOpen
     ? [
@@ -1614,20 +1810,34 @@ export function renderDetailFooter(state: AppState, t: Translator): string {
         ...queuedItems.map(({ item, index }) => [
           '<div class="composer-queue-row" data-testid="followup-queue-item">',
           `  <span class="composer-queue-tag dim">${esc(t('queuedLabel'))}</span>`,
+          item.images && item.images.length > 0
+            ? `  <span class="composer-queue-img-pill num">${IMAGE_SVG}<span>×${item.images.length}</span></span>`
+            : '',
           `  <span class="composer-queue-text ellipsis" title="${esc(item.note)}">${esc(item.note)}</span>`,
           `  <button type="button" class="mini-copy-btn composer-queue-del" data-action="remove-queued-followup" data-queue-idx="${index}" title="${esc(t('queueRemove'))}" aria-label="${esc(t('queueRemove'))}">${CROSS_SVG}</button>`,
           '</div>',
-        ].join('')),
+        ].filter(Boolean).join('')),
         '</div>',
       ].join('\n')
     : '';
 
+  const followupImages = state.followupImages || [];
+  const followupAttHtml = renderComposerAttachmentsHtml(followupImages, 'followup', t);
+  const isDshRun = runBackend === 'dsh';
+  const showFollowupVisionHint = isDshRun && followupImages.length > 0 && !isDshVisionModel(state, run.gateway_id || '', effectiveModel);
+  const followupBrowserOn = Boolean(state.followupBrowser);
+  const followupAskOn = state.followupApprovalPolicy === 'ask';
+
   const composerHtml = [
-    '<div class="composer" data-testid="followup-box">',
+    '<div class="composer" data-composer-drop="followup" data-testid="followup-box">',
     queueHtml,
+    followupAttHtml,
+    showFollowupVisionHint ? `<div class="composer-vision-hint" data-testid="followup-vision-hint">${esc(t('nonVisionModelHint'))}</div>` : '',
     `  <textarea id="followup-input" class="composer-input" rows="2" data-testid="followup-input" placeholder="${esc(composerPlaceholder)}"${busyAttr}>${esc(state.followupDraft)}</textarea>`,
     '  <div class="composer-bar">',
     '    <div class="composer-tools">',
+    `      <input type="file" id="followup-image-input" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden data-composer-file="followup">`,
+    `      <button type="button" class="pill quick-trigger composer-img-btn" data-action="pick-composer-image" data-composer="followup" data-testid="followup-attach-image-btn" title="${esc(t('attachImage'))}" aria-label="${esc(t('attachImage'))}"${busyAttr}>${IMAGE_SVG}</button>`,
     '      <div class="quick-field">',
     `        <button type="button" class="pill quick-trigger" data-action="toggle-quick-menu" data-menu="followup-model" data-testid="followup-model-trigger" aria-haspopup="listbox" aria-expanded="${modelOpen}"${busyAttr}>`,
     `          <span class="dim">${esc(t('followupModelLabel'))}</span>`,
@@ -1652,6 +1862,10 @@ export function renderDetailFooter(state: AppState, t: Translator): string {
     '        </button>',
     sandboxMenuHtml,
     '      </div>',
+    isDshRun ? [
+      `      <button type="button" class="pill quick-trigger composer-opt-pill" data-action="toggle-composer-browser" data-composer="followup" data-testid="followup-browser-toggle" aria-pressed="${followupBrowserOn}"${busyAttr}>${GLOBE_SVG}<span>${esc(t('dshBrowserMcpToggle'))}</span></button>`,
+      `      <button type="button" class="pill quick-trigger composer-opt-pill" data-action="toggle-composer-approval" data-composer="followup" data-testid="followup-approval-toggle" aria-pressed="${followupAskOn}"${busyAttr}>${SHIELD_SVG}<span>${esc(t('dshApprovalAskToggle'))}</span></button>`,
+    ].join('\n') : '',
     '    </div>',
     '    <div class="composer-acts">',
     `      ${composerActHtml}`,
@@ -1663,5 +1877,127 @@ export function renderDetailFooter(state: AppState, t: Translator): string {
   return [
     noteHtml,
     composerHtml,
+  ].filter(Boolean).join('\n');
+}
+
+function renderPendingApprovalCard(ap: PendingApproval, state: AppState, t: Translator): ReconcileItem {
+  const deciding = Boolean(state.approvalsDecidingIds?.has(ap.id));
+  const remSec = Math.max(0, Math.ceil((Date.parse(ap.expires_at) - Date.now()) / 1000));
+  const ttlText = remSec > 0 ? t('approvalTimeLeft', remSec) : t('approvalExpired');
+  const html = [
+    `<div class="approval-card" data-testid="approval-card-${esc(ap.id)}" data-approval-id="${esc(ap.id)}">`,
+    '  <div class="approval-card-head">',
+    `    <span class="approval-card-title">${SHIELD_SVG}<span>${esc(t('approvalPendingTitle'))}</span><code class="mono">${esc(ap.tool_name)}</code></span>`,
+    `    <span class="approval-card-ttl num" data-approval-expires="${esc(ap.expires_at)}">${esc(ttlText)}</span>`,
+    '  </div>',
+    ap.reason ? `  <div class="approval-card-reason">${esc(ap.reason)}</div>` : '',
+    ap.command ? `  <pre class="approval-card-cmd mono">${esc(ap.command)}</pre>` : '',
+    '  <div class="approval-card-acts">',
+    `    <button type="button" class="btn-xs btn-primary" data-action="decide-approval" data-decision="allowed-once" data-run-id="${esc(ap.run_id)}" data-approval-id="${esc(ap.id)}" data-testid="approval-allow-${esc(ap.id)}"${deciding ? ' disabled' : ''}>${esc(t('approvalAllowOnce'))}</button>`,
+    `    <button type="button" class="quiet-btn danger-text" data-action="decide-approval" data-decision="rejected" data-run-id="${esc(ap.run_id)}" data-approval-id="${esc(ap.id)}" data-testid="approval-reject-${esc(ap.id)}"${deciding ? ' disabled' : ''}>${esc(t('approvalReject'))}</button>`,
+    '  </div>',
+    '</div>',
+  ].filter(Boolean).join('\n');
+  return {
+    key: `approval:${ap.run_id}:${ap.id}`,
+    sig: `${ap.id}:${ap.command || ''}:${ap.reason || ''}:${deciding ? '1' : '0'}:${Math.floor(remSec / 5)}:${state.lang}`,
+    html,
+  };
+}
+
+function renderToolTimelineCard(runId: string, events: StreamEvent[], state: AppState, t: Translator): ReconcileItem | null {
+  const agg = new Map<string, { count: number; failed: number; durMs: number }>();
+  for (const ev of events) {
+    if (ev.kind !== 'command_output') continue;
+    const rawTool = String(ev.tool || ev.command || ev.title || '').trim();
+    if (!rawTool) continue;
+    const name = rawTool.split(/\s+/)[0];
+    const cur = agg.get(name) || { count: 0, failed: 0, durMs: 0 };
+    cur.count += 1;
+    if (typeof ev.exit_code === 'number' && ev.exit_code !== 0) cur.failed += 1;
+    if (typeof ev.duration_ms === 'number' && ev.duration_ms > 0) cur.durMs += ev.duration_ms;
+    agg.set(name, cur);
+  }
+  if (agg.size === 0) return null;
+  const totalCalls = [...agg.values()].reduce((s, v) => s + v.count, 0);
+  if (totalCalls < 2 && ![...agg.keys()].some((k) => k.startsWith('mcp__chrome__'))) return null;
+
+  const chips = [...agg.entries()].map(([name, info]) => {
+    const isMcp = name.startsWith('mcp__chrome__');
+    const dur = info.durMs > 0 ? ` · ${fmtDuration(info.durMs, state.lang)}` : '';
+    const err = info.failed > 0 ? ` · ×${info.failed}!` : '';
+    return `<span class="tool-timeline-chip${isMcp ? ' is-mcp' : ''}${info.failed > 0 ? ' is-err' : ''}"><code class="mono">${esc(name)}</code><span class="num dim">×${info.count}${esc(dur)}${esc(err)}</span></span>`;
+  }).join('');
+  const html = [
+    `<details class="tool-timeline-card" data-testid="tool-timeline" ${detailsAttrs(`tl:${runId}`, state, false)}>`,
+    `  <summary class="tool-timeline-head">${CHEV_SVG}<span>${esc(t('toolTimelineTitle', agg.size))}</span></summary>`,
+    `  <div class="tool-timeline-chips">${chips}</div>`,
+    '</details>',
+  ].join('\n');
+  return { key: `tl:${runId}`, sig: `${totalCalls}:${agg.size}:${state.lang}:${html.length}`, html };
+}
+
+function renderSubagentTreeCard(runId: string, events: StreamEvent[], state: AppState, t: Translator): ReconcileItem | null {
+  const byAgent = new Map<string, { parentId: string; events: StreamEvent[] }>();
+  for (const ev of events) {
+    const aid = typeof ev.agent_id === 'string' ? ev.agent_id.trim() : '';
+    if (!aid) continue;
+    let node = byAgent.get(aid);
+    if (!node) {
+      node = { parentId: typeof ev.parent_agent_id === 'string' ? ev.parent_agent_id.trim() : '', events: [] };
+      byAgent.set(aid, node);
+    }
+    node.events.push(ev);
+  }
+  if (byAgent.size === 0) return null;
+  const rows = [...byAgent.entries()].map(([aid, node]) => {
+    const toolCount = node.events.filter((e) => e.kind === 'command' || e.kind === 'command_output').length;
+    const parentNote = node.parentId ? ` ← ${shortSessionId(node.parentId)}` : '';
+    return [
+      `<div class="subagent-node" data-agent-id="${esc(aid)}">`,
+      `  <div class="subagent-node-head"><code class="mono">${esc(shortSessionId(aid) || aid)}</code>${parentNote ? `<span class="dim num">${esc(parentNote)}</span>` : ''}<span class="dim num">×${toolCount}</span></div>`,
+      '</div>',
+    ].join('');
+  }).join('\n');
+  const html = [
+    `<details class="subagent-tree-card" data-testid="subagent-tree" ${detailsAttrs(`sub:${runId}`, state, false)}>`,
+    `  <summary class="subagent-tree-head">${CHEV_SVG}<span>${esc(t('subagentTreeTitle', byAgent.size))}</span></summary>`,
+    `  <div class="subagent-tree-list">${rows}</div>`,
+    '</details>',
+  ].join('\n');
+  return { key: `sub:${runId}`, sig: `${byAgent.size}:${events.length}:${state.lang}`, html };
+}
+
+export function renderLightboxHtml(state: AppState, t: Translator): string {
+  const lb = state.lightbox;
+  if (!lb || !Array.isArray(lb.items) || lb.items.length === 0) return '';
+  const idx = Math.max(0, Math.min(lb.index, lb.items.length - 1));
+  const item = lb.items[idx];
+  const hasMulti = lb.items.length > 1;
+  const copied = item.path && state.copiedKey === `lb:${item.path}`;
+  return [
+    '<div class="lightbox-backdrop" data-action="close-lightbox" data-testid="image-lightbox" role="dialog" aria-modal="true">',
+    '  <div class="lightbox-dialog">',
+    '    <div class="lightbox-top">',
+    `      <span class="lightbox-title ellipsis">${esc(item.alt || 'image')}</span>`,
+    hasMulti ? `      <span class="lightbox-counter num">${idx + 1} / ${lb.items.length}</span>` : '',
+    `      <button type="button" class="icon-btn lightbox-close" data-action="close-lightbox" data-testid="lightbox-close-btn" aria-label="${esc(t('lightboxClose'))}" title="${esc(t('lightboxClose'))}">${CROSS_SVG}</button>`,
+    '    </div>',
+    '    <div class="lightbox-stage">',
+    hasMulti ? `      <button type="button" class="icon-btn lightbox-nav is-prev" data-action="lightbox-prev" data-testid="lightbox-prev-btn" aria-label="${esc(t('lightboxPrev'))}">${CHEV_LEFT_SVG}</button>` : '',
+    `      <img class="lightbox-img" src="${esc(item.src)}" alt="${esc(item.alt || 'image')}">`,
+    hasMulti ? `      <button type="button" class="icon-btn lightbox-nav is-next" data-action="lightbox-next" data-testid="lightbox-next-btn" aria-label="${esc(t('lightboxNext'))}">${CHEV_RIGHT_SVG}</button>` : '',
+    '    </div>',
+    (item.path || item.meta) ? [
+      '    <div class="lightbox-foot">',
+      item.path ? `      <code class="lightbox-path mono ellipsis" title="${esc(item.path)}">${esc(item.path)}</code>` : '<span></span>',
+      '      <div class="lightbox-foot-r">',
+      item.meta ? `        <span class="dim num">${esc(item.meta)}</span>` : '',
+      item.path ? `        <button type="button" class="btn-xs" data-copy-text="${esc(item.path)}" data-copy-key="lb:${esc(item.path)}" data-copied="${copied ? 'true' : 'false'}">${esc(copied ? t('copied') : t('copyPath'))}</button>` : '',
+      '      </div>',
+      '    </div>',
+    ].filter(Boolean).join('\n') : '',
+    '  </div>',
+    '</div>',
   ].filter(Boolean).join('\n');
 }

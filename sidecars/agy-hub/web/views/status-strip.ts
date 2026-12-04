@@ -1,7 +1,7 @@
 import { esc } from '../api.js';
 import { fmtDoctorIssue, type Translator } from '../i18n.js';
 import { CHEV_DOWN_SVG } from '../icons.js';
-import { REASONING_EFFORT_VALUES, type AppState } from '../types.js';
+import type { AppState } from '../types.js';
 
 export function collectModelOptions(state: AppState): string[] {
   const models = new Set<string>();
@@ -21,26 +21,6 @@ export function collectModelOptions(state: AppState): string[] {
     for (let i = runs.length - 1; i >= 0; i -= 1) add(runs[i].model);
   }
   return models.size ? [...models] : ['gpt-5.4', 'deepseek-reasoner', 'deepseek-chat'];
-}
-
-const validEfforts = new Set<string>(REASONING_EFFORT_VALUES);
-
-export function collectEffortOptions(
-  state: AppState,
-  modelSlug?: string,
-  selectedEffort = state.doctor?.defaults?.reasoning_effort,
-): string[] {
-  const catalog = state.doctor?.models_catalog;
-  const slug = modelSlug || state.doctor?.defaults?.model || catalog?.[0]?.slug;
-  const model = catalog?.find((entry) => entry.slug === slug);
-  const efforts = new Set(model?.supported_reasoning_levels?.filter((level) => level && validEfforts.has(level)));
-  if (!efforts.size) {
-    for (const level of REASONING_EFFORT_VALUES) {
-      if (level && level !== 'none') efforts.add(level);
-    }
-  }
-  if (selectedEffort) efforts.add(selectedEffort);
-  return [...efforts];
 }
 
 export function renderModelOptionsHtml(
@@ -125,8 +105,10 @@ export function renderStatusStrip(state: AppState, t: Translator): string {
   }
 
   const totalLive = [...liveByChannel.values()].reduce((acc, item) => acc + item.count, 0);
-  const dotCls = alertText ? (quotaPaused ? 'is-warn' : 'is-err') : (totalLive > 0 ? 'is-live' : 'is-ok');
-  const statusLabel = alertText || (totalLive > 0 ? t('concRunningCount', totalLive) : t('concIdle'));
+  const pendingCount = Array.isArray(state.pendingApprovals) ? state.pendingApprovals.length : 0;
+  const dotCls = alertText ? (quotaPaused ? 'is-warn' : 'is-err') : (pendingCount > 0 ? 'is-warn' : (totalLive > 0 ? 'is-live' : 'is-ok'));
+  const statusLabel = alertText
+    || (pendingCount > 0 ? t('approvalPendingBadge', pendingCount) : (totalLive > 0 ? t('concRunningCount', totalLive) : t('concIdle')));
   const actionAttr = alertText && issueCount > 0 ? 'toggle-strip-issues' : 'goto-config';
 
   const liveChips = totalLive > 0

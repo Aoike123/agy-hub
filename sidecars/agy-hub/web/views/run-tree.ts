@@ -371,10 +371,15 @@ function renderSessionItemHtml(
     : '';
   const subInnerHtml = [prefixText ? esc(prefixText) : '', agoHtml].filter(Boolean).join(' · ');
 
+  const hasPendingApproval = Boolean(
+    Array.isArray(state.pendingApprovals)
+    && runs.some((r) => r.status === 'running' && state.pendingApprovals!.some((ap) => ap.run_id === r.run_id))
+  );
   const isRunning = sess.status === 'running' || Boolean(runningTurn);
   const rowCls = [
     'session-row',
     isActive ? 'is-active' : '',
+    hasPendingApproval ? 'has-approval' : '',
   ].filter(Boolean).join(' ');
 
   const actionsHtml = [
@@ -389,6 +394,7 @@ function renderSessionItemHtml(
     '      <div class="session-main">',
     `        ${renderStatusDot(sess.status, state.lang)}`,
     `        <span class="row-title ellipsis${isRunning ? ' shimmer-text' : ''}">${esc(sess.title || shortSid || targetRunId)}</span>`,
+    hasPendingApproval ? `        <span class="approval-row-pill" data-testid="session-approval-badge">${esc(t('approvalPendingBadge', 1))}</span>` : '',
     '      </div>',
     '      <div class="session-sub">',
     `        <span class="ellipsis">${subInnerHtml}</span>`,

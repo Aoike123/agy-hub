@@ -30,9 +30,63 @@ export type ActiveTab = 'live' | 'engines' | 'config' | 'stats';
 export type DetailMode = 'run' | 'new-session' | 'dsh-provider';
 export type ParamPriority = 'panel' | 'role' | 'call';
 export type ProviderTemplateId = 'deepseek' | 'anthropic' | 'openai-compat' | 'custom';
+export type ApprovalPolicy = 'never' | 'ask';
+export type ApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable';
 export type FollowupAction = 'resume' | 'review' | 'retry';
 export type DelegationPreference = 'conservative' | 'balanced' | 'aggressive';
 export type DshSessionMode = 'compact' | 'standard' | 'ptc';
+
+export interface StreamImageRef {
+  path: string;
+  name?: string;
+  mime?: string;
+  width?: number;
+  height?: number;
+  bytes?: number;
+  source?: 'prompt' | 'tool' | 'generated';
+}
+
+export interface ComposerImageAttachment {
+  id: string;
+  path: string;
+  name: string;
+  mime: string;
+  bytes: number;
+  previewUrl: string;
+  uploading?: boolean;
+  error?: string;
+}
+
+export interface LightboxItem {
+  src: string;
+  alt: string;
+  path?: string;
+  meta?: string;
+}
+
+export interface LightboxState {
+  items: LightboxItem[];
+  index: number;
+}
+
+export interface PendingApproval {
+  id: string;
+  run_id: string;
+  session_id: string;
+  tool_name: string;
+  call_id?: string;
+  reason?: string;
+  command?: string;
+  created_at: string;
+  expires_at: string;
+}
+
+export interface ToolSurfaceItem {
+  tool: string;
+  category: string;
+  status: 'available' | 'disabled_by_mode' | 'blocked_by_sandbox' | 'needs_credential' | 'unsupported_model';
+  reason: string;
+}
 
 export const LANGS: readonly Lang[] = ['en', 'zh'] as const;
 export const ACTIVE_TABS: readonly ActiveTab[] = ['live', 'engines', 'config', 'stats'] as const;
@@ -302,6 +356,8 @@ export interface DoctorDefaultsInfo {
   auto_update_engines?: boolean;
   engine_enabled?: Record<BackendId, boolean>;
   dsh_session_mode?: DshSessionMode;
+  dsh_approval_policy?: ApprovalPolicy;
+  browser_path?: string;
 }
 
 export interface DoctorHookInfo {
@@ -331,6 +387,7 @@ export interface QuotaGuardState {
 }
 
 export interface MaskedGatewayProfile {
+  deepseek_official?: boolean;
   id: string;
   name: string;
   protocol: GatewayProtocol;
@@ -347,6 +404,8 @@ export interface MaskedGatewayProfile {
 }
 
 export interface ResponsibilityRule {
+  browser?: boolean;
+  approval_policy?: ApprovalPolicy;
   id: string;
   exclusive_group?: string;
   name: string;
@@ -491,6 +550,8 @@ export interface RuntimeConfig {
   auto_update_engines?: boolean;
   engine_enabled?: Partial<Record<BackendId, boolean>>;
   dsh_session_mode?: DshSessionMode;
+  dsh_approval_policy?: ApprovalPolicy;
+  browser_path?: string;
 }
 
 export interface ConfigPatch {
@@ -512,6 +573,8 @@ export interface ConfigPatch {
   auto_update_engines?: boolean;
   engine_enabled?: Partial<Record<BackendId, boolean>>;
   dsh_session_mode?: DshSessionMode;
+  dsh_approval_policy?: ApprovalPolicy;
+  browser_path?: string;
 }
 
 export interface EngineModelSlot {
@@ -560,6 +623,7 @@ export interface EnginesOverviewPayload {
   auto_update_engines: boolean;
   engine_enabled: Record<BackendId, boolean>;
   dsh_session_mode?: DshSessionMode;
+  dsh_image_models?: Record<string, string[]>;
 }
 
 export interface DshProviderDraft {
@@ -579,6 +643,7 @@ export interface DshProviderDraft {
   selected_models: string[];
   manual_model_input: string;
   enabled: boolean;
+  deepseek_official?: boolean;
   probe_busy: boolean;
   probe_ok: boolean | null;
   probe_latency_ms: number | null;
@@ -631,6 +696,11 @@ export interface StreamEvent {
   command?: string;
   exit_code?: number | null;
   raw_type?: string;
+  images?: StreamImageRef[];
+  tool?: string;
+  agent_id?: string;
+  parent_agent_id?: string;
+  approval_id?: string;
   [key: string]: unknown;
 }
 
@@ -750,6 +820,7 @@ export interface RunsApiResponse {
   stats: StatsSummary;
   data_dir: string;
   active_count?: number;
+  pending_approvals?: PendingApproval[];
   conversations?: Record<string, AntigravityConversationInfo>;
   version?: string;
   unchanged?: boolean;
@@ -806,6 +877,7 @@ export interface RunDetailResponse {
   next_seq: number;
   worked_blocks: WorkedBlock[];
   worked_blocks_omitted?: boolean;
+  pending_approvals?: PendingApproval[];
   error?: string;
   message?: string;
 }
@@ -899,6 +971,9 @@ export interface QueuedFollowup {
   model: string;
   effort: string;
   sandbox?: string;
+  images?: ComposerImageAttachment[];
+  browser?: boolean;
+  approval_policy?: ApprovalPolicy;
   queuedAt: string;
 }
 
@@ -965,6 +1040,9 @@ export interface AppState {
   followupModel: string;
   followupEffort: string;
   followupSandbox: string;
+  followupImages?: ComposerImageAttachment[];
+  followupBrowser?: boolean;
+  followupApprovalPolicy?: ApprovalPolicy;
   followupSending: boolean;
   followupNote: string;
   followupNoteErr: boolean;
@@ -1043,9 +1121,20 @@ export interface AppState {
   directModel: string;
   directEffort: string;
   directSandbox: SandboxMode | '';
+  directImages?: ComposerImageAttachment[];
+  directBrowser?: boolean;
+  directApprovalPolicy?: ApprovalPolicy;
   directSending: boolean;
   directNote: string;
   directNoteErr: boolean;
+  lightbox?: LightboxState;
+  pendingApprovals?: PendingApproval[];
+  approvalsDecidingIds?: Set<string>;
+  toolSurfaceOpen?: boolean;
+  toolSurfaceLoading?: boolean;
+  toolSurfaceItems?: ToolSurfaceItem[];
+  toolSurfaceKey?: string;
+  browserPathDraft?: string;
   wakeState: CodexWakePayload | null;
   wakeToggleBusy: boolean;
   wakeNotice: string;

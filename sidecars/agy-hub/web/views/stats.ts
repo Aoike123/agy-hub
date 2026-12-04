@@ -1,4 +1,4 @@
-import { compareModelSlugs, esc } from '../api.js';
+import { compareModelSlugs, esc, visibleModelCount } from '../api.js';
 import {
   fmtCompactTokens,
   localeFor,
@@ -599,8 +599,9 @@ function renderQuotaSection(
   const models = Array.isArray(q.models_catalog)
     ? [...q.models_catalog].sort((a, b) => compareModelSlugs(a.slug, b.slug))
     : [];
-  const shownModels = models.slice(0, MODEL_VISIBLE);
-  const hiddenModels = models.slice(MODEL_VISIBLE);
+  const visible = visibleModelCount(models.map((m) => m.slug), MODEL_VISIBLE);
+  const shownModels = models.slice(0, visible);
+  const hiddenModels = models.slice(visible);
   const modelsHtml = models.length > 0
     ? '<div class="stats-sub-block quota-models">'
       + `<h3 class="stats-sub-title">${esc(t('modelCatalog'))}</h3>`

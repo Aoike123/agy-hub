@@ -5,6 +5,7 @@ import {
   checkRuntimeUpdatesApi,
   clearScopeApi,
   copyText,
+  decideApprovalApi,
   deleteCodexAccountApi,
   deleteGatewayApi,
   esc,
@@ -23,6 +24,7 @@ import {
   fetchScopesApi,
   fetchStats,
   fetchQuota,
+  fetchToolSurfaceApi,
   fetchUpdateProgress,
   fetchUpdateStatus,
   fetchCodexWakeStatus,
@@ -58,6 +60,15 @@ import {
   normalizeLang,
 } from './i18n.js';
 import { normalizeWorkspaceList, resolveDefaultScope } from './scope.js';
+import {
+  ALLOWED_CLIENT_IMAGE_TYPES,
+  hydrateLocalImages,
+  MAX_CLIENT_IMAGE_BYTES,
+  MAX_CLIENT_IMAGES,
+  readFileAsDataUrl,
+  uploadImageFile,
+} from './media.js';
+import { getEffortChoices } from './model-efforts.js';
 import { OK_CHECK_SVG } from './icons.js';
 import {
   ACTIVE_TABS,
@@ -65,10 +76,12 @@ import {
   STATS_WINDOWS,
   type ActiveTab,
   type AppState,
+  type ApprovalPolicy,
   type BackendId,
   type BackendSelection,
   type BuiltinPresetId,
   type CodexAccountStrategy,
+  type ComposerImageAttachment,
   type ConfigPatch,
   type CustomResponsibilityTemplate,
   type DelegationModel,
@@ -78,6 +91,8 @@ import {
   type GatewayProtocol,
   type HistoryRecord,
   type Lang,
+  type LightboxItem,
+  type PendingApproval,
   type ProviderTemplateId,
   type QueuedFollowup,
   type ResponsibilityConfig,
@@ -118,6 +133,7 @@ import {
   getSelectedRunRecord,
   renderDetailFooter,
   renderDetailHeader,
+  renderLightboxHtml,
 } from './views/run-detail.js';
 import { getFilteredSessions, renderSessionTree } from './views/run-tree.js';
 import {
@@ -140,7 +156,7 @@ import {
   renderSegmentFootHtml,
   renderStatsPane,
 } from './views/stats.js';
-import { collectEffortOptions, renderStatusStrip } from './views/status-strip.js';
+import { renderStatusStrip } from './views/status-strip.js';
 import { buildUpdateBannerState } from './views/update-banner.js';
 import { computeWorkedBlocks } from './worked-blocks.js';
 
@@ -411,6 +427,20 @@ async function boot(): Promise<void> {
     directSending: false,
     directNote: '',
     directNoteErr: false,
+    directImages: [],
+    directBrowser: false,
+    directApprovalPolicy: 'never',
+    followupImages: [],
+    followupBrowser: false,
+    followupApprovalPolicy: 'never',
+    lightbox: undefined,
+    pendingApprovals: [],
+    approvalsDecidingIds: new Set<string>(),
+    toolSurfaceOpen: false,
+    toolSurfaceLoading: false,
+    toolSurfaceItems: [],
+    toolSurfaceKey: '',
+    browserPathDraft: undefined,
     wakeState: null,
     wakeToggleBusy: false,
     wakeNotice: '',
@@ -490,12 +520,39 @@ async function boot(): Promise<void> {
       const effort = typeof rec.effort === 'string' ? rec.effort : '';
       const sandbox = typeof rec.sandbox === 'string' ? rec.sandbox : '';
       const queuedAt = typeof rec.queuedAt === 'string' ? rec.queuedAt : '';
+      const images: ComposerImageAttachment[] = Array.isArray(rec.images)
+        ? rec.images
+            .filter((img): img is ComposerImageAttachment => Boolean(img && typeof img === 'object' && typeof (img as ComposerImageAttachment).path === 'string' && (img as ComposerImageAttachment).path.trim()))
+            .map((img) => ({
+              id: String(img.id || img.path),
+              path: String(img.path),
+              name: String(img.name || 'image'),
+              mime: String(img.mime || 'image/png'),
+              bytes: typeof img.bytes === 'number' ? img.bytes : 0,
+              previewUrl: typeof img.previewUrl === 'string' ? img.previewUrl : '',
+            }))
+        : [];
+      const browser = typeof rec.browser === 'boolean' ? rec.browser : undefined;
+      const approvalPolicy: ApprovalPolicy | undefined = rec.approval_policy === 'ask'
+        ? 'ask'
+        : (rec.approval_policy === 'never' ? 'never' : undefined);
       const ts = Date.parse(queuedAt);
-      if (!note.trim() || (!sessionKey && !runId) || !Number.isFinite(ts) || now - ts > FOLLOWUP_QUEUE_MAX_AGE_MS) {
+      if ((!note.trim() && images.length === 0) || (!sessionKey && !runId) || !Number.isFinite(ts) || now - ts > FOLLOWUP_QUEUE_MAX_AGE_MS) {
         dropped = true;
         continue;
       }
-      valid.push({ sessionKey, runId, note, model, effort, sandbox, queuedAt });
+      valid.push({
+        sessionKey,
+        runId,
+        note,
+        model,
+        effort,
+        sandbox,
+        ...(images.length > 0 ? { images } : {}),
+        ...(browser !== undefined ? { browser } : {}),
+        ...(approvalPolicy ? { approval_policy: approvalPolicy } : {}),
+        queuedAt,
+      });
     }
     if (dropped) {
       if (valid.length === 0) removeStorage(FOLLOWUP_QUEUE_STORAGE_KEY);
@@ -556,6 +613,7 @@ async function boot(): Promise<void> {
       '    </aside>',
       '  </section>',
       '  <div id="region-toast" class="hub-toast" role="status" aria-live="polite" data-testid="resp-note" hidden></div>',
+      '  <div id="region-lightbox"></div>',
       '</div>',
     ].join('\n');
   }
@@ -961,6 +1019,15 @@ async function boot(): Promise<void> {
     }
   }
 
+  function renderLightbox(): void {
+    const el = getElById('region-lightbox');
+    if (!el) return;
+    const html = renderLightboxHtml(state, t);
+    if (el.innerHTML !== html) {
+      el.innerHTML = html;
+    }
+  }
+
   function render(forceInteractive = false): void {
     cancelScheduledRender();
     const shellRoot = getElById('shell-root');
@@ -975,6 +1042,8 @@ async function boot(): Promise<void> {
       renderUpdateBanner();
       renderQuotaBanner();
       renderRespToast();
+      renderLightbox();
+      hydrateLocalImages(root, t('imageLoadFailed'));
       syncComposerHeight();
       updateLiveDurations();
       updateRelativeTimes();
@@ -1173,9 +1242,13 @@ async function boot(): Promise<void> {
       patchRegion(jumpBtn, jumpHtml, `${state.lang}`);
     }
 
+    const directAttSig = (state.directImages || []).map((img) => `${img.id}:${img.uploading ? 'u' : (img.error ? 'e' : 'r')}:${img.path || ''}`).join(',');
+    const followupAttSig = (state.followupImages || []).map((img) => `${img.id}:${img.uploading ? 'u' : (img.error ? 'e' : 'r')}:${img.path || ''}`).join(',');
     const footContext = state.directComposerOpen
-      ? `direct:${state.directSending ? '1' : '0'}:${state.quickMenu}`
-      : (selectedRun ? selectedRun.run_id + ':' + selectedRun.status : '');
+      ? `direct:${state.directSending ? '1' : '0'}:${state.quickMenu}:${state.directBrowser ? '1' : '0'}:${state.directApprovalPolicy}:${directAttSig}`
+      : (selectedRun
+          ? `${selectedRun.run_id}:${selectedRun.status}:${state.followupBrowser ? '1' : '0'}:${state.followupApprovalPolicy}:${state.followupQueue.length}:${followupAttSig}`
+          : '');
     if (detailFootEl && (detailFootEl.dataset.context !== footContext || forceInteractive || !isFocusedWithin(detailFootEl))) {
       const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
       const activeComposerId = activeEl && (activeEl.id === 'followup-input' || activeEl.id === 'direct-prompt-input')
@@ -1223,6 +1296,8 @@ async function boot(): Promise<void> {
     renderUpdateBanner();
     renderQuotaBanner();
     renderRespToast();
+    renderLightbox();
+    hydrateLocalImages(root, t('imageLoadFailed'));
     syncComposerHeight();
     syncDirectComposerHeight();
     updateLiveDurations();
@@ -1295,6 +1370,17 @@ async function boot(): Promise<void> {
       const offset = Number.isFinite(offsetRaw) && offsetRaw > 0 ? offsetRaw : 0;
       const ms = (Number.isFinite(started) ? Math.max(0, now - started) : 0) + offset;
       const nextText = fmtDuration(ms, state.lang);
+      if (el.textContent !== nextText) {
+        el.textContent = nextText;
+      }
+    }
+    const ttlEls = document.querySelectorAll('[data-approval-expires]');
+    for (let i = 0; i < ttlEls.length; i += 1) {
+      const el = ttlEls[i] as HTMLElement;
+      const expIso = el.getAttribute('data-approval-expires') || '';
+      const expTs = Date.parse(expIso);
+      const remSec = Number.isFinite(expTs) ? Math.max(0, Math.ceil((expTs - now) / 1000)) : 0;
+      const nextText = remSec > 0 ? t('approvalTimeLeft', remSec) : t('approvalExpired');
       if (el.textContent !== nextText) {
         el.textContent = nextText;
       }
@@ -1906,6 +1992,14 @@ async function boot(): Promise<void> {
       if (g) state.respEditingRule.exclusive_group = g;
       else delete state.respEditingRule.exclusive_group;
     }
+    const browserInp = form.querySelector('input[name="browser"]') as HTMLInputElement | null;
+    if (browserInp) {
+      state.respEditingRule.browser = Boolean(browserInp.checked);
+    }
+    const approvalSel = form.querySelector('select[name="approval_policy"]') as HTMLSelectElement | null;
+    if (approvalSel) {
+      state.respEditingRule.approval_policy = approvalSel.value === 'ask' ? 'ask' : 'never';
+    }
   }
 
   let respSaveSeq = 0;
@@ -2071,21 +2165,160 @@ async function boot(): Promise<void> {
     }
   }
 
+  function setComposerMediaNote(composer: 'direct' | 'followup', message: string, isErr = true): void {
+    if (composer === 'direct') {
+      state.directNote = message;
+      state.directNoteErr = isErr;
+    } else {
+      state.followupNote = message;
+      state.followupNoteErr = isErr;
+    }
+  }
+
+  function addComposerImages(composer: 'direct' | 'followup', files: FileList | File[] | null | undefined): void {
+    if (!files || files.length === 0) return;
+    const list = composer === 'direct'
+      ? (state.directImages ??= [])
+      : (state.followupImages ??= []);
+    const rawArr = Array.from(files);
+    const validTypeFiles = rawArr.filter((f) => ALLOWED_CLIENT_IMAGE_TYPES.has((f.type || '').toLowerCase()));
+    if (validTypeFiles.length === 0) {
+      setComposerMediaNote(composer, t('imageUnsupported'), true);
+      render(true);
+      return;
+    }
+    if (validTypeFiles.length < rawArr.length) {
+      setComposerMediaNote(composer, t('imageUnsupported'), true);
+    }
+
+    let remaining = Math.max(0, MAX_CLIENT_IMAGES - list.length);
+    if (remaining === 0) {
+      setComposerMediaNote(composer, t('imageLimitReached'), true);
+      render(true);
+      return;
+    }
+
+    const accepted: File[] = [];
+    for (const file of validTypeFiles) {
+      if (file.size > MAX_CLIENT_IMAGE_BYTES) {
+        setComposerMediaNote(composer, t('imageTooLarge'), true);
+        continue;
+      }
+      if (remaining <= 0) {
+        setComposerMediaNote(composer, t('imageLimitReached'), true);
+        break;
+      }
+      accepted.push(file);
+      remaining -= 1;
+    }
+    if (accepted.length === 0) {
+      render(true);
+      return;
+    }
+
+    const addedEntries: Array<{ item: ComposerImageAttachment; file: File }> = accepted.map((file, idx) => {
+      const localId = `att-${Date.now().toString(36)}-${idx}-${Math.random().toString(36).slice(2, 6)}`;
+      const item: ComposerImageAttachment = {
+        id: localId,
+        path: '',
+        name: file.name || `image-${idx + 1}.png`,
+        mime: file.type || 'image/png',
+        bytes: file.size || 0,
+        previewUrl: '',
+        uploading: true,
+      };
+      return { item, file };
+    });
+
+    for (const { item } of addedEntries) {
+      list.push(item);
+    }
+    render(true);
+
+    for (const { item, file } of addedEntries) {
+      void readFileAsDataUrl(file)
+        .then((dataUrl) => {
+          item.previewUrl = dataUrl;
+          render(true);
+          return uploadImageFile(file, dataUrl);
+        })
+        .then((uploaded) => {
+          item.id = uploaded.id;
+          item.path = uploaded.path;
+          item.name = uploaded.name;
+          item.mime = uploaded.mime;
+          item.bytes = uploaded.bytes;
+          item.uploading = false;
+          delete item.error;
+          render(true);
+        })
+        .catch((err) => {
+          item.uploading = false;
+          item.error = err instanceof Error ? err.message : String(err);
+          setComposerMediaNote(composer, item.error, true);
+          render(true);
+        });
+    }
+  }
+
+  function collectReadyImagePaths(items: ComposerImageAttachment[] | undefined): string[] {
+    return (items || [])
+      .filter((img) => !img.uploading && !img.error && Boolean(img.path))
+      .map((img) => img.path);
+  }
+
+  async function ensureToolSurfaceLoaded(force = false): Promise<void> {
+    const browserPath = state.doctor?.defaults?.browser_path || '';
+    const sessionMode = state.doctor?.defaults?.dsh_session_mode || 'standard';
+    const approvalPolicy = state.doctor?.defaults?.dsh_approval_policy || 'never';
+    const cacheKey = `${browserPath}|${sessionMode}|${approvalPolicy}|${state.gateways.length}`;
+    if (!force && state.toolSurfaceKey === cacheKey && (state.toolSurfaceItems?.length ?? 0) > 0) {
+      return;
+    }
+    state.toolSurfaceLoading = true;
+    render(true);
+    try {
+      const res = await fetchToolSurfaceApi({
+        backend: 'dsh',
+        gateway_id: state.defaultGatewayId || undefined,
+        session_mode: sessionMode,
+        approval_policy: approvalPolicy,
+      });
+      if (res?.ok && Array.isArray(res.tools)) {
+        state.toolSurfaceItems = res.tools;
+        state.toolSurfaceKey = cacheKey;
+      }
+    } catch {
+      // keep previous list on transient failure
+    } finally {
+      state.toolSurfaceLoading = false;
+      render(true);
+    }
+  }
+
   async function submitDirectRun(): Promise<void> {
     const promptEl = getElById('direct-prompt-input') as HTMLTextAreaElement | null;
     const cdEl = getElById('direct-cd-input') as HTMLInputElement | null;
-    const prompt = (promptEl ? promptEl.value : state.directPrompt).trim();
+    const rawPrompt = (promptEl ? promptEl.value : state.directPrompt).trim();
     const cd = state.workspaceUris.length > 0
       ? (state.directCd && state.workspaceUris.includes(state.directCd) ? state.directCd : state.workspaceUris[0])
       : (cdEl ? cdEl.value : state.directCd).trim();
     const model = state.directModel.trim();
+    if ((state.directImages || []).some((img) => Boolean(img.uploading))) {
+      state.directNote = t('imageUploading');
+      state.directNoteErr = true;
+      render(true);
+      return;
+    }
+    const readyImagePaths = collectReadyImagePaths(state.directImages);
+    const prompt = rawPrompt || (readyImagePaths.length > 0 ? 'Please inspect the attached image(s).' : '');
     if (!prompt || !cd) {
       state.directNote = !prompt ? t('directPromptPh') : t('directCdPh');
       state.directNoteErr = true;
       render(true);
       return;
     }
-    state.directPrompt = prompt;
+    state.directPrompt = rawPrompt;
     state.directCd = cd;
     state.directModel = model;
     state.directSending = true;
@@ -2103,6 +2336,9 @@ async function boot(): Promise<void> {
         reasoning_effort: state.directEffort || undefined,
         sandbox: (state.directSandbox || 'workspace-write') as SandboxMode,
         conversation_id: state.conversationId || undefined,
+        ...(readyImagePaths.length > 0 ? { images: readyImagePaths } : {}),
+        ...(state.directBrowser ? { browser: true } : {}),
+        ...(state.directApprovalPolicy === 'ask' ? { approval_policy: 'ask' as const } : {}),
       });
       if (!res?.ok || !res.run_id) {
         throw new Error(res?.message || res?.error || 'Direct launch failed');
@@ -2110,6 +2346,7 @@ async function boot(): Promise<void> {
       state.directSending = false;
       state.directComposerOpen = false;
       state.directPrompt = '';
+      state.directImages = [];
       state.directNote = t('directSentNote');
       state.directNoteErr = false;
       await loadRuns(true);
@@ -2223,6 +2460,14 @@ async function boot(): Promise<void> {
         if (typeof data.version === 'string') {
           state.runsVersion = data.version;
         }
+        if (Array.isArray(data.pending_approvals)) {
+          const prevJson = JSON.stringify(state.pendingApprovals || []);
+          const nextJson = JSON.stringify(data.pending_approvals);
+          if (prevJson !== nextJson) {
+            state.pendingApprovals = data.pending_approvals;
+            return true;
+          }
+        }
         return false;
       }
       state.runsVersion = typeof data.version === 'string' ? data.version : '';
@@ -2230,6 +2475,11 @@ async function boot(): Promise<void> {
       state.stats = data.stats ?? null;
       state.dataDir = data.data_dir || '';
       state.activeCount = typeof data.active_count === 'number' ? data.active_count : 0;
+      if (Array.isArray(data.pending_approvals)) {
+        state.pendingApprovals = data.pending_approvals;
+      } else if (state.activeCount === 0 && (state.pendingApprovals?.length ?? 0) > 0) {
+        state.pendingApprovals = [];
+      }
       if (data.conversations && typeof data.conversations === 'object') {
         state.conversations = data.conversations;
       }
@@ -2415,6 +2665,18 @@ async function boot(): Promise<void> {
       const nextRun = res.run ?? existing?.run;
       const nextSeq = Math.max(existing?.nextSeq || 0, typeof res.next_seq === 'number' ? res.next_seq : 0);
       const incoming = res.events || [];
+      let approvalsChanged = false;
+      if (Array.isArray(res.pending_approvals)) {
+        const prevRunApprovals = (state.pendingApprovals || []).filter((ap) => ap.run_id === runId);
+        const nextRunApprovals = res.pending_approvals;
+        if (JSON.stringify(prevRunApprovals) !== JSON.stringify(nextRunApprovals)) {
+          approvalsChanged = true;
+          state.pendingApprovals = [
+            ...(state.pendingApprovals || []).filter((ap) => ap.run_id !== runId),
+            ...nextRunApprovals,
+          ];
+        }
+      }
 
       let hasNewEvents = false;
       for (const ev of incoming) {
@@ -2439,7 +2701,7 @@ async function boot(): Promise<void> {
         }
         const sigChanged = nextSig !== prevSig;
 
-        if (!statusChanged && !summaryChanged && !errorChanged && !sidChanged && !filesChanged && !sigChanged && !clearedError) {
+        if (!statusChanged && !summaryChanged && !errorChanged && !sidChanged && !filesChanged && !sigChanged && !clearedError && !approvalsChanged) {
           existing.nextSeq = nextSeq;
           if (res.run) existing.run = res.run;
           return;
@@ -2499,7 +2761,7 @@ async function boot(): Promise<void> {
         workedSig: nextSig,
       });
 
-      const changed = !existing || appended || nextSig !== prevSig || nextRun?.status !== prevStatus;
+      const changed = !existing || appended || nextSig !== prevSig || nextRun?.status !== prevStatus || approvalsChanged;
       if (changed && isRunInSelectedSession(runId)) {
         scheduleRender();
       }
@@ -2559,6 +2821,8 @@ async function boot(): Promise<void> {
           ...(patch.param_priority !== undefined ? { param_priority: patch.param_priority } : {}),
           ...(patch.auto_update_engines !== undefined ? { auto_update_engines: patch.auto_update_engines } : {}),
           ...(patch.dsh_session_mode !== undefined ? { dsh_session_mode: patch.dsh_session_mode } : {}),
+          ...(patch.dsh_approval_policy !== undefined ? { dsh_approval_policy: patch.dsh_approval_policy } : {}),
+          ...(patch.browser_path !== undefined ? { browser_path: patch.browser_path } : {}),
           ...(mergedEngineEnabled !== undefined ? { engine_enabled: mergedEngineEnabled } : {}),
         },
       };
@@ -2600,8 +2864,13 @@ async function boot(): Promise<void> {
               auto_update_engines: res.config.auto_update_engines,
               engine_enabled: syncedEngineEnabled,
               dsh_session_mode: res.config.dsh_session_mode ?? state.doctor.defaults.dsh_session_mode,
+              dsh_approval_policy: res.config.dsh_approval_policy ?? state.doctor.defaults.dsh_approval_policy,
+              browser_path: res.config.browser_path ?? state.doctor.defaults.browser_path,
             },
           };
+        }
+        if (patch.browser_path !== undefined) {
+          state.browserPathDraft = undefined;
         }
         if (state.enginesOverview && (mergedEngineEnabled || res.config?.dsh_session_mode)) {
           state.enginesOverview = {
@@ -2667,6 +2936,9 @@ async function boot(): Promise<void> {
     state.followupSandbox = '';
     state.followupDraft = '';
     state.followupNote = '';
+    state.followupImages = [];
+    state.followupBrowser = false;
+    state.followupApprovalPolicy = 'never';
     state.quickMenu = '';
   }
 
@@ -2752,10 +3024,31 @@ async function boot(): Promise<void> {
     const removeSet = new Set(matched);
     state.followupQueue = state.followupQueue.filter((item) => !removeSet.has(item));
     persistFollowupQueue();
-    const mergedNote = matched.map((m) => m.note).join('\n\n');
-    state.followupDraft = state.followupDraft.trim()
-      ? `${mergedNote}\n\n${state.followupDraft}`
-      : mergedNote;
+    const mergedNote = matched.map((m) => m.note).filter((s) => s.trim()).join('\n\n');
+    if (mergedNote) {
+      state.followupDraft = state.followupDraft.trim()
+        ? `${mergedNote}\n\n${state.followupDraft}`
+        : mergedNote;
+    }
+    for (const m of matched) {
+      if (m.browser !== undefined) state.followupBrowser = Boolean(m.browser);
+      if (m.approval_policy) state.followupApprovalPolicy = m.approval_policy;
+      if (Array.isArray(m.images)) {
+        state.followupImages ??= [];
+        for (const img of m.images) {
+          if (state.followupImages.length >= MAX_CLIENT_IMAGES) break;
+          if (state.followupImages.some((cur) => cur.path === img.path)) continue;
+          state.followupImages.push({
+            id: img.id || img.path,
+            path: img.path,
+            name: img.name || img.path.split(/[\\/]/).pop() || 'image',
+            mime: img.mime || 'image/png',
+            bytes: img.bytes || 0,
+            previewUrl: img.previewUrl || '',
+          });
+        }
+      }
+    }
     state.followupNote = t('queueRestored');
     state.followupNoteErr = true;
   }
@@ -2801,14 +3094,27 @@ async function boot(): Promise<void> {
         continue;
       }
 
-      const mergedNote = matched.map((m) => m.note).join('\n\n');
+      const mergedNote = matched.map((m) => m.note).filter((s) => s.trim()).join('\n\n');
+      const mergedImagePaths: string[] = [];
+      const seenImgPaths = new Set<string>();
       let model = '';
       let effort = '';
       let sandbox = '';
+      let browser: boolean | undefined;
+      let approvalPolicy: ApprovalPolicy | undefined;
       for (const m of matched) {
         if (m.model) model = m.model;
         if (m.effort) effort = m.effort;
         if (m.sandbox) sandbox = m.sandbox;
+        if (m.browser !== undefined) browser = Boolean(m.browser);
+        if (m.approval_policy) approvalPolicy = m.approval_policy;
+        if (Array.isArray(m.images)) {
+          for (const img of m.images) {
+            if (!img.path || seenImgPaths.has(img.path) || mergedImagePaths.length >= MAX_CLIENT_IMAGES) continue;
+            seenImgPaths.add(img.path);
+            mergedImagePaths.push(img.path);
+          }
+        }
       }
 
       queueDispatching.add(dispatchKey);
@@ -2817,10 +3123,13 @@ async function boot(): Promise<void> {
         const res = await sendFollowupApi({
           action: 'resume',
           run_id: latest.run_id,
-          note: mergedNote,
+          note: mergedNote || (mergedImagePaths.length > 0 ? 'Please inspect the attached image(s).' : ''),
           model: model || undefined,
           reasoning_effort: effort || undefined,
           sandbox: sandbox || undefined,
+          ...(mergedImagePaths.length > 0 ? { images: mergedImagePaths } : {}),
+          ...(browser ? { browser: true } : {}),
+          ...(approvalPolicy === 'ask' ? { approval_policy: 'ask' as const } : {}),
           lang: state.lang,
         });
         if (!res.ok || !res.started || !res.run_id) {
@@ -2835,11 +3144,17 @@ async function boot(): Promise<void> {
           const savedModel = state.followupModel;
           const savedEffort = state.followupEffort;
           const savedSandbox = state.followupSandbox;
+          const savedImages = state.followupImages;
+          const savedBrowser = state.followupBrowser;
+          const savedApproval = state.followupApprovalPolicy;
           selectRun(res.run_id, true);
           state.followupDraft = savedDraft;
           state.followupModel = savedModel;
           state.followupEffort = savedEffort;
           state.followupSandbox = savedSandbox;
+          state.followupImages = savedImages;
+          state.followupBrowser = savedBrowser;
+          state.followupApprovalPolicy = savedApproval;
           state.followupNote = t('followupSent');
           state.followupNoteErr = false;
         }
@@ -2858,8 +3173,16 @@ async function boot(): Promise<void> {
   async function handleFollowup(action: FollowupAction, note = ''): Promise<void> {
     const run = getSelectedRunRecord(state);
     if (!run || state.followupSending) return;
+    if ((state.followupImages || []).some((img) => Boolean(img.uploading))) {
+      state.followupNote = t('imageUploading');
+      state.followupNoteErr = true;
+      render(true);
+      return;
+    }
+    const readyAtts = (state.followupImages || []).filter((img) => !img.uploading && !img.error && Boolean(img.path));
+    const readyImagePaths = collectReadyImagePaths(state.followupImages);
     if (run.status === 'running') {
-      if (!note.trim()) return;
+      if (!note.trim() && readyAtts.length === 0) return;
       const sess = findSelectedSession(state);
       state.followupQueue.push({
         sessionKey: sess?.session_key || run.run_id,
@@ -2868,10 +3191,14 @@ async function boot(): Promise<void> {
         model: state.followupModel,
         effort: state.followupEffort,
         sandbox: state.followupSandbox,
+        ...(readyAtts.length > 0 ? { images: readyAtts } : {}),
+        ...(state.followupBrowser ? { browser: true } : {}),
+        ...(state.followupApprovalPolicy === 'ask' ? { approval_policy: 'ask' as const } : {}),
         queuedAt: new Date().toISOString(),
       });
       persistFollowupQueue();
       state.followupDraft = '';
+      state.followupImages = [];
       const inp = getElById('followup-input') as HTMLTextAreaElement | null;
       if (inp) inp.value = '';
       state.followupNote = t('queuedNote');
@@ -2880,6 +3207,7 @@ async function boot(): Promise<void> {
       render(true);
       return;
     }
+    const effectiveNote = note.trim() ? note : (readyImagePaths.length > 0 ? 'Please inspect the attached image(s).' : undefined);
     state.followupSending = true;
     state.followupNote = '';
     state.followupNoteErr = false;
@@ -2889,10 +3217,13 @@ async function boot(): Promise<void> {
       const res = await sendFollowupApi({
         action: run.session_id ? action : 'retry',
         run_id: run.run_id,
-        note: note.trim() ? note : undefined,
+        note: effectiveNote,
         model: state.followupModel || undefined,
         reasoning_effort: state.followupEffort || undefined,
         sandbox: state.followupSandbox || undefined,
+        ...(readyImagePaths.length > 0 ? { images: readyImagePaths } : {}),
+        ...(state.followupBrowser ? { browser: true } : {}),
+        ...(state.followupApprovalPolicy === 'ask' ? { approval_policy: 'ask' as const } : {}),
         lang: state.lang,
       });
       if (!res.ok || !res.started || !res.run_id) {
@@ -3272,6 +3603,153 @@ async function boot(): Promise<void> {
         return;
       }
 
+      const openLbTarget = target.closest('[data-action="open-lightbox"]') as HTMLElement | null;
+      if (openLbTarget) {
+        ev.preventDefault();
+        const src = openLbTarget.dataset.imgSrc || openLbTarget.getAttribute('src') || '';
+        if (src) {
+          const group = openLbTarget.dataset.imgGroup || '';
+          const groupRoot = openLbTarget.closest('[data-run-id], [data-composer-drop], .stream-body') || root || document;
+          const allInGroup = group
+            ? Array.from(groupRoot.querySelectorAll<HTMLElement>(`[data-action="open-lightbox"][data-img-group="${group.replace(/"/g, '\\"')}"]`))
+            : [openLbTarget];
+          const items: LightboxItem[] = [];
+          let activeIdx = 0;
+          for (const node of allInGroup) {
+            const nodeSrc = node.dataset.imgSrc || node.getAttribute('src') || '';
+            if (!nodeSrc) continue;
+            if (node === openLbTarget) activeIdx = items.length;
+            items.push({
+              src: nodeSrc,
+              alt: node.dataset.imgAlt || node.getAttribute('alt') || 'image',
+              ...(node.dataset.imgPath ? { path: node.dataset.imgPath } : {}),
+              ...(node.dataset.imgMeta ? { meta: node.dataset.imgMeta } : {}),
+            });
+          }
+          if (items.length === 0) {
+            items.push({
+              src,
+              alt: openLbTarget.dataset.imgAlt || openLbTarget.getAttribute('alt') || 'image',
+              ...(openLbTarget.dataset.imgPath ? { path: openLbTarget.dataset.imgPath } : {}),
+              ...(openLbTarget.dataset.imgMeta ? { meta: openLbTarget.dataset.imgMeta } : {}),
+            });
+          }
+          state.lightbox = { items, index: activeIdx };
+          render(true);
+        }
+        return;
+      }
+
+      if (target.closest('.lightbox-close') || (target.dataset?.action === 'close-lightbox' && target.classList?.contains('lightbox-backdrop'))) {
+        state.lightbox = undefined;
+        render(true);
+        return;
+      }
+
+      if (target.closest('[data-action="lightbox-prev"]') && state.lightbox && state.lightbox.items.length > 0) {
+        const len = state.lightbox.items.length;
+        state.lightbox = { ...state.lightbox, index: (state.lightbox.index - 1 + len) % len };
+        render(true);
+        return;
+      }
+
+      if (target.closest('[data-action="lightbox-next"]') && state.lightbox && state.lightbox.items.length > 0) {
+        const len = state.lightbox.items.length;
+        state.lightbox = { ...state.lightbox, index: (state.lightbox.index + 1) % len };
+        render(true);
+        return;
+      }
+
+      const pickImgBtn = target.closest('[data-action="pick-composer-image"]') as HTMLElement | null;
+      if (pickImgBtn) {
+        const composer = pickImgBtn.dataset.composer === 'direct' ? 'direct' : 'followup';
+        const fileEl = getElById(composer === 'direct' ? 'direct-image-input' : 'followup-image-input') as HTMLInputElement | null;
+        fileEl?.click();
+        return;
+      }
+
+      const removeImgBtn = target.closest('[data-action="remove-composer-image"]') as HTMLElement | null;
+      if (removeImgBtn) {
+        const composer = removeImgBtn.dataset.composer === 'direct' ? 'direct' : 'followup';
+        const imgId = removeImgBtn.dataset.imgId || '';
+        if (composer === 'direct') {
+          state.directImages = (state.directImages || []).filter((img) => img.id !== imgId);
+        } else {
+          state.followupImages = (state.followupImages || []).filter((img) => img.id !== imgId);
+        }
+        render(true);
+        return;
+      }
+
+      const toggleBrowserBtn = target.closest('[data-action="toggle-composer-browser"]') as HTMLElement | null;
+      if (toggleBrowserBtn) {
+        const composer = toggleBrowserBtn.dataset.composer === 'direct' ? 'direct' : 'followup';
+        if (composer === 'direct') {
+          state.directBrowser = !state.directBrowser;
+        } else {
+          state.followupBrowser = !state.followupBrowser;
+        }
+        render(true);
+        return;
+      }
+
+      const toggleApprovalBtn = target.closest('[data-action="toggle-composer-approval"]') as HTMLElement | null;
+      if (toggleApprovalBtn) {
+        const composer = toggleApprovalBtn.dataset.composer === 'direct' ? 'direct' : 'followup';
+        if (composer === 'direct') {
+          state.directApprovalPolicy = state.directApprovalPolicy === 'ask' ? 'never' : 'ask';
+        } else {
+          state.followupApprovalPolicy = state.followupApprovalPolicy === 'ask' ? 'never' : 'ask';
+        }
+        render(true);
+        return;
+      }
+
+      const decideApprovalBtn = target.closest('[data-action="decide-approval"]') as HTMLElement | null;
+      if (decideApprovalBtn) {
+        const runId = decideApprovalBtn.dataset.runId || '';
+        const approvalId = decideApprovalBtn.dataset.approvalId || '';
+        const decision = decideApprovalBtn.dataset.decision === 'allowed-once' ? 'allowed-once' : 'rejected';
+        if (runId && approvalId && !state.approvalsDecidingIds?.has(approvalId)) {
+          if (!state.approvalsDecidingIds) state.approvalsDecidingIds = new Set<string>();
+          state.approvalsDecidingIds.add(approvalId);
+          render(true);
+          void decideApprovalApi({ run_id: runId, approval_id: approvalId, decision })
+            .then(async (res) => {
+              if (!res?.ok) throw new Error(res?.message || res?.error || 'Decision failed');
+              state.pendingApprovals = (state.pendingApprovals || []).filter((ap) => !(ap.run_id === runId && ap.id === approvalId));
+              await Promise.all([loadRunDetail(runId, false), loadRuns(false, true)]);
+            })
+            .catch((err) => {
+              state.followupNote = err instanceof Error ? err.message : String(err);
+              state.followupNoteErr = true;
+            })
+            .finally(() => {
+              state.approvalsDecidingIds?.delete(approvalId);
+              render(true);
+            });
+        }
+        return;
+      }
+
+      if (target.closest('[data-action="refresh-tool-surface"]')) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        state.toolSurfaceOpen = true;
+        void ensureToolSurfaceLoaded(true);
+        return;
+      }
+
+      if (target.closest('[data-action="toggle-tool-surface"]')) {
+        ev.preventDefault();
+        state.toolSurfaceOpen = !state.toolSurfaceOpen;
+        render(true);
+        if (state.toolSurfaceOpen) {
+          void ensureToolSurfaceLoaded(false);
+        }
+        return;
+      }
+
       const promptBubble = target.closest('[data-action="expand-prompt"]') as HTMLElement | null;
       if (promptBubble) {
         const rid = promptBubble.dataset.runId || '';
@@ -3288,7 +3766,7 @@ async function boot(): Promise<void> {
         return;
       }
 
-      const runBtn = target.closest('[data-run-id]') as HTMLElement | null;
+      const runBtn = target.closest('[data-session-row][data-run-id]') as HTMLElement | null;
       if (runBtn && runBtn.dataset.runId && !runBtn.dataset.action) {
         selectRun(runBtn.dataset.runId);
         return;
@@ -3425,7 +3903,7 @@ async function boot(): Promise<void> {
         state.directBackend = nextBackend;
         state.directGatewayId = nextGatewayId;
         state.directModel = nextModel;
-        if (nextModel && !collectEffortOptions(state, nextModel, '').includes(state.directEffort)) {
+        if (nextModel && !getEffortChoices(nextBackend, nextModel, state).includes(state.directEffort)) {
           state.directEffort = '';
         }
         state.quickMenu = '';
@@ -3467,7 +3945,8 @@ async function boot(): Promise<void> {
         const run = getSelectedRunRecord(state);
         state.followupModel = val && val === (run?.model || '') ? '' : val;
         const model = state.followupModel || run?.model || state.doctor?.defaults?.model || '';
-        if (!collectEffortOptions(state, model, '').includes(state.followupEffort)) {
+        const backend = ((run?.mode === 'codex' || run?.mode === 'dsh') ? run.mode : state.doctor?.defaults?.backend || 'auto') as BackendSelection;
+        if (!getEffortChoices(backend, model, state).includes(state.followupEffort)) {
           state.followupEffort = '';
         }
         state.quickMenu = '';
@@ -3534,6 +4013,21 @@ async function boot(): Promise<void> {
         if (Number.isFinite(sec) && sec >= 0) {
           void applyConfigPatch({ timeout_seconds: Math.round(sec) });
         }
+        return;
+      }
+
+      const approvalPolicyBtn = target.closest('[data-control-approval-policy]') as HTMLElement | null;
+      if (approvalPolicyBtn && approvalPolicyBtn.dataset.controlApprovalPolicy) {
+        const policy = approvalPolicyBtn.dataset.controlApprovalPolicy === 'ask' ? 'ask' : 'never';
+        void applyConfigPatch({ dsh_approval_policy: policy });
+        return;
+      }
+
+      if (target.closest('[data-action="apply-browser-path"]')) {
+        const inp = getElById('cfg-browser-path-input') as HTMLInputElement | null;
+        const raw = (inp ? inp.value : (state.browserPathDraft ?? state.doctor?.defaults?.browser_path ?? '')).trim();
+        state.browserPathDraft = undefined;
+        void applyConfigPatch({ browser_path: raw });
         return;
       }
 
@@ -4445,6 +4939,7 @@ async function boot(): Promise<void> {
           selected_models: [],
           manual_model_input: '',
           enabled: true,
+          deepseek_official: false,
           probe_busy: false,
           probe_ok: null,
           probe_latency_ms: null,
@@ -4491,6 +4986,7 @@ async function boot(): Promise<void> {
             selected_models: [...initialModels],
             manual_model_input: '',
             enabled: gw.enabled,
+            deepseek_official: Boolean(gw.deepseek_official),
             probe_busy: false,
             probe_ok: null,
             probe_latency_ms: null,
@@ -4784,6 +5280,19 @@ async function boot(): Promise<void> {
         scheduleDshAutoProbe(true);
         return;
       }
+
+      const composerFileAttr = target.getAttribute?.('data-composer-file');
+      if (composerFileAttr === 'direct' || composerFileAttr === 'followup') {
+        const input = target as HTMLInputElement;
+        addComposerImages(composerFileAttr, input.files);
+        input.value = '';
+        return;
+      }
+
+      if (target.getAttribute?.('data-dsh-field') === 'deepseek_official' && state.dshProviderDraft) {
+        state.dshProviderDraft.deepseek_official = Boolean((target as HTMLInputElement).checked);
+        return;
+      }
     });
 
     root.addEventListener('submit', (ev: Event) => {
@@ -4952,6 +5461,16 @@ async function boot(): Promise<void> {
           strict_guard: false,
           notes: String(fd.get('notes') || '').trim(),
         };
+        const ruleBackendSupportsDshOpts = updatedRule.owner !== 'antigravity'
+          && (updatedRule.backend === 'dsh' || updatedRule.backend === 'auto' || !updatedRule.backend);
+        if (ruleBackendSupportsDshOpts) {
+          const browserCheck = form.querySelector('input[name="browser"]') as HTMLInputElement | null;
+          updatedRule.browser = Boolean(browserCheck?.checked);
+          updatedRule.approval_policy = fd.get('approval_policy') === 'ask' ? 'ask' : 'never';
+        } else {
+          delete updatedRule.browser;
+          delete updatedRule.approval_policy;
+        }
         if (safeGroup) updatedRule.exclusive_group = safeGroup;
         else delete updatedRule.exclusive_group;
         let adjustedEffortNote: string | undefined;
@@ -5021,6 +5540,7 @@ async function boot(): Promise<void> {
             : {}),
           preferred_backend: 'dsh' as const,
           enabled: draft.isNew ? true : draft.enabled,
+          ...(draft.deepseek_official !== undefined ? { deepseek_official: Boolean(draft.deepseek_official) } : {}),
           ...(trimmedKey ? { api_key: trimmedKey } : {}),
         };
         state.gatewayNote = t('dshSavingBtn');
@@ -5085,6 +5605,15 @@ async function boot(): Promise<void> {
     });
     root.addEventListener('dragover', (ev: DragEvent) => {
       const targetEl = ev.target as HTMLElement | null;
+      if (ev.dataTransfer?.types?.includes('Files')) {
+        const dropComposer = targetEl?.closest('[data-composer-drop]') as HTMLElement | null;
+        if (dropComposer) {
+          ev.preventDefault();
+          if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'copy';
+          dropComposer.classList.add('is-drag-over');
+          return;
+        }
+      }
       if (dragCodexAcctId) {
         const dropAcct = targetEl?.closest('[data-drop-codex-account]') as HTMLElement | null;
         if (!dropAcct || dropAcct.dataset.dropCodexAccount === dragCodexAcctId) return;
@@ -5107,6 +5636,10 @@ async function boot(): Promise<void> {
     });
     root.addEventListener('dragleave', (ev: DragEvent) => {
       const targetEl = ev.target as HTMLElement | null;
+      const dropComposer = targetEl?.closest('[data-composer-drop]') as HTMLElement | null;
+      if (dropComposer && !dropComposer.contains(ev.relatedTarget as Node | null)) {
+        dropComposer.classList.remove('is-drag-over');
+      }
       const dropAcct = targetEl?.closest('[data-drop-codex-account]') as HTMLElement | null;
       if (dropAcct && !dropAcct.contains(ev.relatedTarget as Node | null)) {
         dropAcct.classList.remove('is-drag-over');
@@ -5118,6 +5651,16 @@ async function boot(): Promise<void> {
     });
     root.addEventListener('drop', (ev: DragEvent) => {
       const targetEl = ev.target as HTMLElement | null;
+      if (ev.dataTransfer?.types?.includes('Files')) {
+        const dropComposer = targetEl?.closest('[data-composer-drop]') as HTMLElement | null;
+        root.querySelectorAll('.composer.is-drag-over').forEach((el) => el.classList.remove('is-drag-over'));
+        if (dropComposer && ev.dataTransfer.files?.length) {
+          ev.preventDefault();
+          const composer = dropComposer.dataset.composerDrop === 'direct' ? 'direct' : 'followup';
+          addComposerImages(composer, ev.dataTransfer.files);
+          return;
+        }
+      }
       if (dragCodexAcctId) {
         const dropAcct = targetEl?.closest('[data-drop-codex-account]') as HTMLElement | null;
         root.querySelectorAll('.is-drag-over').forEach((el) => el.classList.remove('is-drag-over'));
@@ -5165,6 +5708,49 @@ async function boot(): Promise<void> {
       if (!targetStr) return;
       handleRuleRouteTransfer(rid, targetStr);
     });
+
+    root.addEventListener('paste', (ev: ClipboardEvent) => {
+      const targetEl = ev.target as HTMLElement | null;
+      const dropComposer = targetEl?.closest('[data-composer-drop]') as HTMLElement | null;
+      const isDirectInput = targetEl?.id === 'direct-prompt-input' || dropComposer?.dataset.composerDrop === 'direct';
+      const isFollowupInput = targetEl?.id === 'followup-input' || dropComposer?.dataset.composerDrop === 'followup';
+      if (!isDirectInput && !isFollowupInput) return;
+      const cd = ev.clipboardData;
+      if (!cd) return;
+      const imgFiles: File[] = [];
+      if (cd.items && cd.items.length > 0) {
+        for (const item of Array.from(cd.items)) {
+          if (item.kind === 'file' && item.type.startsWith('image/')) {
+            const file = item.getAsFile();
+            if (file) imgFiles.push(file);
+          }
+        }
+      }
+      if (imgFiles.length === 0 && cd.files && cd.files.length > 0) {
+        for (const file of Array.from(cd.files)) {
+          if (file.type.startsWith('image/')) imgFiles.push(file);
+        }
+      }
+      if (imgFiles.length === 0) return;
+      ev.preventDefault();
+      addComposerImages(isDirectInput ? 'direct' : 'followup', imgFiles);
+    });
+
+    root.addEventListener('error', (ev: Event) => {
+      const img = ev.target as HTMLImageElement | null;
+      if (!img || img.tagName !== 'IMG' || !img.classList?.contains('md-img')) return;
+      const wrap = img.closest('.md-img-wrap') as HTMLElement | null;
+      const alt = img.getAttribute('alt') || t('imageLoadFailed');
+      const fallback = document.createElement('span');
+      fallback.className = 'media-img-err';
+      fallback.title = img.getAttribute('src') || '';
+      fallback.textContent = alt;
+      if (wrap) {
+        wrap.replaceWith(fallback);
+      } else {
+        img.replaceWith(fallback);
+      }
+    }, true);
 
     root.addEventListener('scroll', (ev: Event) => {
       const target = ev.target as HTMLElement | null;
@@ -5237,6 +5823,10 @@ async function boot(): Promise<void> {
         state.guardDirDraft = (target as HTMLInputElement).value;
         return;
       }
+      if (target.id === 'cfg-browser-path-input') {
+        state.browserPathDraft = (target as HTMLInputElement).value;
+        return;
+      }
       if (target.id === 'direct-prompt-input') {
         state.directPrompt = (target as HTMLTextAreaElement).value;
         syncDirectComposerHeight();
@@ -5284,6 +5874,7 @@ async function boot(): Promise<void> {
     root.addEventListener('keydown', (ev: KeyboardEvent) => {
       const target = ev.target as HTMLElement | null;
       if (!target) return;
+      if (state.lightbox) return;
       if (ev.key === 'Escape') {
         if (target.id === 'scheme-name-input' || target.closest('#scheme-name-form')) {
           ev.preventDefault();
@@ -5484,6 +6075,28 @@ async function boot(): Promise<void> {
           }
         }
         return;
+      }
+      if (state.lightbox) {
+        if (ev.key === 'Escape') {
+          ev.preventDefault();
+          state.lightbox = undefined;
+          render(true);
+          return;
+        }
+        if (ev.key === 'ArrowLeft' && state.lightbox.items.length > 1) {
+          ev.preventDefault();
+          const len = state.lightbox.items.length;
+          state.lightbox = { ...state.lightbox, index: (state.lightbox.index - 1 + len) % len };
+          render(true);
+          return;
+        }
+        if (ev.key === 'ArrowRight' && state.lightbox.items.length > 1) {
+          ev.preventDefault();
+          const len = state.lightbox.items.length;
+          state.lightbox = { ...state.lightbox, index: (state.lightbox.index + 1) % len };
+          render(true);
+          return;
+        }
       }
       if (ev.key === 'Escape') {
         if (state.scopePopover) {

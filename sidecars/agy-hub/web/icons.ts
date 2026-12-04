@@ -146,3 +146,33 @@ export const SWAP_SVG =
   + '<path d="M3 5.5h9l-2.3-2.3"/>'
   + '<path d="M13 10.5H4l2.3 2.3"/>'
   + '</svg>';
+
+export const IMAGE_SVG =
+  '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+  + '<rect x="2" y="3" width="12" height="10" rx="1.6"/>'
+  + '<circle cx="5.6" cy="6.2" r="1.1"/>'
+  + '<path d="M2.5 11.5l3.2-3.1 2.5 2.4 2-1.9 3.3 2.6"/>'
+  + '</svg>';
+
+export const CHEV_RIGHT_SVG =
+  '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+  + '<path d="M6 3.5L10.5 8 6 12.5"/>'
+  + '</svg>';
+
+export const ZOOM_SVG =
+  '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+  + '<circle cx="7" cy="7" r="4.5"/>'
+  + '<path d="M10.5 10.5L14 14M7 5v4M5 7h4"/>'
+  + '</svg>';
+
+export const GLOBE_SVG =
+  '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+  + '<circle cx="8" cy="8" r="5.5"/>'
+  + '<path d="M2.8 8h10.4M8 2.5c1.6 1.5 2.4 3.4 2.4 5.5S9.6 12 8 13.5C6.4 12 5.6 10.1 5.6 8S6.4 4 8 2.5z"/>'
+  + '</svg>';
+
+export const SHIELD_SVG =
+  '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+  + '<path d="M8 2.2l5 2v3.6c0 3.1-2.1 5.5-5 6.4-2.9-.9-5-3.3-5-6.4V4.2l5-2z"/>'
+  + '<path d="M6.1 8.1l1.4 1.4 2.7-2.8"/>'
+  + '</svg>';

@@ -1,5 +1,6 @@
 import { esc, renderMarkdownHtml } from './markdown.js';
 import type {
+  ApprovalPolicy,
   BackendId,
   BackendSelection,
   BuiltinPresetId,
@@ -17,6 +18,7 @@ import type {
   FollowupResponse,
   Lang,
   MaskedGatewayProfile,
+  PendingApproval,
   ResponsibilityConfig,
   ResponsibilityPreset,
   ResponsibilityRule,
@@ -30,6 +32,7 @@ import type {
   ScopeType,
   ScopesPayload,
   StatsSummary,
+  ToolSurfaceItem,
   UpdateInstallResponse,
   UpdateProgressResponse,
   UpdateStatusResponse,
@@ -41,24 +44,34 @@ export { esc };
 const CURATED_MODEL_RANK: Array<[RegExp, number]> = [
   [/^claude[-_.]?(opus|fable)[-_.]?5/i, 96000],
   [/^claude[-_.]?sonnet[-_.]?5/i, 95000],
+  [/^kimi[-_.]?k3\.1[-_.]?pro/i, 94500],
+  [/^minimax[-_.]?m4$/i, 94200],
   [/^deepseek[-_.]?v4\.1[-_.]?flash/i, 94000],
   [/^step[-_.]?5$/i, 93000],
-  [/^hy4flash[-_.]?free$/i, 92000],
-  [/^deepseek[-_.]?v4[-_.]?pro/i, 88000],
-  [/^kimi[-_.]?k3\.1[-_.]?pro/i, 86000],
-  [/^glm[-_.]?5\.4$/i, 84000],
-  [/^glm[-_.]?5\.3$/i, 82000],
-  [/^hy4std$/i, 81000],
-  [/^kimi[-_.]?k2\.8/i, 79000],
-  [/^glm[-_.]?5\.2$/i, 72000],
-  [/^kimi[-_.]?k3([-_.]1)?$/i, 70000],
+  [/^hy4std$/i, 91000],
+  [/^glm[-_.]?5\.4$/i, 90000],
+  [/^glm[-_.]?5\.3$/i, 88000],
+  [/^hy4flash[-_.]?free/i, 87000],
   // Low-utility / budget models demoted into "More models" fold
   [/^hy4flash$/i, 54000],
   [/^glm[-_.]?5\.3[-_.]?flash/i, 52000],
   [/^mimo[-_.]?/i, 45000],
   [/^minimax[-_.]?/i, 44000],
   [/^space[-_.]?bunny$/i, 42000],
+  [/^deepseek[-_.]?v4[-_.]?pro/i, 40000],
+  [/^kimi[-_.]?k2\.8/i, 39000],
+  [/^glm[-_.]?5\.2$/i, 38000],
+  [/^kimi[-_.]?k3([-_.]1)?$/i, 37000],
 ];
+
+// Menus cap the visible count, and explicitly demoted models always start the fold.
+export function visibleModelCount(sortedSlugs: string[], limit: number): number {
+  const firstDemoted = sortedSlugs.slice(0, limit).findIndex(slug => {
+    const rank = CURATED_MODEL_RANK.find(([pattern]) => pattern.test(slug.trim()));
+    return rank !== undefined && rank[1] <= 54000;
+  });
+  return firstDemoted < 0 ? Math.min(limit, sortedSlugs.length) : firstDemoted;
+}
 
 export function rankModelSlug(slug: string): number {
   const s = String(slug || '').trim().toLowerCase();
@@ -279,6 +292,9 @@ export function sendFollowupApi(payload: {
   model?: string;
   reasoning_effort?: string;
   sandbox?: string;
+  images?: string[];
+  browser?: boolean;
+  approval_policy?: ApprovalPolicy;
   lang?: Lang;
 }): Promise<FollowupResponse> {
   return postJson<FollowupResponse>('/api/action/followup', payload);
@@ -550,6 +566,10 @@ export interface DirectRunPayload {
   model?: string;
   reasoning_effort?: string;
   sandbox?: SandboxMode;
+  images?: string[];
+  browser?: boolean;
+  approval_policy?: ApprovalPolicy;
+  lang?: Lang;
   conversation_id?: string;
   title?: string;
 }
@@ -563,4 +583,36 @@ export interface DirectRunResponse {
 
 export function sendDirectRunApi(payload: DirectRunPayload): Promise<DirectRunResponse> {
   return postJson<DirectRunResponse>('/api/action/direct', payload);
+}
+
+export function fetchToolSurfaceApi(params: {
+  backend?: BackendId;
+  gateway_id?: string;
+  model?: string;
+  session_mode?: DshSessionMode;
+  sandbox?: SandboxMode;
+  browser?: boolean;
+  approval_policy?: ApprovalPolicy;
+} = {}): Promise<{ ok: boolean; tools?: ToolSurfaceItem[]; error?: string; message?: string }> {
+  return getJson('/api/tool-surface', {
+    backend: params.backend,
+    gateway_id: params.gateway_id,
+    model: params.model,
+    session_mode: params.session_mode,
+    sandbox: params.sandbox,
+    browser: params.browser !== undefined ? String(params.browser) : undefined,
+    approval_policy: params.approval_policy,
+  });
+}
+
+export function fetchApprovalsApi(runId?: string): Promise<{ ok: boolean; approvals?: PendingApproval[]; error?: string }> {
+  return getJson('/api/approvals', runId ? { runId } : undefined);
+}
+
+export function decideApprovalApi(payload: {
+  run_id: string;
+  approval_id: string;
+  decision: 'allowed-once' | 'rejected';
+}): Promise<{ ok: boolean; error?: string; message?: string }> {
+  return postJson('/api/approvals/decide', payload);
 }
