@@ -153,6 +153,7 @@ import {
   moveRuleInGroup,
   planCrossEngineTransfer,
   promoteRuleInGroup,
+  reorderRoleUnits,
   reorderRuleInGroup,
   resolveGlobalSchemeKey,
   resolveWorkbenchState,
@@ -4417,6 +4418,24 @@ async function boot(): Promise<void> {
         return;
       }
 
+      const toggleGroupBtn = target.closest('[data-action="resp-toggle-group"]') as HTMLInputElement | null;
+      if (toggleGroupBtn && toggleGroupBtn.dataset.groupId && state.responsibilities && !state.respSaving) {
+        const gId = toggleGroupBtn.dataset.groupId;
+        const wb = resolveWorkbenchState(state);
+        const members = wb.viewingRules.filter((r) => r.owner === 'subagent' && (r.exclusive_group?.trim() || '') === gId);
+        const anyEnabled = members.some((r) => r.enabled);
+        const nextEnabled = !anyEnabled;
+        if (state.respEditingRule && (state.respEditingRule.exclusive_group?.trim() || '') === gId) {
+          state.respEditingRule = { ...state.respEditingRule, enabled: nextEnabled };
+        }
+        updateDraftRules(wb.viewingRules.map((r) => (
+          r.owner === 'subagent' && (r.exclusive_group?.trim() || '') === gId
+            ? { ...r, enabled: nextEnabled }
+            : r
+        )));
+        return;
+      }
+
       const moveInGroupBtn = target.closest('[data-action="resp-move-in-group"]') as HTMLElement | null;
       if (moveInGroupBtn && moveInGroupBtn.dataset.ruleId && state.responsibilities && !state.respSaving) {
         const rid = moveInGroupBtn.dataset.ruleId;
@@ -5796,9 +5815,10 @@ async function boot(): Promise<void> {
       }
     });
 
-    // Drag-and-drop ordering for Config fallback groups & Codex account pool
+    // Drag-and-drop ordering for Config roles (whole units + fallback sub-rows) & Codex account pool
     let dragRuleId = '';
     let dragRuleGroup = '';
+    let dragUnitKey = '';
     let dragCodexAcctId = '';
     const clearDropIndicators = () => {
       root.querySelectorAll('.is-drag-over, .is-drop-before, .is-drop-after').forEach((el) => {
@@ -5821,20 +5841,35 @@ async function boot(): Promise<void> {
         }
         return;
       }
-      const row = targetEl?.closest('[data-drag-rule-id]') as HTMLElement | null;
-      if (!row || !row.dataset.dragRuleId) return;
-      dragRuleId = row.dataset.dragRuleId;
-      dragRuleGroup = row.dataset.dragGroup || '';
+      const row = targetEl?.closest('[data-drag-rule-id][data-drag-group]') as HTMLElement | null;
+      if (row && row.dataset.dragRuleId && row.dataset.dragGroup) {
+        dragRuleId = row.dataset.dragRuleId;
+        dragRuleGroup = row.dataset.dragGroup;
+        dragUnitKey = '';
+        state.openHubMenu = '';
+        row.classList.add('is-dragging');
+        if (ev.dataTransfer) {
+          ev.dataTransfer.effectAllowed = 'move';
+          ev.dataTransfer.setData('text/plain', dragRuleId);
+        }
+        return;
+      }
+      const unitRow = targetEl?.closest('[data-drag-unit]') as HTMLElement | null;
+      if (!unitRow || !unitRow.dataset.dragUnit || unitRow.getAttribute('draggable') !== 'true') return;
+      dragUnitKey = unitRow.dataset.dragUnit;
+      dragRuleId = '';
+      dragRuleGroup = '';
       state.openHubMenu = '';
-      row.classList.add('is-dragging');
+      unitRow.classList.add('is-dragging');
       if (ev.dataTransfer) {
         ev.dataTransfer.effectAllowed = 'move';
-        ev.dataTransfer.setData('text/plain', dragRuleId);
+        ev.dataTransfer.setData('text/plain', dragUnitKey);
       }
     });
     root.addEventListener('dragend', () => {
       dragRuleId = '';
       dragRuleGroup = '';
+      dragUnitKey = '';
       dragCodexAcctId = '';
       root.querySelectorAll('.is-dragging').forEach((el) => el.classList.remove('is-dragging'));
       clearDropIndicators();
@@ -5873,6 +5908,18 @@ async function boot(): Promise<void> {
           return;
         }
       }
+      if (dragUnitKey) {
+        const dstUnit = targetEl?.closest('[data-drag-unit]') as HTMLElement | null;
+        if (dstUnit && dstUnit.dataset.dragUnit && dstUnit.dataset.dragUnit !== dragUnitKey) {
+          ev.preventDefault();
+          if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
+          const rect = dstUnit.getBoundingClientRect();
+          const placeAfter = ev.clientY > rect.top + rect.height / 2;
+          clearDropIndicators();
+          dstUnit.classList.add(placeAfter ? 'is-drop-after' : 'is-drop-before');
+          return;
+        }
+      }
       const dropEl = targetEl?.closest('[data-drop-target]') as HTMLElement | null;
       if (!dropEl || !dragRuleId) return;
       ev.preventDefault();
@@ -5893,6 +5940,10 @@ async function boot(): Promise<void> {
       const dstRow = targetEl?.closest('[data-drag-rule-id]') as HTMLElement | null;
       if (dstRow && !dstRow.contains(ev.relatedTarget as Node | null)) {
         dstRow.classList.remove('is-drop-before', 'is-drop-after');
+      }
+      const dstUnit = targetEl?.closest('[data-drag-unit]') as HTMLElement | null;
+      if (dstUnit && !dstUnit.contains(ev.relatedTarget as Node | null)) {
+        dstUnit.classList.remove('is-drop-before', 'is-drop-after');
       }
       const dropEl = targetEl?.closest('[data-drop-target]') as HTMLElement | null;
       if (dropEl && !dropEl.contains(ev.relatedTarget as Node | null)) {
@@ -5950,6 +6001,7 @@ async function boot(): Promise<void> {
         const rGroup = dragRuleGroup;
         dragRuleId = '';
         dragRuleGroup = '';
+        dragUnitKey = '';
         const placeAfter = dstRow ? ev.clientY > dstRow.getBoundingClientRect().top + dstRow.getBoundingClientRect().height / 2 : false;
         clearDropIndicators();
         root.querySelectorAll('.is-dragging').forEach((el) => el.classList.remove('is-dragging'));
@@ -5960,12 +6012,29 @@ async function boot(): Promise<void> {
         }
         return;
       }
+      if (dragUnitKey) {
+        const dstUnit = targetEl?.closest('[data-drag-unit]') as HTMLElement | null;
+        const srcKey = dragUnitKey;
+        dragUnitKey = '';
+        dragRuleId = '';
+        dragRuleGroup = '';
+        const placeAfter = dstUnit ? ev.clientY > dstUnit.getBoundingClientRect().top + dstUnit.getBoundingClientRect().height / 2 : false;
+        clearDropIndicators();
+        root.querySelectorAll('.is-dragging').forEach((el) => el.classList.remove('is-dragging'));
+        if (dstUnit && dstUnit.dataset.dragUnit && dstUnit.dataset.dragUnit !== srcKey && state.responsibilities) {
+          ev.preventDefault();
+          const wb = resolveWorkbenchState(state);
+          updateDraftRules(reorderRoleUnits(wb.viewingRules, srcKey, dstUnit.dataset.dragUnit, placeAfter ? 'after' : 'before'));
+        }
+        return;
+      }
       const dropEl = targetEl?.closest('[data-drop-target]') as HTMLElement | null;
       clearDropIndicators();
       root.querySelectorAll('.is-dragging').forEach((el) => el.classList.remove('is-dragging'));
       if (!dropEl || !dragRuleId || !state.responsibilities) {
         dragRuleId = '';
         dragRuleGroup = '';
+        dragUnitKey = '';
         return;
       }
       ev.preventDefault();
@@ -5973,6 +6042,7 @@ async function boot(): Promise<void> {
       const rid = dragRuleId;
       dragRuleId = '';
       dragRuleGroup = '';
+      dragUnitKey = '';
       if (!targetStr) return;
       handleRuleRouteTransfer(rid, targetStr);
     });

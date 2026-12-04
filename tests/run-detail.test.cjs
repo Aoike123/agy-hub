@@ -384,7 +384,7 @@ test('planCrossEngineTransfer detects non-portable options and renders migration
       updated_at: '2026-12-03T00:00:00Z',
     },
   }, t);
-  const standaloneSection = rolesHtml.slice(rolesHtml.indexOf('data-testid="lane-standalone"'));
+  const standaloneSection = rolesHtml.slice(rolesHtml.indexOf('data-testid="resp-rule-logic-rule"'));
   assert.match(standaloneSection, /class="lane-editor is-migrating"/);
   assert.match(standaloneSection, /data-testid="resp-migration-banner"/);
   assert.match(standaloneSection, /data-testid="resp-model-repick-badge"/);
@@ -1399,18 +1399,21 @@ test('fallback chain helpers, DSH effort filtering, and legacy main-dsh renderin
       updated_at: '',
     },
   };
-  const { reorderRuleInGroup, moveRuleInGroup } = await import('../sidecars/agy-hub/dist/web/views/responsibilities.js');
+  const { reorderRuleInGroup, moveRuleInGroup, reorderRoleUnits } = await import('../sidecars/agy-hub/dist/web/views/responsibilities.js');
   const normalRolesHtml = renderRolesPane(baseRolesState, t);
   assert.match(normalRolesHtml, /data-testid="resp-preset-flagship"/);
   assert.match(normalRolesHtml, /data-testid="resp-preset-balanced"/);
   assert.match(normalRolesHtml, /data-testid="resp-preset-budget"/);
   assert.doesNotMatch(normalRolesHtml, /data-testid="resp-preset-main-dsh"/);
   assert.doesNotMatch(normalRolesHtml, /fallback-order-codex|fallback-order-substitute/);
+  assert.doesNotMatch(normalRolesHtml, /class="resp-engine-box"/);
+  assert.match(normalRolesHtml, /data-testid="usage-priority-box"[\s\S]*data-testid="resp-auto-substitute-toggle"/);
   assert.match(normalRolesHtml, /aria-checked="true"[^>]*data-testid="resp-auto-substitute-toggle"/);
+  assert.match(normalRolesHtml, /data-testid="resp-rules-list"/);
   assert.match(normalRolesHtml, /data-testid="resp-group-hard"/);
-  assert.match(normalRolesHtml, /data-testid="lane-standalone"/);
-  assert.match(normalRolesHtml, /data-testid="resp-rank-hard-fix"[^>]*>#1 首选</);
-  assert.match(normalRolesHtml, /data-testid="resp-rank-hard-fix-kimi"[^>]*>#2 备选</);
+  assert.doesNotMatch(normalRolesHtml, /data-testid="lane-standalone"/);
+  assert.match(normalRolesHtml, /data-testid="resp-rank-hard-fix"[^>]*>1</);
+  assert.match(normalRolesHtml, /data-testid="resp-rank-hard-fix-kimi"[^>]*>2</);
 
   const twoGroupRules = [
     ...rules,
@@ -1432,11 +1435,17 @@ test('fallback chain helpers, DSH effort filtering, and legacy main-dsh renderin
     ['hard-fix', 'hard-fix-kimi'],
   );
 
+  const reorderedUnits = reorderRoleUnits(rules, 'group:hard', 'rule:research-dsh', 'after');
+  assert.deepEqual(
+    reorderedUnits.map((r) => r.id),
+    ['main-daily', 'research-dsh', 'hard-fix', 'hard-fix-kimi'],
+  );
+
   const dshAllInHtml = renderRolesPane({
     ...baseRolesState,
     responsibilities: { ...baseRolesState.responsibilities, usage_priority: 'dsh' },
   }, t);
-  assert.match(dshAllInHtml, /data-testid="resp-rank-hard-fix"[^>]*>#1 首选</);
+  assert.match(dshAllInHtml, /data-testid="resp-rank-hard-fix"[^>]*>1</);
   assert.match(dshAllInHtml, /data-testid="resp-priority-hard-fix-kimi"[^>]*>⚡ 全力 DSH</);
 
   const codexAllInHtml = renderRolesPane({
@@ -1444,12 +1453,10 @@ test('fallback chain helpers, DSH effort filtering, and legacy main-dsh renderin
     responsibilities: {
       ...baseRolesState.responsibilities,
       usage_priority: 'codex',
-      rules: [
-        ...rules,
-        { id: 'research-dsh', name: '大仓只读调研', enabled: true, priority: 40, match_description: '扫库', path_globs: [], owner: 'subagent', backend: 'dsh', gateway_id: '', model: 'deepseek-v4.1-flash', reasoning_effort: 'high', sandbox: 'read-only', strict_guard: false, notes: '' },
-      ],
+      rules,
     },
   }, t);
+  assert.match(codexAllInHtml, /data-testid="resp-rule-research-dsh"/);
   assert.match(codexAllInHtml, /data-testid="resp-rerouted-research-dsh"[^>]*>↪ 临时走 Codex · 自动</);
 
   const pausedRolesHtml = renderRolesPane({

@@ -5076,25 +5076,11 @@ select, option {
   color: var(--fg);
   background: var(--raise-strong);
 }
-.resp-engine-box {
-  margin-bottom: 10px;
-  padding: 8px 10px;
-  border-radius: 7px;
-  border: 1px solid var(--line);
-  background: var(--raise);
-}
 .resp-auto-sub-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-}
-.resp-auto-sub-meta {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  min-width: 0;
 }
 .resp-auto-sub-row.has-sep {
   margin-top: 8px;
@@ -5119,6 +5105,13 @@ select, option {
   justify-content: space-between;
   gap: 8px;
   margin-bottom: 6px;
+}
+.usage-priority-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
 }
 .usage-priority-lbl {
   font-size: var(--fs-micro);
@@ -5159,60 +5152,224 @@ select, option {
   border: 1px solid transparent;
   transition: border-color .14s var(--ease), background .14s var(--ease);
 }
-.fb-group-card {
-  padding: 8px 10px;
-  border-radius: 7px;
-  border: 1px solid var(--line);
-  background: color-mix(in srgb, var(--surface) 74%, var(--raise));
+.role-board-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 4px 6px;
 }
-.fb-group-head {
-  padding-bottom: 6px;
-}
-.fb-group-ico {
+.role-board-title {
   display: inline-flex;
   align-items: center;
-  color: var(--accent);
-  flex: none;
+  gap: 6px;
+  font-size: var(--fs-sub);
+  font-weight: 600;
+  color: var(--fg);
 }
-.fb-group-items {
-  margin-left: 0;
-  padding-left: 0;
-  border-left: 0;
+.role-list {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
 }
-.fb-group-editor {
-  margin-top: 6px;
+.role-unit {
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
+  transition: background-color .14s var(--ease), opacity .14s var(--ease);
 }
-.fb-rank-pill {
-  flex: none;
-  padding: 1px 6px;
-  border-radius: 4px;
-  border: 1px solid var(--line);
-  background: var(--surface);
-  color: var(--dim);
-  font-size: var(--fs-micro);
-  font-variant-numeric: tabular-nums;
-  line-height: 1.35;
+.role-unit:hover {
+  background: color-mix(in srgb, var(--raise) 42%, transparent);
 }
-.fb-rank-pill.is-first {
-  border-color: color-mix(in srgb, var(--accent) 40%, var(--line));
-  background: color-mix(in srgb, var(--accent) 12%, transparent);
-  color: var(--accent);
-  font-weight: 500;
+.role-unit.is-disabled {
+  opacity: 0.56;
 }
-.fb-member-route {
+.role-unit.is-unavailable {
+  opacity: 0.72;
+}
+.role-unit.is-dragging,
+.role-sub-row.is-dragging {
+  opacity: 0.45;
+}
+.role-unit.is-drop-before,
+.role-sub-row.is-drop-before {
+  box-shadow: inset 0 2px 0 0 var(--accent);
+}
+.role-unit.is-drop-after,
+.role-sub-row.is-drop-after {
+  box-shadow: inset 0 -2px 0 0 var(--accent);
+}
+.role-unit-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 5px 4px;
+}
+.role-unit:hover > .role-unit-head .lane-grip,
+.role-sub-row:hover .lane-grip {
+  opacity: 0.92;
+  color: var(--fg);
+}
+.lane-grip.is-locked {
+  opacity: 0.18;
+  cursor: not-allowed;
+}
+.role-name-wrap {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   min-width: 0;
+  flex: 1 1 auto;
 }
-.lane-item.is-priority-hit {
+.role-ro-tag {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
+  background: var(--surface);
+  color: var(--dim);
+  font-size: 10px;
+  line-height: 1.5;
+  font-weight: 500;
+}
+.role-main-btn {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  font-size: var(--fs-sub);
+  text-align: left;
+  cursor: pointer;
+}
+.role-main-btn:hover .lane-item-name {
+  color: var(--accent);
+}
+.role-single-trail {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  min-width: 0;
+  flex: none;
+  max-width: 58%;
+}
+.role-route-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--fs-micro);
+  line-height: 1.3;
+  color: var(--dim);
+}
+.role-sub-list {
+  display: flex;
+  flex-direction: column;
+  padding: 0 0 6px;
+}
+.role-sub-row {
+  display: grid;
+  grid-template-columns: 14px 16px 14px minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 8px;
+  min-height: 30px;
+  padding: 3px 4px 3px 26px;
+  border-radius: 5px;
+  transition: background-color .12s var(--ease), opacity .12s var(--ease);
+}
+.role-sub-row:hover {
+  background: color-mix(in srgb, var(--raise) 75%, transparent);
+}
+.role-sub-row.is-disabled {
+  opacity: 0.56;
+}
+.role-sub-row.is-unavailable {
+  opacity: 0.72;
+}
+.role-sub-row.is-priority-hit {
   background: color-mix(in srgb, var(--accent) 6%, transparent);
 }
-.lane-item.is-drop-before {
-  box-shadow: inset 0 2px 0 0 var(--accent);
+.role-rank-num {
+  text-align: center;
+  font-size: var(--fs-micro);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  color: var(--dim);
+  line-height: 1.3;
 }
-.lane-item.is-drop-after {
-  box-shadow: inset 0 -2px 0 0 var(--accent);
+.role-rank-num.is-first {
+  color: var(--accent);
+}
+.role-rank-num.is-off {
+  font-weight: 400;
+  opacity: 0.6;
+}
+.role-sub-btn {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: 68px minmax(0, 1fr);
+  align-items: center;
+  column-gap: 10px;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  font-size: var(--fs-sub);
+  text-align: left;
+  cursor: pointer;
+}
+.role-eng-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--fs-sub);
+  font-weight: 500;
+  color: var(--fg);
+}
+.role-model-cell {
+  min-width: 0;
+  font-size: var(--fs-micro);
+  line-height: 1.3;
+  color: var(--dim);
+}
+.role-sub-btn:hover .role-model-cell {
+  color: var(--fg);
+}
+.role-sub-trail {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex: none;
+}
+.role-hover-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  width: 0;
+  margin-left: -8px;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
+}
+.role-sub-trail .role-hover-acts {
+  margin-left: -6px;
+}
+.role-unit-head:hover .role-hover-acts,
+.role-unit-head:focus-within .role-hover-acts,
+.role-sub-row:hover .role-hover-acts,
+.role-sub-row:focus-within .role-hover-acts {
+  width: auto;
+  margin-left: 0;
+  opacity: 1;
+  pointer-events: auto;
 }
 .fb-move-btn,
 .fb-backup-btn {
@@ -5222,6 +5379,10 @@ select, option {
   opacity: 0;
   transition: opacity .12s var(--ease);
 }
+.role-unit-head:hover .fb-backup-btn,
+.role-unit-head:focus-within .fb-backup-btn,
+.role-sub-row:hover .fb-move-btn,
+.role-sub-row:focus-within .fb-move-btn,
 .lane-item:hover .fb-move-btn,
 .lane-item:focus-within .fb-move-btn,
 .lane-item:hover .fb-backup-btn,
@@ -5231,11 +5392,6 @@ select, option {
 .fb-move-btn:disabled {
   opacity: 0 !important;
   pointer-events: none;
-}
-.lane-sec.is-drag-over,
-.tree-branch.is-drag-over {
-  border-color: color-mix(in srgb, var(--accent) 60%, transparent);
-  background: color-mix(in srgb, var(--accent) 9%, transparent);
 }
 .lane-head {
   display: flex;
