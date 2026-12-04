@@ -7,14 +7,14 @@ const path = require('node:path');
 
 const runner = import('../dist/core/runner.js');
 
-function fixture(t) {
+function fixture(t, codexSource) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-runner-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
   const dataDir = path.join(root, 'data');
   const pkg = path.join(dataDir, 'runtimes', 'codex', 'node_modules', '@openai', 'codex');
   fs.mkdirSync(pkg, { recursive: true });
   fs.writeFileSync(path.join(pkg, 'package.json'), JSON.stringify({ bin: 'fake.cjs' }));
-  fs.writeFileSync(path.join(pkg, 'fake.cjs'), `
+  fs.writeFileSync(path.join(pkg, 'fake.cjs'), codexSource ?? `
     let task = '';
     process.stdin.setEncoding('utf8').on('data', text => task += text).on('end', () => {
       const { message, phase, commentary, failure, duplicateError, code, delay, marker, completed, holdPipesMs } = JSON.parse(task);
@@ -198,6 +198,161 @@ test('Codex resume forwards image flags and streams local tool and generated ima
       if (item.type === 'image_generation') assert.equal(event.text, 'a tree');
     }
   }
+});
+
+test('Codex injects Chrome MCP launch overrides and browser instructions only in writable runs', async t => {
+  const { options, root } = fixture(t, `
+    let prompt = '';
+    process.stdin.setEncoding('utf8').on('data', chunk => prompt += chunk).on('end', () => {
+      const text = JSON.stringify({ args: process.argv.slice(2), prompt });
+      console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', phase: 'final_answer', text } }));
+    });
+  `);
+  const browserPath = path.join(root, 'browser with spaces');
+  const npxDir = path.join(options.dataDir, 'runtimes', '_npm', 'package', 'bin');
+  fs.mkdirSync(npxDir, { recursive: true });
+  fs.writeFileSync(path.join(npxDir, 'npx-cli.js'), '');
+  fs.writeFileSync(path.join(options.dataDir, 'config.json'), JSON.stringify({ browser_path: browserPath }));
+  Object.assign(options.env, { npm_lifecycle_script: 'untrusted lifecycle script', NODE_PATH: 'untrusted modules' });
+  const { executeRun } = await runner;
+  const run = async (sandbox, browser) => {
+    const result = await executeRun({ cd: root, prompt: 'inspect', backend: 'codex', sandbox, browser, response_mode: 'full' }, options);
+    assert.equal(result.status, 'completed', result.error);
+    return JSON.parse(result.agent_messages);
+  };
+  const active = await run('workspace-write');
+  const overrides = active.args.filter((arg, i) => active.args[i - 1] === '-c' && arg.startsWith('mcp_servers.chrome.'));
+  assert.equal(overrides.length, 3);
+  const setting = name => {
+    const prefix = 'mcp_servers.chrome.' + name + '=';
+    return overrides.find(arg => arg.startsWith(prefix)).slice(prefix.length);
+  };
+  assert.ok(path.isAbsolute(JSON.parse(setting('command'))));
+  const [npx, ...args] = JSON.parse(setting('args'));
+  assert.equal(path.basename(npx), 'npx-cli.js');
+  assert.deepEqual(args, ['-y', 'chrome-devtools-mcp@0.12.0', '--headless', '--isolated', '--no-category-emulation',
+    '--no-category-performance', '--no-category-network', '--executablePath', browserPath]);
+  assert.match(setting('env'), /"npm_lifecycle_script" = ""/);
+  assert.match(setting('env'), /"NODE_PATH" = ""/);
+  assert.ok(setting('env').includes('"INIT_CWD" = ' + JSON.stringify(fs.realpathSync(options.env.CODEX_HOME))));
+  assert.match(active.prompt, /^inspect\s+[\s\S]*mcp__chrome__/);
+  for (const [sandbox, browser] of [['read-only', true], ['workspace-write', false]]) {
+    const inactive = await run(sandbox, browser);
+    assert.equal(inactive.prompt, 'inspect');
+    assert.ok(!inactive.args.some(arg => arg.startsWith('mcp_servers.chrome.')));
+  }
+  const { resolveChromeMcpLaunchSpec } = await import('../dist/backends/chrome-mcp.js');
+  const remote = resolveChromeMcpLaunchSpec({ ...options, isolatedHomeDir: root, browserUrl: 'http://localhost:9222' });
+  assert.deepEqual(remote.args.slice(3, 5), ['--browserUrl', 'http://localhost:9222']);
+  assert.ok(!remote.args.includes('--isolated') && !remote.args.includes('--headless'));
+  const { codexAdapter } = await import('../dist/backends/codex.js');
+  const readOnly = codexAdapter.buildCommand({ sandbox: 'read-only', prompt: 'inspect', cd: root, image: [] },
+    { browserEnabled: true, chromeMcp: remote });
+  assert.equal(readOnly.stdinText, 'inspect');
+  assert.ok(!readOnly.args.some(arg => arg.startsWith('mcp_servers.chrome.')));
+});
+
+test('missing npx leaves the Codex browser disabled', async t => {
+  const { root, options } = fixture(t);
+  const { codexAdapter } = await import('../dist/backends/codex.js');
+  const { syncBuiltinESMExports } = require('node:module');
+  const exists = fs.existsSync;
+  const mock = t.mock.method(fs, 'existsSync', candidate => path.basename(candidate) !== 'npx-cli.js' && exists(candidate));
+  syncBuiltinESMExports();
+  try {
+    const prepared = codexAdapter.prepareIsolation({
+      dataDir: options.dataDir, baseEnv: { CODEX_HOME: root }, gateway: { protocol: 'native-oauth' },
+      browser: true, sandbox: 'workspace-write',
+    });
+    assert.equal(prepared.chromeMcp, null);
+    assert.equal(prepared.browserEnabled, false);
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test('Codex streams non-image MCP calls and native searches through start and completion', async () => {
+  const { codexAdapter } = await import('../dist/backends/codex.js');
+  const { createAdapterStreamState } = await import('../dist/backends/base.js');
+  const state = createAdapterStreamState();
+  for (const [item, tool, command] of [
+    [{ server: 'chrome', tool: 'navigate_page', arguments: { url: 'about:blank' } }, 'mcp__chrome__navigate_page', 'Browse about:blank'],
+    [{ tool: 'mcp__chrome__new_page', arguments: '{"url":"about:blank"}' }, 'mcp__chrome__new_page', 'Browse about:blank'],
+    [{ server: 'chrome', tool: 'take_screenshot' }, 'mcp__chrome__take_screenshot', 'Screenshot'],
+    [{ tool: 'mcp__chrome__take_snapshot' }, 'mcp__chrome__take_snapshot', 'Snapshot page'],
+    [{ server: 'chrome', tool: 'press_key' }, 'mcp__chrome__press_key', 'Browser · press key'],
+    [{ server: 'docs', tool: 'lookup' }, 'docs:lookup', 'docs:lookup'],
+    [{ type: 'web_search', query: ' search terms ' }, 'web_search', 'Search search terms'],
+    [{ type: 'web_search' }, 'web_search', 'Search'],
+  ]) {
+    for (const type of ['item.started', 'item.completed']) {
+      const completed = type === 'item.completed';
+      const result = completed ? { content: [{ type: 'text', text: 'tool result' }] } : null;
+      const { events } = codexAdapter.parseStreamLine(JSON.stringify({
+        type, item: { id: 'call', type: 'mcp_tool_call', ...item, result },
+      }), state);
+      assert.equal(events.length, 1);
+      const [event] = events;
+      assert.deepEqual([event.kind, event.tool, event.command], [completed ? 'command_output' : 'command', tool, command]);
+      if (tool === 'web_search') assert.equal(event.title, 'Search');
+      else if (completed) assert.equal(event.text, 'tool result');
+      assert.equal(event.images, undefined);
+    }
+  }
+});
+
+test('Codex saves only recognized MCP image bytes to content-addressed files in the isolated home', async t => {
+  const { root, options } = fixture(t);
+  const { createHash } = require('node:crypto');
+  const { codexAdapter } = await import('../dist/backends/codex.js');
+  const { createAdapterStreamState } = await import('../dist/backends/base.js');
+  const samples = [
+    [Buffer.from('89504e470d0a1a0a', 'hex'), 'png', 'image/png'],
+    [Buffer.from('ffd8ffdb', 'hex'), 'jpg', 'image/jpeg'],
+    [Buffer.from('RIFF1234WEBP'), 'webp', 'image/webp'],
+    [Buffer.from('GIF89a'), 'gif', 'image/gif'],
+  ];
+  const block = bytes => ({ type: 'image', data: bytes.toString('base64'), mimeType: 'image/png' });
+  const content = [...samples.map(([bytes]) => block(bytes)), block(samples[0][0]), block(Buffer.from('not an image')), block(Buffer.from('BM'))];
+  const item = { type: 'mcp_tool_call', tool: 'mcp__chrome__take_screenshot', result: { content } };
+  const line = JSON.stringify({ type: 'item.completed', item });
+  for (let i = 0; i < 2; i++) {
+    const [event] = codexAdapter.parseStreamLine(line, createAdapterStreamState(), root).events;
+    assert.equal(event.images.length, samples.length);
+    for (const [index, [bytes, ext, mime]] of samples.entries()) {
+      const name = createHash('sha256').update(bytes).digest('hex').slice(0, 16) + '.' + ext;
+      const file = path.join(fs.realpathSync(root), 'captured', name);
+      assert.deepEqual(event.images[index], { path: file, name, source: 'tool', mime, bytes: bytes.length });
+      assert.deepEqual(fs.readFileSync(file), bytes);
+    }
+  }
+  assert.equal(fs.readdirSync(path.join(root, 'captured')).length, samples.length);
+  assert.equal(fs.existsSync(path.join(options.dataDir, 'attachments')), false);
+});
+
+test('runner persists Codex collab participants, trimmed titles and browser session IDs in order', async t => {
+  const title = 'Review the parser and check the expected output for each protocol event';
+  const collab = { type: 'collab_tool_call', tool: 'spawn_agent', sender_thread_id: 'parent', receiver_thread_ids: ['child'],
+    prompt: '   ' + title + '   ' };
+  const rows = [
+    { type: 'item.started', item: collab },
+    { type: 'item.completed', item: { ...collab, tool: 'wait', receiver_thread_ids: ['child', 'peer'] } },
+    { type: 'item.completed', item: { type: 'mcp_tool_call', server: 'chrome', tool: 'take_snapshot', browser_session_id: 'tab-3' } },
+    { type: 'item.completed', item: { type: 'agent_message', text: 'done' } },
+  ];
+  const { options, request } = fixture(t, 'process.stdin.resume(); console.log(' + JSON.stringify(rows.map(row => JSON.stringify(row)).join('\n')) + ');');
+  const result = await (await runner).executeRun(request({}), options);
+  assert.equal(result.status, 'completed', result.error);
+  const events = fs.readFileSync(result.events_path, 'utf8').trim().split('\n').map(JSON.parse).filter(row => row.kind);
+  assert.deepEqual(events.map(ev => ev.seq), events.map((_, i) => i + 1));
+  const agents = events.filter(ev => ev.tool === 'subagent');
+  assert.deepEqual(agents.map(ev => [ev.kind, ev.agent_id]), [['command', 'child'], ['command_output', 'child'], ['command_output', 'peer']]);
+  for (const event of agents) {
+    assert.equal(event.parent_agent_id, 'parent');
+    assert.equal(event.agent_title, title.slice(0, 48).trimEnd());
+  }
+  assert.equal(events.find(ev => ev.tool === 'mcp__chrome__take_snapshot').browser_session_id, 'tab-3');
 });
 
 test('DSH appends image instructions only to stdin and retains full read_image metadata', async () => {

@@ -1,9 +1,11 @@
-import { existsSync, mkdirSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { codexAuthSecrets } from '../core/codex-accounts.js';
 import { atomicWriteText, readJsonSafe } from '../core/fs-atomic.js';
-import { extractLocalMarkdownImagePaths } from '../core/media.js';
+import { ALLOWED_UPLOAD_MIMES, extractLocalMarkdownImagePaths, sniffImageMime } from '../core/media.js';
 import { shortenPath, streamImageRef } from './base.js';
+import { resolveChromeMcpLaunchSpec } from './chrome-mcp.js';
 import { getBackendHomeDir, getCodexAccountsHomesDir, getIsolatedHomeDir, resolveCodexHome } from '../core/paths.js';
 import type { GatewayProtocol } from '../core/types.js';
 import type {
@@ -13,7 +15,12 @@ import type {
   CanonicalEvent,
   ParsedLineOutput,
   PreparedIsolation,
+  StreamImageRef,
 } from './base.js';
+
+interface CodexIsolation extends PreparedIsolation {
+  chromeMcp?: ReturnType<typeof resolveChromeMcpLaunchSpec>;
+}
 
 const RECONNECTING_RE = /^Reconnecting\.\.\.\s+\d+\/\d+/;
 
@@ -96,48 +103,155 @@ function codexImageEvent(item: Record<string, unknown>, completed: boolean): Can
       ...(hasPath ? { images: [streamImageRef(path, generated ? 'generated' : 'tool')] } : {}),
     };
   }
-  if (item.type === 'mcp_tool_call') {
-    const paths = new Set<string>();
-    mcpImagePaths(item.arguments, paths);
-    mcpImagePaths(item.result, paths);
-    if (paths.size) {
-      const command = String(item.tool || 'mcp_tool_call');
-      return { kind, title: 'Read image', command, images: [...paths].map(path => streamImageRef(path, 'tool')) };
+}
+
+function record(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function stringField(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function captureMcpImage(home: string, data: string): StreamImageRef | undefined {
+  const encoded = data.replace(/\s/g, '');
+  if (!/^[a-z\d+/]+={0,2}$/i.test(encoded) || encoded.length % 4 === 1
+    || (encoded.endsWith('=') && encoded.length % 4 !== 0)) return;
+  const bytes = Buffer.from(encoded, 'base64');
+  const mime = sniffImageMime(bytes);
+  if (!mime || !ALLOWED_UPLOAD_MIMES.some(allowed => allowed === mime)) return;
+  const ext = mime === 'image/jpeg' ? 'jpg' : mime.slice('image/'.length);
+  const name = createHash('sha256').update(bytes).digest('hex').slice(0, 16) + '.' + ext;
+  try {
+    const dir = join(realpathSync(home), 'captured');
+    mkdirSync(dir, { recursive: true });
+    if (relative(dir, realpathSync(dir))) return;
+    const path = join(dir, name);
+    try {
+      writeFileSync(path, bytes, { flag: 'wx', mode: 0o600 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || !lstatSync(path).isFile()) return;
+    }
+    return { ...streamImageRef(path, 'tool'), mime, bytes: bytes.length };
+  } catch {
+    // An unavailable capture directory must not interrupt the event stream.
+    return;
+  }
+}
+
+function mcpCallLabel(item: Record<string, unknown>) {
+  const name = stringField(item.tool) || 'mcp_tool_call';
+  const server = stringField(item.server);
+  const prefix = 'mcp__chrome__';
+  if (server !== 'chrome' && !name.startsWith(prefix)) {
+    const tool = server ? server + ':' + name : name;
+    return { tool, title: 'MCP', command: tool };
+  }
+  const action = name.startsWith(prefix) ? name.slice(prefix.length) : name;
+  const tool = prefix + action;
+  let args = item.arguments;
+  if (typeof args === 'string') {
+    try { args = JSON.parse(args); } catch { /* Some tools send plain text arguments. */ }
+  }
+  const url = stringField(record(args).url);
+  if (url && (action === 'navigate_page' || action === 'new_page')) {
+    return { tool, title: 'Browse', command: 'Browse ' + url };
+  }
+  if (action === 'take_screenshot') return { tool, title: 'Screenshot', command: 'Screenshot' };
+  if (action === 'take_snapshot') return { tool, title: 'Snapshot page', command: 'Snapshot page' };
+  return { tool, title: 'Browser', command: 'Browser · ' + action.replaceAll('_', ' ') };
+}
+
+function mcpCallEvent(item: Record<string, unknown>, completed: boolean, home?: string): CanonicalEvent {
+  const paths = new Set<string>();
+  mcpImagePaths(item.arguments, paths);
+  mcpImagePaths(item.result, paths);
+  const images = new Map([...paths].map(path => [path, streamImageRef(path, 'tool')]));
+  const result = record(item.result);
+  const output: string[] = [];
+  if (completed && Array.isArray(result.content)) {
+    for (const entry of result.content) {
+      const block = record(entry);
+      if (block.type === 'text' && typeof block.text === 'string') output.push(block.text);
+      if (home && block.type === 'image' && typeof block.data === 'string') {
+        const image = captureMcpImage(home, block.data);
+        if (image) images.set(image.path, image);
+      }
     }
   }
+  const error = stringField(record(item.error).message) || stringField(item.error);
+  if (error) output.push(error);
+  const failed = item.error || result.isError || item.status === 'failed';
+  return {
+    kind: completed ? 'command_output' : 'command',
+    ...mcpCallLabel(item),
+    ...(completed ? { text: output.join('\n'), exit_code: failed ? 1 : 0 } : {}),
+    ...(images.size ? { images: [...images.values()] } : {}),
+    ...(typeof item.browser_session_id === 'string' ? { browser_session_id: item.browser_session_id } : {}),
+  };
+}
+
+function codexToolEvents(item: Record<string, unknown>, completed: boolean, home?: string): CanonicalEvent[] {
+  const kind = completed ? 'command_output' : 'command';
+  if (item.type === 'mcp_tool_call') return [mcpCallEvent(item, completed, home)];
+  if (item.type === 'web_search') {
+    const query = stringField(item.query) || stringField(record(item.action).query);
+    return [{ kind, title: 'Search', tool: 'web_search', command: query ? 'Search ' + query : 'Search' }];
+  }
+  if (item.type === 'collab_tool_call') {
+    const command = stringField(item.tool) || 'subagent';
+    const parent = stringField(item.sender_thread_id) || stringField(item.parent_agent_id);
+    const states = record(item.agents_states);
+    const receivers = Array.isArray(item.receiver_thread_ids) ? item.receiver_thread_ids.map(stringField) : [];
+    const ids = new Set([...receivers, ...Object.keys(states), stringField(item.agent_id)].filter(Boolean));
+    const agentTitle = (stringField(item.agent_title) || stringField(item.prompt) || command).slice(0, 48).trimEnd();
+    // Spawn starts can arrive before Codex assigns a child thread.
+    if (!ids.size) ids.add('');
+    return [...ids].map(id => {
+      const message = stringField(record(states[id]).message);
+      return {
+        kind, title: 'Subagent', tool: 'subagent', command, agent_title: agentTitle,
+        ...(id ? { agent_id: id } : {}),
+        ...(parent ? { parent_agent_id: parent } : {}),
+        ...(completed && message ? { text: message } : {}),
+      };
+    });
+  }
+  const image = codexImageEvent(item, completed);
+  return image ? [image] : [];
 }
 
 export const codexAdapter: BackendAdapter = {
   id: 'codex',
   supportedProtocols: new Set<GatewayProtocol>(['native-oauth', 'openai-responses']),
 
-  prepareIsolation({ dataDir, gateway, secret, model, baseEnv, codexHomeOverride }): PreparedIsolation {
+  prepareIsolation({ dataDir, gateway, secret, model, baseEnv, codexHomeOverride, browser, browserPath, sandbox }): CodexIsolation {
     const env: NodeJS.ProcessEnv = { ...baseEnv };
     const secrets: string[] = [];
+    const isolatedHomeDir = gateway.protocol === 'native-oauth'
+      ? codexHomeOverride || resolveCodexHome(baseEnv, dataDir)
+      : getIsolatedHomeDir(dataDir, 'codex', gateway.id);
+    mkdirSync(isolatedHomeDir, { recursive: true });
+    env.CODEX_HOME = isolatedHomeDir;
+    const chromeMcp = browser === true && sandbox !== 'read-only'
+      ? resolveChromeMcpLaunchSpec({ dataDir, isolatedHomeDir, env, browserPath }) : null;
+    const isolation = { isolatedHomeDir, env, secrets, chromeMcp, browserEnabled: chromeMcp !== null };
 
     if (gateway.protocol === 'native-oauth') {
-      const managedHome = codexHomeOverride || resolveCodexHome(baseEnv, dataDir);
-      const accountPath = relative(getCodexAccountsHomesDir(dataDir), managedHome);
+      const accountPath = relative(getCodexAccountsHomesDir(dataDir), isolatedHomeDir);
       const poolHome = accountPath !== '' && accountPath !== '..' && !accountPath.startsWith('..' + sep) && !isAbsolute(accountPath);
-      mkdirSync(managedHome, { recursive: true });
-      env.CODEX_HOME = managedHome;
       try {
-        secrets.push(...codexAuthSecrets(readJsonSafe(join(managedHome, 'auth.json'))));
+        secrets.push(...codexAuthSecrets(readJsonSafe(join(isolatedHomeDir, 'auth.json'))));
       } catch { /* Codex can also authenticate without a readable auth.json. */ }
       return {
-        env,
-        isolatedHomeDir: managedHome,
+        ...isolation,
         // Standalone Codex can select no Windows sandbox in a fresh plugin home.
         // An existing or user-supplied home retains its own sandbox preferences.
         preferWindowsMxc: process.platform === 'win32'
-          && (poolHome || relative(getBackendHomeDir(dataDir, 'codex'), managedHome) === '')
-          && !existsSync(join(managedHome, 'config.toml')),
-        secrets,
+          && (poolHome || relative(getBackendHomeDir(dataDir, 'codex'), isolatedHomeDir) === '')
+          && !existsSync(join(isolatedHomeDir, 'config.toml')),
       };
     }
-
-    const isolatedHomeDir = getIsolatedHomeDir(dataDir, 'codex', gateway.id);
-    mkdirSync(isolatedHomeDir, { recursive: true });
 
     const lines = [
       '# Auto-generated by Agy Hub — isolated per-gateway Codex config',
@@ -164,22 +278,28 @@ export const codexAdapter: BackendAdapter = {
     }
 
     atomicWriteText(join(isolatedHomeDir, 'config.toml'), lines.join('\n') + '\n', 0o600);
-    env.CODEX_HOME = isolatedHomeDir;
     if (secret) {
       env.AGY_HUB_API_KEY = secret;
       secrets.push(secret);
     }
 
     return {
-      env,
-      isolatedHomeDir,
+      ...isolation,
       preferWindowsMxc: process.platform === 'win32',
-      secrets,
     };
   },
 
-  buildCommand(input: AdapterExecutionInput, prepared: PreparedIsolation): { args: string[]; stdinText: string } {
+  buildCommand(input: AdapterExecutionInput, prepared: CodexIsolation): { args: string[]; stdinText: string } {
     const args: string[] = ['exec'];
+    let stdinText = input.prompt;
+    const chrome = prepared.chromeMcp;
+    if (chrome && prepared.browserEnabled && input.sandbox !== 'read-only') {
+      const envEntries = Object.entries(chrome.env).map(([key, value]) => JSON.stringify(key) + ' = ' + JSON.stringify(value));
+      args.push('-c', 'mcp_servers.chrome.command=' + JSON.stringify(chrome.command),
+        '-c', 'mcp_servers.chrome.args=' + JSON.stringify(chrome.args),
+        '-c', 'mcp_servers.chrome.env={ ' + envEntries.join(', ') + ' }');
+      stdinText += '\n\nUse the native Chrome MCP tools (mcp__chrome__*) for browser navigation, screenshots, snapshots, and page evaluation.';
+    }
     if (input.yolo) {
       args.push('--dangerously-bypass-approvals-and-sandbox');
     } else {
@@ -211,10 +331,10 @@ export const codexAdapter: BackendAdapter = {
     }
     args.push('-');
 
-    return { args, stdinText: input.prompt };
+    return { args, stdinText };
   },
 
-  parseStreamLine(line: string, state: AdapterStreamState): ParsedLineOutput {
+  parseStreamLine(line: string, state: AdapterStreamState, isolatedHomeDir?: string): ParsedLineOutput {
     const out: ParsedLineOutput = { events: [], errors: [], finalMessages: [] };
     const trimmed = line.trim();
     if (!trimmed) return out;
@@ -282,8 +402,9 @@ export const codexAdapter: BackendAdapter = {
 
     if (eventType === 'item.started') {
       if (itemId) state.itemStartTimes.set(itemId, performance.now());
-      const image = codexImageEvent(itemObj, false);
-      if (image) out.events.push({ ...image, raw_type: eventType + ':' + itemType });
+      for (const event of codexToolEvents(itemObj, false, isolatedHomeDir)) {
+        out.events.push({ ...event, raw_type: eventType + ':' + itemType });
+      }
       if (itemType === 'command_execution') {
         const cmd = String(itemObj.command || '').trim();
         if (cmd) {
@@ -328,10 +449,10 @@ export const codexAdapter: BackendAdapter = {
       if (itemId) state.itemStartTimes.delete(itemId);
       const durationMs = startMono !== undefined ? Math.max(0, Math.round(performance.now() - startMono)) : 0;
 
-      const image = codexImageEvent(itemObj, true);
-      if (image) {
-        out.events.push({ ...image, duration_ms: durationMs, raw_type: eventType + ':' + itemType });
-      } else if (itemType === 'agent_message') {
+      for (const event of codexToolEvents(itemObj, true, isolatedHomeDir)) {
+        out.events.push({ ...event, duration_ms: durationMs, raw_type: eventType + ':' + itemType });
+      }
+      if (itemType === 'agent_message') {
         const text = String(itemObj.text || '');
         const isAnswer = itemObj.phase !== 'commentary';
         if (itemObj.phase === 'final_answer') out.finalOutput = text;

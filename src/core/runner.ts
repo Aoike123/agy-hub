@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -22,6 +22,7 @@ import {
   readPendingRun,
   type RunStartParams,
   RunStreamRecorder,
+  utcIsoNow,
 } from './history.js';
 import {
   assertSafeRunId,
@@ -50,6 +51,7 @@ import type {
   ResponsibilityConfig,
   RunStatus,
   SandboxMode,
+  StreamEvent,
 } from './types.js';
 
 // A Windows process tree cannot be recovered from the DSH PID after DSH
@@ -452,7 +454,7 @@ export function prepareRunSetup(
     responsibility,
     pinnedAccountId: req.codex_account_id || scope.codex_account_id,
     backend: route.backend,
-    browserEnabled: route.backend === 'dsh' && effectiveSandbox !== 'read-only'
+    browserEnabled: (route.backend === 'dsh' || route.backend === 'codex') && effectiveSandbox !== 'read-only'
       && Boolean(req.browser ?? effectiveResponsibility?.browser ?? config.dsh_browser_enabled ?? true),
     approvalPolicy: route.backend === 'dsh'
       ? req.approval_policy ?? effectiveResponsibility?.approval_policy ?? config.dsh_approval_policy ?? 'never'
@@ -675,6 +677,18 @@ async function launchDetachedWorker(
   }).finally(() => child.unref());
 }
 
+class BackendRunRecorder extends RunStreamRecorder {
+  recordEvent(event: Omit<StreamEvent, 'seq' | 'phase_id' | 'ts'>): void {
+    if (event.agent_title === undefined && event.browser_session_id === undefined) {
+      this.emitEvent(event);
+      return;
+    }
+    // emitEvent projects onto the legacy field set. Keep the complete event in the same JSONL sequence.
+    const row: StreamEvent = { ...event, seq: ++this.seq, phase_id: 'phase-' + this.phaseIndex, ts: utcIsoNow() };
+    appendFileSync(this.eventsPath, JSON.stringify(row) + '\n', 'utf8');
+  }
+}
+
 async function runProcessExecution(
   req: ExecuteRequest,
   options: { dataDir?: string; pluginRoot?: string; env?: NodeJS.ProcessEnv; background?: boolean; signal?: AbortSignal; parentOverrides?: string[] } = {},
@@ -685,7 +699,7 @@ async function runProcessExecution(
   const responseMode: ResponseMode = req.response_mode === 'full' ? 'full' : 'summary';
 
   const runId = req.run_id ? assertSafeRunId(req.run_id) : makeRunId();
-  const recorder = new RunStreamRecorder({ dataDir, runId });
+  const recorder = new BackendRunRecorder({ dataDir, runId });
   const artifactPaths = { events_path: recorder.eventsPath, final_output_path: getRunFinalOutputPath(dataDir, runId) };
   if (req.run_id && options.background) {
     if (existsSync(recorder.eventsPath) || existsSync(join(getPendingDirPath(dataDir), runId + '.json'))) {
@@ -1109,9 +1123,9 @@ async function runProcessExecution(
             recorder.advancePhase();
           }
           const text = redact(ev.text || '');
-          recorder.emitEvent({
+          recorder.recordEvent({
             kind: ev.kind,
-            title: ev.title && redact(ev.title),
+            title: redact(ev.title || ''),
             text: ev.kind === 'command_output' && text.length > 8000 ? text.slice(0, 8000) + '\n... [truncated]' : text,
             command: redact(ev.command || ''),
             images: ev.images?.map(image => ({
@@ -1120,10 +1134,12 @@ async function runProcessExecution(
             tool: ev.tool && redact(ev.tool),
             agent_id: ev.agent_id && redact(ev.agent_id),
             parent_agent_id: ev.parent_agent_id && redact(ev.parent_agent_id),
+            agent_title: ev.agent_title && redact(ev.agent_title),
+            browser_session_id: ev.browser_session_id && redact(ev.browser_session_id),
             approval_id: ev.approval_id && redact(ev.approval_id),
             exit_code: ev.exit_code ?? null,
             duration_ms: ev.duration_ms ?? 0,
-            raw_type: ev.raw_type && redact(ev.raw_type),
+            raw_type: redact(ev.raw_type ?? ev.kind),
             is_final_message: ev.is_final_message,
           });
         }
