@@ -1,6 +1,6 @@
 import { compareModelSlugs, esc } from '../api.js';
 import { fmtEffort, fmtSandbox, type Translator } from '../i18n.js';
-import { CROSS_SVG, GRIP_SVG } from '../icons.js';
+import { CHEV_DOWN_SVG, CROSS_SVG, GRIP_SVG } from '../icons.js';
 import {
   SANDBOX_MODES,
   type AppState,
@@ -507,7 +507,7 @@ function renderRuleEditor(
       '  <div class="hub-popover-wrap is-full">',
       `    <button type="button" class="lane-editor-route-pill${modelNeedsRepick ? ' is-migration-attention' : ''}" data-action="toggle-hub-menu" data-menu="edit-route" aria-expanded="${routeMenuOpen}" aria-label="${esc(t('rolesRuleModel'))}">`,
       `      <span class="lane-editor-route-main ellipsis"><span class="conc-dot ${routeDotCls}" aria-hidden="true"></span><span class="ellipsis">${esc(modelLabel)}</span></span>`,
-      '      <span aria-hidden="true">▾</span>',
+      `      ${CHEV_DOWN_SVG}`,
       '    </button>',
       routeMenuOpen ? renderModelPopover(rule, slots, t, 'edit-rule-route') : '',
       '  </div>',

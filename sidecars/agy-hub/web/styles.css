@@ -484,14 +484,22 @@ button:disabled { opacity: .52; cursor: default; transform: none; }
   background: var(--raise);
 }
 .update-dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
   border: 0;
-  border-radius: 6px;
+  border-radius: 50%;
   width: 22px;
   height: 22px;
   padding: 0;
-  font-size: var(--fs-body);
-  line-height: var(--lh-body);
-  text-align: center;
+  color: var(--dim);
+  background: transparent;
+}
+.update-dismiss svg {
+  display: block;
+  width: 12px;
+  height: 12px;
 }
 
 /* ---------- Persistent Status & Quick Switch Strip ---------- */
@@ -1583,7 +1591,7 @@ h2 .hint {
 .wcy-drill-nav {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   min-width: 0;
   white-space: nowrap;
 }
@@ -1595,21 +1603,14 @@ h2 .hint {
   white-space: nowrap;
 }
 .cy-back-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  border: 0;
-  border-radius: 5px;
-  padding: 2px 6px;
-  font-size: var(--fs-micro);
-  line-height: var(--lh-micro);
-  color: var(--dim);
-  background: var(--raise);
-  cursor: pointer;
+  width: 22px;
+  height: 22px;
+  margin-left: -6px;
+  flex: none;
 }
-.cy-back-btn:hover {
-  color: var(--fg);
-  background: color-mix(in srgb, var(--fg) 12%, transparent);
+.cy-back-btn svg {
+  width: 13px;
+  height: 13px;
 }
 .cy-drill-title { color: var(--fg); font-weight: 500; }
 .cy-stage {
@@ -4654,28 +4655,13 @@ select, option {
   flex: none;
 }
 .drill-back {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  border: 0;
-  padding: 3px 6px;
-  margin-left: -6px;
-  border-radius: 5px;
-  background: transparent;
-  color: var(--dim);
-  font-size: var(--fs-sub);
-  cursor: pointer;
+  width: 26px;
+  height: 26px;
+  margin-left: -8px;
   flex: none;
 }
-.drill-back:hover {
-  color: var(--fg);
+.drill-back:hover:not(:disabled) {
   background: var(--raise-strong);
-}
-.drill-crumb-sep {
-  color: var(--dim);
-  opacity: 0.55;
-  font-size: var(--fs-sub);
-  flex: none;
 }
 .drill-title {
   font-size: var(--fs-sub);
@@ -5463,6 +5449,14 @@ select, option {
   border-color: color-mix(in srgb, var(--accent) 60%, transparent);
   background: var(--raise-strong);
 }
+.lane-editor-route-pill > svg {
+  flex: none;
+  color: var(--dim);
+  transition: transform .15s var(--ease);
+}
+.lane-editor-route-pill[aria-expanded="true"] > svg {
+  transform: rotate(180deg);
+}
 .lane-editor-close {
   width: 22px;
   height: 22px;
@@ -5705,10 +5699,17 @@ select, option {
   border-color: var(--btn-accent-border-hover);
 }
 .inline-link-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
   border: 0;
   padding: 2px 4px;
   color: var(--accent);
   font-size: var(--fs-sub);
+}
+.inline-link-btn svg {
+  display: block;
+  flex: none;
 }
 .detail-stream.is-drilldown {
   padding: 0;

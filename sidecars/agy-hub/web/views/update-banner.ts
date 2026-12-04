@@ -1,6 +1,6 @@
 import { esc } from '../api.js';
 import type { Translator } from '../i18n.js';
-import { OK_CHECK_SVG } from '../icons.js';
+import { CROSS_SVG, OK_CHECK_SVG } from '../icons.js';
 import type { AppState, UpdateProgressResponse } from '../types.js';
 
 const SAFE_RELEASE_URL_RE = /^https:\/\/github\.com\/Aoike123\/agy-hub(?:\/|$)/;
@@ -65,7 +65,7 @@ export function buildUpdateBannerState(state: AppState, t: Translator): UpdateBa
   const linkHtml = safeUrl
     ? `<a class="update-link" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">${esc(t('viewRelease'))}</a>`
     : '';
-  const dismissBtn = `<button type="button" class="update-dismiss" data-dismiss-update data-testid="update-dismiss-btn" aria-label="${esc(t('dismissUpdate'))}" title="${esc(t('dismissUpdate'))}">&times;</button>`;
+  const dismissBtn = `<button type="button" class="update-dismiss" data-dismiss-update data-testid="update-dismiss-btn" aria-label="${esc(t('dismissUpdate'))}" title="${esc(t('dismissUpdate'))}">${CROSS_SVG}</button>`;
   const isProgress = state.updateState === 'installing' || state.updateState === 'reloading';
 
   if (isProgress) {
@@ -184,7 +184,7 @@ export function buildUpdateBannerState(state: AppState, t: Translator): UpdateBa
         isProgress: false,
         isRuntimeBanner: true,
         html: `<span class="update-msg num"><span class="update-dot" aria-hidden="true"></span><span class="ellipsis">${esc(t('engineUpdateBanner', summary))}</span></span>`
-          + `<span class="update-acts"><button type="button" class="update-install-btn" data-action="rt-upgrade-all" data-testid="rt-banner-upgrade-btn">${esc(t('engineUpdateAllBtn'))}</button><button type="button" class="update-dismiss" data-dismiss-runtime-update aria-label="${esc(t('dismissUpdate'))}" title="${esc(t('dismissUpdate'))}">&times;</button></span>`,
+          + `<span class="update-acts"><button type="button" class="update-install-btn" data-action="rt-upgrade-all" data-testid="rt-banner-upgrade-btn">${esc(t('engineUpdateAllBtn'))}</button><button type="button" class="update-dismiss" data-dismiss-runtime-update aria-label="${esc(t('dismissUpdate'))}" title="${esc(t('dismissUpdate'))}">${CROSS_SVG}</button></span>`,
       };
     }
     return { visible: false, isErr: false, isProgress: false, html: '' };

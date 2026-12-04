@@ -134,3 +134,9 @@ export const OK_CHECK_SVG =
   + '<circle class="ok-check-ring" cx="8" cy="8" r="6.5" stroke="currentColor" stroke-width="1.4"/>'
   + '<path class="ok-check-mark" d="M5.1 8.2L7.1 10.2L11 6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>'
   + '</svg>';
+
+export const ARROW_UP_RIGHT_SVG =
+  '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+  + '<path d="M5 11L11 5"/>'
+  + '<path d="M6 5h5v5"/>'
+  + '</svg>';

@@ -1,6 +1,6 @@
 import { esc } from '../api.js';
 import { localeFor, type Translator } from '../i18n.js';
-import { CROSS_SVG, GRIP_SVG, OK_CHECK_SVG, REFRESH_SVG } from '../icons.js';
+import { ARROW_UP_RIGHT_SVG, CHEV_LEFT_SVG, CROSS_SVG, GRIP_SVG, OK_CHECK_SVG, REFRESH_SVG } from '../icons.js';
 import {
   DSH_SESSION_MODES,
   type AppState,
@@ -416,7 +416,7 @@ export function renderEnginesPane(state: AppState, t: Translator): string {
           ? `<div class="codex-login-code-row"><span class="dim">${esc(t('codexLoginDeviceHint'))}</span><code class="codex-login-code num" data-copy-text="${esc(codexLogin.code)}">${esc(codexLogin.code)}</code></div>`
           : '',
         codexLogin.url
-          ? `<div class="codex-login-url-row"><a class="inline-link-btn" href="${esc(codexLogin.url)}" target="_blank" rel="noopener noreferrer">${esc(t('codexLoginOpenUrl'))} ↗</a></div>`
+          ? `<div class="codex-login-url-row"><a class="inline-link-btn" href="${esc(codexLogin.url)}" target="_blank" rel="noopener noreferrer"><span>${esc(t('codexLoginOpenUrl'))}</span>${ARROW_UP_RIGHT_SVG}</a></div>`
           : '',
         '</div>',
       ].filter(Boolean).join('\n')
@@ -527,8 +527,7 @@ export function renderDshProviderDrilldown(draft: DshProviderDraft, state: AppSt
   return [
     '<form id="dsh-provider-form" class="drill-wrap" data-testid="dsh-provider-drilldown">',
     '  <header class="drill-nav">',
-    `    <button type="button" class="drill-back" data-action="dsh-provider-back" data-testid="dsh-provider-back">← ${esc(t('dshBackCrumb'))}</button>`,
-    '    <span class="drill-crumb-sep" aria-hidden="true">/</span>',
+    `    <button type="button" class="icon-btn drill-back" data-action="dsh-provider-back" data-testid="dsh-provider-back" aria-label="${esc(t('dshProviderBackLabel'))}" title="${esc(t('dshProviderBackLabel'))}">${CHEV_LEFT_SVG}</button>`,
     `    <span class="drill-title ellipsis">${esc(draft.isNew ? t('dshProviderAddTitle') : t('dshProviderEditTitle'))}</span>`,
     '  </header>',
     `  <div class="drill-owner-note">${esc(t('dshProviderOwnerNote'))}</div>`,

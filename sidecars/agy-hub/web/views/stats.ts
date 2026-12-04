@@ -4,6 +4,7 @@ import {
   localeFor,
   type Translator,
 } from '../i18n.js';
+import { CHEV_LEFT_SVG } from '../icons.js';
 import {
   SCOPE_FILTERS,
   STATS_WINDOWS,
@@ -236,7 +237,7 @@ export function renderDrillHeaderHtml(cy: QuotaCycle, poolRefVal: number, t: Tra
     || 0;
   const compactUsd = (v: number) => (v >= 100 ? `$${Math.round(v).toLocaleString('en-US')}` : fmtUsd(v));
   const navHtml = '<span class="wcy-drill-nav">'
-    + `<button type="button" class="cy-back-btn" data-cy-back>&larr; ${esc(t('cycleDrillBack'))}</button>`
+    + `<button type="button" class="icon-btn cy-back-btn" data-cy-back aria-label="${esc(t('cycleDrillBack'))}" title="${esc(t('cycleDrillBack'))}">${CHEV_LEFT_SVG}</button>`
     + `<span class="cy-drill-title">${esc(t('cycleDrillTitle', dateLabel))}</span>`
     + '</span>';
   const statBits: string[] = [];
