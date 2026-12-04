@@ -26,8 +26,9 @@ function readPackageVersion(): string | undefined {
   }
 }
 
-const DELEGATE_INPUT_SCHEMA: Record<string, unknown> = {
+const DELEGATE_INPUT_SCHEMA = {
   type: 'object',
+  additionalProperties: false,
   properties: {
     PROMPT: {
       type: 'string',
@@ -75,12 +76,16 @@ const DELEGATE_INPUT_SCHEMA: Record<string, unknown> = {
 function parseAndValidateDelegateArgs(
   args: Record<string, unknown>,
 ): { ok: true; request: ExecuteRequest } | { ok: false; error: string } {
-  const rawPrompt = args.PROMPT !== undefined ? args.PROMPT : args.prompt;
+  const unknownKey = Object.keys(args).find(key => !Object.hasOwn(DELEGATE_INPUT_SCHEMA.properties, key));
+  if (unknownKey !== undefined) {
+    return { ok: false, error: `Invalid arguments: unknown parameter "${unknownKey}".` };
+  }
+  const rawPrompt = args.PROMPT;
   if (typeof rawPrompt !== 'string' || !rawPrompt.trim()) {
     return { ok: false, error: 'Invalid arguments: "PROMPT" is required and must be a non-empty string.' };
   }
 
-  const rawCd = args.cd !== undefined ? args.cd : args.cwd;
+  const rawCd = args.cd;
   if (typeof rawCd !== 'string' || !rawCd.trim()) {
     return { ok: false, error: 'Invalid arguments: "cd" is required and must be a non-empty directory path.' };
   }
@@ -134,7 +139,6 @@ function parseAndValidateDelegateArgs(
     image = args.image;
   }
 
-  const rawSessionId = args.SESSION_ID !== undefined ? args.SESSION_ID : args.session_id;
   if (args.return_all_messages !== undefined && typeof args.return_all_messages !== 'boolean') {
     return { ok: false, error: 'Invalid arguments: "return_all_messages" must be a boolean.' };
   }
@@ -147,14 +151,11 @@ function parseAndValidateDelegateArgs(
       gateway: typeof args.gateway === 'string' ? args.gateway : undefined,
       responsibility_id: typeof args.responsibility_id === 'string' ? args.responsibility_id : undefined,
       sandbox,
-      codex_account_id: undefined,
-      session_id: typeof rawSessionId === 'string' ? rawSessionId : '',
+      session_id: typeof args.SESSION_ID === 'string' ? args.SESSION_ID : '',
       skip_git_repo_check: true,
       return_all_messages: args.return_all_messages === true,
       response_mode: responseMode,
       image,
-      browser: undefined,
-      approval_policy: undefined,
       model: typeof args.model === 'string' ? args.model : '',
       reasoning_effort: reasoningEffort,
       timeout_seconds: timeoutSeconds,
@@ -274,7 +275,6 @@ export function createAgyHubMcpServer(options?: {
     },
     async (args) => {
       const report = await runDoctor({ forceRefresh: Boolean(args.refresh) });
-      const { dsh_session_mode, dsh_browser_enabled, dsh_approval_policy, browser_path, ...defaults } = report.defaults;
       const diskVersion = readPackageVersion();
       const issues = [...(report.issues || [])];
       if (diskVersion && diskVersion !== bootVersion) {
@@ -282,7 +282,6 @@ export function createAgyHubMcpServer(options?: {
       }
       return {
         ...report,
-        defaults,
         issues,
         running_mcp_version: bootVersion,
         disk_plugin_version: diskVersion,

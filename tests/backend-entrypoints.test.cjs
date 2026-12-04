@@ -89,6 +89,11 @@ test('MCP rejects incomplete tasks before recording them and refuses new work on
   for (const name of ['delegate', 'delegate_start']) {
     const tool = tools.find(tool => tool.name === name);
     assert.deepEqual(Object.keys(tool.inputSchema.properties).sort(), delegateFields, name);
+    assert.equal(tool.inputSchema.additionalProperties, false);
+    for (const field of ['codex_account_id', 'skip_git_repo_check', 'yolo', 'browser', 'approval_policy']) {
+      const result = await call(name, { PROMPT: 'inspect', cd: root, [field]: true });
+      assert.equal(result.structuredContent.error_code, 'invalid_arguments', field);
+    }
   }
   for (const args of [{ cd: root, title: 'only a title' }, { PROMPT: ' \n ', cd: root },
     { PROMPT: 'read', cd: root, return_all_messages: 'false' }]) {
@@ -151,7 +156,7 @@ test('MCP stays connected after an on-disk plugin upgrade instead of self-exitin
     fs.writeFileSync(manifest, '{"version":"1.0.1"}');
     const firstDoc = await call('delegate_doctor', {});
     assert.equal(firstDoc.defaults.timeout_seconds, 90);
-    for (const key of Object.keys(engineDefaults)) assert.equal(Object.hasOwn(firstDoc.defaults, key), false, key);
+    for (const [key, expected] of Object.entries(engineDefaults)) assert.equal(firstDoc.defaults[key], expected, key);
     assert.equal(firstDoc.running_mcp_version, '1.0.0');
     assert.equal(firstDoc.disk_plugin_version, '1.0.1');
     assert.ok(firstDoc.issues.some((issue) => /reload/i.test(issue) && !/auto-restart/i.test(issue)));

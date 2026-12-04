@@ -254,7 +254,8 @@ test('P5 root subagent/wait sequence and Cordis child events retain independent 
   const life = { id: child.id, parentSessionId: child.header.parentSessionId };
   const call = { type: 'tool/call', data: { callId: 'shared', name: 'read', arguments: '{"path":"src/test.ts"}' } };
   root({ type: 'session', sessionId: 'session-root' });
-  root({ type: 'tool_call', callId: 'shared', tool: 'subagent', input: { task: 'inspect' } });
+  root({ type: 'tool_call', callId: 'shared', tool: 'subagent',
+    input: { description: ' Inspect session events ', title: 'Other title', prompt: 'Other prompt' } });
   listeners.get('subagent/start')(life);
   listeners.get('session/event')({ id: 'session-root' }, call);
   listeners.get('agent/assistant-stream')({ agent: { session: child }, frame: { type: 'start' } });
@@ -273,7 +274,37 @@ test('P5 root subagent/wait sequence and Cordis child events retain independent 
     ['tool_call', 'wait_agent'], ['subagent_tool_result', 'read', child.id, 'session-root'],
     ['subagent_end', undefined, child.id, 'session-root'], ['tool_result', 'wait_agent'],
   ].map(([type, tool, agent, parent]) => [type, tool, agent, parent]));
+  for (const event of events) {
+    assert.equal(event.agent_title, event.agent_id ? 'Inspect session events' : undefined, event.raw_type);
+  }
   assert.equal(events[6].text, 'result');
   assert.equal(events[6].command, 'read src/test.ts');
   assert.equal(listeners.has('session/event'), false);
+});
+
+test('DSH correlates concurrent spawn results by call ID and keeps agent titles local to each stream', async () => {
+  const { dshAdapter } = await import('../dist/backends/dsh.js');
+  const { createAdapterStreamState } = await import('../dist/backends/base.js');
+  const state = createAdapterStreamState();
+  const parse = (payload, stream = state) => dshAdapter.parseStreamLine(JSON.stringify(payload), stream).events[0];
+  const prefix = '測'.repeat(46);
+  parse({ type: 'session', sessionId: 'root' });
+  parse({ type: 'tool_call', callId: 'a', tool: 'subagent', input: { description: ' ', title: ' Audit ', prompt: 'Review' } });
+  parse({ type: 'tool_call', callId: 'b', tool: 'subagent_fork',
+    input: JSON.stringify({ prompt: '  ' + prefix + '🧪 check\r\nOther instructions' }) });
+  assert.equal(parse({ type: 'subagent_start', parent_agent_id: 'root', agent_id: 'fork-session', callId: 'b' }).agent_title,
+    prefix + '…');
+  const spawnResult = (callId, id) => parse({ type: 'tool_result', callId, result: 'started subagent ' + id });
+  assert.equal(spawnResult('b', 'second').agent_title, prefix + '…');
+  assert.equal(spawnResult('a', 'first').agent_title, 'Audit');
+  for (const [id, title] of [['first', 'Audit'], ['second', prefix + '…']]) {
+    assert.equal(parse({ type: 'subagent_start', agent_id: id }).agent_title, title);
+    assert.equal(parse({ type: 'subagent_end', agent_id: id }).agent_title, title);
+  }
+  const other = createAdapterStreamState();
+  assert.equal(parse({ type: 'subagent_end', agent_id: 'first' }, other).agent_title, undefined);
+  assert.equal(parse({ type: 'subagent_start', agent_id: 'first', prompt: ' Inspect headers  \r\nAdditional steps' }, other).agent_title,
+    'Inspect headers');
+  assert.equal(parse({ type: 'subagent_tool_call', agent_id: 'first', tool: 'read', callId: 'a' }, other).agent_title,
+    'Inspect headers');
 });
