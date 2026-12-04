@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -621,6 +621,10 @@ async function runProcessExecution(
   const conversationId = String(req.conversation_id || env.ANTIGRAVITY_CONVERSATION_ID || '').trim();
   const cleanedSession = String(req.session_id || '').trim();
   const cdStr = typeof req.cd === 'string' ? req.cd.trim() : '';
+  const images = (req.image ?? []).map(raw => {
+    const path = resolve(cdStr, raw);
+    return { path, name: basename(path), source: 'prompt' as const };
+  });
 
   let selection: ReturnType<typeof selectCodexAccount> | undefined;
   let enabledCount = 0;
@@ -652,6 +656,7 @@ async function runProcessExecution(
     recorder.start({
       responseMode,
       prompt,
+      images,
       cd: cdStr,
       source: resolvedSource,
       backend: (req.backend === 'dsh' ? 'dsh' : 'codex'),
@@ -705,6 +710,7 @@ async function runProcessExecution(
   const startParams: RunStartParams = {
     responseMode,
     prompt,
+    images,
     cd: cdStr,
     source: resolvedSource,
     backend: setup.backend,
@@ -995,6 +1001,9 @@ async function runProcessExecution(
             title: ev.title && redact(ev.title),
             text: ev.kind === 'command_output' && text.length > 8000 ? text.slice(0, 8000) + '\n... [truncated]' : text,
             command: redact(ev.command || ''),
+            images: ev.images?.map(image => ({
+              ...image, path: redact(image.path), name: image.name && redact(image.name),
+            })),
             exit_code: ev.exit_code ?? null,
             duration_ms: ev.duration_ms ?? 0,
             raw_type: ev.raw_type && redact(ev.raw_type),

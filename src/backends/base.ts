@@ -1,3 +1,4 @@
+import { win32 } from 'node:path';
 import type {
   BackendId,
   DshSessionMode,
@@ -6,10 +7,24 @@ import type {
   ReasoningEffort,
   ReasoningSummary,
   SandboxMode,
+  StreamImageRef,
   UsageTotals,
 } from '../core/types.js';
 
+export type { StreamImageRef } from '../core/types.js';
+
+export function streamImageRef(path: string, source: NonNullable<StreamImageRef['source']>): StreamImageRef {
+  return { path, name: win32.basename(path), source };
+}
+
+export function shortenPath(raw: string): string {
+  const cleaned = raw.trim().replaceAll('\\', '/').replace(/\/+$/, '');
+  const parts = cleaned.split('/').filter(Boolean);
+  return parts.length <= 2 ? cleaned : parts.slice(-2).join('/');
+}
+
 export interface CanonicalEvent {
+  images?: StreamImageRef[];
   kind: 'step' | 'command' | 'command_output' | 'message' | 'reconnect' | 'warning' | 'error' | 'status';
   title?: string;
   text?: string;

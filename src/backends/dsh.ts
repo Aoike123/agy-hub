@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { atomicWriteText } from '../core/fs-atomic.js';
 import { getIsolatedHomeDir } from '../core/paths.js';
 import type { DshSessionMode, GatewayProtocol } from '../core/types.js';
+import { shortenPath, streamImageRef } from './base.js';
 import type {
   AdapterExecutionInput,
   AdapterStreamState,
@@ -14,6 +15,8 @@ import type {
 } from './base.js';
 
 interface ActiveDshCall {
+  toolKey: string;
+  imagePath?: string;
   title: string;
   command: string;
   startMono: number;
@@ -61,14 +64,6 @@ function parseInputObject(rawInput: unknown): Record<string, unknown> | null {
   return null;
 }
 
-function shortenPath(raw: string): string {
-  const cleaned = String(raw || '').trim().replaceAll('\\', '/').replace(/\/+$/, '');
-  if (!cleaned) return '';
-  const parts = cleaned.split('/').filter(Boolean);
-  if (parts.length <= 2) return cleaned;
-  return parts.slice(-2).join('/');
-}
-
 function strField(obj: Record<string, unknown> | null, keys: readonly string[]): string {
   if (!obj) return '';
   for (const k of keys) {
@@ -91,11 +86,10 @@ function extractPatchTargets(patchText: string): string {
 }
 
 function formatDshToolCall(
-  toolRaw: string,
+  toolName: string,
+  toolKey: string,
   payload: Record<string, unknown>,
-): { kind: 'command' | 'step'; title: string; command: string; text?: string; ignoreResult?: boolean } {
-  const toolName = String(toolRaw || payload.tool || payload.name || 'Tool').trim();
-  const toolKey = toolName.toLowerCase();
+): { kind: 'command' | 'step'; title: string; command: string; text?: string; ignoreResult?: boolean; imagePath?: string } {
   const inputObj = parseInputObject(payload.input);
   const directCmd = typeof payload.command === 'string' ? payload.command.trim() : '';
 
@@ -105,7 +99,11 @@ function formatDshToolCall(
   }
 
   if (toolKey === 'read' || toolKey === 'read_image') {
-    const target = shortenPath(strField(inputObj, ['file_path', 'path', 'file', 'target_file']));
+    const path = strField(inputObj, ['file_path', 'path', 'file', 'target_file']);
+    const target = shortenPath(path);
+    if (toolKey === 'read_image') {
+      return { kind: 'command', title: 'Read image', command: ('read_image ' + target).trim(), imagePath: path };
+    }
     const offset = typeof inputObj?.offset === 'number' ? inputObj.offset : null;
     const limit = typeof inputObj?.limit === 'number' ? inputObj.limit : null;
     let range = '';
@@ -242,6 +240,23 @@ function formatDshToolCall(
     title: toolName,
     command: clipped ? `${toolName} ${clipped}` : toolName,
   };
+}
+
+function readImageResult(text: string, fallback?: string) {
+  const path = /<path>([\s\S]*?)<\/path>/i.exec(text)?.[1].trim() || fallback;
+  if (!path) return;
+  const image = streamImageRef(path, 'tool');
+  const content = /<content>([\s\S]*?)<\/content>/i.exec(text)?.[1] || '';
+  const dimensions = /(\d+)\s*[x×]\s*(\d+)/i.exec(content);
+  const bytes = /(\d+)\s+bytes\b/i.exec(content);
+  const mime = /\bimage\/[\w.+-]+/i.exec(content);
+  if (dimensions) {
+    image.width = Number(dimensions[1]);
+    image.height = Number(dimensions[2]);
+  }
+  if (bytes) image.bytes = Number(bytes[1]);
+  if (mime) image.mime = mime[0].toLowerCase();
+  return image;
 }
 
 function yamlQuote(val: string): string {
@@ -409,6 +424,7 @@ export const dshAdapter: BackendAdapter = {
       '        models:',
       ...declaredModels.flatMap((m) => [
         `          - id: ${yamlQuote(m)}`,
+        '            input: [text, image]',
         '            reasoningEfforts:',
         '              off: null',
         '              minimal: "minimal"',
@@ -485,7 +501,12 @@ export const dshAdapter: BackendAdapter = {
     }
     args.push('-');
 
-    return { args, stdinText: input.prompt };
+    let stdinText = input.prompt;
+    if (input.image.length) {
+      stdinText += '\n\n[Attached image files — call `read_image` on these paths before answering:]\n'
+        + input.image.map(path => '- ' + path).join('\n');
+    }
+    return { args, stdinText };
   },
 
   parseStreamLine(line: string, state: AdapterStreamState): ParsedLineOutput {
@@ -614,11 +635,15 @@ export const dshAdapter: BackendAdapter = {
       tracker.reasoningBuffer = '';
       tracker.textBuffer = '';
       const callId = String(payload.callId ?? payload.id ?? payload.call_id ?? '');
-      const mapped = formatDshToolCall(String(payload.tool ?? payload.name ?? ''), payload);
+      const toolName = String(payload.tool || payload.name || 'Tool').trim();
+      const toolKey = toolName.toLowerCase();
+      const mapped = formatDshToolCall(toolName, toolKey, payload);
       const nowMono = performance.now();
       if (callId) {
         state.itemStartTimes.set(callId, nowMono);
         tracker.activeCalls.set(callId, {
+          toolKey,
+          imagePath: mapped.imagePath,
           title: mapped.title,
           command: mapped.command,
           startMono: nowMono,
@@ -637,6 +662,7 @@ export const dshAdapter: BackendAdapter = {
           kind: 'command',
           title: mapped.title,
           command: mapped.command || textVal,
+          ...(mapped.imagePath ? { images: [streamImageRef(mapped.imagePath, 'tool')] } : {}),
           raw_type: evType,
         });
       }
@@ -660,8 +686,11 @@ export const dshAdapter: BackendAdapter = {
       if (activeCall?.ignoreResult && exitCode === 0) {
         return out;
       }
+      const toolKey = activeCall?.toolKey ?? String(payload.tool || payload.name || '').toLowerCase();
+      const image = toolKey === 'read_image' && exitCode === 0 ? readImageResult(resultText, activeCall?.imagePath) : undefined;
       out.events.push({
         kind: 'command_output',
+        ...(image ? { images: [image] } : {}),
         title: activeCall?.title || String(payload.tool || 'Tool output'),
         command: activeCall?.command || String(payload.command || payload.tool || ''),
         text: resultText,

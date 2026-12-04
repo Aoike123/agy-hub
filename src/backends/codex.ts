@@ -2,6 +2,8 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { codexAuthSecrets } from '../core/codex-accounts.js';
 import { atomicWriteText, readJsonSafe } from '../core/fs-atomic.js';
+import { extractLocalMarkdownImagePaths } from '../core/media.js';
+import { shortenPath, streamImageRef } from './base.js';
 import { getBackendHomeDir, getCodexAccountsHomesDir, getIsolatedHomeDir, resolveCodexHome } from '../core/paths.js';
 import type { GatewayProtocol } from '../core/types.js';
 import type {
@@ -52,6 +54,57 @@ function formatTodoList(item: Record<string, unknown>): string {
     })
     .filter(Boolean)
     .join('\n');
+}
+
+function mcpImagePaths(value: unknown, paths: Set<string>, depth = 0): void {
+  if (depth > 16) return;
+  if (typeof value === 'string') {
+    const text = value.trim();
+    if (!text || /^(?:data:|https?:|\/\/)/i.test(text)) return;
+    if (text.startsWith('{') || text.startsWith('[')) {
+      try {
+        mcpImagePaths(JSON.parse(text), paths, depth + 1);
+        return;
+      } catch { /* Tool text is not always JSON. */ }
+    }
+    const markdown = extractLocalMarkdownImagePaths(text);
+    const candidates = markdown.length ? markdown : text.split(/\r?\n/).map(line =>
+      line.trim().replace(/^(?:[-*]\s+|(?:image (?:saved|written) to|saved (?:to|at)|(?:image )?path:)\s*)/i, '')
+        .replace(/^<path>(.*?)<\/path>$/i, '$1').replace(/^["'\x60](.*)["'\x60]$/, '$1'));
+    for (const path of candidates) {
+      if (!/^(?:data:|https?:|\/\/)/i.test(path) && !/[\r\n<>]/.test(path)
+        && /\.(?:png|jpe?g|gif|webp|bmp|ico|svg)$/i.test(path)) paths.add(path);
+    }
+  } else if (value && typeof value === 'object') {
+    for (const [key, child] of Object.entries(value)) {
+      if (key !== 'data') mcpImagePaths(child, paths, depth + 1);
+    }
+  }
+}
+
+function codexImageEvent(item: Record<string, unknown>, completed: boolean): CanonicalEvent | undefined {
+  const kind = completed ? 'command_output' : 'command';
+  if (item.type === 'image_view' || item.type === 'image_generation') {
+    const generated = item.type === 'image_generation';
+    const path = generated ? item.saved_path : item.path;
+    const command = generated ? 'image_generation' : 'view_image';
+    const hasPath = typeof path === 'string' && !!path.trim();
+    return {
+      kind, title: generated ? 'Generated image' : 'Read image',
+      command: hasPath ? command + ' ' + shortenPath(path) : command,
+      ...(generated && typeof item.revised_prompt === 'string' ? { text: item.revised_prompt } : {}),
+      ...(hasPath ? { images: [streamImageRef(path, generated ? 'generated' : 'tool')] } : {}),
+    };
+  }
+  if (item.type === 'mcp_tool_call') {
+    const paths = new Set<string>();
+    mcpImagePaths(item.arguments, paths);
+    mcpImagePaths(item.result, paths);
+    if (paths.size) {
+      const command = String(item.tool || 'mcp_tool_call');
+      return { kind, title: 'Read image', command, images: [...paths].map(path => streamImageRef(path, 'tool')) };
+    }
+  }
 }
 
 export const codexAdapter: BackendAdapter = {
@@ -149,11 +202,12 @@ export const codexAdapter: BackendAdapter = {
     if (input.reasoningEffort) {
       args.push('-c', `model_reasoning_effort="${input.reasoningEffort}"`);
     }
+    if (input.sessionId) args.push('resume');
     for (const img of input.image) {
       args.push('--image', img);
     }
     if (input.sessionId) {
-      args.push('resume', input.sessionId);
+      args.push(input.sessionId);
     }
     args.push('-');
 
@@ -228,6 +282,8 @@ export const codexAdapter: BackendAdapter = {
 
     if (eventType === 'item.started') {
       if (itemId) state.itemStartTimes.set(itemId, performance.now());
+      const image = codexImageEvent(itemObj, false);
+      if (image) out.events.push({ ...image, raw_type: eventType + ':' + itemType });
       if (itemType === 'command_execution') {
         const cmd = String(itemObj.command || '').trim();
         if (cmd) {
@@ -272,7 +328,10 @@ export const codexAdapter: BackendAdapter = {
       if (itemId) state.itemStartTimes.delete(itemId);
       const durationMs = startMono !== undefined ? Math.max(0, Math.round(performance.now() - startMono)) : 0;
 
-      if (itemType === 'agent_message') {
+      const image = codexImageEvent(itemObj, true);
+      if (image) {
+        out.events.push({ ...image, duration_ms: durationMs, raw_type: eventType + ':' + itemType });
+      } else if (itemType === 'agent_message') {
         const text = String(itemObj.text || '');
         const isAnswer = itemObj.phase !== 'commentary';
         if (itemObj.phase === 'final_answer') out.finalOutput = text;

@@ -104,7 +104,7 @@ test('SDK-only conversations resolve nested ancestors and retain their root titl
   }
 });
 
-async function scopeSidecar(t, explicitHome = false) {
+async function scopeSidecar(t, explicitHome = false, launcher) {
   const dir = tempDir(t);
   setEnv(t, {
     AGY_HUB_NO_SERVER: '1', AGY_HUB_DISABLE_UPSTREAM_CHECK: '1', AGY_HUB_NO_LIVE_QUOTA: '1',
@@ -122,7 +122,7 @@ async function scopeSidecar(t, explicitHome = false) {
   class Response {
     constructor(body, { status }) { this.body = JSON.parse(body); this.status = status; }
   }
-  await startSidecarApp(undefined, { SidecarApp, Response });
+  await startSidecarApp(launcher, { SidecarApp, Response });
   async function request(method, path, payload = {}) {
     const route = routes.get(method + ' /api/' + path);
     assert.ok(route, path);
@@ -137,6 +137,57 @@ async function scopeSidecar(t, explicitHome = false) {
   const post = (path, body) => request('POST', path, body);
   return { dir, routes, get, post };
 }
+
+test('media upload, scoped reads and image-only direct, followup and retry requests', async t => {
+  const { pathToFileURL } = require('node:url');
+  const launched = [];
+  const { dir, routes, get, post } = await scopeSidecar(t, false, async req => { launched.push(req); });
+  const cd = join(dir, 'work');
+  mkdirSync(cd);
+  const png = Buffer.from('89504e470d0a1a0a', 'hex');
+  const data_url = 'data:image/png;base64,' + png.toString('base64');
+  const saved = await post('media/upload', { data_url, name: '../my image.png' });
+  assert.equal(saved.name, 'my image.png');
+  assert.equal(saved.mime, 'image/png');
+  assert.equal(saved.bytes, png.length);
+  assert.match(saved.path.slice(join(dir, 'attachments').length), /^[/\\]\d{8}[/\\][\da-f-]+\.png$/i);
+  assert.deepEqual(readFileSync(saved.path), png);
+  assert.equal((await get('media/image', { path: saved.path })).data_url, data_url);
+  const upload = routes.get('POST /api/media/upload');
+  assert.equal((await upload({ base64: 'invalid@base64' })).status, 400);
+  assert.equal((await upload({ base64: Buffer.from('<svg/>').toString('base64'), mime: 'image/png' })).status, 415);
+  assert.equal((await upload({ base64: Buffer.alloc(10 * 1024 * 1024 + 1).toString('base64') })).status, 413);
+
+  const { run_id } = await post('action/direct', { cd, images: [saved.path], session_id: 'session' });
+  assert.ok(launched[0].prompt.trim());
+  assert.deepEqual(launched[0].image, [saved.path]);
+  const ref = { path: saved.path, source: 'prompt' };
+  const cited = join(dir, 'cited image.png');
+  const outside = join(dir, 'outside.png');
+  for (const file of [outside, cited, join(cd, 'local.png')]) writeFileSync(file, png);
+  mkdirSync(join(dir, 'runs'), { recursive: true });
+  writeFileSync(join(dir, 'runs', run_id + '.jsonl'), [
+    { kind: 'prompt', text: 'Inspect', images: [ref] },
+    { kind: 'message', text: '![preview](' + pathToFileURL(cited).href + ')' },
+    { kind: 'command_output', text: '![](' + pathToFileURL(outside).href + ')' },
+  ].map(JSON.stringify).join('\n') + '\n');
+  for (const file of ['local.png', cited]) assert.equal((await get('media/image', { path: file, runId: run_id })).data_url, data_url);
+  const image = routes.get('GET /api/media/image');
+  assert.equal((await image({ path: '../outside.png', runId: run_id })).status, 403);
+  assert.equal((await image({ path: cited })).status, 403);
+  assert.equal((await image({ path: 'missing.png', runId: run_id })).status, 404);
+  writeFileSync(join(cd, 'fake.png'), 'plain text');
+  assert.equal((await image({ path: 'fake.png', runId: run_id })).status, 415);
+  const direct = routes.get('POST /api/action/direct');
+  for (const images of [outside, [outside], ['fake.png'], Array(9).fill(saved.path)]) {
+    assert.equal((await direct({ cd, prompt: 'Inspect', images })).status, 400);
+  }
+  await post('action/followup', { run_id, action: 'resume', images: ['local.png'] });
+  await post('action/followup', { run_id, action: 'retry' });
+  await post('action/followup', { run_id, action: 'retry', images: ['local.png'] });
+  assert.deepEqual(launched.slice(1).map(req => req.image), [[join(cd, 'local.png')], [saved.path], [join(cd, 'local.png')]]);
+  assert.equal(launched[2].prompt, 'Inspect');
+});
 
 test('sidecar manages scope bindings, account imports, pool settings and per-account quota', async t => {
   const { routes, get, post } = await scopeSidecar(t);

@@ -29,6 +29,10 @@ function fixture(t) {
       setTimeout(() => {
         if (marker) require('node:fs').writeFileSync(marker, 'completed');
         const lines = [];
+        if (args.includes('--image')) {
+          const image = args[args.indexOf('--image') + 1];
+          lines.push({ type: 'item.completed', item: { type: 'image_view', path: 'fixture-secret-' + image } });
+        }
         if (commentary) lines.push({ type: 'item.completed', item: { type: 'agent_message', phase: 'commentary', text: commentary } });
         if (message) lines.push({ type: 'item.completed', item: { type: 'agent_message', phase, text: message } });
         if (duplicateError) lines.push({ type: 'error', message: duplicateError });
@@ -139,11 +143,79 @@ test('concurrent DSH requests on one gateway use independent model and effort se
   const ultraMapped = dshAdapter.prepareIsolation({ ...common, model: 'two', reasoningEffort: 'ultra' });
   assert.equal(first.isolatedHomeDir, second.isolatedHomeDir);
   const firstYaml = fs.readFileSync(first.patchFilePath, 'utf8');
+  for (const id of ['one', 'two']) assert.ok(firstYaml.includes('- id: "' + id + '"\n            input: [text, image]'));
   assert.match(firstYaml, /reasoningEfforts:\n\s+off: null\n\s+minimal: "minimal"\n\s+low: "low"\n\s+medium: "medium"\n\s+high: "high"\n\s+xhigh: "xhigh"\n\s+max: "max"/);
   assert.match(firstYaml, /model: "one"\n    reasoningEffort: "low"/);
   assert.match(fs.readFileSync(second.patchFilePath, 'utf8'), /model: "two"\n    reasoningEffort: "high"/);
   assert.match(fs.readFileSync(noneMapped.patchFilePath, 'utf8'), /model: "one"\n    reasoningEffort: "off"/);
   assert.match(fs.readFileSync(ultraMapped.patchFilePath, 'utf8'), /model: "two"\n    reasoningEffort: "max"/);
+});
+
+test('runner records resolved prompt images, redacts tool references, and retains images on setup failure', async t => {
+  const { root, options, request } = fixture(t);
+  const { readRunEvents } = await import('../dist/core/history.js');
+  const { executeRun } = await runner;
+  const name = 'example.png';
+  fs.writeFileSync(path.join(options.dataDir, 'secrets.json'), JSON.stringify({ test: 'fixture-secret' }));
+  const input = { ...request({ message: 'done' }), image: [name] };
+  const result = await executeRun(input, options);
+  assert.equal(result.status, 'completed', result.error);
+  const events = readRunEvents(options.dataDir, result.run_id);
+  const expected = [{ path: path.join(root, name), name, source: 'prompt' }];
+  assert.deepEqual(events.find(ev => ev.kind === 'prompt').images, expected);
+  const [view] = events.find(ev => ev.kind === 'command_output').images;
+  assert.equal(view.source, 'tool');
+  assert.match(view.name, /\.png$/);
+  assert.doesNotMatch(view.path + view.name, /fixture-secret/);
+  const failed = await executeRun({ ...input, gateway: 'missing-gateway' }, options);
+  assert.equal(failed.status, 'error');
+  assert.deepEqual(readRunEvents(options.dataDir, failed.run_id).find(ev => ev.kind === 'prompt').images, expected);
+});
+
+test('Codex resume forwards image flags and streams local tool and generated images', async () => {
+  const { codexAdapter } = await import('../dist/backends/codex.js');
+  const { createAdapterStreamState } = await import('../dist/backends/base.js');
+  const state = createAdapterStreamState();
+  const paths = ['workspace/art/input.png', 'workspace/art/output.webp'];
+  const cmd = codexAdapter.buildCommand({ prompt: 'inspect', sessionId: 'session', image: paths }, {});
+  assert.deepEqual(cmd.args.slice(-7), ['resume', '--image', paths[0], '--image', paths[1], 'session', '-']);
+  for (const [item, file, title, source] of [
+    [{ type: 'image_view', path: paths[0] }, paths[0], 'Read image', 'tool'],
+    [{ type: 'image_generation', saved_path: paths[1], revised_prompt: 'a tree' }, paths[1], 'Generated image', 'generated'],
+    [{ type: 'mcp_tool_call', arguments: { path: paths[0] } }, paths[0], null, 'tool'],
+    [{ type: 'mcp_tool_call', result: { content: [{ type: 'text', text: paths[1] }] } }, paths[1], null, 'tool'],
+  ]) {
+    for (const type of ['item.started', 'item.completed']) {
+      const [event] = codexAdapter.parseStreamLine(JSON.stringify({ type, item }), state).events;
+      assert.equal(event.kind, type === 'item.started' ? 'command' : 'command_output');
+      if (title) assert.equal(event.title, title);
+      assert.deepEqual(event.images, [{ path: file, name: path.basename(file), source }]);
+      if (item.type === 'image_view') assert.match(event.command, /^view_image .*input\.png$/);
+      if (item.type === 'image_generation') assert.equal(event.text, 'a tree');
+    }
+  }
+});
+
+test('DSH appends image instructions only to stdin and retains full read_image metadata', async () => {
+  const { dshAdapter } = await import('../dist/backends/dsh.js');
+  const { createAdapterStreamState } = await import('../dist/backends/base.js');
+  const file = 'workspace/art/first.png';
+  const input = { prompt: 'compare', image: [file, 'second.png'] };
+  const { stdinText, args } = dshAdapter.buildCommand(input, {});
+  assert.equal(stdinText, 'compare\n\n[Attached image files — call `read_image` on these paths before answering:]\n- ' + file + '\n- second.png');
+  assert.equal(input.prompt, 'compare');
+  assert.ok(!args.includes(file));
+  const state = createAdapterStreamState();
+  const parse = payload => dshAdapter.parseStreamLine(JSON.stringify({ callId: 'read1', ...payload }), state).events[0];
+  const ref = { path: file, name: 'first.png', source: 'tool' };
+  const call = parse({ type: 'tool_call', tool: 'read_image', input: { path: file } });
+  assert.equal(call.title, 'Read image');
+  assert.deepEqual(call.images, [ref]);
+  const output = parse({ type: 'tool_result', result: '<path>/art/first.png</path>\n<content>\nimage/png image, 32x24 px, 160 bytes\n</content>' });
+  assert.equal(output.kind, 'command_output');
+  assert.deepEqual(output.images, [{ ...ref, path: '/art/first.png', width: 32, height: 24, mime: 'image/png', bytes: 160 }]);
+  parse({ type: 'tool_call', tool: 'read_image', input: { file_path: file } });
+  assert.equal(parse({ type: 'tool_result', status: 'error', error: 'missing' }).images, undefined);
 });
 
 test('DSH effort uses the accepted levels for each known model', async () => {

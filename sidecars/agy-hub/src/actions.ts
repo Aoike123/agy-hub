@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { ALLOWED_REASONING_EFFORTS, ALLOWED_SANDBOXES } from '../../../dist/core/config.js';
 import { atomicWriteText } from '../../../dist/core/fs-atomic.js';
 import { makeRunId, readHistoryRuns, readHistorySnapshot, readPendingRun, readRunEvents } from '../../../dist/core/history.js';
+import { validateAttachmentImagePaths } from '../../../dist/core/media.js';
 import { assertSafeRunId } from '../../../dist/core/paths.js';
 import { cancelRun, prepareRunSetup } from '../../../dist/core/runner.js';
 import { resolveModernNodeAndNpm } from '../../../dist/core/runtimes.js';
@@ -139,8 +140,11 @@ export async function startDirectRun(
   body: Record<string, unknown>,
   launcher: DirectLauncher = launchDirect,
 ) {
-  const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
   const cd = typeof body.cd === 'string' ? body.cd.trim() : '';
+  const images = validateAttachmentImagePaths(dataDir, cd, body.images);
+  if (!images.ok) return images;
+  const prompt = (typeof body.prompt === 'string' && body.prompt.trim())
+    || (images.paths.length ? (body.lang === 'zh' ? '请查看附上的图片。' : 'Please inspect the attached images.') : '');
   if (!prompt) {
     return { ok: false, error: 'missing_prompt', message: 'Prompt cannot be empty.' } as const;
   }
@@ -155,6 +159,7 @@ export async function startDirectRun(
     run_id: makeRunId(),
     prompt,
     cd,
+    ...(images.paths.length ? { image: images.paths } : {}),
     backend: (fields.backend || 'auto') as DirectRequest['backend'],
     gateway_id: fields.gateway_id,
     responsibility_id: typeof body.responsibility_id === 'string' ? body.responsibility_id.trim() : '',
@@ -269,9 +274,16 @@ export async function followup(
 
   const note = [body.note, body.prompt].find((value): value is string => typeof value === 'string' && Boolean(value.trim()));
   let prompt = instructions[action];
+  let rawImages = body.images;
   if (action === 'retry') {
-    prompt = readRunEvents(dataDir, run.run_id).find((event) => event.kind === 'prompt')?.text || run.prompt_preview || prompt;
+    const original = readRunEvents(dataDir, run.run_id).find(event => event.kind === 'prompt');
+    prompt = original?.text || run.prompt_preview || prompt;
+    if (rawImages === undefined || (Array.isArray(rawImages) && !rawImages.length)) {
+      rawImages = original?.images?.map(image => image.path);
+    }
   }
+  const images = validateAttachmentImagePaths(dataDir, run.cd, rawImages);
+  if (!images.ok) return images;
   if (note) prompt = action === 'resume' ? note : prompt + '\n\n' + note;
 
   const effectiveBackend = (fields.backend || run.backend || 'auto') as DirectRequest['backend'];
@@ -280,6 +292,7 @@ export async function followup(
     run_id: makeRunId(),
     prompt,
     cd: run.cd,
+    ...(images.paths.length ? { image: images.paths } : {}),
     backend: effectiveBackend,
     gateway_id: effectiveGateway,
     ...(action !== 'retry' && effectiveBackend === 'dsh' && run.dsh_session_mode

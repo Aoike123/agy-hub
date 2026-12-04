@@ -238,7 +238,18 @@ export type StreamEventKind =
   | 'status'
   | string;
 
+export interface StreamImageRef {
+  path: string;
+  name?: string;
+  mime?: string;
+  width?: number;
+  height?: number;
+  bytes?: number;
+  source?: 'prompt' | 'tool' | 'generated';
+}
+
 export interface StreamEvent {
+  images?: StreamImageRef[];
   seq: number;
   ts: string;
   kind: StreamEventKind;
@@ -334,6 +345,7 @@ export interface HistoryRecord {
 }
 
 export interface DirectRequest {
+  image?: string[];
   codex_account_id?: string;
   run_id: string;
   prompt: string;

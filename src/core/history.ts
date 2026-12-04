@@ -30,6 +30,7 @@ import type {
   ResponseMode,
   RunStatus,
   StreamEvent,
+  StreamImageRef,
   UsageTotals,
 } from './types.js';
 
@@ -785,6 +786,24 @@ interface EventSnapshot {
 const eventCache = new Map<string, EventSnapshot>();
 const MAX_CACHED_STREAMS = 32;
 
+function normalizeEventImages(raw: unknown): StreamImageRef[] {
+  const images: StreamImageRef[] = [];
+  if (!Array.isArray(raw)) return images;
+  for (const value of raw) {
+    if (!value || typeof value.path !== 'string' || !value.path.trim()) continue;
+    const image: StreamImageRef = { path: value.path };
+    for (const key of ['name', 'mime'] as const) {
+      if (typeof value[key] === 'string' && value[key]) image[key] = value[key];
+    }
+    for (const key of ['width', 'height', 'bytes'] as const) {
+      if (Number.isSafeInteger(value[key]) && value[key] >= 0) image[key] = value[key];
+    }
+    if (['prompt', 'tool', 'generated'].includes(value.source)) image.source = value.source;
+    images.push(image);
+  }
+  return images;
+}
+
 function appendEventLines(snapshot: EventSnapshot, raw: string): void {
   const events = snapshot.events;
   let needsSort = false;
@@ -818,6 +837,7 @@ function appendEventLines(snapshot: EventSnapshot, raw: string): void {
     const ts = normalizeString(obj.ts, normalizeString(obj.timestamp));
     const text = normalizeString(obj.text);
     const rawType = normalizeString(obj.raw_type);
+    const images = normalizeEventImages(obj.images);
     const legacyWarning = kind === 'error' && rawType === 'item.completed:error' && isCodexFeatureWarning(text);
 
     events.push({
@@ -832,6 +852,7 @@ function appendEventLines(snapshot: EventSnapshot, raw: string): void {
       exit_code: typeof obj.exit_code === 'number' ? obj.exit_code : null,
       raw_type: rawType,
       ...(typeof obj.is_final_message === 'boolean' ? { is_final_message: obj.is_final_message } : {}),
+      ...(images.length ? { images } : {}),
     });
   }
 
@@ -1159,6 +1180,7 @@ export function computeStats(
 }
 
 export interface RunStartParams {
+  images?: StreamImageRef[];
   prompt: string;
   cd: string;
   source: string;
@@ -1329,11 +1351,13 @@ export class RunStreamRecorder {
       duration_ms: 0,
       title: 'Prompt',
       text: params.prompt,
+      images: params.images,
       raw_type: 'prompt',
     });
   }
 
   emitEvent(params: {
+    images?: StreamImageRef[];
     kind: string;
     phase_id?: string;
     duration_ms?: number;
@@ -1357,6 +1381,7 @@ export class RunStreamRecorder {
       exit_code: params.exit_code ?? null,
       raw_type: params.raw_type ?? params.kind,
       ...(params.is_final_message !== undefined ? { is_final_message: params.is_final_message } : {}),
+      ...(params.images?.length ? { images: params.images } : {}),
     };
     this.appendEventRecord(ev as unknown as Record<string, unknown>);
     return ev;

@@ -68,6 +68,7 @@ import {
   type GatewayProbeInput,
 } from '../../../dist/core/gateways.js';
 import { runDiff, runFiles } from '../../../dist/core/git.js';
+import { readAllowedImageAsDataUrl, saveUploadedImage } from '../../../dist/core/media.js';
 import {
   applyLiveness,
   buildSessionTree,
@@ -1356,6 +1357,28 @@ export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof im
       const run = readRunsWithPending(dataDir).find((item) => item.run_id === id);
       return run ? handler(run, dataDir) : failure(404, 'not_found', `Run not found: ${id}`);
     });
+
+  function mediaResponse(result: ReturnType<typeof saveUploadedImage | typeof readAllowedImageAsDataUrl>) {
+    const statuses = {
+      invalid_image: 400, path_not_allowed: 403, not_found: 404, image_too_large: 413,
+      unsupported_media_type: 415, write_failed: 500,
+    };
+    return jsonResponse(result, result.ok ? 200 : statuses[result.error]);
+  }
+
+  app.api('/api/media/upload', (data, ctx) =>
+    mediaResponse(saveUploadedImage(resolveDataDir(), mergePayload(data, ctx))), 'POST');
+
+  app.api('/api/media/image', (data) => {
+    const rawSrc = typeof data?.path === 'string' ? data.path : '';
+    if (!rawSrc.trim()) return failure(400, 'missing_path', 'Image path is required.');
+    if (data.runId) {
+      return withRun(data.runId, async (run, dataDir) => mediaResponse(readAllowedImageAsDataUrl({
+        dataDir, rawSrc, runCd: run.cd, events: readRunEvents(dataDir, run.run_id),
+      })));
+    }
+    return mediaResponse(readAllowedImageAsDataUrl({ dataDir: resolveDataDir(), rawSrc }));
+  }, 'GET');
 
   app.api('/api/runs/cancel', (data, ctx) => {
     const body = ctx?.body;

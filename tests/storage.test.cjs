@@ -89,6 +89,75 @@ test('history keeps append order for same-second turns and sorts mixed timestamp
   assert.deepEqual(computeStats(runs).recent_runs.map(turn => turn.run_id), ids.slice().reverse());
 });
 
+test('media distinguishes upload and display formats, checks byte limits and resolves cited files', async t => {
+  const { readAllowedImageAsDataUrl, saveUploadedImage, MAX_UPLOAD_IMAGE_BYTES, validateAttachmentImagePaths,
+    extractLocalMarkdownImagePaths } = await import('../dist/core/media.js');
+  const dir = fixture(t);
+  const cd = join(dir, 'work');
+  const outside = join(dir, 'outside');
+  mkdirSync(cd);
+  mkdirSync(outside);
+  for (const [ext, mime, hex, upload] of [
+    ['jpg', 'image/jpeg', 'ffd8ff', true], ['gif', 'image/gif', '474946383961', true],
+    ['webp', 'image/webp', '524946460000000057454250', true], ['bmp', 'image/bmp', '424d', false],
+    ['ico', 'image/x-icon', '00000100', false], ['svg', 'image/svg+xml', '3c7376672f3e', false],
+  ]) {
+    const path = join(cd, 'image.' + ext);
+    const data = Buffer.from(hex, 'hex');
+    writeFileSync(path, data);
+    const result = readAllowedImageAsDataUrl({ dataDir: dir, runCd: cd, rawSrc: path });
+    assert.equal(result.mime, mime);
+    assert.equal(result.data_url, 'data:' + mime + ';base64,' + data.toString('base64'));
+    assert.equal(saveUploadedImage(dir, { base64: data.toString('base64') }).ok, upload);
+    assert.equal(validateAttachmentImagePaths(dir, cd, [path]).ok, upload);
+  }
+  const svgPath = join(cd, 'image.svg');
+  for (const invalid of [Buffer.from([0xff, ...Buffer.from('<svg/>')]), Buffer.from('<svg/>\0'), Buffer.alloc(0)]) {
+    writeFileSync(svgPath, invalid);
+    assert.equal(readAllowedImageAsDataUrl({ dataDir: dir, runCd: cd, rawSrc: svgPath }).error, 'unsupported_media_type');
+  }
+  const bytes = Buffer.alloc(MAX_UPLOAD_IMAGE_BYTES, 0);
+  bytes.write('GIF89a');
+  assert.equal(saveUploadedImage(dir, { dataUrl: 'data:image/gif;base64,' + bytes.toString('base64') }).bytes, bytes.length);
+  const external = join(outside, 'extra.gif');
+  writeFileSync(external, Buffer.concat([bytes, Buffer.from([0])]));
+  const lookup = { dataDir: dir, runCd: cd, rawSrc: external, events: [{ kind: 'command', images: [{ path: external }] }] };
+  assert.equal(readAllowedImageAsDataUrl(lookup).error, 'image_too_large');
+  writeFileSync(external, 'GIF89a');
+  assert.equal(readAllowedImageAsDataUrl(lookup).mime, 'image/gif');
+  await t.test('a directory link cannot authorize an external image', t => {
+    try {
+      require('node:fs').symlinkSync(outside, join(cd, 'linked'), 'junction');
+    } catch (err) {
+      if (err.code === 'EPERM' && process.platform === 'win32') return t.skip('Windows denied junction creation');
+      throw err;
+    }
+    assert.equal(readAllowedImageAsDataUrl({ dataDir: dir, runCd: cd, rawSrc: 'linked/extra.gif' }).error, 'path_not_allowed');
+  });
+  assert.deepEqual(extractLocalMarkdownImagePaths(
+    '![](<a b.png>) ![](sub/a(1).png "title") ![](https://host/img.jpg) ![](data:image/png;base64,xxx)'
+  ), ['a b.png', 'sub/a(1).png']);
+});
+
+test('image references round-trip through prompt and tool history alongside legacy events', async t => {
+  const { RunStreamRecorder, readRunEvents } = await import('../dist/core/history.js');
+  const dir = fixture(t);
+  const recorder = new RunStreamRecorder({ dataDir: dir, runId: 'images' });
+  const prompt = { path: 'original.png', name: 'original.png', source: 'prompt' };
+  const tool = { path: 'preview.png', source: 'tool', width: 2, height: 3, mime: 'image/png', bytes: 40 };
+  try {
+    recorder.start({ prompt: 'inspect', cd: dir, images: [prompt] });
+    recorder.emitEvent({ kind: 'command_output', images: [tool] });
+    recorder.emitEvent({ kind: 'message', images: [] });
+    recorder.emitEvent({ kind: 'message', text: 'legacy' });
+  } finally {
+    recorder.close();
+  }
+  const events = readRunEvents(dir, 'images');
+  assert.deepEqual(events.map(ev => ev.images), [[prompt], [tool], undefined, undefined]);
+  assert.ok(events.slice(2).every(ev => !Object.hasOwn(ev, 'images')));
+});
+
 test('finalization publishes the exact Markdown before terminal history, including on retry', async (t) => {
   const { RunStreamRecorder, readHistoryRuns } = await import('../dist/core/history.js');
   const { getRunFinalOutputPath } = await import('../dist/core/paths.js');
