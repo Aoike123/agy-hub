@@ -1,6 +1,6 @@
 import { compareModelSlugs, esc } from '../api.js';
 import { fmtEffort, fmtSandbox, type Translator } from '../i18n.js';
-import { CHEV_DOWN_SVG, CROSS_SVG, GRIP_SVG, SWAP_SVG } from '../icons.js';
+import { CHECK_SVG, CHEV_DOWN_SVG, CROSS_SVG, GRIP_SVG, SWAP_SVG } from '../icons.js';
 import {
   SANDBOX_MODES,
   type AppState,
@@ -1070,6 +1070,22 @@ function formatChainBadgeHtml(
   return '';
 }
 
+function renderRoleCheckHtml(opts: {
+  action: 'resp-toggle-rule' | 'resp-toggle-group';
+  checked: boolean;
+  disabled: boolean;
+  ariaLabel: string;
+  ruleId?: string;
+  groupId?: string;
+}): string {
+  const idAttr = opts.ruleId
+    ? `data-rule-id="${esc(opts.ruleId)}"`
+    : opts.groupId
+      ? `data-group-id="${esc(opts.groupId)}"`
+      : '';
+  return `<button type="button" class="role-check" role="checkbox" aria-checked="${opts.checked}" data-action="${opts.action}" ${idAttr}${opts.disabled ? ' disabled' : ''} aria-label="${esc(opts.ariaLabel)}">${opts.checked ? CHECK_SVG : ''}</button>`;
+}
+
 function renderRoleSwitchHtml(opts: {
   action: 'resp-toggle-rule' | 'resp-toggle-group';
   checked: boolean;
@@ -1176,7 +1192,7 @@ function renderSingleRoleUnit(
 
   const chain = chainStates.get(rule.id);
   const chainBadgeHtml = formatChainBadgeHtml(rule, chain, t);
-  const toggleEl = renderRoleSwitchHtml({
+  const toggleEl = renderRoleCheckHtml({
     action: 'resp-toggle-rule',
     checked: rule.enabled,
     disabled: state.respSaving || !canDisable,
@@ -1184,7 +1200,7 @@ function renderSingleRoleUnit(
     ruleId: rule.id,
   });
   const wrappedToggle = !canDisable
-    ? `<span class="hub-tip-wrap is-tip-r" data-tip="${esc(t('laneAgyKeepOne'))}">${toggleEl}</span>`
+    ? `<span class="hub-tip-wrap is-tip-l" data-tip="${esc(t('laneAgyKeepOne'))}">${toggleEl}</span>`
     : toggleEl;
 
   const routeText = formatSubagentRouteDetail(rule, state, t, {
@@ -1209,12 +1225,12 @@ function renderSingleRoleUnit(
     `<div class="${unitCls}" draggable="${canDrag && !state.respSaving ? 'true' : 'false'}" data-drag-unit="${esc(unitKey)}" data-testid="resp-rule-${esc(rule.id)}">`,
     '  <div class="role-unit-head">',
     `    <span class="lane-grip${canDrag ? '' : ' is-locked'}" aria-hidden="true">${GRIP_SVG}</span>`,
+    `    ${wrappedToggle}`,
     `    <button type="button" class="role-main-btn" data-action="resp-edit-rule" data-rule-id="${esc(rule.id)}"${state.respSaving ? ' disabled' : ''}>`,
     `      <span class="role-name-wrap"><span class="lane-item-name ellipsis">${esc(rule.name)}</span>${isReadOnly ? `<span class="role-ro-tag">${esc(t('respReadOnlyTag'))}</span>` : ''}</span>`,
     `      <span class="role-single-trail">${chainBadgeHtml}<span class="role-route-summary"><span class="conc-dot ${routeDotClass(rule)}" aria-hidden="true"></span><span class="ellipsis">${esc(routeText)}</span></span></span>`,
     '    </button>',
     (makeGroupBtn || delBtn) ? `    <div class="role-hover-acts">${makeGroupBtn}${delBtn}</div>` : '',
-    `    ${wrappedToggle}`,
     '  </div>',
     '</div>',
   ].filter(Boolean).join('\n');
@@ -1450,7 +1466,7 @@ export function renderRolesPane(state: AppState, t: Translator): string {
       showRowReadOnly: !allReadOnly,
     })).join('\n');
 
-    const groupSwitchHtml = renderRoleSwitchHtml({
+    const groupCheckHtml = renderRoleCheckHtml({
       action: 'resp-toggle-group',
       checked: anyEnabled,
       disabled: state.respSaving,
@@ -1462,9 +1478,9 @@ export function renderRolesPane(state: AppState, t: Translator): string {
       `<div class="role-unit is-group${anyEnabled ? '' : ' is-disabled'}" draggable="${!state.respSaving ? 'true' : 'false'}" data-drag-unit="${esc(unit.key)}" data-group-card="${esc(g)}" data-testid="resp-group-${esc(g)}">`,
       '  <div class="role-unit-head">',
       `    <span class="lane-grip" aria-hidden="true">${GRIP_SVG}</span>`,
+      `    ${groupCheckHtml}`,
       `    <span class="role-name-wrap"><span class="lane-item-name ellipsis">${esc(title)}</span>${allReadOnly ? `<span class="role-ro-tag">${esc(t('respReadOnlyTag'))}</span>` : ''}</span>`,
       `    <div class="role-hover-acts"><button type="button" class="quiet-btn role-add-sub-btn" data-action="resp-add-backup" data-group-id="${esc(g)}" data-testid="resp-add-backup-${esc(g)}" aria-label="${esc(t('respMakeGroupBtn'))}" title="${esc(t('respMakeGroupBtn'))}"${state.respSaving ? ' disabled' : ''}>+</button></div>`,
-      `    ${groupSwitchHtml}`,
       '  </div>',
       (list.length > 0 || addingInGroup) ? '  <div class="role-sub-list">' : '',
       list.length > 0 ? subRowsHtml : '',

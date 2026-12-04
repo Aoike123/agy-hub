@@ -5216,6 +5216,41 @@ select, option {
   opacity: 0.18;
   cursor: not-allowed;
 }
+.role-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  padding: 0;
+  flex: none;
+  border-radius: 3.5px;
+  border: 1px solid color-mix(in srgb, var(--fg) 26%, var(--line));
+  background: transparent;
+  color: #fff;
+  cursor: pointer;
+  transition: background-color .14s var(--ease), border-color .14s var(--ease), opacity .14s var(--ease);
+}
+.role-check svg {
+  width: 10px;
+  height: 10px;
+  flex: none;
+}
+.role-check:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+.role-check[aria-checked="true"] {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+.role-check:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 65%, transparent);
+  outline-offset: 2px;
+}
+.role-check:disabled {
+  opacity: 0.34;
+  cursor: not-allowed;
+}
 .role-name-wrap {
   display: inline-flex;
   align-items: baseline;
@@ -5290,38 +5325,23 @@ select, option {
   background: color-mix(in srgb, var(--raise) 75%, transparent);
 }
 .role-sub-row.is-disabled {
-  opacity: 0.56;
+  opacity: 0.44;
 }
 .role-sub-row.is-unavailable {
-  opacity: 0.72;
+  opacity: 0.65;
 }
+.role-sub-row.is-lit,
 .role-sub-row.is-priority-hit {
-  background: color-mix(in srgb, var(--accent) 6%, transparent);
+  background: color-mix(in srgb, var(--accent) 7%, transparent);
 }
 .role-sub-row.is-lit .role-model-cell {
-  color: color-mix(in srgb, var(--fg) 76%, var(--dim));
+  color: color-mix(in srgb, var(--fg) 80%, var(--dim));
 }
-.role-sub-row.is-standby .lane-grip,
-.role-sub-row.is-standby .role-rank-num,
-.role-sub-row.is-standby .role-sub-btn {
-  opacity: 0.44;
-  transition: opacity .14s var(--ease);
+.role-sub-row.is-standby {
+  opacity: 0.42;
 }
-.role-sub-row.is-standby:hover .lane-grip,
-.role-sub-row.is-standby:hover .role-rank-num,
-.role-sub-row.is-standby:hover .role-sub-btn {
-  opacity: 0.86;
-}
-.role-sub-row.is-standby .role-switch[aria-checked="true"] .switch-track,
-.role-sub-row.is-unavailable .role-switch[aria-checked="true"] .switch-track {
-  background: color-mix(in srgb, var(--fg) 22%, var(--empty));
-}
-.role-sub-row.is-standby .role-switch[aria-checked="true"] .switch-track::after,
-.role-sub-row.is-unavailable .role-switch[aria-checked="true"] .switch-track::after {
-  opacity: 0.68;
-}
-.role-sub-row.is-standby:hover .role-switch[aria-checked="true"] .switch-track {
-  background: color-mix(in srgb, var(--accent) 55%, var(--empty));
+.role-sub-row.is-standby:hover {
+  opacity: 0.88;
 }
 .role-rank-num {
   text-align: center;
