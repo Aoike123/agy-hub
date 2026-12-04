@@ -109,7 +109,10 @@ async function fixture(t) {
       switch (method) {
         case 'Target.createTarget': {
           assert.equal(params.url, 'about:blank');
-          assert.equal(params.background, true);
+          assert.equal(params.background, false);
+          assert.equal(params.newWindow, true);
+          assert.equal(params.width, 1280);
+          assert.equal(params.height, 800);
           const targetId = 'target-' + (++nextTarget);
           targets.set(targetId, 'cdp-' + targetId);
           reply({ targetId });
@@ -289,11 +292,15 @@ test('Stop locks agent mutations including pending history lookup, human input a
   finishHistory(history);
   assert.equal((await back).ok, false);
   const before = f.commands.length;
-  assert.equal((await m.dispatchInput(id, { type: 'keyDown' })).ok, false);
-  assert.equal((await m.navigate(id, { action: 'reload' })).ok, false);
+  const paused = { ok: false, error: 'Agent control is paused: human_takeover' };
+  for (const actor of [undefined, 'agent']) {
+    assert.deepEqual(await m.dispatchInput(id, { type: 'keyDown' }, actor), paused);
+    assert.deepEqual(await m.navigate(id, { action: 'reload' }, actor), paused);
+  }
   assert.equal(m.updateCursor(id, { x: 0, y: 0, label: 'pause', action: 'thinking' }).ok, false);
   assert.equal(f.commands.length, before);
   assert.ok((await m.dispatchInput(id, { type: 'keyDown', key: 'Tab' }, 'human')).ok);
+  assert.ok((await m.navigate(id, { action: 'reload' }, 'human')).ok);
   assert.ok((await m.dispatchInput(b.session_id, { type: 'mouseMove' })).ok);
   assert.equal((await m.resumeAgent(id)).session.mode, 'agent');
   assert.ok((await m.dispatchInput(id, { type: 'keyUp', key: 'a' })).ok);
@@ -362,7 +369,7 @@ test('owned Chrome launches once, reads its debug endpoint from stderr and exits
     assert.equal(command, env.CHROME_PATH);
     assert.equal(options.env, env);
     assert.equal(options.windowsHide, true);
-    for (const flag of ['--headless=new', '--remote-debugging-port=0', '--user-data-dir=' + path.join(f.root, 'browser-profile'),
+    for (const flag of ['--headless=new', '--window-size=1280,800', '--remote-debugging-port=0', '--user-data-dir=' + path.join(f.root, 'browser-profile'),
       '--no-first-run', '--no-default-browser-check']) assert.ok(args.includes(flag), flag);
     const child = new EventEmitter();
     child.stderr = new PassThrough();

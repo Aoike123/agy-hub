@@ -1669,6 +1669,49 @@ test('DSH UI surfaces: engine-neutral composers/config/rules, browser stream & a
   assert.match(noShotHtml, /browser-card-compact-steps/);
   assert.doesNotMatch(noShotHtml, /browser-card-viewport/);
 
+  // Tier 2 Live Built-in Browser Viewport: Live Cursor, Red Stop Takeover, Toolbar & Sign-in Handoff
+  const liveAgentState = {
+    ...baseState,
+    browserSessions: {
+      'bs-1': {
+        session_id: 'bs-1',
+        run_id: 'dsh-ui-1',
+        target_id: 'tgt-1',
+        url: 'https://example.com/login',
+        title: 'Example Login',
+        mode: 'agent',
+        loading: true,
+        cursor: { x: 640, y: 400, action: 'thinking', label: '', thinking: true, ts: '2026-12-04T10:00:00Z' },
+        latest_frame: { data_base64: 'AAAA', mime: 'image/jpeg', width: 1280, height: 800, ts: '2026-12-04T10:00:00Z' },
+        updated_at: '2026-12-04T10:00:00Z',
+      },
+    },
+  };
+  const liveAgentHtml = buildDetailStreamItems(liveAgentState, t).items.map((i) => i.html).join('\n');
+  assert.match(liveAgentHtml, /data-testid="browser-stop-btn"/);
+  assert.match(liveAgentHtml, /data-testid="browser-live-cursor"/);
+  assert.match(liveAgentHtml, /思考中…/);
+
+  const takeoverHtml = buildDetailStreamItems({
+    ...liveAgentState,
+    browserSessions: {
+      'bs-1': { ...liveAgentState.browserSessions['bs-1'], mode: 'human_takeover' },
+    },
+  }, t).items.map((i) => i.html).join('\n');
+  assert.match(takeoverHtml, /data-testid="browser-takeover-banner"/);
+  assert.match(takeoverHtml, /data-testid="browser-toolbar"/);
+  assert.match(takeoverHtml, /data-testid="browser-resume-btn"/);
+
+  const handoffHtml = buildDetailStreamItems({
+    ...liveAgentState,
+    browserSessions: {
+      'bs-1': { ...liveAgentState.browserSessions['bs-1'], mode: 'paused_handoff', handoff_reason: 'Please complete 2FA sign-in' },
+    },
+  }, t).items.map((i) => i.html).join('\n');
+  assert.match(handoffHtml, /data-testid="browser-handoff-banner"/);
+  assert.match(handoffHtml, /Please complete 2FA sign-in/);
+  assert.match(handoffHtml, /data-testid="browser-resume-btn"/);
+
   const treeHtml = renderSessionTree(baseState, t);
   assert.match(treeHtml, /data-testid="session-approval-badge"/);
   const stripHtml = renderStatusStrip(baseState, t);

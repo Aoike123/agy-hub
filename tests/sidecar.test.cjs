@@ -216,9 +216,9 @@ test('browser routes delegate controls and cancel the session owner only on succ
   assert.deepEqual((await get('browser/sessions', { run_id: 'run-2' })).sessions, [other]);
   const input = { type: 'mouseDown', x: 12, y: 34, button: 'left' };
   assert.deepEqual(await post('browser/input', { ...tab, ...input }), { ok: true });
-  assert.deepEqual(browserController.dispatchInput.mock.calls[0].arguments, [tab.session_id, input]);
+  assert.deepEqual(browserController.dispatchInput.mock.calls[0].arguments, [tab.session_id, input, 'human']);
   assert.deepEqual(await post('browser/navigate', { ...tab, action: 'reload' }), { ok: true, session });
-  assert.deepEqual(browserController.navigate.mock.calls[0].arguments, [tab.session_id, { action: 'reload' }]);
+  assert.deepEqual(browserController.navigate.mock.calls[0].arguments, [tab.session_id, { action: 'reload' }, 'human']);
   const navigation = await routes.get('POST /api/browser/navigate')({ ...tab, action: 'goto', url: 'https://example.test' });
   assert.equal(navigation.status, 400);
   assert.deepEqual(navigation.body, blocked);

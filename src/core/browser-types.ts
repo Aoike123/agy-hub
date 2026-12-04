@@ -1,4 +1,5 @@
 export type BrowserSessionMode = 'agent' | 'human_takeover' | 'paused_handoff';
+export type BrowserActor = 'agent' | 'human';
 
 export type BrowserCursorAction = 'move' | 'click' | 'type' | 'scroll' | 'thinking';
 
@@ -83,10 +84,11 @@ export interface BrowserSessionController {
     sessionId: string,
     listener: (ev: { type: BrowserStreamEventType; data: unknown }) => void,
   ): () => void;
-  dispatchInput(sessionId: string, payload: BrowserInputPayload): Promise<{ ok: boolean; error?: string }>;
+  dispatchInput(sessionId: string, payload: BrowserInputPayload, actor?: BrowserActor): Promise<{ ok: boolean; error?: string }>;
   navigate(
     sessionId: string,
     payload: BrowserNavigatePayload,
+    actor?: BrowserActor,
   ): Promise<{ ok: boolean; session?: BrowserTabSnapshot; decision?: BrowserGuardrailDecision; error?: string }>;
   takeOver(sessionId: string): Promise<{ ok: boolean; session?: BrowserTabSnapshot; error?: string }>;
   resumeAgent(sessionId: string): Promise<{ ok: boolean; session?: BrowserTabSnapshot; error?: string }>;

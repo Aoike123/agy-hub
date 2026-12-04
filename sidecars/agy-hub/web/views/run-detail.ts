@@ -57,6 +57,7 @@ import {
   type StreamImageRef,
   type WorkedBlock,
 } from '../types.js';
+import { findLiveBrowserSession, renderLiveBrowserViewportHtml } from './browser-pane.js';
 import { resolveConversationDisplay } from './run-tree.js';
 import { collectReadyModelSlots, type TreeSlotOption } from './responsibilities.js';
 import { collectModelOptions } from './status-strip.js';
@@ -164,6 +165,7 @@ interface MergedCommandEvent {
   agent_id?: string;
   parent_agent_id?: string;
   agent_title?: string;
+  browser_session_id?: string;
 }
 
 type BlockDisplayItem =
@@ -619,6 +621,7 @@ function mergeBlockEvents(events: StreamEvent[]): BlockDisplayItem[] {
         ...(ev.agent_id ? { agent_id: ev.agent_id } : {}),
         ...(ev.parent_agent_id ? { parent_agent_id: ev.parent_agent_id } : {}),
         ...(ev.agent_title ? { agent_title: ev.agent_title } : {}),
+        ...(ev.browser_session_id ? { browser_session_id: ev.browser_session_id } : {}),
       };
       out.push(entry);
       enqueuePending(entry);
@@ -637,6 +640,7 @@ function mergeBlockEvents(events: StreamEvent[]): BlockDisplayItem[] {
         if (!target.agent_id && ev.agent_id) target.agent_id = ev.agent_id;
         if (!target.parent_agent_id && ev.parent_agent_id) target.parent_agent_id = ev.parent_agent_id;
         if (!target.agent_title && ev.agent_title) target.agent_title = ev.agent_title;
+        if (!target.browser_session_id && ev.browser_session_id) target.browser_session_id = ev.browser_session_id;
         if (Array.isArray(ev.images) && ev.images.length > 0) {
           target.images = dedupStreamImages([target.images, ev.images]);
         }
@@ -655,6 +659,7 @@ function mergeBlockEvents(events: StreamEvent[]): BlockDisplayItem[] {
           ...(ev.agent_id ? { agent_id: ev.agent_id } : {}),
           ...(ev.parent_agent_id ? { parent_agent_id: ev.parent_agent_id } : {}),
           ...(ev.agent_title ? { agent_title: ev.agent_title } : {}),
+          ...(ev.browser_session_id ? { browser_session_id: ev.browser_session_id } : {}),
         });
       }
       continue;
@@ -906,7 +911,9 @@ function renderBrowserCardHtml(
 ): string {
   const cardKey = `bc:${runId}:${group[0].seq}`;
   const drawerKey = `bcd:${runId}:${group[0].seq}`;
-  const fullUrl = extractBrowserUrl(group);
+  const sessionIdHint = group.map((i) => i.browser_session_id).find((s) => Boolean(s));
+  const liveSession = findLiveBrowserSession(state, runId, sessionIdHint);
+  const fullUrl = liveSession?.url || extractBrowserUrl(group);
   const urlDisplay = fullUrl ? fullUrl.replace(/^https?:\/\//i, '') : t('toolCatBrowser');
 
   const frames: Array<{ img: StreamImageRef; stepIdx: number; label: string; durMs: number }> = [];
@@ -934,8 +941,13 @@ function renderBrowserCardHtml(
     return { item, desc, idx };
   });
 
-  const isCardActive = isRunning && doneCount < group.length;
+  const isCardActive = Boolean(liveSession?.mode === 'agent' && (isRunning || liveSession?.loading))
+    || (isRunning && doneCount < group.length);
   const hasShots = frames.length > 0;
+  const hasVisualViewport = Boolean(liveSession) || hasShots;
+  const isInteractiveOpen = Boolean(
+    liveSession && (state.browserInteractiveKeys?.has(cardKey) || liveSession.mode !== 'agent'),
+  );
   const storedIdx = state.browserCardFrames?.[cardKey];
   const frameIdx = hasShots
     ? Math.max(0, Math.min(typeof storedIdx === 'number' ? storedIdx : frames.length - 1, frames.length - 1))
@@ -943,22 +955,30 @@ function renderBrowserCardHtml(
   const vpCollapsed = Boolean(state.browserCardCollapsed?.has(cardKey));
   const durStr = totalDur > 0 ? fmtDuration(totalDur, state.lang) : '';
 
-  const statusHtml = isCardActive
-    ? `<span class="browser-status-live"><span class="tool-run-dot" aria-hidden="true"></span><span>${esc(t('browserActive'))}</span></span>`
-    : failedCount > 0
-      ? `<span class="exit-pill is-err">${esc(t('toolGroupFailed', failedCount))}</span>`
-      : `<span class="browser-status-done">${CHECK_SVG}<span>${esc(t('browserStepsSummary', group.length, durStr))}</span></span>`;
+  const statusHtml = liveSession?.mode === 'paused_handoff'
+    ? `<span class="browser-status-warn">${esc(t('browserHandoffBanner'))}</span>`
+    : liveSession?.mode === 'human_takeover'
+      ? `<span class="browser-status-live">${esc(t('browserResumeAi'))}</span>`
+      : isCardActive
+        ? `<span class="browser-status-live"><span class="tool-run-dot" aria-hidden="true"></span><span>${esc(t('browserActive'))}</span></span>`
+        : failedCount > 0
+          ? `<span class="exit-pill is-err">${esc(t('toolGroupFailed', failedCount))}</span>`
+          : `<span class="browser-status-done">${CHECK_SVG}<span>${esc(t('browserStepsSummary', group.length, durStr))}</span></span>`;
 
   const copyBtnHtml = fullUrl
     ? `<button type="button" class="mini-copy-btn browser-url-copy" data-copy-text="${esc(fullUrl)}" data-copy-key="url:${esc(cardKey)}" data-copied="${state.copiedKey === `url:${cardKey}`}" title="${esc(t('copyCmd'))}" aria-label="${esc(t('copyCmd'))}">${COPY_SVG}</button>`
     : '';
 
   const frameSpecs = frames.map((f) => ({ path: f.img.path, alt: f.label }));
-  const mediaActsHtml = hasShots
+  const liveInteractBtn = liveSession
+    ? `<button type="button" class="quiet-btn browser-mode-btn" data-action="toggle-browser-interactive" data-browser-card-key="${esc(cardKey)}" aria-pressed="${isInteractiveOpen}">${esc(isInteractiveOpen ? t('browserInteractiveClose') : t('browserInteractiveOpen'))}</button>`
+    : '';
+  const mediaActsHtml = hasVisualViewport
     ? [
-        `<button type="button" class="icon-btn browser-act-btn" data-action="open-browser-lightbox" data-browser-card-key="${esc(cardKey)}" data-run-id="${esc(runId)}" data-browser-frames="${esc(JSON.stringify(frameSpecs))}" data-frame-index="${frameIdx}" title="${esc(t('expandPrompt'))}" aria-label="${esc(t('expandPrompt'))}">${EXPAND_SVG}</button>`,
+        liveInteractBtn,
+        hasShots ? `<button type="button" class="icon-btn browser-act-btn" data-action="open-browser-lightbox" data-browser-card-key="${esc(cardKey)}" data-run-id="${esc(runId)}" data-browser-frames="${esc(JSON.stringify(frameSpecs))}" data-frame-index="${frameIdx}" title="${esc(t('expandPrompt'))}" aria-label="${esc(t('expandPrompt'))}">${EXPAND_SVG}</button>` : '',
         `<button type="button" class="icon-btn browser-act-btn${vpCollapsed ? ' is-collapsed' : ''}" data-action="toggle-browser-viewport" data-browser-card-key="${esc(cardKey)}" aria-expanded="${!vpCollapsed}" title="${esc(vpCollapsed ? t('browserViewportShow') : t('browserViewportHide'))}" aria-label="${esc(vpCollapsed ? t('browserViewportShow') : t('browserViewportHide'))}">${CHEV_SVG}</button>`,
-      ].join('')
+      ].filter(Boolean).join('')
     : '';
 
   const topHtml = [
@@ -974,21 +994,34 @@ function renderBrowserCardHtml(
   ].filter(Boolean).join('\n');
 
   const activeFrame = hasShots ? frames[frameIdx] : undefined;
-  const viewportHtml = (hasShots && !vpCollapsed && activeFrame)
+  const viewportHtml = liveSession && !vpCollapsed
     ? [
-        `<div class="browser-card-viewport" data-run-id="${esc(runId)}" data-browser-live-slot="${esc(cardKey)}">`,
-        renderBrowserViewportImageHtml(runId, activeFrame.img, activeFrame.label, cardKey, t),
-        '  <div class="browser-vp-overlay">',
-        `    <span class="browser-vp-step mono ellipsis">${esc(activeFrame.label)}${activeFrame.durMs > 0 ? ` · ${esc(fmtDuration(activeFrame.durMs, state.lang))}` : ''}</span>`,
-        '    <div class="browser-vp-pager num">',
-        `      <button type="button" class="browser-pg-btn" data-action="browser-card-frame" data-browser-card-key="${esc(cardKey)}" data-frame-count="${frames.length}" data-dir="-1" aria-label="${esc(t('lightboxPrev'))}">‹</button>`,
-        `      <span data-testid="browser-card-counter">${frameIdx + 1}/${frames.length}</span>`,
-        `      <button type="button" class="browser-pg-btn" data-action="browser-card-frame" data-browser-card-key="${esc(cardKey)}" data-frame-count="${frames.length}" data-dir="1" aria-label="${esc(t('lightboxNext'))}">›</button>`,
-        '    </div>',
-        '  </div>',
+        `<div class="browser-card-viewport is-live" data-run-id="${esc(runId)}" data-browser-live-slot="${esc(cardKey)}" data-browser-session-id="${esc(liveSession.session_id)}">`,
+        renderLiveBrowserViewportHtml({
+          runId,
+          cardKey,
+          session: liveSession,
+          interactive: isInteractiveOpen,
+          urlDraft: state.browserUrlDrafts?.[liveSession.session_id],
+          t,
+        }),
         '</div>',
       ].join('\n')
-    : '';
+    : (hasShots && !vpCollapsed && activeFrame)
+      ? [
+          `<div class="browser-card-viewport" data-run-id="${esc(runId)}" data-browser-live-slot="${esc(cardKey)}">`,
+          renderBrowserViewportImageHtml(runId, activeFrame.img, activeFrame.label, cardKey, t),
+          '  <div class="browser-vp-overlay">',
+          `    <span class="browser-vp-step mono ellipsis">${esc(activeFrame.label)}${activeFrame.durMs > 0 ? ` · ${esc(fmtDuration(activeFrame.durMs, state.lang))}` : ''}</span>`,
+          '    <div class="browser-vp-pager num">',
+          `      <button type="button" class="browser-pg-btn" data-action="browser-card-frame" data-browser-card-key="${esc(cardKey)}" data-frame-count="${frames.length}" data-dir="-1" aria-label="${esc(t('lightboxPrev'))}">‹</button>`,
+          `      <span data-testid="browser-card-counter">${frameIdx + 1}/${frames.length}</span>`,
+          `      <button type="button" class="browser-pg-btn" data-action="browser-card-frame" data-browser-card-key="${esc(cardKey)}" data-frame-count="${frames.length}" data-dir="1" aria-label="${esc(t('lightboxNext'))}">›</button>`,
+          '    </div>',
+          '  </div>',
+          '</div>',
+        ].join('\n')
+      : '';
 
   const stepRowsHtml = steps.map(({ item, desc, idx }) => {
     const fIdx = stepFrameIndex.get(idx);
@@ -1007,7 +1040,7 @@ function renderBrowserCardHtml(
     return `<div class="browser-step-row"><span class="browser-step-l">${icon}<span class="mono ellipsis">${esc(desc.label)}</span></span>${dur}</div>`;
   }).join('\n');
 
-  const footerHtml = hasShots
+  const footerHtml = hasVisualViewport
     ? [
         `<details class="browser-card-drawer" ${detailsAttrs(drawerKey, state, false)}>`,
         `  <summary class="browser-drawer-sum">${CHEV_SVG}<span>${esc(t('browserStepsDrawer', group.length))}${vpCollapsed ? ` · ${esc(t('browserViewportHiddenNote'))}` : ''}</span>${durStr ? `<span class="dim num">${esc(durStr)}</span>` : ''}</summary>`,

@@ -22,7 +22,7 @@
 | :--- | :--- | :--- | :--- |
 | 提示词附图上传 / 粘贴 | 支持传入本地图片路径 | 按网关视觉模型清单支持传入 | ✅ 已拉齐（发送框统一 `+` 入口与删除按钮） |
 | 读图 / 生图内联展示与 Lightbox | 解析 `image_view`、`image_generation` | 解析 `read_image`、附件引用 | ✅ 通用缩略图与 Lightbox 已拉齐 |
-| MCP 截图自动入流与清理展示 | 目前仅解析文本显式本地路径；MCP `image` base64 块尚未自动落盘 | 已通过 `dsh-stream-tap` 提取 `imageHostPath` | ⚠️ **待修 + 待补**：不永久囤积历史截图（避免单会话磁盘膨胀）；① 前端将 `not_found` 的已清理截图温和展示为「图片已清理」而非破图；② 补齐 Codex MCP 返回 base64 图片写入当前运行临时目录入流 |
+| MCP 截图自动入流与清理展示 | ✅ 已补齐 `mcp_tool_call` base64 图片写入运行临时目录入流 | ✅ 通过 `dsh-stream-tap` 提取 `imageHostPath` | ✅ 已拉齐（不永久囤积历史截图；临时图被清理后前端温和展示 `.media-img-cleaned`「图片已清理」占位，零裂图） |
 
 ---
 
@@ -30,10 +30,10 @@
 
 | 能力项 | Codex 现状 | DSH 现状 | 统一目标 / 待补齐项 |
 | :--- | :--- | :--- | :--- |
-| 原生隔离无头 Chrome MCP | ❌ 未默认注入（依赖宿主外部配置） | ✅ 可写沙箱默认开启 `chrome-devtools-mcp`，只读禁用 | ⚠️ **待补 Codex**：可写模式下通过 `-c mcp_servers.chrome...` 自动接入同一套托管无头 `chrome-devtools-mcp`（只读同样禁用） |
-| 浏览器动作流事件解析 | ❌ 仅解析含本地图片路径的 `mcp_tool_call`；打开页面、点击、快照、脚本均未入流 | ✅ 格式化为 `Browse <url>`、`Screenshot`、`Snapshot page`、`Browser · <action>` | ⚠️ **待补 Codex**：补齐全部 `mcp_tool_call`（含 `mcp__chrome__*` 动作统一格式化）映射到 `StreamEvent` |
-| 联网搜索 / 网页抓取 | ❌ Codex 原生 `web_search` 未解析进 `StreamEvent` | ✅ 支持 `web_fetch` 与官方 Key 下的 `web_search` | ⚠️ **待补 Codex**：解析 Codex 原生 `web_search` 事件入流 |
-| 对话流「全宽迷你浏览器卡」+ 档位 2 内置浏览器 | 无实时视口与接管交互 | 仅工具行与静态图 | 🎨 **按第 7 章定稿落地（双引擎共用）** |
+| 原生隔离无头 Chrome MCP | ✅ 可写沙箱通过 `-c mcp_servers.chrome.*` 自动接入（只读禁用） | ✅ 可写沙箱默认开启 `chrome-devtools-mcp`（只读禁用） | ✅ 已拉齐（共享 `src/backends/chrome-mcp.ts`，支持 `AGY_HUB_BROWSER_URL` 接入托管 Chrome 或回退独立 `--headless --isolated`） |
+| 浏览器动作流事件解析 | ✅ 全量 `mcp_tool_call`（`Browse` / `Screenshot` / `Snapshot page` / `Browser · <action>`）已入流 | ✅ 格式化为 `Browse <url>`、`Screenshot`、`Snapshot page`、`Browser · <action>` | ✅ 已拉齐 |
+| 联网搜索 / 网页抓取 | ✅ 已解析原生 `web_search` 事件入流 | ✅ 支持 `web_fetch` 与官方 Key 下的 `web_search` | ✅ 已拉齐 |
+| 对话流「全宽迷你浏览器卡」+ 档位 2 内置浏览器 | ✅ 统一接入 `browser-card` + `browser-pane` | ✅ 统一接入 `browser-card` + `browser-pane` | ✅ **已按第 7 章落地（双引擎共用）** |
 
 ---
 
@@ -42,8 +42,8 @@
 | 能力项 | Codex 现状 | DSH 现状 | 统一目标 / 待补齐项 |
 | :--- | :--- | :--- | :--- |
 | 底层子代理派生与协同 | ✅ CLI 原生支持 `collab_tool_call` | ✅ 支持 `subagent` / `subagent_fork` | ✅ 底层均具备 |
-| 子代理事件归一化 | ❌ `codex.ts` 未解析 `collab_tool_call` | ✅ `dsh-stream-tap.ts` 上报 `agent_id` / `parent_agent_id` | ⚠️ **待补 Codex**：解析 `collab_tool_call`（`spawn_agent` / `wait` / `close_agent` 等）映射到统一 `agent_id`、`parent_agent_id`、`agent_title` |
-| 对话流「内联子代理任务卡片」 | 无卡片显示 | 同时混在主时间线里 + 底部旧版 `subagent-tree` 统计框 | 🎨 **按第 8 章定稿落地（双引擎共用）**：删除底部 `subagent-tree`，收敛为时间线内联可折叠任务卡 |
+| 子代理事件归一化 | ✅ `codex.ts` 已解析 `collab_tool_call` 映射到 `agent_id`、`parent_agent_id`、`agent_title` | ✅ `dsh-stream-tap.ts` 上报 `agent_id` / `parent_agent_id`、`dsh.ts` 传递 `agent_title` | ✅ 已拉齐 |
+| 对话流「内联子代理任务卡片」 | ✅ 统一渲染 `subagent-card` | ✅ 统一渲染 `subagent-card` | ✅ **已按第 8 章落地（双引擎共用）**：已移除底部 `subagent-tree`，收敛为时间线内联可折叠任务卡 |
 
 ---
 
@@ -55,7 +55,7 @@
 | 按模型动态思考强度 | 随模型目录动态返回 | 随模型能力动态返回 | ✅ 已拉齐 |
 | 共享 UI 操作面（发送栏 / 配置 / 规则编辑） | 通用参数 | 已清理浏览器开关/审批/Chrome路径/工具面总表 | ✅ 已净化完毕 |
 | 宿主 MCP 调用契约（`delegate` / `delegate_start`） | 16 项跨引擎通用参数 | 16 项跨引擎通用参数 | ✅ 已移除 5 个单引擎入参 |
-| 宿主 MCP 诊断出口（`delegate_doctor`） | 完整诊断信息 | ⚠️ 之前误过滤了 4 个 DSH `defaults` 键 | 🔧 **待回退**：恢复 `delegate_doctor` 完整引擎诊断字段透出 |
+| 宿主 MCP 诊断出口（`delegate_doctor`） | 完整诊断信息 | ✅ 已恢复 `defaults` 完整字段透出 | ✅ 已修复（控制面统一，观测域保留完整引擎细节） |
 
 ---
 
@@ -122,14 +122,13 @@
   - 顶栏展示子代理**任务标题 / 角色摘要**（非截断随机 ID）与「子代理」徽标；运行中右侧实时刷新当前正在执行的步骤，完成后收敛为 `✓ N 步 · 耗时`；
   - 默认折叠，点开卡片查看该子代理独立的缩进时间线与最终结论摘要，不再把几十条子步骤混进主代理「思考与执行」流里。
 
-### 8.2 两阶段实施路线图
-1. **Phase 1 · 底座收口 + 双引擎基础能力与新卡片落地**
-   - 撤回 `src/mcp/server.ts` 中 `delegate_doctor` 返回 `defaults` 4 项字段的过滤（保留 16 项统一入参净化）。
-   - 补齐已清理图片温和提示：不永久复制历史截图避免会话体积膨胀，临时截图被清理后前端展示温和的「图片已清理」占位（零破图/裂图）。
-   - 补齐 Codex 原生能力与事件流：可写默认接入托管无头 `chrome-devtools-mcp`（只读禁用），在 `src/backends/codex.ts` 补齐 `mcp_tool_call`（含无图动作格式化与 base64 图片写入临时隔离目录入流）、`web_search` 与 `collab_tool_call` 子代理事件归一化。
-   - 落地双引擎共用的「全宽迷你浏览器卡片」与「内联子代理任务卡片」，移除旧版底部 `subagent-tree`。
-   - 完成全量 `typecheck` / `build` / `npm test` 与双引擎实机冒烟，执行 Phase 1 本地提交。
-2. **Phase 2 · 档位 2 完整内置浏览器引擎**
-   - 实现 `src/core/browser-session.ts` 统一托管 Chrome 内核 + 独立持久 Profile + 并发 Tab Target 隔离与进程安全回收。
-   - 接入 CDP `Page.startScreencast` 实时推流通道、Live Cursor + 状态胶囊叠加与关键帧留存。
-   - 打通内置浏览器交互视口工具栏（前进/后退/刷新/地址栏/截图入流）与 CDP `Input.dispatchMouseEvent` / `dispatchKeyEvent` 键鼠转发、一键红色 **Stop 接管**、登录暂停交接与第 7.7 节常驻安全护栏。
+### 8.2 两阶段实施路线图与交付状态
+1. ✅ **Phase 1 · 底座收口 + 双引擎基础能力与新卡片落地**
+   - ✅ 恢复 `src/mcp/server.ts` 中 `delegate_doctor` 完整 `defaults` 诊断字段透出（保留 16 项统一入参净化）。
+   - ✅ 补齐已清理图片温和提示：不永久复制历史截图避免会话体积膨胀，临时截图被清理后前端展示温和的「图片已清理」占位（零破图/裂图）。
+   - ✅ 补齐 Codex 原生能力与事件流：可写默认接入托管无头 `chrome-devtools-mcp`（只读禁用），在 `src/backends/codex.ts` 补齐 `mcp_tool_call`（含无图动作格式化与 base64 图片写入临时隔离目录入流）、`web_search` 与 `collab_tool_call` 子代理事件归一化。
+   - ✅ 落地双引擎共用的「全宽迷你浏览器卡片（`browser-card`）」与「内联子代理任务卡片（`subagent-card`）」，移除旧版底部 `subagent-tree`。
+2. ✅ **Phase 2 · 档位 2 完整内置浏览器引擎**
+   - ✅ 实现 `src/core/browser-session.ts`（`BrowserSessionManager`）+ `src/core/browser-guardrails.ts`：统一托管 `--headless=new --window-size=1280,800` Chrome 内核、独立持久 `<dataDir>/browser-profile`、并发独立前景窗隔离（`newWindow: true, background: false`）与进程安全回收（`closeAll()`）。
+   - ✅ 接入 CDP `Page.startScreencast` 实时推流通道、SSE `/api/browser/stream`、Live Cursor + 状态胶囊叠加与关键帧留存。
+   - ✅ 打通内置浏览器交互视口工具栏（前进/后退/刷新/地址栏/截图入流/外链打开）与 CDP `Input.dispatchMouseEvent` / `dispatchKeyEvent` 键鼠转发（Sidecar 路由透传 `'human'` 操作者）、一键红色 **Stop 接管**（级联取消运行并锁定代理变更）、`sign_in_handoff` / `payment_blocked` / `blocked_ssrf` / `blocked_download` 及凭据脱敏护栏；同步打通 `chrome-mcp.ts` 与 `codex.ts` / `dsh.ts` 对 `AGY_HUB_BROWSER_URL` 的接入能力（独立无 Sidecar 上下文的 MCP 运行按设计回退 `--headless --isolated`；跨进程共享 Sidecar `browserUrl` 自动透传可作为后续增强按需扩展）。

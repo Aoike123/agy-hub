@@ -3,6 +3,9 @@ import type {
   ApprovalPolicy,
   BackendId,
   BackendSelection,
+  BrowserInputPayload,
+  BrowserNavigatePayload,
+  BrowserTabSnapshot,
   BuiltinPresetId,
   CancelRunResponse,
   CodexAccountsPayload,
@@ -616,6 +619,41 @@ export function decideApprovalApi(payload: {
   decision: 'allowed-once' | 'rejected';
 }): Promise<{ ok: boolean; error?: string; message?: string }> {
   return postJson('/api/approvals/decide', payload);
+}
+
+// --- Managed Built-in Browser API (Tier 2) ---
+
+export function fetchBrowserSessionsApi(
+  runId?: string,
+): Promise<{ ok: boolean; sessions?: BrowserTabSnapshot[]; error?: string; message?: string }> {
+  return getJson('/api/browser/sessions', runId ? { run_id: runId } : undefined);
+}
+
+export function sendBrowserInputApi(
+  sessionId: string,
+  payload: BrowserInputPayload,
+): Promise<{ ok: boolean; error?: string; message?: string }> {
+  return postJson('/api/browser/input', { session_id: sessionId, ...payload });
+}
+
+export function sendBrowserNavigateApi(
+  sessionId: string,
+  payload: BrowserNavigatePayload,
+): Promise<{ ok: boolean; session?: BrowserTabSnapshot; error?: string; message?: string }> {
+  return postJson('/api/browser/navigate', { session_id: sessionId, ...payload });
+}
+
+export function sendBrowserTakeoverApi(
+  sessionId: string,
+  action: 'stop' | 'resume',
+): Promise<{ ok: boolean; session?: BrowserTabSnapshot; error?: string; message?: string }> {
+  return postJson('/api/browser/takeover', { session_id: sessionId, action });
+}
+
+export function captureBrowserScreenshotApi(
+  sessionId: string,
+): Promise<{ ok: boolean; path?: string; name?: string; mime?: string; bytes?: number; error?: string; message?: string }> {
+  return postJson('/api/browser/screenshot', { session_id: sessionId });
 }
 
 /** Strip multi-MB base64 data URLs before persisting queued followups to localStorage. */

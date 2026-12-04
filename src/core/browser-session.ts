@@ -5,13 +5,12 @@ import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { evaluateBrowserNavigation, isBlockedBrowserDownload, isSameLoopbackPort, sanitizeBrowserLogText } from './browser-guardrails.js';
 import type {
-  BrowserCursorState, BrowserGuardrailDecision, BrowserInputPayload, BrowserNavigatePayload,
+  BrowserActor, BrowserCursorState, BrowserGuardrailDecision, BrowserInputPayload, BrowserNavigatePayload,
   BrowserSessionController, BrowserSessionMode, BrowserStreamEventType, BrowserTabSnapshot,
 } from './browser-types.js';
 import { saveUploadedImage } from './media.js';
 
 type Options = { dataDir: string; browserPath?: string; cdpEndpoint?: string; env?: NodeJS.ProcessEnv };
-type Actor = 'agent' | 'human';
 type Listener = Parameters<BrowserSessionController['subscribe']>[1];
 type Frame = { id: string; parentId?: string; url: string };
 type CdpEvents = {
@@ -127,7 +126,7 @@ export class BrowserSessionManager implements BrowserSessionController {
   private launch(): Promise<string> {
     const env = this.options.env ?? process.env;
     const child = this.process = spawn(this.options.browserPath ?? chromePath(env), [
-      '--headless=new', '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1',
+      '--headless=new', '--window-size=1280,800', '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1',
       '--user-data-dir=' + resolve(this.options.dataDir, 'browser-profile'),
       '--no-first-run', '--no-default-browser-check', 'about:blank',
     ], { env, stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
@@ -193,7 +192,9 @@ export class BrowserSessionManager implements BrowserSessionController {
 
   private async createTab({ runId, url }: { runId?: string; url?: string }) {
     const connection = await this.connect();
-    const { targetId } = await connection.send<{ targetId: string }>('Target.createTarget', { url: 'about:blank', background: true });
+    const { targetId } = await connection.send<{ targetId: string }>('Target.createTarget', {
+      url: 'about:blank', newWindow: true, background: false, width: 1280, height: 800,
+    });
     let tab: Tab | undefined;
     try {
       const { sessionId } = await connection.send<{ sessionId: string }>('Target.attachToTarget', { targetId, flatten: true });
@@ -271,7 +272,7 @@ export class BrowserSessionManager implements BrowserSessionController {
   }
   async pauseForHandoff(id: string, reason: string) { return this.setMode(id, 'paused_handoff', reason); }
 
-  private controlError(tab: Tab | undefined, actor: Actor) {
+  private controlError(tab: Tab | undefined, actor: BrowserActor) {
     if (!tab || !this.tabs.has(tab.state.session_id) || this.closing) return 'Browser session is unavailable.';
     if (actor === 'human' && tab.state.mode !== 'human_takeover') return 'Take over the tab before sending human input.';
     if (actor !== 'human' && (actor !== 'agent' || tab.state.mode !== 'agent')) return 'Agent control is paused: ' + tab.state.mode;
@@ -286,7 +287,7 @@ export class BrowserSessionManager implements BrowserSessionController {
     return { ok: true };
   }
 
-  async dispatchInput(id: string, payload: BrowserInputPayload, actor: Actor = 'agent') {
+  async dispatchInput(id: string, payload: BrowserInputPayload, actor: BrowserActor = 'agent') {
     const tab = this.tabs.get(id);
     const error = this.controlError(tab, actor);
     if (!tab || error) return { ok: false, error };
@@ -314,7 +315,7 @@ export class BrowserSessionManager implements BrowserSessionController {
     return decision;
   }
 
-  async navigate(id: string, payload: BrowserNavigatePayload, actor: Actor = 'agent') {
+  async navigate(id: string, payload: BrowserNavigatePayload, actor: BrowserActor = 'agent') {
     const tab = this.tabs.get(id);
     const error = this.controlError(tab, actor);
     if (!tab || error) return { ok: false, error };

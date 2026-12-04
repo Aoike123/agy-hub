@@ -59,6 +59,7 @@ import {
 import { compareModelSlugs, invalidateDoctorCache, patchCachedDoctor, readCodexModelsCatalog, runDoctor } from '../../../dist/core/doctor.js';
 import { approvalDirForRun, assertApprovalId, listPendingApprovals, writeApprovalDecision } from '../../../dist/core/approvals.js';
 import type { BrowserSessionController } from '../../../dist/core/browser-types.js';
+import { BrowserSessionManager } from '../../../dist/core/browser-session.js';
 import { describeToolSurface } from '../../../dist/core/dsh-capabilities.js';
 import { collectAvailableModelPool, dshImageModels } from '../../../dist/core/model-pool.js';
 import {
@@ -1793,5 +1794,10 @@ export async function startSidecarApp(
 }
 
 if (!truthy(process.env.AGY_HUB_NO_SERVER || process.env.AGY_CODEX_NO_SERVER)) {
-  await startSidecarApp();
+  const dataDir = resolveDataDir();
+  const browserController = new BrowserSessionManager({
+    dataDir,
+    browserPath: loadRuntimeConfig({ dataDir }).browser_path,
+  });
+  await startSidecarApp(undefined, undefined, { browserController });
 }

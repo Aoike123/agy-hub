@@ -2,6 +2,7 @@ import {
   bindScopeApi,
   cancelCodexLoginApi,
   cancelRunApi,
+  captureBrowserScreenshotApi,
   checkRuntimeUpdatesApi,
   clearScopeApi,
   copyText,
@@ -9,6 +10,7 @@ import {
   deleteCodexAccountApi,
   deleteGatewayApi,
   esc,
+  fetchBrowserSessionsApi,
   fetchCodexAccountsApi,
   fetchCodexLoginStatusApi,
   fetchDoctor,
@@ -40,6 +42,9 @@ import {
   selectFollowupQueueBatch,
   sendDirectRunApi,
   sendFollowupApi,
+  sendBrowserInputApi,
+  sendBrowserNavigateApi,
+  sendBrowserTakeoverApi,
   serializeFollowupQueueStorage,
   setAutoSubstituteApi,
   setCodexAutoWakeApi,
@@ -434,6 +439,9 @@ async function boot(): Promise<void> {
     lightbox: undefined,
     browserCardFrames: {},
     browserCardCollapsed: new Set<string>(),
+    browserSessions: {},
+    browserInteractiveKeys: new Set<string>(),
+    browserUrlDrafts: {},
     pendingApprovals: [],
     approvalsDecidingIds: new Set<string>(),
     wakeState: null,
@@ -1425,10 +1433,103 @@ async function boot(): Promise<void> {
     if (typeof setTimeout !== 'function') return;
     if (typeof document !== 'undefined' && document.hidden) return;
     if (!state.selectedRunId || !isSelectedRunRunning()) return;
+    void refreshBrowserSessions(state.selectedRunId);
     streamTimer = setTimeout(() => {
       streamTimer = null;
       void loadRunDetail(state.selectedRunId, false);
     }, STREAM_POLL_MS);
+  }
+
+  let browserStreamSource: EventSource | null = null;
+  let browserStreamSessionId = '';
+
+  function syncBrowserEventStream(runId: string): void {
+    if (typeof EventSource === 'undefined') return;
+    const active = Object.values(state.browserSessions || {}).find((s) => s.run_id === runId)
+      || Object.values(state.browserSessions || {})[0];
+    const nextSid = active?.session_id || '';
+    if (!nextSid) {
+      if (browserStreamSource) {
+        browserStreamSource.close();
+        browserStreamSource = null;
+        browserStreamSessionId = '';
+      }
+      return;
+    }
+    if (browserStreamSource && browserStreamSessionId === nextSid) return;
+    if (browserStreamSource) {
+      browserStreamSource.close();
+      browserStreamSource = null;
+    }
+    browserStreamSessionId = nextSid;
+    try {
+      const es = new EventSource(`/api/browser/stream?session_id=${encodeURIComponent(nextSid)}`);
+      browserStreamSource = es;
+      const updateSnap = (patchFn: (cur: NonNullable<AppState['browserSessions']>[string]) => void) => {
+        state.browserSessions ??= {};
+        const cur = state.browserSessions[nextSid];
+        if (!cur) return;
+        patchFn(cur);
+        render(false);
+      };
+      es.addEventListener('frame', (ev) => {
+        try {
+          const data = JSON.parse((ev as MessageEvent).data);
+          updateSnap((cur) => { cur.latest_frame = data; });
+        } catch {}
+      });
+      es.addEventListener('cursor', (ev) => {
+        try {
+          const data = JSON.parse((ev as MessageEvent).data);
+          updateSnap((cur) => { cur.cursor = data; });
+        } catch {}
+      });
+      es.addEventListener('state', (ev) => {
+        try {
+          const data = JSON.parse((ev as MessageEvent).data);
+          state.browserSessions ??= {};
+          state.browserSessions[nextSid] = { ...state.browserSessions[nextSid], ...data };
+          render(false);
+        } catch {}
+      });
+      es.addEventListener('handoff', (ev) => {
+        try {
+          const data = JSON.parse((ev as MessageEvent).data);
+          updateSnap((cur) => {
+            cur.mode = 'paused_handoff';
+            cur.handoff_reason = String(data?.reason || cur.handoff_reason || '');
+          });
+        } catch {}
+      });
+      es.addEventListener('closed', () => {
+        if (state.browserSessions) delete state.browserSessions[nextSid];
+        es.close();
+        if (browserStreamSource === es) {
+          browserStreamSource = null;
+          browserStreamSessionId = '';
+        }
+        render(false);
+      });
+    } catch {
+      // ignore SSE failures in headless tests
+    }
+  }
+
+  async function refreshBrowserSessions(runId: string): Promise<void> {
+    if (!runId) return;
+    try {
+      const res = await fetchBrowserSessionsApi(runId);
+      if (!res?.ok || !Array.isArray(res.sessions)) return;
+      state.browserSessions ??= {};
+      const next: typeof state.browserSessions = {};
+      for (const s of res.sessions) {
+        if (s?.session_id) next[s.session_id] = s;
+      }
+      state.browserSessions = next;
+      syncBrowserEventStream(runId);
+    } catch {
+      // ignore if browser route disabled
+    }
   }
 
   async function loadWorkspaceUris(): Promise<void> {
@@ -3531,6 +3632,106 @@ async function boot(): Promise<void> {
         if (skey) {
           state.expandedShowAllSessions.add(skey);
           render();
+        }
+        return;
+      }
+
+      const toggleInteractiveBtn = target.closest('[data-action="toggle-browser-interactive"]') as HTMLElement | null;
+      if (toggleInteractiveBtn) {
+        const cardKey = toggleInteractiveBtn.dataset.browserCardKey || '';
+        if (cardKey) {
+          if (!state.browserInteractiveKeys) state.browserInteractiveKeys = new Set<string>();
+          if (state.browserInteractiveKeys.has(cardKey)) state.browserInteractiveKeys.delete(cardKey);
+          else {
+            state.browserInteractiveKeys.add(cardKey);
+            state.browserCardCollapsed?.delete(cardKey);
+          }
+          render(true);
+        }
+        return;
+      }
+
+      const browserStopBtn = target.closest('[data-action="browser-takeover-stop"]') as HTMLElement | null;
+      if (browserStopBtn) {
+        const sid = browserStopBtn.dataset.browserSessionId || '';
+        const cardKey = browserStopBtn.dataset.browserCardKey || '';
+        if (sid) {
+          if (cardKey) {
+            if (!state.browserInteractiveKeys) state.browserInteractiveKeys = new Set<string>();
+            state.browserInteractiveKeys.add(cardKey);
+          }
+          void sendBrowserTakeoverApi(sid, 'stop').then((res) => {
+            if (res?.session) {
+              state.browserSessions ??= {};
+              state.browserSessions[sid] = res.session;
+              render(true);
+            }
+          }).catch(() => {});
+        }
+        return;
+      }
+
+      const browserResumeBtn = target.closest('[data-action="browser-takeover-resume"]') as HTMLElement | null;
+      if (browserResumeBtn) {
+        const sid = browserResumeBtn.dataset.browserSessionId || '';
+        if (sid) {
+          void sendBrowserTakeoverApi(sid, 'resume').then((res) => {
+            if (res?.session) {
+              state.browserSessions ??= {};
+              state.browserSessions[sid] = res.session;
+              render(true);
+            }
+          }).catch(() => {});
+        }
+        return;
+      }
+
+      const browserNavBtn = target.closest('[data-action="browser-nav"]') as HTMLElement | null;
+      if (browserNavBtn) {
+        const sid = browserNavBtn.dataset.browserSessionId || '';
+        const navAction = browserNavBtn.dataset.navAction as 'back' | 'forward' | 'reload' | undefined;
+        if (sid && navAction) {
+          void sendBrowserNavigateApi(sid, { action: navAction }).then((res) => {
+            if (res?.session) {
+              state.browserSessions ??= {};
+              state.browserSessions[sid] = res.session;
+              if (state.browserUrlDrafts) delete state.browserUrlDrafts[sid];
+              render(true);
+            }
+          }).catch(() => {});
+        }
+        return;
+      }
+
+      const browserCaptureBtn = target.closest('[data-action="browser-capture-chat"]') as HTMLElement | null;
+      if (browserCaptureBtn) {
+        const sid = browserCaptureBtn.dataset.browserSessionId || '';
+        if (sid) {
+          void captureBrowserScreenshotApi(sid).then((res) => {
+            if (res?.ok && res.path) {
+              state.followupImages ??= [];
+              if (state.followupImages.length < MAX_CLIENT_IMAGES && !state.followupImages.some((i) => i.path === res.path)) {
+                state.followupImages.push({
+                  id: res.path,
+                  path: res.path,
+                  name: res.name || 'browser.png',
+                  mime: res.mime || 'image/png',
+                  bytes: res.bytes || 0,
+                  previewUrl: '',
+                });
+              }
+              render(true);
+            }
+          }).catch(() => {});
+        }
+        return;
+      }
+
+      const openExternalUrlBtn = target.closest('[data-action="open-external-url"]') as HTMLElement | null;
+      if (openExternalUrlBtn) {
+        const rawUrl = openExternalUrlBtn.dataset.url || '';
+        if (rawUrl && typeof window !== 'undefined' && typeof window.open === 'function') {
+          window.open(rawUrl, '_blank', 'noopener,noreferrer');
         }
         return;
       }
@@ -5765,6 +5966,12 @@ async function boot(): Promise<void> {
         state.guardDirDraft = (target as HTMLInputElement).value;
         return;
       }
+      const browserUrlSid = target.dataset?.browserUrlInput || '';
+      if (browserUrlSid) {
+        state.browserUrlDrafts ??= {};
+        state.browserUrlDrafts[browserUrlSid] = (target as HTMLInputElement).value;
+        return;
+      }
       if (target.id === 'direct-prompt-input') {
         state.directPrompt = (target as HTMLTextAreaElement).value;
         syncDirectComposerHeight();
@@ -5841,6 +6048,37 @@ async function boot(): Promise<void> {
           return;
         }
       }
+      const browserUrlSid = target.dataset?.browserUrlInput || '';
+      if (browserUrlSid && ev.key === 'Enter' && !ev.isComposing) {
+        ev.preventDefault();
+        const urlVal = (target as HTMLInputElement).value.trim();
+        if (urlVal) {
+          void sendBrowserNavigateApi(browserUrlSid, { action: 'goto', url: urlVal }).then((res) => {
+            if (res?.session) {
+              state.browserSessions ??= {};
+              state.browserSessions[browserUrlSid] = res.session;
+              if (state.browserUrlDrafts) delete state.browserUrlDrafts[browserUrlSid];
+              render(true);
+            }
+          }).catch(() => {});
+        }
+        return;
+      }
+      const browserCanvas = target.closest?.('[data-browser-canvas]') as HTMLElement | null;
+      if (browserCanvas && target === browserCanvas) {
+        const sid = browserCanvas.dataset.browserCanvas || '';
+        const sess = sid ? state.browserSessions?.[sid] : undefined;
+        if (sid && sess && sess.mode !== 'agent') {
+          ev.preventDefault();
+          void sendBrowserInputApi(sid, {
+            type: ev.key.length === 1 && !ev.ctrlKey && !ev.metaKey && !ev.altKey ? 'char' : 'keyDown',
+            key: ev.key,
+            code: ev.code,
+            text: ev.key.length === 1 ? ev.key : undefined,
+          }).catch(() => {});
+        }
+        return;
+      }
       if (target.id === 'dsh-manual-model' && ev.key === 'Enter') {
         ev.preventDefault();
         const addBtn = queryEl('[data-action="dsh-add-manual-model"]');
@@ -5891,11 +6129,38 @@ async function boot(): Promise<void> {
       const target = ev.target as HTMLElement | null;
       if (!target || typeof target.closest !== 'function') return;
       const segBar = target.closest('.sbar[data-seg-idx]') as HTMLElement | null;
-      if (!segBar) return;
-      const poolEl = segBar.closest('.wcy-pool.is-drill') as HTMLElement | null;
-      if (!poolEl) return;
-      selectCycleSegment(poolEl, Number(segBar.getAttribute('data-seg-idx')));
+      if (segBar) {
+        const poolEl = segBar.closest('.wcy-pool.is-drill') as HTMLElement | null;
+        if (poolEl) selectCycleSegment(poolEl, Number(segBar.getAttribute('data-seg-idx')));
+      }
     });
+
+    const sendCanvasPointer = (ev: MouseEvent, type: 'mouseDown' | 'mouseUp' | 'mouseWheel') => {
+      const target = ev.target as HTMLElement | null;
+      const canvas = target?.closest?.('[data-browser-canvas]') as HTMLElement | null;
+      if (!canvas) return;
+      const sid = canvas.dataset.browserCanvas || '';
+      const sess = sid ? state.browserSessions?.[sid] : undefined;
+      if (!sid || !sess || sess.mode === 'agent') return;
+      const rect = canvas.getBoundingClientRect();
+      if (!rect || rect.width <= 0 || rect.height <= 0) return;
+      const fw = Number(canvas.dataset.frameW || '1280') || 1280;
+      const fh = Number(canvas.dataset.frameH || '800') || 800;
+      const x = Math.round(((ev.clientX - rect.left) / rect.width) * fw);
+      const y = Math.round(((ev.clientY - rect.top) / rect.height) * fh);
+      if (type === 'mouseWheel') {
+        const wev = ev as WheelEvent;
+        void sendBrowserInputApi(sid, { type: 'mouseWheel', x, y, deltaX: wev.deltaX || 0, deltaY: wev.deltaY || 0 }).catch(() => {});
+        return;
+      }
+      const button = ev.button === 2 ? 'right' : (ev.button === 1 ? 'middle' : 'left');
+      if (type === 'mouseDown') canvas.focus({ preventScroll: true });
+      void sendBrowserInputApi(sid, { type, x, y, button, clickCount: 1 }).catch(() => {});
+    };
+
+    root.addEventListener('mousedown', (ev: MouseEvent) => sendCanvasPointer(ev, 'mouseDown'));
+    root.addEventListener('mouseup', (ev: MouseEvent) => sendCanvasPointer(ev, 'mouseUp'));
+    root.addEventListener('wheel', (ev: WheelEvent) => sendCanvasPointer(ev, 'mouseWheel'), { passive: true });
   }
 
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {

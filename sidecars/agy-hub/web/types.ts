@@ -57,6 +57,58 @@ export interface ComposerImageAttachment {
   error?: string;
 }
 
+export type BrowserSessionMode = 'agent' | 'human_takeover' | 'paused_handoff';
+
+export interface BrowserCursorState {
+  x: number;
+  y: number;
+  action: 'move' | 'click' | 'type' | 'scroll' | 'thinking';
+  label: string;
+  thinking?: boolean;
+  ts: string;
+}
+
+export interface BrowserStreamFrame {
+  data_base64: string;
+  mime: 'image/jpeg';
+  width: number;
+  height: number;
+  ts: string;
+}
+
+export interface BrowserTabSnapshot {
+  session_id: string;
+  run_id?: string;
+  target_id: string;
+  url: string;
+  title: string;
+  mode: BrowserSessionMode;
+  handoff_reason?: string;
+  loading?: boolean;
+  cursor?: BrowserCursorState;
+  latest_frame?: BrowserStreamFrame;
+  updated_at: string;
+}
+
+export interface BrowserInputPayload {
+  type: 'mouseMove' | 'mouseDown' | 'mouseUp' | 'mouseWheel' | 'keyDown' | 'keyUp' | 'char';
+  x?: number;
+  y?: number;
+  button?: 'left' | 'right' | 'middle';
+  clickCount?: number;
+  deltaX?: number;
+  deltaY?: number;
+  key?: string;
+  code?: string;
+  text?: string;
+  modifiers?: number;
+}
+
+export interface BrowserNavigatePayload {
+  action: 'goto' | 'back' | 'forward' | 'reload';
+  url?: string;
+}
+
 export interface LightboxItem {
   src: string;
   alt: string;
@@ -1132,6 +1184,9 @@ export interface AppState {
   lightbox?: LightboxState;
   browserCardFrames?: Record<string, number>;
   browserCardCollapsed?: Set<string>;
+  browserSessions?: Record<string, BrowserTabSnapshot>;
+  browserInteractiveKeys?: Set<string>;
+  browserUrlDrafts?: Record<string, string>;
   pendingApprovals?: PendingApproval[];
   approvalsDecidingIds?: Set<string>;
   toolSurfaceOpen?: boolean;

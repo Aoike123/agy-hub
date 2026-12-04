@@ -110,12 +110,12 @@ export async function handleBrowserRoute(
       case '/api/browser/input': {
         const input = payload.input ?? payload;
         if (!isInput(input)) return fail(400, 'invalid_input');
-        result = await controller.dispatchInput(id, input);
+        result = await controller.dispatchInput(id, input, 'human');
         break;
       }
       case '/api/browser/navigate':
         if (!isNavigation(payload)) return fail(400, 'invalid_navigation');
-        result = await controller.navigate(id, payload);
+        result = await controller.navigate(id, payload, 'human');
         break;
       case '/api/browser/takeover':
         if (payload.action === 'stop') {
