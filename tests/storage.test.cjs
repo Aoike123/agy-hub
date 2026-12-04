@@ -160,6 +160,10 @@ test('media distinguishes upload and display formats, checks byte limits and res
     for (const rawSrc of ['linked/extra.gif', external]) {
       assert.equal(readAllowedImageAsDataUrl({ ...lookup, rawSrc, events }).error, 'path_not_allowed');
     }
+    const linkedAbs = join(cd, 'linked', 'extra.gif');
+    assert.equal(readAllowedImageAsDataUrl({
+      ...lookup, rawSrc: linkedAbs, events: [{ kind: 'command', images: [{ path: linkedAbs }] }],
+    }).error, 'path_not_allowed');
   });
   assert.deepEqual(extractLocalMarkdownImagePaths(
     '![](<a b.png>) ![](sub/a(1).png "title") ![](https://host/img.jpg) ![](data:image/png;base64,xxx)'

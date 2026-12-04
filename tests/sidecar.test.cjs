@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
-const { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
+const { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { dirname, join } = require('node:path');
 const test = require('node:test');
@@ -310,7 +310,9 @@ test('media upload, scoped reads and image-only direct, followup and retry reque
   assert.equal(saved.name, 'my image.png');
   assert.equal(saved.mime, 'image/png');
   assert.equal(saved.bytes, png.length);
-  assert.match(saved.path.slice(join(dir, 'attachments').length), /^[/\\]\d{8}[/\\][\da-f-]+\.png$/i);
+  const attachmentsRoot = join(realpathSync(dir), 'attachments');
+  assert.ok(saved.path.startsWith(attachmentsRoot));
+  assert.match(saved.path.slice(attachmentsRoot.length), /^[/\\]\d{8}[/\\][\da-f-]+\.png$/i);
   assert.deepEqual(readFileSync(saved.path), png);
   assert.equal((await get('media/image', { path: saved.path })).data_url, data_url);
   const upload = routes.get('POST /api/media/upload');
@@ -350,7 +352,8 @@ test('media upload, scoped reads and image-only direct, followup and retry reque
   assert.deepEqual([launched[1].browser, launched[1].approval_policy], [false, 'never']);
   await post('action/followup', { run_id, action: 'retry' });
   await post('action/followup', { run_id, action: 'retry', images: ['local.png'] });
-  assert.deepEqual(launched.slice(1).map(req => req.image), [[join(cd, 'local.png')], [saved.path], [join(cd, 'local.png')]]);
+  const realLocal = realpathSync(join(cd, 'local.png'));
+  assert.deepEqual(launched.slice(1).map(req => req.image), [[realLocal], [saved.path], [realLocal]]);
   assert.equal(launched[2].prompt, 'Inspect');
 });
 

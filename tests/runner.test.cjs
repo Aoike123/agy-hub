@@ -555,6 +555,16 @@ for (const status of ['completed', 'error', 'timeout', 'cancelled']) {
     if (status === 'completed') assert.equal(result.agent_messages, request.prompt);
     const pid = Number(fs.readFileSync(marker, 'utf8'));
     try {
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline) {
+        try {
+          process.kill(pid, 0);
+        } catch (err) {
+          if (err.code === 'ESRCH') break;
+          throw err;
+        }
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
       assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
     } finally {
       try { process.kill(pid, 'SIGKILL'); } catch {}

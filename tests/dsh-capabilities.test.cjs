@@ -91,14 +91,15 @@ test('DSH injects isolated native Chrome MCP and appends instructions when enabl
     assert.equal(yaml.includes('id: mcp-chrome'), browser === true);
     const { stdinText } = dshAdapter.buildCommand({ ...input, prompt: 'inspect' }, p);
     if (browser) {
+      const realHome = fs.realpathSync(p.isolatedHomeDir);
       const node = JSON.parse(yaml.match(/^\s+command: (.+)$/m)[1]);
       assert.ok(path.isAbsolute(node) && fs.existsSync(node));
-      assert.equal(JSON.parse(yaml.match(/^\s+cwd: (.+)$/m)[1]), p.isolatedHomeDir);
+      assert.equal(JSON.parse(yaml.match(/^\s+cwd: (.+)$/m)[1]), realHome);
       const [npx, ...args] = JSON.parse(yaml.match(/^\s+args: (.+)$/m)[1]);
       assert.ok(path.isAbsolute(npx) && fs.existsSync(npx));
       assert.equal(path.basename(npx), 'npx-cli.js');
       const env = JSON.parse(yaml.match(/^\s+env: (.+)$/m)[1]);
-      assert.equal(env.NPM_CONFIG_USERCONFIG, path.join(p.isolatedHomeDir, '.npmrc'));
+      assert.equal(env.NPM_CONFIG_USERCONFIG, path.join(realHome, '.npmrc'));
       assert.equal(env.npm_config_script_shell, '');
       assert.equal(env.NODE_OPTIONS, '');
       assert.ok(!env.Path.includes(input.baseEnv.Path));

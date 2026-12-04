@@ -129,6 +129,14 @@ function localPath(raw: string): string | undefined {
   if (path && !/^[\\/]{2}/.test(path)) return path;
 }
 
+function normalizePlatformAlias(p: string): string {
+  const normalized = resolve(p);
+  if (process.platform === 'darwin' && /^\/(?:tmp|var|etc)(?:\/|$)/.test(normalized)) {
+    return '/private' + normalized;
+  }
+  return normalized;
+}
+
 export function resolveAllowedImagePath({ dataDir, rawSrc, runCd, events }: ImageLookup) {
   const src = localPath(rawSrc);
   if (!src || (runCd && !localPath(runCd))) return failure('path_not_allowed');
@@ -153,13 +161,13 @@ export function resolveAllowedImagePath({ dataDir, rawSrc, runCd, events }: Imag
   } catch { /* A cited path may still be available. */ }
   // External citations authorize only the absolute file named in history.
   // Re-resolving a historical alias would let a later junction change that grant.
-  if (!isAbsolute(src) || relative(path, canonical) !== '') return failure('path_not_allowed');
+  if (!isAbsolute(src) || relative(normalizePlatformAlias(path), canonical) !== '') return failure('path_not_allowed');
   for (const ev of events ?? []) {
     const paths = ev.images?.map(image => image.path) ?? [];
     if ((ev.kind === 'prompt' || ev.kind === 'message') && ev.text) paths.push(...extractLocalMarkdownImagePaths(ev.text));
     for (const raw of paths) {
       const cited = localPath(raw);
-      if (cited && isAbsolute(cited) && relative(cited, canonical) === '') return allowed;
+      if (cited && isAbsolute(cited) && relative(normalizePlatformAlias(cited), canonical) === '') return allowed;
     }
   }
   return failure('path_not_allowed');
