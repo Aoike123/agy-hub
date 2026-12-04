@@ -1,4 +1,3 @@
-import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ALLOWED_REASONING_EFFORTS, ALLOWED_SANDBOXES } from '../../../dist/core/config.js';
@@ -8,6 +7,7 @@ import { validateAttachmentImagePaths } from '../../../dist/core/media.js';
 import { assertSafeRunId } from '../../../dist/core/paths.js';
 import { cancelRun, prepareRunSetup } from '../../../dist/core/runner.js';
 import { resolveModernNodeAndNpm } from '../../../dist/core/runtimes.js';
+import { spawnDetachedWorker } from '../../../dist/core/spawn-worker.js';
 import type { DirectRequest, HistoryRecord, ReasoningEffort, SandboxMode } from '../../../dist/core/types.js';
 
 export { cancelRun, readPendingRun };
@@ -48,13 +48,7 @@ const launchDirect: DirectLauncher = async (request, pluginRoot, dataDir) => {
   } else {
     delete childEnv.ELECTRON_RUN_AS_NODE;
   }
-  const child = spawn(resolvedNode.nodeBin, [cliPath, 'worker'], {
-    cwd: pluginRoot,
-    detached: true,
-    windowsHide: true,
-    stdio: ['pipe', 'ignore', 'ignore'],
-    env: childEnv,
-  });
+  const child = spawnDetachedWorker(resolvedNode.nodeBin, cliPath, pluginRoot, childEnv);
 
   await new Promise<void>((resolvePromise, rejectPromise) => {
     child.once('error', rejectPromise);

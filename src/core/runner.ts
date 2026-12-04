@@ -567,9 +567,8 @@ async function launchDetachedWorker(
     dsh_session_mode: setup.effectiveDshSessionMode,
     overrides_applied: setup.overridesApplied,
   });
-  const child = spawn(resolvedNode.nodeBin, [cliPath, 'worker'], {
-    cwd: pluginRoot, detached: true, windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'], env: childEnv,
-  });
+  const { spawnDetachedWorker } = await import('./spawn-worker.js');
+  const child = spawnDetachedWorker(resolvedNode.nodeBin, cliPath, pluginRoot, childEnv);
   child.once('exit', (code, signal) => {
     try {
       const path = join(getPendingDirPath(dataDir), pending.run_id + '.json');
