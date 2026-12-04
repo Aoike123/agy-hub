@@ -8,7 +8,8 @@ import { createAdapterStreamState, getBackendAdapter } from '../backends/index.j
 import { bindSessionToCodexAccount, loadCodexAccountsStore, markCodexAccountCooldown, selectCodexAccount } from './codex-accounts.js';
 import { ALLOWED_DSH_SESSION_MODES, loadRuntimeConfig } from './config.js';
 import { atomicWriteJson, atomicWriteText, readJsonSafe } from './fs-atomic.js';
-import { redactSecrets, resolveGatewaySecret, resolveRoute } from './gateways.js';
+import { exposedGatewayModels, readGatewayModelsCache, redactSecrets, resolveGatewaySecret, resolveRoute } from './gateways.js';
+import { clampDshEffort } from './model-efforts.js';
 import { captureGitSnapshot, diffGitSnapshots } from './git.js';
 import {
   applyLiveness,
@@ -30,7 +31,7 @@ import {
 } from './paths.js';
 import { readQuotaGuard, syncPoolQuotaGuard, writeQuotaGuard } from './quota-guard.js';
 import { quotaGuardPath } from './quota-state.js';
-import { findResponsibilityRule } from './responsibilities.js';
+import { findResponsibilityRule, resolveEffectiveRules } from './responsibilities.js';
 import { resolveEffectiveScope } from './scopes.js';
 import { buildBackendSpawnSpec, buildModernCliEnv, installOrUpgradeBackend, resolveBackendBinary, resolveModernNodeAndNpm } from './runtimes.js';
 import { drainAfterExit, killProcessTree } from './subprocess.js';
@@ -259,10 +260,15 @@ export function prepareRunSetup(
   const pluginRoot = options.pluginRoot || resolvePluginRoot(env);
   const config = loadRuntimeConfig({ dataDir, env });
   const scope = resolveEffectiveScope({ dataDir, conversationId: req.conversation_id || env.ANTIGRAVITY_CONVERSATION_ID, cd: req.cd });
-  const respConfig = scope.responsibilities;
+  const codexAvailable = config.engine_enabled?.codex !== false && !readQuotaGuard(dataDir);
+  const { rules } = resolveEffectiveRules(scope.responsibilities, { codexAvailable });
+  const respConfig = { ...scope.responsibilities, rules };
   const responsibility = req.responsibility_id
     ? findResponsibilityRule(respConfig, req.responsibility_id)
     : undefined;
+  if (!responsibility && req.responsibility_id && findResponsibilityRule(scope.responsibilities, req.responsibility_id)) {
+    throw new Error(`Codex 暂不可用，职责 "${req.responsibility_id}" 已暂停派发。`);
+  }
 
   const availableBackends = new Set<BackendId>();
   if (resolveBackendBinary('codex', { dataDir, pluginRoot, env }).found) availableBackends.add('codex');
@@ -330,13 +336,16 @@ export function prepareRunSetup(
   const roleEffort = effectiveResponsibility?.reasoning_effort || '';
   const callEffort = requestedEffort || '';
   const inferredEffort = effectiveResponsibility ? '' : inferRuleEffortFallback(respConfig, route.backend, effectiveModel, effectiveSandbox);
-  const effectiveEffort: ReasoningEffort =
+  const selectedEffort: ReasoningEffort =
     roleEffort
     || (modelParam?.override_caller && modelEffort)
     || callEffort
     || modelEffort
     || inferredEffort
     || '';
+  const effectiveEffort = route.backend === 'dsh'
+    ? clampDshEffort(effectiveModel, selectedEffort) as ReasoningEffort
+    : selectedEffort;
 
   if (requestedEffort !== undefined && requestedEffort !== effectiveEffort) {
     overridesApplied.push('reasoning_effort');
@@ -709,11 +718,7 @@ async function runProcessExecution(
   if (!pending) recorder.start(startParams);
 
   const dshExposedModels = setup.backend === 'dsh' && setup.gateway.protocol !== 'native-oauth'
-    ? [...new Set(
-        [...(setup.gateway.models || []), setup.gateway.default_model || '']
-          .map((s) => String(s || '').trim())
-          .filter(Boolean),
-      )]
+    ? exposedGatewayModels(setup.gateway, readGatewayModelsCache(dataDir))
     : [];
 
   const makeFailure = (

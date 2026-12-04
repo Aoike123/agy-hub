@@ -194,31 +194,94 @@ test('migration retries when the legacy data arrives after a prior empty check',
   assert.equal(migrateFromLegacyAgyCodex(opts).already_migrated, true);
 });
 
+test('exclusive groups are validated in stored rules and custom templates by priority', async () => {
+  const { buildPresetConfig, validateResponsibilityConfig } = await import('../dist/core/responsibilities.js');
+  const config = buildPresetConfig();
+  const main = { ...config.rules[0], exclusive_group: ' ' };
+  const first = { ...config.rules[1], id: 'first', exclusive_group: 'hard', priority: 15 };
+  const later = { ...first, id: 'later', priority: 30 };
+  const rules = [main, later, first];
+  const template = { id: 'custom-hard', name: 'Hard', rules };
+  for (const input of [{ ...config, rules }, { ...config, rules: [main], custom_templates: [template] }]) {
+    assert.throws(() => validateResponsibilityConfig(input, { strict: true }), { message: '互斥组 "hard" 只能启用一条规则' });
+    const normalized = validateResponsibilityConfig(input);
+    const result = normalized.custom_templates?.[0].rules ?? normalized.rules;
+    assert.deepEqual(result.map(r => [r.id, r.enabled]), [[main.id, true], ['first', true], ['later', false]]);
+    assert.equal(Object.hasOwn(result[0], 'exclusive_group'), false);
+  }
+  assert.throws(() => validateResponsibilityConfig({ ...config, rules: [{ ...main, exclusive_group: '../x' }] }), /exclusive_group/);
+  for (const value of [undefined, false, null, 0]) {
+    assert.equal(validateResponsibilityConfig({ ...config, auto_substitute: value }).auto_substitute, value !== false);
+  }
+});
+
+test('effective rules substitute the highest priority alternative and preserve stored rules', async () => {
+  const { buildPresetConfig, resolveEffectiveRules, compileAgentsRoutingBlock } = await import('../dist/core/responsibilities.js');
+  const config = buildPresetConfig('flagship', { usage_priority: 'codex' });
+  const hard = config.rules.find(r => r.id === 'hard-fix-kimi');
+  config.rules.unshift({ ...hard, id: 'later', priority: 99 });
+  config.rules = config.rules.filter(r => r.id !== 'code-review-m4');
+  const original = structuredClone(config.rules);
+  const off = { codexAvailable: false };
+  const effective = resolveEffectiveRules(config, off);
+  assert.deepEqual(effective.substituted, ['hard-fix-kimi']);
+  assert.deepEqual(effective.rules.filter(r => r.enabled).map(r => r.id), ['main-daily', 'hard-fix-kimi', 'research-dsh']);
+  assert.deepEqual(config.rules, original);
+  assert.deepEqual(resolveEffectiveRules({ ...config, auto_substitute: false }, off), { rules: original, substituted: [] });
+  assert.deepEqual(resolveEffectiveRules(config, { codexAvailable: true }), { rules: original, substituted: [] });
+  const block = compileAgentsRoutingBlock(config, off);
+  assert.match(block, /> \*\*Codex 暂不可用\*\*（引擎已停用）/);
+  assert.match(block, /\| `hard-fix-kimi` .* ↪ 替补 \|/);
+  assert.doesNotMatch(block, /Usage Priority Override|\| `hard-fix`|\| `code-review`/);
+  const normal = compileAgentsRoutingBlock(config);
+  assert.match(normal, /Usage Priority Override: Codex/);
+  assert.doesNotMatch(normal, /替补|Codex 暂不可用/);
+  assert.equal(compileAgentsRoutingBlock(config, 'legacy-dir'), normal);
+});
+
 test('quota pause stays in the routing rules across saves, presets and startup, then restores the latest rules', async (t) => {
   const { readQuotaGuard, resumeQuotaGuard, syncQuotaGuard, writeQuotaGuard } = await import('../dist/core/quota-guard.js');
   const {
     applyResponsibilityPreset, buildPresetConfig, compileAgentsRoutingBlock, saveResponsibilities,
-    syncStoredRoutingPolicy, RESPONSIBILITIES_START_MARKER, RESPONSIBILITIES_END_MARKER,
+    isCodexAvailable, syncStoredRoutingPolicy, RESPONSIBILITIES_START_MARKER, RESPONSIBILITIES_END_MARKER,
   } = await import('../dist/core/responsibilities.js');
   const dir = fixture(t);
   const rules = join(dir, 'rules', 'AGENTS.md');
   const initial = 'custom header\n' + RESPONSIBILITIES_START_MARKER + '\n\n' + RESPONSIBILITIES_END_MARKER + '\n';
   mkdirSync(join(dir, 'rules'));
   writeFileSync(rules, initial);
+  assert.equal(isCodexAvailable(dir), true);
   const guard = syncQuotaGuard(dir, dir, { primary: { used_percent: 100, resets_at: Date.now() + 60_000 } });
   assert.equal(guard.policy_applied, true);
+  assert.equal(isCodexAvailable(dir), false);
   const pausedText = readFileSync(rules, 'utf8');
+  assert.ok(pausedText.includes('预计 ' + new Date(guard.resets_at).toLocaleString() + ' 重置'));
+  assert.match(pausedText, / ↪ 替补/);
   saveResponsibilities(dir, dir, buildPresetConfig('flagship'));
   assert.equal(readFileSync(rules, 'utf8'), pausedText);
+  const { quotaRoutingBlock } = await import('../dist/core/quota-state.js');
+  const config = buildPresetConfig('flagship');
+  for (const inactive of [{ ...config, auto_substitute: false }, { ...config, rules: config.rules.filter(r => r.enabled) }]) {
+    saveResponsibilities(dir, dir, inactive);
+    if (inactive.auto_substitute === false) {
+      assert.equal(applyResponsibilityPreset(dir, dir, 'budget').auto_substitute, false);
+    }
+    assert.equal(readFileSync(rules, 'utf8'), initial.replace('\n\n', '\n\n' + quotaRoutingBlock(guard) + '\n\n'));
+  }
   const preset = applyResponsibilityPreset(dir, dir, 'balanced');
-  assert.equal(readFileSync(rules, 'utf8'), pausedText);
+  const balancedText = initial.replace('\n\n', '\n\n' + compileAgentsRoutingBlock(preset, { codexAvailable: false, quotaGuard: guard }) + '\n\n');
+  assert.equal(readFileSync(rules, 'utf8'), balancedText);
   writeFileSync(rules, initial);
   writeQuotaGuard(dir, { ...guard, policy_applied: false });
   assert.equal(syncStoredRoutingPolicy(dir, dir), true);
-  assert.equal(readFileSync(rules, 'utf8'), pausedText);
+  assert.equal(readFileSync(rules, 'utf8'), balancedText);
   assert.equal(readQuotaGuard(dir).policy_applied, true);
   assert.equal(resumeQuotaGuard(dir, dir), true);
   assert.ok(readFileSync(rules, 'utf8').includes(compileAgentsRoutingBlock(preset)));
+  writeFileSync(join(dir, 'config.json'), JSON.stringify({ engine_enabled: { codex: false } }));
+  assert.equal(isCodexAvailable(dir), false);
+  assert.equal(syncStoredRoutingPolicy(dir, dir), true);
+  assert.ok(readFileSync(rules, 'utf8').includes(compileAgentsRoutingBlock(preset, { codexAvailable: false })));
 });
 
 test('custom responsibility templates persist across saves, edits, and preset switches', async (t) => {

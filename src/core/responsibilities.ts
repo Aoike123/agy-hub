@@ -5,6 +5,7 @@ import {
   ALLOWED_REASONING_EFFORTS,
   ALLOWED_SANDBOXES,
   ALLOWED_WAIT_MODES,
+  loadRuntimeConfig,
 } from './config.js';
 import { atomicWriteJson, atomicWriteText, readJsonSafe, withFileLock } from './fs-atomic.js';
 import { assertSafeId, getResponsibilitiesFilePath, getRulesAgentsPath } from './paths.js';
@@ -25,7 +26,7 @@ import type {
 } from './types.js';
 
 export const ALLOWED_USAGE_PRIORITIES = new Set<string>(['matrix', 'antigravity', 'codex', 'dsh']);
-export const BUILTIN_PRESET_IDS = ['flagship', 'balanced', 'budget', 'main-dsh'] as const;
+export const BUILTIN_PRESET_IDS = ['flagship', 'balanced', 'budget'] as const;
 
 export const RESPONSIBILITIES_START_MARKER = '<!-- agy-hub:responsibilities:start -->';
 export const RESPONSIBILITIES_END_MARKER = '<!-- agy-hub:responsibilities:end -->';
@@ -49,8 +50,9 @@ function pickModelFromPool(
   preferredPatterns: string[],
   pool?: AvailableModelPool,
 ): { gateway_id: string; model: string } {
+  if (pool === undefined) return { gateway_id: '', model: preferredPatterns[0] || '' };
   if (backend === 'codex') {
-    const candidates = (pool?.codexModels || []).filter(Boolean);
+    const candidates = (pool.codexModels || []).filter(Boolean);
     for (const pat of preferredPatterns) {
       const hit = matchCandidateModel(candidates, pat);
       if (hit) return { gateway_id: 'codex-native', model: hit };
@@ -58,7 +60,7 @@ function pickModelFromPool(
     return { gateway_id: 'codex-native', model: '' };
   }
 
-  const gateways = pool?.dshGateways || [];
+  const gateways = pool.dshGateways || [];
   for (const pat of preferredPatterns) {
     for (const gw of gateways) {
       const list = [gw.default_model || '', ...(gw.models || [])].filter(Boolean);
@@ -69,274 +71,95 @@ function pickModelFromPool(
   return { gateway_id: '', model: '' };
 }
 
-function makePresetRules(
-  preset: Exclude<ResponsibilityPreset, 'custom'>,
-  pool?: AvailableModelPool,
-): ResponsibilityRule[] {
-  const normalizedPreset = preset === 'max-offload'
-    ? 'budget'
-    : preset === 'dual-engine'
-      ? 'balanced'
-      : preset === 'conservative'
-        ? 'flagship'
-        : preset === 'ultra-dsh'
-          ? 'main-dsh'
-          : preset;
+const IMPL = '只修改分配的文件并保持最小改动；运行指定的局部检查命令；修 Bug 时补一条最小 Red→Green 行为用例，保持现有断言强度';
+const CODEX_FIX = '先写清契约边界与局部验收命令；修 Bug 或改核心逻辑时补一条最小 Red→Green 行为用例，保持现有断言强度';
+const KIMI_FIX = '先写清契约边界与局部验收命令；只做小而精确的改动，需要大段新写时输出补丁方案交由主控或实现规则落地；修 Bug 时补一条最小 Red→Green 行为用例';
+const REVIEW = '只读审查：只报告 P0/P1 阻断问题、并发安全问题与缺失的关键回归验证；被审代码由 minimax-m4 编写时改派 kimi-k3.1-pro 审查';
+const RESEARCH = '只读：只返回带文件路径与行号的结构化结论，保护主控上下文';
 
-  const mainDailyRule: ResponsibilityRule = {
-    id: 'main-daily',
-    name: '全栈日常主力、视觉交互与实机验收',
-    enabled: true,
-    priority: 10,
-    match_description: '日常开发、需求拆解、界面布局交互与最终实机验收',
-    path_globs: [],
-    owner: 'antigravity',
-    backend: '',
-    gateway_id: '',
-    model: '',
-    sandbox: 'workspace-write',
-    reasoning_effort: '',
-    strict_guard: false,
-    notes: '遵循主控原生编排，按任务性质自主判断；严守最小改动，按风险精准测试并负责最终收口验收',
-  };
+type PresetId = Exclude<ResponsibilityPreset, 'custom'>;
 
-  if (normalizedPreset === 'flagship') {
+export function canonicalPresetId(id: string): typeof BUILTIN_PRESET_IDS[number] | undefined {
+  switch (id) {
+    case 'flagship':
+    case 'conservative':
+    case 'main-dsh':
+    case 'ultra-dsh':
+      return 'flagship';
+    case 'balanced':
+    case 'dual-engine':
+      return 'balanced';
+    case 'budget':
+    case 'max-offload':
+      return 'budget';
+    default:
+      return undefined;
+  }
+}
+
+function makePresetRules(preset: PresetId, pool?: AvailableModelPool): ResponsibilityRule[] {
+  const routes = {
+    main: { owner: 'antigravity', backend: '', gateway_id: '', model: '' },
+    astra: { owner: 'subagent', backend: 'codex', ...pickModelFromPool('codex', ['gpt-6.2-astra', 'astra'], pool) },
+    sol: { owner: 'subagent', backend: 'codex', ...pickModelFromPool('codex', ['gpt-6.2-sol', 'sol'], pool) },
+    flash: { owner: 'subagent', backend: 'dsh', ...pickModelFromPool('dsh', ['deepseek-v4.1-flash'], pool) },
+    m4: { owner: 'subagent', backend: 'dsh', ...pickModelFromPool('dsh', ['minimax-m4'], pool) },
+    kimi: { owner: 'subagent', backend: 'dsh', ...pickModelFromPool('dsh', ['kimi-k3.1-pro'], pool) },
+  } as const;
+
+  function rule(
+    priority: number, id: string, name: string, match_description: string, route: keyof typeof routes,
+    reasoning_effort: ReasoningEffort, notes: string, sandbox: SandboxMode = 'workspace-write',
+  ): ResponsibilityRule {
+    return { priority, id, name, match_description, ...routes[route], reasoning_effort, notes, sandbox,
+      enabled: true, path_globs: [], strict_guard: false };
+  }
+
+  function hardPair(priority: number, id: string, name: string, match: string, effort: ReasoningEffort): ResponsibilityRule[] {
     return [
-      mainDailyRule,
-      {
-        id: 'complex-codex',
-        name: '复杂疑难 Bug 攻坚与跨模块深层逻辑',
-        enabled: true,
-        priority: 20,
-        match_description: '复杂约束逻辑、并发竞态与跨模块深层根因定位修复',
-        path_globs: [],
-        owner: 'subagent',
-        backend: 'codex',
-        gateway_id: '',
-        model: '',
-        sandbox: 'workspace-write',
-        reasoning_effort: 'high',
-        strict_guard: false,
-        notes: '写清契约边界与局部验收命令，修 Bug / 改核心逻辑补最小 Red→Green 行为用例，禁 Test Slop 与私跑全量',
-      },
-      {
-        id: 'code-review',
-        name: '关键 Diff、全仓深度代码审计与并发安全排查',
-        enabled: true,
-        priority: 30,
-        match_description: '关键改动 / git diff 交叉审查，以及无 diff 的全仓/模块只读深度代码审计、存量并发与安全隐患排查',
-        path_globs: [],
-        owner: 'subagent',
-        backend: 'codex',
-        gateway_id: '',
-        model: '',
-        sandbox: 'read-only',
-        reasoning_effort: 'high',
-        strict_guard: false,
-        notes: '只读审查，仅报 P0/P1 阻断、并发安全及缺失的关键回归验证/假测试，禁 nitpick',
-      },
+      { ...rule(priority, id, name, match, 'astra', effort, CODEX_FIX), exclusive_group: 'hard' },
+      { ...rule(priority + 1, id + '-kimi', name, match, 'kimi', 'high', KIMI_FIX), exclusive_group: 'hard', enabled: false },
     ];
   }
 
-  if (normalizedPreset === 'budget') {
-    const backendRoute = pickModelFromPool('dsh', ['deepseek-v4.1-flash', 'step-5'], pool);
-    const researchRoute = pickModelFromPool('dsh', ['hy4flash-free', 'deepseek-v4.1-flash'], pool);
+  function reviewPair(priority: number, name: string, match: string, notes = REVIEW): ResponsibilityRule[] {
     return [
-      {
-        id: 'frontend-ui',
-        name: '视觉交互、架构拍板与最终验收',
-        enabled: true,
-        priority: 10,
-        match_description: '界面交互打磨、总体设计拍板与最终实机验收',
-        path_globs: [],
-        owner: 'antigravity',
-        backend: '',
-        gateway_id: '',
-        model: '',
-        sandbox: 'workspace-write',
-        reasoning_effort: '',
-        strict_guard: false,
-        notes: '严禁委派外部子代理；负责视觉实机与合流收口验收',
-      },
-      {
-        id: 'backend-dsh',
-        name: '常规业务与脚本实现',
-        enabled: true,
-        priority: 20,
-        match_description: '契约明确的日常逻辑开发、常规改造与脚本工具处理',
-        path_globs: [],
-        owner: 'subagent',
-        backend: 'dsh',
-        gateway_id: backendRoute.gateway_id,
-        model: backendRoute.model,
-        sandbox: 'workspace-write',
-        reasoning_effort: 'high',
-        strict_guard: false,
-        notes: '按契约与局部验收命令闭环，仅复杂分支/修 Bug 补精简行为用例，禁私跑全量',
-      },
-      {
-        id: 'research-offload',
-        name: '大仓只读调研与日志盘点卸载',
-        enabled: true,
-        priority: 25,
-        match_description: '跨模块只读扫库、调用链追踪与日志梳理摘要',
-        path_globs: [],
-        owner: 'subagent',
-        backend: 'dsh',
-        gateway_id: researchRoute.gateway_id,
-        model: researchRoute.model,
-        sandbox: 'read-only',
-        reasoning_effort: 'medium',
-        strict_guard: false,
-        notes: '零成本/极低倍率卸载上下文消耗',
-      },
-      {
-        id: 'code-review',
-        name: '低频关键 Diff 异构审查与卡死排查',
-        enabled: true,
-        priority: 30,
-        match_description: '关键变更只读交叉审查与极端并发卡死定位',
-        path_globs: [],
-        owner: 'subagent',
-        backend: 'codex',
-        gateway_id: '',
-        model: '',
-        sandbox: 'read-only',
-        reasoning_effort: 'high',
-        strict_guard: false,
-        notes: '仅报 P0/P1 缺陷与关键漏测/假测试风险，保护周额度',
-      },
+      { ...rule(priority, 'code-review', name, match, 'sol', 'max', notes, 'read-only'), exclusive_group: 'review' },
+      { ...rule(priority + 1, 'code-review-m4', name, match, 'm4', 'max', notes, 'read-only'), exclusive_group: 'review', enabled: false },
     ];
   }
 
-  if (normalizedPreset === 'main-dsh') {
-    const dshMainRoute = pickModelFromPool('dsh', ['deepseek-v4.1-flash', 'step-5'], pool);
-    const researchRoute = pickModelFromPool('dsh', ['hy4flash-free', 'deepseek-v4.1-flash'], pool);
-    return [
-      {
-        id: 'main-core',
-        name: '全栈主力、核心架构、复杂攻坚与视觉验收',
-        enabled: true,
-        priority: 10,
-        match_description: '日常开发、核心架构、复杂疑难 Bug 攻坚、界面布局交互与最终实机验收',
-        path_globs: [],
-        owner: 'antigravity',
-        backend: '',
-        gateway_id: '',
-        model: '',
-        sandbox: 'workspace-write',
-        reasoning_effort: '',
-        strict_guard: false,
-        notes: '主控原生打穿核心与视觉全栈；严守最小改动，按风险精准测试并负责最终收口验收',
-      },
-      {
-        id: 'review-dsh',
-        name: '关键 Diff 异构交叉 Review',
-        enabled: true,
-        priority: 20,
-        match_description: '关键改动 / git diff 并发安全、边界缺陷与回归风险异构复核',
-        path_globs: [],
-        owner: 'subagent',
-        backend: 'dsh',
-        gateway_id: dshMainRoute.gateway_id,
-        model: dshMainRoute.model,
-        sandbox: 'read-only',
-        reasoning_effort: 'high',
-        strict_guard: false,
-        notes: '只读异构第二视角，仅报 P0/P1 阻断与关键漏测/假测试风险，禁 nitpick',
-      },
-      {
-        id: 'parallel-dsh',
-        name: '独立无冲突脚本与外围模块并行实现',
-        enabled: true,
-        priority: 25,
-        match_description: '契约清晰、与主线无文件冲突的独立脚本、工具函数与外围模块并行开发',
-        path_globs: [],
-        owner: 'subagent',
-        backend: 'dsh',
-        gateway_id: dshMainRoute.gateway_id,
-        model: dshMainRoute.model,
-        sandbox: 'workspace-write',
-        reasoning_effort: 'high',
-        strict_guard: false,
-        notes: '按契约与指定局部验收命令闭环，仅复杂分支补精简行为用例，禁私跑全量',
-      },
-      {
-        id: 'research-offload',
-        name: '大仓只读扫库、长日志盘点与摘要卸载',
-        enabled: true,
-        priority: 30,
-        match_description: '跨模块只读扫库、依赖链路追踪与长日志整理回传',
-        path_globs: [],
-        owner: 'subagent',
-        backend: 'dsh',
-        gateway_id: researchRoute.gateway_id,
-        model: researchRoute.model,
-        sandbox: 'read-only',
-        reasoning_effort: 'medium',
-        strict_guard: false,
-        notes: '低成本卸载大上下文检索，仅返回结构化结论保护主对话',
-      },
-    ];
+  switch (canonicalPresetId(preset)) {
+    case 'balanced':
+      return [
+        rule(10, 'main-orchestrate', '契约编排、合流与实机验收', '需求拆解、接口契约与文件边界划分、任务分发、合流后跨模块验证、界面交互与最终实机验收',
+          'main', '', '分发前为每条线写清允许修改的文件与局部验收命令；合流后统一执行跨模块验证'),
+        ...hardPair(20, 'core-build', '核心逻辑与跨模块重构', '复杂核心逻辑、跨模块重构与疑难定位', 'high'),
+        rule(30, 'impl-dsh', '常规功能并行实现', '契约明确的常规前后端功能、批量改造与脚本工具', 'flash', 'max', IMPL + '；完成后交审查规则复核'),
+        rule(35, 'longform-dsh', '大段新代码与模块 0→1', '单轮大段新代码、组件或模块从零搭建', 'm4', 'high', IMPL),
+        ...reviewPair(40, '并行产出与核心改动审查', '所有并行产出与核心改动的异构审查',
+          '只读审查：重点核对是否越出分配文件、需求遗漏、状态与并发问题及测试有效性；只报告 P0/P1 阻断问题；被审代码由 minimax-m4 编写时改派 kimi-k3.1-pro 审查'),
+        rule(50, 'research-dsh', '大仓只读调研', '大仓只读扫库、依赖梳理与日志整理', 'flash', 'high', RESEARCH, 'read-only'),
+      ];
+    case 'budget':
+      return [
+        rule(10, 'main-lite', '决策、视觉定调与实机验收', '需求拆解、架构与接口契约拍板、核心视觉定调、一两行的顺手小改与最终实机验收',
+          'main', '', '主控上下文集中在决策与验收，阅读与实现按矩阵分发给对应规则'),
+        rule(20, 'impl-dsh', '常规功能实现', '常规前后端功能、批量改造与脚本工具', 'flash', 'max', IMPL),
+        rule(25, 'longform-dsh', '大段新代码与模块 0→1', '大段新代码、模块从零搭建', 'm4', 'high', IMPL),
+        ...hardPair(30, 'hard-fix', '疑难攻坚与深层根因', '疑难根因与复杂核心逻辑，以及实现规则两轮未闭环的问题', 'max'),
+        ...reviewPair(40, '关键改动终审与深度审计', '关键改动终审与全仓审计'),
+        rule(50, 'research-dsh', '大仓只读调研', '大仓扫库、调用链与长日志', 'flash', 'high', RESEARCH, 'read-only'),
+      ];
+    default:
+      return [
+        rule(10, 'main-daily', '全栈日常主力与实机验收', '日常开发、需求拆解、界面交互、跨模块合流与最终实机验收',
+          'main', '', '按任务性质判断归属并保持最小改动；合流时自查常规改动，按风险选择测试并负责最终收口'),
+        ...hardPair(20, 'hard-fix', '疑难攻坚与深层根因', '跨模块疑难 Bug、并发竞态、复杂状态机与深层根因定位修复，以及主控两轮未解决的问题', 'max'),
+        ...reviewPair(30, '关键改动终审与深度审计', '核心或高风险 Diff 终审、全仓/模块深度代码审计、并发与安全隐患排查'),
+        rule(40, 'research-dsh', '大仓只读调研', '跨模块只读扫库、调用链追踪与长日志梳理', 'flash', 'high', RESEARCH, 'read-only'),
+      ];
   }
-
-  // 'balanced' — Multi-engine parallel pipeline
-  const parallelRoute = pickModelFromPool('dsh', ['deepseek-v4.1-flash', 'step-5'], pool);
-  const researchRoute = pickModelFromPool('dsh', ['hy4flash-free', 'deepseek-v4.1-flash'], pool);
-  return [
-    {
-      ...mainDailyRule,
-      notes: '主控先定清目标边界与局部验收命令，再按任务性质并发下发并统一执行合流收口验收',
-    },
-    {
-      id: 'core-codex',
-      name: '核心架构、复杂重构与关键 Diff 异构审查',
-      enabled: true,
-      priority: 20,
-      match_description: '复杂核心逻辑、跨模块重构、疑难定位及只读交叉审查',
-      path_globs: [],
-      owner: 'subagent',
-      backend: 'codex',
-      gateway_id: '',
-      model: '',
-      sandbox: 'workspace-write',
-      reasoning_effort: 'high',
-      strict_guard: false,
-      notes: '写清边界与局部验收命令，核心改动/修 Bug 补最小 Red→Green 行为用例，禁 Test Slop 与私跑全量',
-    },
-    {
-      id: 'parallel-dsh',
-      name: '独立业务与脚本模块并行实现',
-      enabled: true,
-      priority: 25,
-      match_description: '契约清晰、无冲突的独立功能与脚本工具并行开发',
-      path_globs: [],
-      owner: 'subagent',
-      backend: 'dsh',
-      gateway_id: parallelRoute.gateway_id,
-      model: parallelRoute.model,
-      sandbox: 'workspace-write',
-      reasoning_effort: 'high',
-      strict_guard: false,
-      notes: '按契约与指定局部验收命令闭环，仅复杂分支补精简行为用例，禁私跑全量',
-    },
-    {
-      id: 'research-offload',
-      name: '大仓只读扫库、日志整理与摘要卸载',
-      enabled: true,
-      priority: 30,
-      match_description: '大仓库只读检索、依赖梳理与结构化结论回传',
-      path_globs: [],
-      owner: 'subagent',
-      backend: 'dsh',
-      gateway_id: researchRoute.gateway_id,
-      model: researchRoute.model,
-      sandbox: 'read-only',
-      reasoning_effort: 'medium',
-      strict_guard: false,
-      notes: '仅返回结构化结论，保护主控上下文',
-    },
-  ];
 }
 
 export function buildBuiltinPresetsMap(pool?: AvailableModelPool): Record<typeof BUILTIN_PRESET_IDS[number], ResponsibilityRule[]> {
@@ -348,21 +171,14 @@ export function buildPresetConfig(
   overrides?: Partial<Pick<ResponsibilityConfig, 'usage_priority' | 'default_delegation_model' | 'default_wait_mode' | 'fallback_owner'>>,
   pool?: AvailableModelPool,
 ): ResponsibilityConfig {
-  const storedPreset = preset === 'max-offload'
-    ? 'budget'
-    : preset === 'dual-engine'
-      ? 'balanced'
-      : preset === 'conservative'
-        ? 'flagship'
-        : preset === 'ultra-dsh'
-          ? 'main-dsh'
-          : preset;
+  const storedPreset = canonicalPresetId(preset) ?? 'flagship';
   const usagePriority = overrides?.usage_priority && ALLOWED_USAGE_PRIORITIES.has(overrides.usage_priority)
     ? overrides.usage_priority
     : 'matrix';
   return {
     schema_version: 1,
     preset: storedPreset,
+    auto_substitute: true,
     usage_priority: usagePriority,
     default_delegation_model: overrides?.default_delegation_model || 'flash_lite',
     default_wait_mode: overrides?.default_wait_mode || 'native_wait',
@@ -378,6 +194,7 @@ export function normalizeResponsibilityRule(raw: unknown, index = 0): Responsibi
   }
   const r = raw as Record<string, unknown>;
   const id = assertSafeId(String(r.id || `rule-${index + 1}`), 'responsibility rule id');
+  const group = String(r.exclusive_group ?? '').trim();
   const name = String(r.name || '').trim();
   if (!name) {
     throw new Error(`Rule "${id}" must have a non-empty name`);
@@ -424,6 +241,7 @@ export function normalizeResponsibilityRule(raw: unknown, index = 0): Responsibi
     id,
     name,
     enabled: r.enabled === undefined ? true : Boolean(r.enabled),
+    ...(group ? { exclusive_group: assertSafeId(group, 'exclusive_group') } : {}),
     priority,
     match_description,
     path_globs,
@@ -451,7 +269,7 @@ export function hasEnabledRuleForPriority(
 
 const MAX_CUSTOM_TEMPLATES = 24;
 
-function normalizeTemplateRules(rawRules: unknown): ResponsibilityRule[] {
+function normalizeTemplateRules(rawRules: unknown, strict: boolean): ResponsibilityRule[] {
   if (!Array.isArray(rawRules)) {
     throw new Error('Template rules must be an array');
   }
@@ -465,6 +283,16 @@ function normalizeTemplateRules(rawRules: unknown): ResponsibilityRule[] {
     return rule;
   });
   rules.sort((a, b) => a.priority - b.priority);
+  const activeGroups = new Set<string>();
+  for (const rule of rules) {
+    const group = rule.exclusive_group;
+    if (!group || !rule.enabled) continue;
+    if (activeGroups.has(group)) {
+      if (strict) throw new Error(`互斥组 "${group}" 只能启用一条规则`);
+      rule.enabled = false;
+    }
+    activeGroups.add(group);
+  }
   return rules;
 }
 
@@ -499,7 +327,7 @@ function normalizeCustomTemplates(raw: unknown, strict = false): CustomResponsib
         : 'matrix';
       const fallbackRaw = String(t.fallback_owner || 'antigravity').trim().toLowerCase();
       const fallback_owner: ResponsibilityOwner = fallbackRaw === 'subagent' ? 'subagent' : 'antigravity';
-      const rules = normalizeTemplateRules(t.rules);
+      const rules = normalizeTemplateRules(t.rules, strict);
       seenIds.add(id);
       out.push({
         id,
@@ -529,7 +357,7 @@ export function validateResponsibilityConfig(
   const presetRaw = String(c.preset || 'custom').trim().toLowerCase();
   const validPresets = new Set(['flagship', 'balanced', 'budget', 'main-dsh', 'ultra-dsh', 'max-offload', 'conservative', 'dual-engine', 'custom']);
   const preset: ResponsibilityPreset = validPresets.has(presetRaw)
-    ? (presetRaw as ResponsibilityPreset)
+    ? (canonicalPresetId(presetRaw) ?? 'custom')
     : 'custom';
 
   const priorityRaw = String(c.usage_priority || 'matrix').trim().toLowerCase();
@@ -550,7 +378,7 @@ export function validateResponsibilityConfig(
   const fallbackRaw = String(c.fallback_owner || 'antigravity').trim().toLowerCase();
   const fallback_owner: ResponsibilityOwner = fallbackRaw === 'subagent' ? 'subagent' : 'antigravity';
 
-  const rules = normalizeTemplateRules(c.rules);
+  const rules = normalizeTemplateRules(c.rules, Boolean(options.strict));
   const custom_templates = normalizeCustomTemplates(c.custom_templates, Boolean(options.strict));
   const rawActiveId = typeof c.active_template_id === 'string' ? c.active_template_id.trim() : '';
   const active_template_id = rawActiveId && custom_templates.some((t) => t.id === rawActiveId)
@@ -571,6 +399,7 @@ export function validateResponsibilityConfig(
   return {
     schema_version: 1,
     preset,
+    auto_substitute: c.auto_substitute !== false,
     ...(active_template_id ? { active_template_id } : {}),
     ...(custom_templates.length > 0 ? { custom_templates } : {}),
     usage_priority,
@@ -582,25 +411,51 @@ export function validateResponsibilityConfig(
   };
 }
 
-export function loadResponsibilities(dataDir: string): ResponsibilityConfig {
+export function loadResponsibilities(dataDir: string, pool?: AvailableModelPool): ResponsibilityConfig {
   const path = getResponsibilitiesFilePath(dataDir);
   const raw = readJsonSafe(path);
   if (!raw) {
-    return buildPresetConfig('flagship');
+    return buildPresetConfig('flagship', undefined, pool);
   }
   try {
     return validateResponsibilityConfig(raw);
   } catch {
-    return buildPresetConfig('flagship');
+    return buildPresetConfig('flagship', undefined, pool);
   }
 }
 
-export function compileAgentsRoutingBlock(config: ResponsibilityConfig, _dataDir?: string): string {
-  const activeRules = [...config.rules]
+function isCodexRule(rule: ResponsibilityRule): boolean {
+  return rule.owner === 'subagent' && rule.backend === 'codex';
+}
+
+export function resolveEffectiveRules(config: ResponsibilityConfig, opts: { codexAvailable: boolean }): {
+  rules: ResponsibilityRule[]; substituted: string[];
+} {
+  const substituted: string[] = [];
+  if (opts.codexAvailable || config.auto_substitute === false) return { rules: config.rules, substituted };
+
+  const pending = new Set(config.rules.filter(r => r.enabled && isCodexRule(r)).map(r => r.exclusive_group));
+  const rules = config.rules.map(rule => isCodexRule(rule) ? { ...rule, enabled: false } : { ...rule });
+  for (const rule of [...rules].sort((a, b) => a.priority - b.priority)) {
+    if (!isCodexRule(rule) && rule.exclusive_group && pending.delete(rule.exclusive_group)) {
+      rule.enabled = true;
+      substituted.push(rule.id);
+    }
+  }
+  return { rules, substituted };
+}
+
+export function compileAgentsRoutingBlock(config: ResponsibilityConfig, opts?: { codexAvailable?: boolean; quotaGuard?: QuotaGuard | null } | string): string {
+  const options = typeof opts === 'object' ? opts : undefined;
+  const { rules, substituted } = options?.codexAvailable !== undefined
+    ? resolveEffectiveRules(config, { codexAvailable: options.codexAvailable })
+    : { rules: config.rules, substituted: [] };
+  const activeRules = rules
     .filter((r) => r.enabled)
     .sort((a, b) => a.priority - b.priority);
 
   const usagePriority: UsagePriority = config.usage_priority && ALLOWED_USAGE_PRIORITIES.has(config.usage_priority)
+    && (options?.codexAvailable === undefined || hasEnabledRuleForPriority(activeRules, config.usage_priority))
     ? config.usage_priority
     : 'matrix';
   const baselineCallout = '> **Execution Baseline**: Route by task nature (never rigid paths) · minimal edits (avoid unsolicited refactors or extra abstraction layers) · **risk-targeted tests only**: skip unit tests for pure UI/config/docs (close with typecheck, build, and live smoke); add 1 minimal Red->Green behavior test for non-obvious bugs or core/state/concurrency changes; avoid over-mocking, testing internals, or relaxing existing assertions; fail fast via `typecheck/lint -> affected tests -> build` with concise output (`--only-failures`); run narrow checks in inner loop, full fast suite once at handoff or shared-core changes, and avoid slow E2E/live paid API tests unless requested; parallel workers run only assigned local checks while the main assistant runs cross-module/full and live verification after merging; report unrelated pre-existing failures without out-of-scope edits · pause and report root cause plus options after 2 blocked/rework rounds.';
@@ -612,8 +467,10 @@ export function compileAgentsRoutingBlock(config: ResponsibilityConfig, _dataDir
   const fallbackLabel = config.fallback_owner === 'subagent' ? 'concurrent engine subagent' : 'Antigravity main assistant';
   const dispatchCallout = `> **Dispatch Contract**: Honor explicit \`backend\` and role assignments. Tasks matching an external-engine role MUST be dispatched via \`delegate_start\` (uppercase \`PROMPT\`, absolute \`cd\`, \`responsibility_id\`)—never silently edited locally in the main assistant; leave only pure UI/visual work, small straightforward tweaks, and unmatched tasks on ${fallbackLabel}. Write concise English \`PROMPT\`s using precise engineering terms (\`concurrency race\`, \`state consistency\`, \`resource lifecycle\`, \`error handling\`; append \`Reply in Chinese.\` for Chinese chats). Run each returned \`wait_command\` once in host background shell—once \`task_id\` is returned, wait for the exit notification and avoid polling (\`schedule\`, \`manage_task\`, duplicate waits, or heartbeats; use \`delegate_wait\` only with no shell and no active waiter). Read \`final_output_path\` or \`cli.mjs result <run_id>\` on demand for full output, reuse \`SESSION_ID\` for follow-ups, and use a relay subagent only if host constraints require it (returning solely \`run_id\`, \`SESSION_ID\`, \`final_output_path\`). On an upstream policy decline for a benign local task, clarify technical scope and narrow target files (at most 2 attempts); pause and report if still declined (read-only audits may fall back locally). On any non-retryable or blocking MCP/engine failure (such as \`stale_mcp\`, quota exhaustion, auth/config errors, or unavailable backend), STOP immediately and report the blocker to the user—NEVER silently fall back to local edits in the main assistant without explicit user approval.`;
   const hasAnyGlobs = activeRules.some((r) => r.path_globs.length > 0);
+  const guardResetText = options?.quotaGuard && new Date(options.quotaGuard.resets_at).toLocaleString();
   const lines = [
     baselineCallout,
+    ...(substituted.length ? ['', `> **Codex 暂不可用**（${guardResetText ? `预计 ${guardResetText} 重置` : '引擎已停用'}）。标记为 ↪ 的路由是用户预先授权的互斥组替补，按矩阵正常派发；未配置替补的 Codex 规则暂停派发并向用户报告。`] : []),
     ...(priorityCallout ? ['', priorityCallout] : []),
     '',
     dispatchCallout,
@@ -654,6 +511,7 @@ export function compileAgentsRoutingBlock(config: ResponsibilityConfig, _dataDir
       route = `${engPrefix}${detail}`;
       execOpts = `\`${r.sandbox}\`${r.strict_guard ? ' 🔒' : ''}`;
     }
+    if (substituted.includes(r.id)) route += ' ↪ 替补';
     if (hasAnyGlobs) {
       const globs = r.path_globs.length ? sanitizeCell(r.path_globs.join(', ')) : '—';
       lines.push(`| \`${r.id}\` | ${fullDesc} | ${globs} | ${route} | ${execOpts} |`);
@@ -688,12 +546,22 @@ export function replaceAgentsManagedBlock(pluginRoot: string, bodyContent: strin
   return true;
 }
 
-export function syncResponsibilitiesToPlugin(pluginRoot: string, config: ResponsibilityConfig): boolean {
-  return replaceAgentsManagedBlock(pluginRoot, compileAgentsRoutingBlock(config));
+export function isCodexAvailable(dataDir: string): boolean {
+  return !readQuotaGuard(dataDir) && loadRuntimeConfig({ dataDir }).engine_enabled?.codex !== false;
 }
 
-export function applyQuotaRoutingPolicy(dataDir: string, pluginRoot: string, guard: QuotaGuard): QuotaGuard {
-  const applied = replaceAgentsManagedBlock(pluginRoot, quotaRoutingBlock(guard));
+export function compileQuotaPolicy(config: ResponsibilityConfig, guard: QuotaGuard): string {
+  return config.auto_substitute !== false && config.rules.some(r => r.exclusive_group && !isCodexRule(r))
+    ? compileAgentsRoutingBlock(config, { codexAvailable: false, quotaGuard: guard })
+    : quotaRoutingBlock(guard);
+}
+
+export function syncResponsibilitiesToPlugin(pluginRoot: string, config: ResponsibilityConfig, codexEnabled = true): boolean {
+  return replaceAgentsManagedBlock(pluginRoot, compileAgentsRoutingBlock(config, { codexAvailable: codexEnabled }));
+}
+
+export function applyQuotaRoutingPolicy(dataDir: string, pluginRoot: string, guard: QuotaGuard, config = loadResponsibilities(dataDir)): QuotaGuard {
+  const applied = replaceAgentsManagedBlock(pluginRoot, compileQuotaPolicy(config, guard));
   if (applied !== guard.policy_applied) {
     guard = { ...guard, policy_applied: applied };
     atomicWriteJson(quotaGuardPath(dataDir), guard);
@@ -703,9 +571,10 @@ export function applyQuotaRoutingPolicy(dataDir: string, pluginRoot: string, gua
 
 export function syncStoredRoutingPolicy(dataDir: string, pluginRoot: string): boolean {
   return withFileLock(quotaGuardPath(dataDir), () => {
+    const config = loadResponsibilities(dataDir);
     const guard = readQuotaGuard(dataDir);
-    return guard ? applyQuotaRoutingPolicy(dataDir, pluginRoot, guard).policy_applied
-      : syncResponsibilitiesToPlugin(pluginRoot, loadResponsibilities(dataDir));
+    return guard ? applyQuotaRoutingPolicy(dataDir, pluginRoot, guard, config).policy_applied
+      : syncResponsibilitiesToPlugin(pluginRoot, config, loadRuntimeConfig({ dataDir }).engine_enabled?.codex !== false);
   });
 }
 
@@ -794,6 +663,7 @@ export function applyResponsibilityPreset(
       default_delegation_model: existing.default_delegation_model,
       default_wait_mode: existing.default_wait_mode,
     }, pool);
+    config.auto_substitute = existing.auto_substitute !== false;
     if (existing.custom_templates?.length) config.custom_templates = existing.custom_templates;
     if (!hasEnabledRuleForPriority(config.rules, config.usage_priority)) config.usage_priority = 'matrix';
     return config;
@@ -815,7 +685,8 @@ export function collectStrictGuardPatterns(
   config = loadResponsibilities(dataDir),
 ): string[] {
   const out = new Set<string>();
-  for (const rule of config.rules) {
+  const { rules } = resolveEffectiveRules(config, { codexAvailable: isCodexAvailable(dataDir) });
+  for (const rule of rules) {
     if (!rule.enabled || rule.owner !== 'subagent' || !rule.strict_guard) continue;
     for (const pattern of rule.path_globs) {
       const cleaned = pattern.trim().replaceAll('\\', '/').replace(/^\/+|\/+$/g, '');

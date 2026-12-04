@@ -141,7 +141,7 @@ async function scopeSidecar(t, explicitHome = false) {
 test('sidecar manages scope bindings, account imports, pool settings and per-account quota', async t => {
   const { routes, get, post } = await scopeSidecar(t);
   const scope = { scope_type: 'workspace', key: '/mnt/D/Project' };
-  assert.deepEqual((await get('scopes')).templates.map(t => t.id), ['flagship', 'balanced', 'budget', 'main-dsh']);
+  assert.deepEqual((await get('scopes')).templates.map(t => t.id), ['flagship', 'balanced', 'budget']);
   const bound = await post('scopes/bind', { ...scope, template_id: 'budget' });
   assert.equal(bound.scopes.workspaces['d:/project'].template_id, 'budget');
   assert.deepEqual((await get('scopes')).scopes, bound.scopes);
@@ -174,7 +174,7 @@ test('sidecar manages scope bindings, account imports, pool settings and per-acc
 test('responsibility API exposes preset rules and saves templates independently of global routing', async t => {
   const { dir, get, post, routes } = await scopeSidecar(t);
   const initial = await get('responsibilities');
-  assert.deepEqual(Object.keys(initial.builtin_presets), ['flagship', 'balanced', 'budget', 'main-dsh']);
+  assert.deepEqual(Object.keys(initial.builtin_presets), ['flagship', 'balanced', 'budget']);
   const applied = await post('responsibilities/preset', { preset: 'balanced' });
   assert.deepEqual(applied.builtin_presets.balanced, applied.config.rules);
   const saved = await post('responsibilities/save', { config: { ...applied.config, usage_priority: 'dsh' } });
@@ -183,7 +183,7 @@ test('responsibility API exposes preset rules and saves templates independently 
   mkdirSync(dirname(agents), { recursive: true });
   const policy = '<!-- agy-hub:responsibilities:start -->\nretain routing policy\n<!-- agy-hub:responsibilities:end -->';
   writeFileSync(agents, policy);
-  const rules = initial.builtin_presets.flagship.map(r => ({ ...r, enabled: r.backend !== 'codex' }));
+  const rules = initial.builtin_presets.flagship.map(r => ({ ...r, enabled: r.owner === 'antigravity' }));
   const template = { id: 'team', name: 'Team', rules };
   for (const body of [{ custom_templates: [template] }, [{ ...template, name: 'Renamed' }]]) {
     const result = await post('responsibilities/templates/save', body);
@@ -196,7 +196,7 @@ test('responsibility API exposes preset rules and saves templates independently 
     assert.equal(readFileSync(agents, 'utf8'), policy);
   }
   const { templates } = await get('scopes');
-  assert.deepEqual(templates.find(t => t.id === 'flagship').supported_priorities, ['matrix', 'antigravity', 'codex']);
+  assert.deepEqual(templates.find(t => t.id === 'flagship').supported_priorities, ['matrix', 'antigravity', 'codex', 'dsh']);
   assert.deepEqual(templates.find(t => t.id === 'team').supported_priorities, ['matrix', 'antigravity']);
   const workspace = { scope_type: 'workspace', key: '/project', template_id: 'team' };
   const bound = await post('scopes/bind', { ...workspace, usage_priority: 'antigravity' });
@@ -207,6 +207,10 @@ test('responsibility API exposes preset rules and saves templates independently 
     { usage_priority: 'codex', workspace_key: '/project/src' }]) {
     assert.equal((await bind({ scope_type: 'session', key: 'chat', ...fields })).status, 400);
   }
+  await post('config', { engine_enabled: { codex: false } });
+  assert.match(readFileSync(agents, 'utf8'), /\| `core-build-kimi` .* ↪ 替补 \|/);
+  await post('config', { engine_enabled: { codex: true } });
+  assert.ok(readFileSync(agents, 'utf8').includes(saved.compiled_preview));
 });
 
 test('both login routes isolate staging homes and clean up on success, error and cancellation', async t => {

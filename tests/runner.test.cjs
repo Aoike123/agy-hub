@@ -146,6 +146,41 @@ test('concurrent DSH requests on one gateway use independent model and effort se
   assert.match(fs.readFileSync(ultraMapped.patchFilePath, 'utf8'), /model: "two"\n    reasoningEffort: "max"/);
 });
 
+test('DSH effort uses the accepted levels for each known model', async () => {
+  const { clampDshEffort } = await import('../dist/core/model-efforts.js');
+  for (const [model, expected] of [['deepseek-v4.1-flash', 'max'], ['kimi-k3.1-pro', 'max'], ['minimax-m4', 'xhigh']]) {
+    assert.equal(clampDshEffort(model.toUpperCase(), ' XHIGH '), expected);
+    for (const low of ['none', 'off', 'minimal']) assert.equal(clampDshEffort(model, low), 'low');
+    assert.equal(clampDshEffort(model, 'ultra'), 'max');
+    assert.equal(clampDshEffort(model, ''), '');
+  }
+  assert.equal(clampDshEffort('other', ' ULTRA '), 'ultra');
+});
+
+test('runner accepts cache-only gateway models and records the effort sent to DSH', async t => {
+  const { root, options } = fixture(t);
+  const pkg = path.join(options.dataDir, 'runtimes', 'dsh', 'node_modules', '@deepseek-ai', 'dsh');
+  fs.mkdirSync(pkg, { recursive: true });
+  fs.writeFileSync(path.join(pkg, 'package.json'), JSON.stringify({ bin: 'fake.cjs' }));
+  fs.writeFileSync(path.join(pkg, 'fake.cjs'), `
+    const patch = require('node:fs').readFileSync(process.argv[process.argv.indexOf('--patch') + 1], 'utf8');
+    if (!patch.includes('model: "kimi-k3.1-pro"') || !patch.includes('reasoningEffort: "max"')) process.exit(2);
+    console.log(JSON.stringify({ type: 'final', text: 'done' }));
+  `);
+  Object.assign(options.env, { AGY_HUB_DSH_BIN: '', DSH_BIN: '', AGY_FIXTURE_KEY: 'fixture' });
+  fs.writeFileSync(path.join(options.dataDir, 'gateways.json'), JSON.stringify({ gateways: [{
+    id: 'local', protocol: 'openai-completions', base_url: 'http://localhost',
+    auth_type: 'env', secret_ref: 'AGY_FIXTURE_KEY', models: ['other'], default_model: 'other',
+  }] }));
+  fs.writeFileSync(path.join(options.dataDir, 'gateway-models-cache.json'), JSON.stringify({ local: { models: ['kimi-k3.1-pro'] } }));
+  const result = await (await runner).executeRun({ prompt: 'test', cd: root, backend: 'dsh', gateway: 'local',
+    model: 'kimi-k3.1-pro', reasoning_effort: 'xhigh' }, options);
+  assert.equal(result.status, 'completed', result.error);
+  assert.equal(result.reasoning_effort, 'max');
+  const records = fs.readFileSync(path.join(options.dataDir, 'history.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(records.map(r => r.reasoning_effort), ['max', 'max']);
+});
+
 test('a read-only global setting applies to the actual backend command', async t => {
   const { options, request } = fixture(t);
   const { executeRun } = await runner;

@@ -33,9 +33,11 @@ test('session and longest workspace prefix resolve each field independently', as
   assert.equal(resolve().matched_workspace_key, 'd:/work/a b');
   assert.deepEqual(sources(), ['session', 'workspace', 'balanced', 'session', 'chat']);
   saveScopeBinding(dataDir, { ...session, template_id: 'main-dsh', label: 'test' });
-  assert.deepEqual(sources(), ['session', 'session', 'main-dsh', 'session', 'chat']);
+  assert.deepEqual(sources(), ['session', 'session', 'flagship', 'session', 'chat']);
+  assert.equal(resolve().missing_template, undefined);
+  assert.equal(resolve().responsibilities.preset, 'flagship');
   saveScopeBinding(dataDir, { ...session, codex_account_id: '' });
-  assert.deepEqual(sources(), ['session', 'session', 'main-dsh', 'workspace', 'work']);
+  assert.deepEqual(sources(), ['session', 'session', 'flagship', 'workspace', 'work']);
   saveScopeBinding(dataDir, { ...session, template_id: 'deleted-custom' });
   assert.equal(resolve().missing_template, true);
   assert.deepEqual(sources(), ['workspace', 'workspace', 'balanced', 'workspace', 'work']);
@@ -46,6 +48,43 @@ test('session and longest workspace prefix resolve each field independently', as
   assert.equal(resolve().has_override, false);
   assert.equal(resolve().missing_template, true);
   assert.throws(() => clearScopeBinding(dataDir, { ...session, key: '  ' }), /key/);
+});
+
+test('legacy presets resolve through the scoped model pool and dispatch the discovered substitute', async t => {
+  const { buildPresetConfig, validateResponsibilityConfig } = await import('../dist/core/responsibilities.js');
+  const { collectAvailableModelPool } = await import('../dist/core/model-pool.js');
+  const { resolveEffectiveScope, saveScopeBinding } = await import('../dist/core/scopes.js');
+  const { prepareRunSetup } = await import('../dist/core/runner.js');
+  const dataDir = fixture(t);
+  const home = join(dataDir, 'codex');
+  const previous = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = home;
+  t.after(() => { if (previous === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = previous; });
+  mkdirSync(home);
+  writeFileSync(join(home, 'models_cache.json'), JSON.stringify({ models: [{ slug: 'test-astra' }, { slug: 'test-sol' }] }));
+  const gateway = { id: 'gw', protocol: 'openai-completions', base_url: 'http://localhost', default_model: 'other', models: ['minimax-m4'] };
+  writeFileSync(join(dataDir, 'gateways.json'), JSON.stringify({ gateways: [gateway, { ...gateway, id: 'disabled', enabled: false }] }));
+  writeFileSync(join(dataDir, 'gateway-models-cache.json'), JSON.stringify({ gw: { models: ['minimax-m4', 'kimi-k3.1-pro'] } }));
+  const pool = collectAvailableModelPool(dataDir);
+  assert.deepEqual(pool.codexModels, ['test-astra', 'test-sol']);
+  assert.deepEqual(pool.dshGateways, [{ id: 'gw', default_model: 'other', models: ['minimax-m4', 'kimi-k3.1-pro', 'other'] }]);
+  assert.deepEqual(resolveEffectiveScope({ dataDir }).responsibilities.rules, buildPresetConfig('flagship', {}, pool).rules);
+  const config = buildPresetConfig('flagship');
+  for (const id of ['main-dsh', 'ultra-dsh']) {
+    assert.deepEqual(buildPresetConfig(id).rules, config.rules);
+    assert.equal(buildPresetConfig(id).preset, 'flagship');
+    assert.equal(validateResponsibilityConfig({ ...config, preset: id }).preset, 'flagship');
+    saveScopeBinding(dataDir, { scope_type: 'workspace', key: dataDir, template_id: id });
+    const resolved = resolveEffectiveScope({ dataDir, cd: dataDir });
+    assert.equal(resolved.template_id, 'flagship');
+    assert.equal(resolved.missing_template, undefined);
+    assert.deepEqual(resolved.responsibilities.rules, buildPresetConfig('flagship', {}, pool).rules);
+    assert.deepEqual(resolved.responsibilities.rules.map(r => r.model), ['', 'test-astra', 'kimi-k3.1-pro', 'test-sol', 'minimax-m4', '']);
+  }
+  writeFileSync(join(dataDir, 'config.json'), JSON.stringify({ engine_enabled: { codex: false } }));
+  const setup = prepareRunSetup({ cd: dataDir, responsibility_id: 'hard-fix-kimi' }, { dataDir, pluginRoot: dataDir });
+  assert.deepEqual([setup.backend, setup.gateway.id, setup.effectiveModel, setup.effectiveEffort], ['dsh', 'gw', 'kimi-k3.1-pro', 'high']);
+  assert.throws(() => prepareRunSetup({ cd: dataDir, responsibility_id: 'hard-fix' }, { dataDir, pluginRoot: dataDir }), /hard-fix.*暂停派发/);
 });
 
 test('PreInvocation injects changed overrides once and restores global routing once', async t => {
@@ -70,7 +109,9 @@ test('PreInvocation injects changed overrides once and restores global routing o
   assert.match(message(evaluate()), /Balanced.*current session/);
   assert.deepEqual(evaluate(), {});
   writeFileSync(join(dataDir, 'quota-guard.json'), JSON.stringify({ paused: true, resets_at: Date.now() + 60_000 }));
-  assert.match(message(evaluate()), /codex-native/);
+  const paused = message(evaluate());
+  assert.match(paused, /Codex 暂不可用/);
+  assert.match(paused, /\| `core-build-kimi` .* ↪ 替补 \|/);
   clearScopeBinding(dataDir, session);
   clearScopeBinding(dataDir, workspace);
   assert.equal(message(evaluate()), '[Agy Hub Scope Restored] Scoped override cleared; follow global rules/AGENTS.md Responsibility Matrix.');
@@ -84,6 +125,7 @@ test('scope priority inherits independently and requires an enabled rule in the 
   const global = buildPresetConfig('flagship', { usage_priority: 'codex' });
   writeFileSync(join(dataDir, 'responsibilities.json'), JSON.stringify({ ...global, custom_templates: [
     { id: 'team', name: 'Team', usage_priority: 'antigravity', rules: buildPresetConfig('balanced').rules },
+    { id: 'no-dsh', name: 'No DSH', rules: global.rules.filter(r => r.backend !== 'dsh') },
   ] }));
   const workspace = { scope_type: 'workspace', key: '/project' };
   const session = { scope_type: 'session', key: 'chat', workspace_key: '/project/src/sub' };
@@ -92,7 +134,7 @@ test('scope priority inherits independently and requires an enabled rule in the 
     assert.equal(s.responsibilities.usage_priority, s.usage_priority);
     return [s.template_source, s.template_id, s.usage_priority_source, s.usage_priority, s.source];
   }
-  saveScopeBinding(dataDir, { ...workspace, template_id: 'flagship' });
+  saveScopeBinding(dataDir, { ...workspace, template_id: 'no-dsh' });
   const before = loadScopesStore(dataDir);
   const guard = /无法切换到该算力优先级：对应引擎分组必须至少有一条已启用场景。/;
   assert.throws(() => saveScopeBinding(dataDir, { ...workspace, usage_priority: 'dsh' }), guard);
@@ -101,10 +143,10 @@ test('scope priority inherits independently and requires an enabled rule in the 
   assert.deepEqual(state(), ['workspace', 'team', 'global', 'codex', 'workspace']);
   saveScopeBinding(dataDir, { ...session, usage_priority: ' DSH ' });
   assert.deepEqual(state(), ['workspace', 'team', 'session', 'dsh', 'session']);
-  const switched = saveScopeBinding(dataDir, { ...session, template_id: 'flagship' });
+  const switched = saveScopeBinding(dataDir, { ...session, template_id: 'no-dsh' });
   assert.equal(switched.sessions.chat.usage_priority, undefined);
   saveScopeBinding(dataDir, { ...workspace, key: '/project/src', usage_priority: 'dsh' });
-  assert.deepEqual(state(), ['session', 'flagship', 'workspace', 'matrix', 'session']);
+  assert.deepEqual(state(), ['session', 'no-dsh', 'workspace', 'matrix', 'session']);
   saveScopeBinding(dataDir, { ...session, template_id: null });
   assert.deepEqual(state(), ['workspace', 'team', 'workspace', 'dsh', 'workspace']);
 });
@@ -203,7 +245,7 @@ test('runner and path guard use scoped custom rules and runner accepts an explic
   writeFileSync(join(dataDir, 'responsibilities.json'), JSON.stringify({ ...config, custom_templates: [
     { id: 'restricted', name: 'Restricted', rules: [rule] },
   ] }));
-  assert.equal(listAvailableScopeTemplates(dataDir).length, 5);
+  assert.equal(listAvailableScopeTemplates(dataDir).length, 4);
   saveScopeBinding(dataDir, { scope_type: 'workspace', key: dataDir, template_id: 'balanced', codex_account_id: 'work' });
   const builtin = resolveEffectiveScope({ dataDir, cd: dataDir }).responsibilities;
   assert.deepEqual([builtin.default_delegation_model, builtin.default_wait_mode], ['inherit', 'mcp_wait']);

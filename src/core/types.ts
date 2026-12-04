@@ -86,6 +86,7 @@ export interface GatewaysStore {
 
 export interface ResponsibilityRule {
   id: string;
+  exclusive_group?: string;
   name: string;
   enabled: boolean;
   priority: number;
@@ -114,6 +115,7 @@ export interface CustomResponsibilityTemplate {
 
 export interface ResponsibilityConfig {
   schema_version: 1;
+  auto_substitute?: boolean;
   preset: ResponsibilityPreset;
   active_template_id?: string;
   custom_templates?: CustomResponsibilityTemplate[];

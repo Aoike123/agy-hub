@@ -1,4 +1,5 @@
 import { existsSync, unlinkSync } from 'node:fs';
+import { loadRuntimeConfig } from './config.js';
 import { atomicWriteJson, withFileLock } from './fs-atomic.js';
 import { earliestCodexAccountReset, isCodexAccountHealthy, loadCodexAccountsStore } from './codex-accounts.js';
 import { getCodexAccountsFilePath } from './paths.js';
@@ -56,7 +57,7 @@ export function resumeQuotaGuard(dataDir: string, pluginRoot: string): boolean {
 
 function restoreResponsibilities(dataDir: string, pluginRoot: string): boolean {
   const resp = loadResponsibilities(dataDir);
-  syncResponsibilitiesToPlugin(pluginRoot, resp);
+  syncResponsibilitiesToPlugin(pluginRoot, resp, loadRuntimeConfig({ dataDir }).engine_enabled?.codex !== false);
   try {
     unlinkSync(quotaGuardPath(dataDir));
     return true;

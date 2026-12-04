@@ -56,6 +56,7 @@ import {
   updateRuntimeConfig,
 } from '../../../dist/core/config.js';
 import { compareModelSlugs, invalidateDoctorCache, patchCachedDoctor, readCodexModelsCatalog, runDoctor } from '../../../dist/core/doctor.js';
+import { collectAvailableModelPool } from '../../../dist/core/model-pool.js';
 import {
   deleteGatewayProfile,
   listAvailableEngineModels,
@@ -322,16 +323,6 @@ function mergePayload(data: Record<string, unknown>, ctx?: { body?: unknown }): 
     return { ...data, ...(ctx.body as Record<string, unknown>) };
   }
   return data || {};
-}
-
-function collectAvailableModelPool(dataDir: string): AvailableModelPool {
-  const catalog = readCodexModelsCatalog(getCodexModelsCachePath(process.env, dataDir));
-  const gateways = listMaskedGateways(dataDir).gateways || [];
-  return {
-    codexModels: catalog.map(m => m.slug),
-    dshGateways: gateways.filter(g => g.enabled && g.protocol !== 'native-oauth')
-      .map(g => ({ id: g.id, default_model: g.default_model, models: g.models || [] })),
-  };
 }
 
 export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof import('sidecar_sdk')) {
@@ -1385,6 +1376,7 @@ export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof im
     }
 
     try {
+      if (payload.engine_enabled !== undefined) syncStoredRoutingPolicy(dataDir, PLUGIN_ROOT);
       const doctor = patchCachedDoctor(dataDir, PLUGIN_ROOT, { config });
       return jsonResponse({ ok: true, config, ...(doctor ? { doctor } : {}) }, 200);
     } catch (err) {

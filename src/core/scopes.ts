@@ -1,11 +1,13 @@
 import { createHash } from 'node:crypto';
 import { loadCodexAccountsStore } from './codex-accounts.js';
 import { atomicWriteJson, readJsonSafe, withFileLock } from './fs-atomic.js';
-import { getScopesFilePath } from './paths.js';
-import { quotaRoutingBlock, readQuotaGuard } from './quota-state.js';
+import { collectAvailableModelPool } from './model-pool.js';
+import { getScopesFilePath, resolveDataDir } from './paths.js';
+import { readQuotaGuard } from './quota-state.js';
 import {
   ALLOWED_USAGE_PRIORITIES, buildBuiltinPresetsMap, buildPresetConfig, compileAgentsRoutingBlock,
-  hasEnabledRuleForPriority, loadResponsibilities, type AvailableModelPool,
+  canonicalPresetId, compileQuotaPolicy, hasEnabledRuleForPriority, isCodexAvailable, loadResponsibilities,
+  resolveEffectiveRules, type AvailableModelPool,
 } from './responsibilities.js';
 import type {
   ResolvedScope, ResponsibilityConfig, ResponsibilityRule, ScopeBinding, ScopesStore, ScopeTemplateOption, ScopeType, UsagePriority,
@@ -132,7 +134,7 @@ export function saveScopeBinding(dataDir: string, input: BindingUpdate): ScopesS
         (input.usage_priority !== undefined || input.template_id !== undefined)) {
       const isSession = input.scope_type === 'session';
       const workspace = isSession ? store.workspaces[matchWorkspaceKey(store, [input.workspace_key ?? key])] : binding;
-      const { responsibilities } = resolveScopeTemplate(loadResponsibilities(dataDir), isSession ? binding : undefined, workspace, input.pool);
+      const { responsibilities } = resolveScopeTemplate(dataDir, loadResponsibilities(dataDir), isSession ? binding : undefined, workspace, input.pool);
       if (!hasEnabledRuleForPriority(responsibilities.rules, binding.usage_priority)) {
         if (input.usage_priority !== undefined) throw new Error('无法切换到该算力优先级：对应引擎分组必须至少有一条已启用场景。');
         delete binding.usage_priority;
@@ -151,10 +153,9 @@ export function clearScopeBinding(dataDir: string, input: BindingKey): ScopesSto
 }
 
 const builtins = [
-  { id: 'flagship', name: 'Flagship', description: 'Keep routine work with the main assistant and delegate specialist tasks.' },
-  { id: 'balanced', name: 'Balanced', description: 'Share implementation and review across the available engines.' },
-  { id: 'budget', name: 'Budget', description: 'Delegate more work to reduce main assistant usage.' },
-  { id: 'main-dsh', name: 'Main DSH', description: 'Use DSH for the main delegated workload.' },
+  { id: 'flagship', name: 'Flagship', description: '主控写大部分代码，引擎负责攻坚、终审与大仓阅读' },
+  { id: 'balanced', name: 'Balanced', description: '主控定契约与合流，多引擎并行实现' },
+  { id: 'budget', name: 'Budget', description: '主控只做决策与验收，阅读与实现全部委派' },
 ] as const;
 
 export function listAvailableScopeTemplates(dataDir: string, pool?: AvailableModelPool): ScopeTemplateOption[] {
@@ -170,11 +171,14 @@ export function listAvailableScopeTemplates(dataDir: string, pool?: AvailableMod
   ];
 }
 
-export function resolveTemplateToConfig(templateId: string, globalResp: ResponsibilityConfig, pool?: AvailableModelPool): ResponsibilityConfig | null {
-  const preset = builtins.find(t => t.id === templateId);
+export function resolveTemplateToConfig(templateId: string, globalResp: ResponsibilityConfig, pool?: AvailableModelPool, dataDir = resolveDataDir()): ResponsibilityConfig | null {
+  const preset = canonicalPresetId(templateId);
   if (preset) {
     const { default_delegation_model, default_wait_mode } = globalResp;
-    return buildPresetConfig(preset.id, { default_delegation_model, default_wait_mode }, pool);
+    return {
+      ...buildPresetConfig(preset, { default_delegation_model, default_wait_mode }, pool ?? collectAvailableModelPool(dataDir)),
+      auto_substitute: globalResp.auto_substitute !== false,
+    };
   }
   const template = globalResp.custom_templates?.find(t => t.id === templateId);
   if (!template) return null;
@@ -185,12 +189,12 @@ export function resolveTemplateToConfig(templateId: string, globalResp: Responsi
   };
 }
 
-function resolveScopeTemplate(globalResp: ResponsibilityConfig, session?: ScopeBinding, workspace?: ScopeBinding, pool?: AvailableModelPool) {
+function resolveScopeTemplate(dataDir: string, globalResp: ResponsibilityConfig, session?: ScopeBinding, workspace?: ScopeBinding, pool?: AvailableModelPool) {
   let missing = false;
   for (const [source, binding] of [['session', session], ['workspace', workspace]] as const) {
     if (!binding?.template_id) continue;
-    const config = resolveTemplateToConfig(binding.template_id, globalResp, pool);
-    if (config) return { templateSource: source, templateId: binding.template_id, responsibilities: config, missing };
+    const config = resolveTemplateToConfig(binding.template_id, globalResp, pool, dataDir);
+    if (config) return { templateSource: source, templateId: canonicalPresetId(binding.template_id) ?? binding.template_id, responsibilities: config, missing };
     missing = true;
   }
   return { templateSource: 'global' as const, templateId: globalResp.active_template_id || globalResp.preset, responsibilities: globalResp, missing };
@@ -200,15 +204,18 @@ export function resolveEffectiveScope(opts: {
   dataDir: string; conversationId?: string; workspacePaths?: string[]; cd?: string; pool?: AvailableModelPool;
 }): ResolvedScope {
   const store = loadScopesStore(opts.dataDir);
-  const globalResp = loadResponsibilities(opts.dataDir);
+  const pool = opts.pool ?? collectAvailableModelPool(opts.dataDir);
+  const globalResp = loadResponsibilities(opts.dataDir, pool);
   const cid = opts.conversationId?.trim();
   const session = cid && Object.hasOwn(store.sessions, cid) ? store.sessions[cid] : undefined;
   const matched = matchWorkspaceKey(store, [opts.cd ?? '', ...(opts.workspacePaths ?? [])]);
   const workspace = matched ? store.workspaces[matched] : undefined;
-  const { templateSource, templateId, responsibilities, missing } = resolveScopeTemplate(globalResp, session, workspace, opts.pool);
+  const { templateSource, templateId, responsibilities, missing } = resolveScopeTemplate(opts.dataDir, globalResp, session, workspace, pool);
   const prioritySource = session?.usage_priority ? 'session' : workspace?.usage_priority ? 'workspace' : 'global';
   const rawPriority = session?.usage_priority || workspace?.usage_priority || globalResp.usage_priority || 'matrix';
-  const effectivePriority = rawPriority !== 'matrix' && !hasEnabledRuleForPriority(responsibilities.rules, rawPriority) ? 'matrix' : rawPriority;
+  const effectivePriority = rawPriority !== 'matrix' && !hasEnabledRuleForPriority(
+    resolveEffectiveRules(responsibilities, { codexAvailable: isCodexAvailable(opts.dataDir) }).rules, rawPriority,
+  ) ? 'matrix' : rawPriority;
   const accountSource = session?.codex_account_id ? 'session' : workspace?.codex_account_id ? 'workspace' : 'global';
   const sources = [templateSource, prioritySource, accountSource];
   const source = sources.includes('session') ? 'session' : sources.includes('workspace') ? 'workspace' : 'global';
@@ -231,7 +238,8 @@ export function compileScopedInjectionMessage(resolved: ResolvedScope, dataDir: 
   if (resolved.usage_priority_source !== 'global') {
     lines.push(`The effective usage priority is \`${resolved.usage_priority}\` for the current ${resolved.usage_priority_source}.`);
   }
-  lines.push(guard ? quotaRoutingBlock(guard) : compileAgentsRoutingBlock(resolved.responsibilities));
+  lines.push(guard ? compileQuotaPolicy(resolved.responsibilities, guard)
+    : compileAgentsRoutingBlock(resolved.responsibilities, { codexAvailable: isCodexAvailable(dataDir) }));
   if (resolved.codex_account_id) {
     const id = resolved.codex_account_id;
     const account = loadCodexAccountsStore(dataDir).accounts.find(a => a.id === id);

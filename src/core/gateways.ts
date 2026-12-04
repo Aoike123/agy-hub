@@ -495,22 +495,10 @@ export interface RouteResolution {
   gateway: GatewayProfile;
 }
 
-function gatewayMatchesModel(
-  gateway: GatewayProfile,
-  model: string,
-  cache: Record<string, { updated_at: string; models: string[] }>,
-): boolean {
-  const m = String(model || '').trim();
-  if (!m) return false;
-  if (gateway.default_model === m) return true;
-  if (Array.isArray(gateway.models) && gateway.models.length > 0) {
-    return gateway.models.includes(m);
-  }
-  if (!gateway.default_model) {
-    const cached = cache[gateway.id]?.models;
-    return Array.isArray(cached) && cached.includes(m);
-  }
-  return false;
+export function exposedGatewayModels(gateway: GatewayProfile, cache: ReturnType<typeof readGatewayModelsCache>): string[] {
+  const cached = cache[gateway.id]?.models;
+  const models = [...gateway.models, ...(Array.isArray(cached) ? cached : []), gateway.default_model];
+  return [...new Set(models.map(m => String(m || '').trim()).filter(Boolean))];
 }
 
 export function resolveRoute(options: {
@@ -549,7 +537,7 @@ export function resolveRoute(options: {
     const matching = store.gateways.filter((g) => {
       if (!g.enabled) return false;
       if (explicitBackend && !isProtocolSupportedByBackend(g.protocol, explicitBackend)) return false;
-      return gatewayMatchesModel(g, reqModel, cache);
+      return exposedGatewayModels(g, cache).includes(reqModel);
     });
     if (matching.length > 0) {
       gateway = matching[0];
