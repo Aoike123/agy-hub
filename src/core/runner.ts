@@ -130,6 +130,7 @@ export interface ExecuteRequest {
   response_mode?: ResponseMode;
   image?: string[];
   browser?: boolean;
+  browser_session_id?: string;
   approval_policy?: ApprovalPolicy;
   model?: string;
   reasoning_effort?: ReasoningEffort | null;
@@ -633,6 +634,7 @@ async function launchDetachedWorker(
   const cliPath = existsSync(installedCli) ? installedCli : resolve(dirname(fileURLToPath(import.meta.url)), '..', 'cli.mjs');
   const resolvedNode = resolveModernNodeAndNpm(pluginRoot, dataDir);
   const childEnv: NodeJS.ProcessEnv = { ...env, AGY_HUB_DATA_DIR: dataDir, AGY_HUB_PLUGIN_ROOT: pluginRoot };
+  if (req.browser_session_id?.trim()) childEnv.AGY_HUB_BROWSER_SESSION_ID = req.browser_session_id.trim();
   if (resolvedNode.isElectron) childEnv.ELECTRON_RUN_AS_NODE = '1';
   else delete childEnv.ELECTRON_RUN_AS_NODE;
   const payload = JSON.stringify({
@@ -700,6 +702,7 @@ async function runProcessExecution(
   const resolvedSource = resolveCallSource(req.source, prompt);
   const conversationId = String(req.conversation_id || env.ANTIGRAVITY_CONVERSATION_ID || '').trim();
   const cleanedSession = String(req.session_id || '').trim();
+  const browserSessionId = req.browser_session_id?.trim() || env.AGY_HUB_BROWSER_SESSION_ID?.trim();
   const cdStr = typeof req.cd === 'string' ? req.cd.trim() : '';
   const images = (req.image ?? []).map(raw => {
     const path = resolve(cdStr, raw);
@@ -1109,6 +1112,7 @@ async function runProcessExecution(
             recorder.advancePhase();
           }
           const text = redact(ev.text || '');
+          const eventBrowserSessionId = ev.browser_session_id ?? (ev.tool?.startsWith('mcp__chrome__') ? browserSessionId : undefined);
           recorder.emitEvent({
             kind: ev.kind,
             title: redact(ev.title || ''),
@@ -1121,7 +1125,7 @@ async function runProcessExecution(
             agent_id: ev.agent_id && redact(ev.agent_id),
             parent_agent_id: ev.parent_agent_id && redact(ev.parent_agent_id),
             agent_title: ev.agent_title && redact(ev.agent_title),
-            browser_session_id: ev.browser_session_id && redact(ev.browser_session_id),
+            browser_session_id: eventBrowserSessionId && redact(eventBrowserSessionId),
             approval_id: ev.approval_id && redact(ev.approval_id),
             exit_code: ev.exit_code ?? null,
             duration_ms: ev.duration_ms ?? 0,

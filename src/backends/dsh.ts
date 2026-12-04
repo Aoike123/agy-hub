@@ -1,15 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
-import { delimiter, dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
+import { isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { atomicWriteText } from '../core/fs-atomic.js';
 import { approvalDirForRun } from '../core/approvals.js';
 import { resolveOfficialDeepSeekSearch } from '../core/gateways.js';
 import { dshImageModels } from '../core/model-pool.js';
 import { getIsolatedHomeDir } from '../core/paths.js';
-import { resolveModernNodeAndNpm } from '../core/runtimes.js';
 import type { DshSessionMode, GatewayProtocol, StreamEvent } from '../core/types.js';
 import { shortenPath, streamImageRef } from './base.js';
+import { resolveChromeMcpLaunchSpec } from './chrome-mcp.js';
 import type {
   AdapterExecutionInput,
   AdapterStreamState,
@@ -344,33 +344,11 @@ function yamlQuote(val: string): string {
 }
 
 function chromeStdio(dataDir: string, isolatedHomeDir: string, env: NodeJS.ProcessEnv, browserPath?: string) {
-  const cwd = realpathSync(isolatedHomeDir);
-  const node = process.versions.electron ? resolveModernNodeAndNpm(undefined, dataDir).nodeBin : process.execPath;
-  const nodeDir = dirname(node);
-  const npx = [
-    join(nodeDir, 'node_modules', 'npm', 'bin', 'npx-cli.js'),
-    join(nodeDir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npx-cli.js'),
-    join(dataDir, 'runtimes', '_npm', 'package', 'bin', 'npx-cli.js'),
-    ...(process.platform === 'linux' ? ['/usr/share/nodejs/npm/bin/npx-cli.js'] : []),
-  ].find(candidate => isAbsolute(candidate) && existsSync(candidate));
-  if (!isAbsolute(node) || !npx) {
+  const chrome = resolveChromeMcpLaunchSpec({
+    dataDir, isolatedHomeDir, env, browserPath, browserUrl: env.AGY_HUB_BROWSER_URL?.trim(),
+  });
+  if (!chrome) {
     throw new Error('Chrome MCP requires a managed Node.js runtime with npm installed.');
-  }
-  const systemDirs = process.platform === 'win32'
-    ? [join(process.env.SystemRoot!, 'System32')] : ['/usr/bin', '/bin'];
-  const path = [nodeDir, ...systemDirs].join(delimiter);
-  const childEnv: Record<string, string> = {
-    PATH: path, NODE_OPTIONS: '', NODE_PATH: '', INIT_CWD: cwd,
-    npm_config_prefix: cwd, npm_config_cache: join(cwd, 'npm-cache'),
-    npm_config_userconfig: join(cwd, '.npmrc'), npm_config_globalconfig: join(cwd, 'global.npmrc'),
-  };
-  // The transport overlays its env onto the parent. Neutralize npm lifecycle
-  // settings and Node preload paths even when the hub was started by npm.
-  for (const key of Object.keys(env)) {
-    if (/^npm_/i.test(key)) childEnv[key] = childEnv[key.toLowerCase()] ?? '';
-    else if (['PATH', 'NODE_OPTIONS', 'NODE_PATH', 'INIT_CWD'].includes(key.toUpperCase())) {
-      childEnv[key] = childEnv[key.toUpperCase()];
-    }
   }
   return [
     '- insert:',
@@ -379,12 +357,10 @@ function chromeStdio(dataDir: string, isolatedHomeDir: string, env: NodeJS.Proce
     '      config:',
     '        serverName: chrome',
     '        transport: stdio',
-    '        cwd: ' + yamlQuote(cwd),
-    '        command: ' + yamlQuote(node),
-    '        args: ' + JSON.stringify([npx, '-y', 'chrome-devtools-mcp@0.12.0', '--headless', '--isolated',
-      '--no-category-emulation', '--no-category-performance', '--no-category-network',
-      ...(browserPath ? ['--executablePath', browserPath] : [])]),
-    '        env: ' + JSON.stringify(childEnv),
+    '        cwd: ' + yamlQuote(realpathSync(isolatedHomeDir)),
+    '        command: ' + yamlQuote(chrome.command),
+    '        args: ' + JSON.stringify(chrome.args),
+    '        env: ' + JSON.stringify(chrome.env),
     '        failOnStartupError: true',
   ];
 }
@@ -606,7 +582,7 @@ export const dshAdapter = {
         '    apiKeyEnv: "AGY_HUB_DEEPSEEK_SEARCH_KEY"',
         `    baseURL: ${yamlQuote(search.baseURL)}`,
       ] : []),
-      ...(browser && sandbox !== 'read-only' ? chromeStdio(dataDir, isolatedHomeDir, env, browserPath) : []),
+      ...(browser === true && sandbox !== 'read-only' ? chromeStdio(dataDir, isolatedHomeDir, env, browserPath) : []),
       ...(env.AGY_HUB_APPROVAL_DIR ? [
         '- insert:',
         '    - id: agy-hub-approval-bridge',

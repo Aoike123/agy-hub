@@ -234,7 +234,9 @@ export const codexAdapter: BackendAdapter = {
     mkdirSync(isolatedHomeDir, { recursive: true });
     env.CODEX_HOME = isolatedHomeDir;
     const chromeMcp = browser === true && sandbox !== 'read-only'
-      ? resolveChromeMcpLaunchSpec({ dataDir, isolatedHomeDir, env, browserPath }) : null;
+      ? resolveChromeMcpLaunchSpec({
+        dataDir, isolatedHomeDir, env, browserPath, browserUrl: env.AGY_HUB_BROWSER_URL?.trim(),
+      }) : null;
     const isolation = { isolatedHomeDir, env, secrets, chromeMcp, browserEnabled: chromeMcp !== null };
 
     if (gateway.protocol === 'native-oauth') {
