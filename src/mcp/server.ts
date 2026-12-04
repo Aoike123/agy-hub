@@ -47,7 +47,6 @@ const DELEGATE_INPUT_SCHEMA: Record<string, unknown> = {
     gateway: { type: 'string', description: 'Optional gateway ID from gateways.json.' },
     responsibility_id: { type: 'string', description: 'Optional responsibility rule ID to inherit backend/gateway/sandbox/effort.' },
     sandbox: { type: 'string', enum: ['read-only', 'workspace-write', 'danger-full-access'], description: 'Sandbox permission.' },
-    codex_account_id: { type: 'string', description: 'Preferred Codex account for native OAuth runs.' },
     SESSION_ID: { type: 'string', description: 'Optional previous SESSION_ID to resume and reuse context cache.' },
     model: {
       type: 'string',
@@ -67,12 +66,8 @@ const DELEGATE_INPUT_SCHEMA: Record<string, unknown> = {
     source: { type: 'string', description: 'Origin tag: delegate | dsh | codex | teamwork.' },
     conversation_id: { type: 'string', description: 'Antigravity conversation ID for dashboard grouping.' },
     title: { type: 'string', description: 'Short task title (<=40 chars).' },
-    skip_git_repo_check: { type: 'boolean', description: 'Allow running outside git repos (default true).' },
     return_all_messages: { type: 'boolean', description: 'Include full intermediate message array.' },
-    yolo: { type: 'boolean', description: 'Bypass sandbox approvals (isolated envs only).' },
     image: { type: 'array', items: { type: 'string' }, description: 'Optional image paths.' },
-    browser: { type: 'boolean', description: 'Enable isolated Chrome MCP tools for DSH. Defaults to the responsibility rule.' },
-    approval_policy: { type: 'string', enum: ['never', 'ask'], description: 'DSH per-command escalation policy. Defaults to the responsibility rule or runtime setting.' },
   },
   required: ['PROMPT', 'cd'],
 };
@@ -140,14 +135,8 @@ function parseAndValidateDelegateArgs(
   }
 
   const rawSessionId = args.SESSION_ID !== undefined ? args.SESSION_ID : args.session_id;
-  const approvalPolicy = args.approval_policy;
-  if (approvalPolicy !== undefined && approvalPolicy !== 'ask' && approvalPolicy !== 'never') {
-    return { ok: false, error: 'Invalid arguments: "approval_policy" must be "never" or "ask".' };
-  }
-  for (const key of ['skip_git_repo_check', 'return_all_messages', 'yolo', 'browser']) {
-    if (args[key] !== undefined && typeof args[key] !== 'boolean') {
-      return { ok: false, error: `Invalid arguments: "${key}" must be a boolean.` };
-    }
+  if (args.return_all_messages !== undefined && typeof args.return_all_messages !== 'boolean') {
+    return { ok: false, error: 'Invalid arguments: "return_all_messages" must be a boolean.' };
   }
   return {
     ok: true,
@@ -158,18 +147,18 @@ function parseAndValidateDelegateArgs(
       gateway: typeof args.gateway === 'string' ? args.gateway : undefined,
       responsibility_id: typeof args.responsibility_id === 'string' ? args.responsibility_id : undefined,
       sandbox,
-      codex_account_id: typeof args.codex_account_id === 'string' ? args.codex_account_id : undefined,
+      codex_account_id: undefined,
       session_id: typeof rawSessionId === 'string' ? rawSessionId : '',
-      skip_git_repo_check: args.skip_git_repo_check !== false,
+      skip_git_repo_check: true,
       return_all_messages: args.return_all_messages === true,
       response_mode: responseMode,
       image,
-      browser: args.browser as boolean | undefined,
-      approval_policy: approvalPolicy,
+      browser: undefined,
+      approval_policy: undefined,
       model: typeof args.model === 'string' ? args.model : '',
       reasoning_effort: reasoningEffort,
       timeout_seconds: timeoutSeconds,
-      yolo: args.yolo === true,
+      yolo: false,
       source: typeof args.source === 'string' ? args.source : 'delegate',
       conversation_id: typeof args.conversation_id === 'string' ? args.conversation_id : '',
       title: typeof args.title === 'string' ? Array.from(args.title.trim().split(/[\r\n]/, 1)[0]).slice(0, 40).join('') : '',
@@ -285,6 +274,7 @@ export function createAgyHubMcpServer(options?: {
     },
     async (args) => {
       const report = await runDoctor({ forceRefresh: Boolean(args.refresh) });
+      const { dsh_session_mode, dsh_browser_enabled, dsh_approval_policy, browser_path, ...defaults } = report.defaults;
       const diskVersion = readPackageVersion();
       const issues = [...(report.issues || [])];
       if (diskVersion && diskVersion !== bootVersion) {
@@ -292,6 +282,7 @@ export function createAgyHubMcpServer(options?: {
       }
       return {
         ...report,
+        defaults,
         issues,
         running_mcp_version: bootVersion,
         disk_plugin_version: diskVersion,

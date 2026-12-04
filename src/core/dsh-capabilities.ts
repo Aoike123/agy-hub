@@ -82,7 +82,7 @@ export function describeToolSurface(opts: ToolSurfaceOptions): ToolDescription[]
     }
   }
   if (mode === 'ptc') add('run_code', 'execution', 'available', 'Direct entry point for the PTC tool SDK.');
-  if (opts.browserEnabled) {
+  if (opts.browserEnabled ?? true) {
     for (const name of chromeTools) {
       add(`mcp__chrome__${name}`, 'browser', readOnly ? 'blocked_by_sandbox' : 'available',
         readOnly ? 'Chrome MCP requires host file access and is disabled in read-only mode.'

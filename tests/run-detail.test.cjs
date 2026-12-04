@@ -1532,11 +1532,13 @@ test('markdown & stream render remote, data-url, and local images, thinking thum
   assert.match(lbHtml, /data-testid="lightbox-next-btn"/);
 });
 
-test('DSH UI surfaces: approvals, tool timeline, subagent tree, composers, tool surface & 814b070 effort/ranking deltas', async () => {
+test('DSH UI surfaces: engine-neutral composers/config/rules, browser stream & automatic screenshots, and 814b070 effort/ranking deltas', async () => {
   const { buildDetailStreamItems, renderDetailFooter } = await import('../sidecars/agy-hub/dist/web/views/run-detail.js');
+  const { computeWorkedBlocks } = await import('../sidecars/agy-hub/dist/web/worked-blocks.js');
   const { renderSessionTree } = await import('../sidecars/agy-hub/dist/web/views/run-tree.js');
   const { renderStatusStrip } = await import('../sidecars/agy-hub/dist/web/views/status-strip.js');
   const { renderRolesPane } = await import('../sidecars/agy-hub/dist/web/views/responsibilities.js');
+  const { renderConfigPane } = await import('../sidecars/agy-hub/dist/web/views/controls.js');
   const { compareModelSlugs, visibleModelCount } = await import('../sidecars/agy-hub/dist/web/api.js');
   const { getEffortChoices } = await import('../sidecars/agy-hub/dist/web/model-efforts.js');
   const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
@@ -1558,8 +1560,9 @@ test('DSH UI surfaces: approvals, tool timeline, subagent tree, composers, tool 
   };
   const events = [
     { seq: 1, kind: 'prompt', phase_id: '', text: 'Browse example.com' },
-    { seq: 2, kind: 'command_output', phase_id: 'p1', tool: 'mcp__chrome__navigate_page', command: 'navigate_page https://example.com', exit_code: 0, duration_ms: 210 },
-    { seq: 3, kind: 'command_output', phase_id: 'p1', tool: 'pwsh', agent_id: 'agent-child-1', parent_agent_id: 'agent-root', command: 'echo ok', exit_code: 0, duration_ms: 35 },
+    { seq: 2, kind: 'command_output', phase_id: 'p1', tool: 'mcp__chrome__navigate_page', command: 'Browse https://example.com', exit_code: 0, duration_ms: 210 },
+    { seq: 3, kind: 'command_output', phase_id: 'p1', tool: 'mcp__chrome__take_screenshot', command: 'Screenshot', images: [{ path: 'media/shot.png', mime_type: 'image/png' }], exit_code: 0, duration_ms: 95 },
+    { seq: 4, kind: 'command_output', phase_id: 'p1', tool: 'pwsh', agent_id: 'agent-child-1', parent_agent_id: 'agent-root', command: 'echo ok', exit_code: 0, duration_ms: 35 },
   ];
   const pendingApprovals = [{
     id: 'apr-1',
@@ -1598,7 +1601,7 @@ test('DSH UI surfaces: approvals, tool timeline, subagent tree, composers, tool 
     },
     doctor: { ok: true, defaults: { backend: 'dsh', gateway_id: 'gw-ds', model: 'deepseek-v4.1-flash', reasoning_effort: 'high', sandbox: 'workspace-write', timeout_seconds: 600, engine_enabled: { codex: true, dsh: true }, dsh_session_mode: 'standard', dsh_approval_policy: 'ask' } },
     sessions: [{ session_key: 'session:dsh:sid-dsh-ui', latest_run_id: 'dsh-ui-1', runs: [run], status: 'running' }],
-    detailCache: new Map([['dsh-ui-1', { run, events, workedBlocks: [] }]]),
+    detailCache: new Map([['dsh-ui-1', { run, events, workedBlocks: computeWorkedBlocks(events) }]]),
     expandedPrompts: new Set(),
     openKeys: new Set(),
     closedKeys: new Set(),
@@ -1642,8 +1645,10 @@ test('DSH UI surfaces: approvals, tool timeline, subagent tree, composers, tool 
   assert.match(streamHtml, /data-testid="approval-card-apr-1"/);
   assert.match(streamHtml, /data-testid="approval-allow-apr-1"/);
   assert.match(streamHtml, /data-testid="approval-reject-apr-1"/);
-  assert.match(streamHtml, /data-testid="tool-timeline"/);
-  assert.match(streamHtml, /tool-timeline-chip is-mcp/);
+  assert.doesNotMatch(streamHtml, /data-testid="tool-timeline"/);
+  assert.match(streamHtml, /tool-cat-ico is-browser/);
+  assert.match(streamHtml, /data-testid="tool-image-strip"/);
+  assert.match(streamHtml, /media%2Fshot\.png|media\/shot\.png/);
   assert.match(streamHtml, /data-testid="subagent-tree"/);
   assert.match(streamHtml, /data-agent-id="agent-child-1"/);
 
@@ -1654,22 +1659,30 @@ test('DSH UI surfaces: approvals, tool timeline, subagent tree, composers, tool 
 
   const followupFooterHtml = renderDetailFooter(baseState, t);
   assert.match(followupFooterHtml, /data-testid="followup-attachments"/);
+  assert.match(followupFooterHtml, /data-testid="followup-attach-image-btn"[^>]*>[\s\S]*M8 3v10/);
+  assert.match(followupFooterHtml, /class="composer-att-del"/);
   assert.match(followupFooterHtml, /data-testid="followup-vision-hint"/);
-  assert.match(followupFooterHtml, /data-testid="followup-browser-toggle"[^>]*aria-pressed="true"/);
-  assert.match(followupFooterHtml, /data-testid="followup-approval-toggle"[^>]*aria-pressed="true"/);
+  assert.doesNotMatch(followupFooterHtml, /data-testid="followup-browser-toggle"/);
+  assert.doesNotMatch(followupFooterHtml, /data-testid="followup-approval-toggle"/);
 
   const directFooterHtml = renderDetailFooter({ ...baseState, directComposerOpen: true }, t);
   assert.match(directFooterHtml, /data-testid="direct-attachments"/);
+  assert.match(directFooterHtml, /data-testid="direct-attach-image-btn"[^>]*>[\s\S]*M8 3v10/);
   assert.match(directFooterHtml, /data-testid="direct-vision-hint"/);
-  assert.match(directFooterHtml, /data-testid="direct-browser-toggle"[^>]*aria-pressed="true"/);
-  assert.match(directFooterHtml, /data-testid="direct-approval-toggle"[^>]*aria-pressed="true"/);
+  assert.doesNotMatch(directFooterHtml, /data-testid="direct-browser-toggle"/);
+  assert.doesNotMatch(directFooterHtml, /data-testid="direct-approval-toggle"/);
   assert.match(directFooterHtml, /data-direct-effort="max"/);
 
+  const configHtml = renderConfigPane(baseState, t);
+  assert.doesNotMatch(configHtml, /data-testid="cfg-approval-never"/);
+  assert.doesNotMatch(configHtml, /data-testid="cfg-approval-ask"/);
+  assert.doesNotMatch(configHtml, /data-testid="cfg-browser-path-input"/);
+  assert.doesNotMatch(configHtml, /data-testid="apply-browser-path-btn"/);
+
   const rolesHtml = renderRolesPane(baseState, t);
-  assert.match(rolesHtml, /data-testid="resp-rule-browser"/);
-  assert.match(rolesHtml, /data-testid="resp-rule-approval"/);
-  assert.match(rolesHtml, /data-testid="tool-surface-panel" open/);
-  assert.match(rolesHtml, /mcp__chrome__navigate_page/);
+  assert.doesNotMatch(rolesHtml, /data-testid="resp-rule-browser"/);
+  assert.doesNotMatch(rolesHtml, /data-testid="resp-rule-approval"/);
+  assert.doesNotMatch(rolesHtml, /data-testid="tool-surface-panel"/);
 
   // 814b070 deltas: DSH model full effort list (including xhigh/max) & curated stats model ranking
   assert.deepEqual(getEffortChoices('dsh', 'minimax-m4', baseState), ['low', 'medium', 'high', 'xhigh', 'max']);

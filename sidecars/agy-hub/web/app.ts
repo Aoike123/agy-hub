@@ -24,7 +24,6 @@ import {
   fetchScopesApi,
   fetchStats,
   fetchQuota,
-  fetchToolSurfaceApi,
   fetchUpdateProgress,
   fetchUpdateStatus,
   fetchCodexWakeStatus,
@@ -430,19 +429,10 @@ async function boot(): Promise<void> {
     directNote: '',
     directNoteErr: false,
     directImages: [],
-    directBrowser: false,
-    directApprovalPolicy: 'never',
     followupImages: [],
-    followupBrowser: false,
-    followupApprovalPolicy: 'never',
     lightbox: undefined,
     pendingApprovals: [],
     approvalsDecidingIds: new Set<string>(),
-    toolSurfaceOpen: false,
-    toolSurfaceLoading: false,
-    toolSurfaceItems: [],
-    toolSurfaceKey: '',
-    browserPathDraft: undefined,
     wakeState: null,
     wakeToggleBusy: false,
     wakeNotice: '',
@@ -1254,9 +1244,9 @@ async function boot(): Promise<void> {
     const directAttSig = (state.directImages || []).map((img) => `${img.id}:${img.uploading ? 'u' : (img.error ? 'e' : 'r')}:${img.path || ''}`).join(',');
     const followupAttSig = (state.followupImages || []).map((img) => `${img.id}:${img.uploading ? 'u' : (img.error ? 'e' : 'r')}:${img.path || ''}`).join(',');
     const footContext = state.directComposerOpen
-      ? `direct:${state.directSending ? '1' : '0'}:${state.quickMenu}:${state.directBrowser ? '1' : '0'}:${state.directApprovalPolicy}:${directAttSig}`
+      ? `direct:${state.directSending ? '1' : '0'}:${state.quickMenu}:${directAttSig}`
       : (selectedRun
-          ? `${selectedRun.run_id}:${selectedRun.status}:${state.followupBrowser ? '1' : '0'}:${state.followupApprovalPolicy}:${state.followupQueue.length}:${followupAttSig}`
+          ? `${selectedRun.run_id}:${selectedRun.status}:${state.followupQueue.length}:${followupAttSig}`
           : '');
     if (detailFootEl && (detailFootEl.dataset.context !== footContext || forceInteractive || !isFocusedWithin(detailFootEl))) {
       const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
@@ -2001,14 +1991,6 @@ async function boot(): Promise<void> {
       if (g) state.respEditingRule.exclusive_group = g;
       else delete state.respEditingRule.exclusive_group;
     }
-    const browserInp = form.querySelector('input[name="browser"]') as HTMLInputElement | null;
-    if (browserInp) {
-      state.respEditingRule.browser = Boolean(browserInp.checked);
-    }
-    const approvalSel = form.querySelector('select[name="approval_policy"]') as HTMLSelectElement | null;
-    if (approvalSel) {
-      state.respEditingRule.approval_policy = approvalSel.value === 'ask' ? 'ask' : 'never';
-    }
   }
 
   let respSaveSeq = 0;
@@ -2276,35 +2258,6 @@ async function boot(): Promise<void> {
       .map((img) => img.path);
   }
 
-  async function ensureToolSurfaceLoaded(force = false): Promise<void> {
-    const browserPath = state.doctor?.defaults?.browser_path || '';
-    const sessionMode = state.doctor?.defaults?.dsh_session_mode || 'standard';
-    const approvalPolicy = state.doctor?.defaults?.dsh_approval_policy || 'never';
-    const cacheKey = `${browserPath}|${sessionMode}|${approvalPolicy}|${state.gateways.length}`;
-    if (!force && state.toolSurfaceKey === cacheKey && (state.toolSurfaceItems?.length ?? 0) > 0) {
-      return;
-    }
-    state.toolSurfaceLoading = true;
-    render(true);
-    try {
-      const res = await fetchToolSurfaceApi({
-        backend: 'dsh',
-        gateway_id: state.defaultGatewayId || undefined,
-        session_mode: sessionMode,
-        approval_policy: approvalPolicy,
-      });
-      if (res?.ok && Array.isArray(res.tools)) {
-        state.toolSurfaceItems = res.tools;
-        state.toolSurfaceKey = cacheKey;
-      }
-    } catch {
-      // keep previous list on transient failure
-    } finally {
-      state.toolSurfaceLoading = false;
-      render(true);
-    }
-  }
-
   async function submitDirectRun(): Promise<void> {
     const promptEl = getElById('direct-prompt-input') as HTMLTextAreaElement | null;
     const cdEl = getElById('direct-cd-input') as HTMLInputElement | null;
@@ -2346,8 +2299,6 @@ async function boot(): Promise<void> {
         sandbox: (state.directSandbox || 'workspace-write') as SandboxMode,
         conversation_id: state.conversationId || undefined,
         ...(readyImagePaths.length > 0 ? { images: readyImagePaths } : {}),
-        browser: Boolean(state.directBrowser),
-        approval_policy: state.directApprovalPolicy === 'ask' ? 'ask' : 'never',
       });
       if (!res?.ok || !res.run_id) {
         throw new Error(res?.message || res?.error || 'Direct launch failed');
@@ -2878,9 +2829,6 @@ async function boot(): Promise<void> {
             },
           };
         }
-        if (patch.browser_path !== undefined) {
-          state.browserPathDraft = undefined;
-        }
         if (state.enginesOverview && (mergedEngineEnabled || res.config?.dsh_session_mode)) {
           state.enginesOverview = {
             ...state.enginesOverview,
@@ -2946,8 +2894,6 @@ async function boot(): Promise<void> {
     state.followupDraft = '';
     state.followupNote = '';
     state.followupImages = [];
-    state.followupBrowser = false;
-    state.followupApprovalPolicy = 'never';
     state.quickMenu = '';
   }
 
@@ -3040,8 +2986,6 @@ async function boot(): Promise<void> {
         : mergedNote;
     }
     for (const m of matched) {
-      if (m.browser !== undefined) state.followupBrowser = Boolean(m.browser);
-      if (m.approval_policy) state.followupApprovalPolicy = m.approval_policy;
       if (Array.isArray(m.images)) {
         state.followupImages ??= [];
         for (const img of m.images) {
@@ -3110,8 +3054,6 @@ async function boot(): Promise<void> {
         model,
         effort,
         sandbox,
-        browser,
-        approvalPolicy,
       } = selectFollowupQueueBatch(matched, MAX_CLIENT_IMAGES);
 
       queueDispatching.add(dispatchKey);
@@ -3125,8 +3067,6 @@ async function boot(): Promise<void> {
           reasoning_effort: effort || undefined,
           sandbox: sandbox || undefined,
           ...(mergedImagePaths.length > 0 ? { images: mergedImagePaths } : {}),
-          browser: Boolean(browser),
-          approval_policy: approvalPolicy === 'ask' ? 'ask' : 'never',
           lang: state.lang,
         });
         if (!res.ok || !res.started || !res.run_id) {
@@ -3142,16 +3082,12 @@ async function boot(): Promise<void> {
           const savedEffort = state.followupEffort;
           const savedSandbox = state.followupSandbox;
           const savedImages = state.followupImages;
-          const savedBrowser = state.followupBrowser;
-          const savedApproval = state.followupApprovalPolicy;
           selectRun(res.run_id, true);
           state.followupDraft = savedDraft;
           state.followupModel = savedModel;
           state.followupEffort = savedEffort;
           state.followupSandbox = savedSandbox;
           state.followupImages = savedImages;
-          state.followupBrowser = savedBrowser;
-          state.followupApprovalPolicy = savedApproval;
           state.followupNote = t('followupSent');
           state.followupNoteErr = false;
         }
@@ -3189,8 +3125,6 @@ async function boot(): Promise<void> {
         effort: state.followupEffort,
         sandbox: state.followupSandbox,
         ...(readyAtts.length > 0 ? { images: readyAtts } : {}),
-        browser: Boolean(state.followupBrowser),
-        approval_policy: state.followupApprovalPolicy === 'ask' ? 'ask' : 'never',
         queuedAt: new Date().toISOString(),
       });
       const persistedOk = persistFollowupQueue();
@@ -3219,8 +3153,6 @@ async function boot(): Promise<void> {
         reasoning_effort: state.followupEffort || undefined,
         sandbox: state.followupSandbox || undefined,
         ...(readyImagePaths.length > 0 ? { images: readyImagePaths } : {}),
-        browser: Boolean(state.followupBrowser),
-        approval_policy: state.followupApprovalPolicy === 'ask' ? 'ask' : 'never',
         lang: state.lang,
       });
       if (!res.ok || !res.started || !res.run_id) {
@@ -3678,30 +3610,6 @@ async function boot(): Promise<void> {
         return;
       }
 
-      const toggleBrowserBtn = target.closest('[data-action="toggle-composer-browser"]') as HTMLElement | null;
-      if (toggleBrowserBtn) {
-        const composer = toggleBrowserBtn.dataset.composer === 'direct' ? 'direct' : 'followup';
-        if (composer === 'direct') {
-          state.directBrowser = !state.directBrowser;
-        } else {
-          state.followupBrowser = !state.followupBrowser;
-        }
-        render(true);
-        return;
-      }
-
-      const toggleApprovalBtn = target.closest('[data-action="toggle-composer-approval"]') as HTMLElement | null;
-      if (toggleApprovalBtn) {
-        const composer = toggleApprovalBtn.dataset.composer === 'direct' ? 'direct' : 'followup';
-        if (composer === 'direct') {
-          state.directApprovalPolicy = state.directApprovalPolicy === 'ask' ? 'never' : 'ask';
-        } else {
-          state.followupApprovalPolicy = state.followupApprovalPolicy === 'ask' ? 'never' : 'ask';
-        }
-        render(true);
-        return;
-      }
-
       const decideApprovalBtn = target.closest('[data-action="decide-approval"]') as HTMLElement | null;
       if (decideApprovalBtn) {
         const runId = decideApprovalBtn.dataset.runId || '';
@@ -3725,24 +3633,6 @@ async function boot(): Promise<void> {
               state.approvalsDecidingIds?.delete(approvalId);
               render(true);
             });
-        }
-        return;
-      }
-
-      if (target.closest('[data-action="refresh-tool-surface"]')) {
-        ev.preventDefault();
-        ev.stopPropagation();
-        state.toolSurfaceOpen = true;
-        void ensureToolSurfaceLoaded(true);
-        return;
-      }
-
-      if (target.closest('[data-action="toggle-tool-surface"]')) {
-        ev.preventDefault();
-        state.toolSurfaceOpen = !state.toolSurfaceOpen;
-        render(true);
-        if (state.toolSurfaceOpen) {
-          void ensureToolSurfaceLoaded(false);
         }
         return;
       }
@@ -4010,21 +3900,6 @@ async function boot(): Promise<void> {
         if (Number.isFinite(sec) && sec >= 0) {
           void applyConfigPatch({ timeout_seconds: Math.round(sec) });
         }
-        return;
-      }
-
-      const approvalPolicyBtn = target.closest('[data-control-approval-policy]') as HTMLElement | null;
-      if (approvalPolicyBtn && approvalPolicyBtn.dataset.controlApprovalPolicy) {
-        const policy = approvalPolicyBtn.dataset.controlApprovalPolicy === 'ask' ? 'ask' : 'never';
-        void applyConfigPatch({ dsh_approval_policy: policy });
-        return;
-      }
-
-      if (target.closest('[data-action="apply-browser-path"]')) {
-        const inp = getElById('cfg-browser-path-input') as HTMLInputElement | null;
-        const raw = (inp ? inp.value : (state.browserPathDraft ?? state.doctor?.defaults?.browser_path ?? '')).trim();
-        state.browserPathDraft = undefined;
-        void applyConfigPatch({ browser_path: raw });
         return;
       }
 
@@ -5458,16 +5333,6 @@ async function boot(): Promise<void> {
           strict_guard: false,
           notes: String(fd.get('notes') || '').trim(),
         };
-        const ruleBackendSupportsDshOpts = updatedRule.owner !== 'antigravity'
-          && (updatedRule.backend === 'dsh' || updatedRule.backend === 'auto' || !updatedRule.backend);
-        if (ruleBackendSupportsDshOpts) {
-          const browserCheck = form.querySelector('input[name="browser"]') as HTMLInputElement | null;
-          updatedRule.browser = Boolean(browserCheck?.checked);
-          updatedRule.approval_policy = fd.get('approval_policy') === 'ask' ? 'ask' : 'never';
-        } else {
-          delete updatedRule.browser;
-          delete updatedRule.approval_policy;
-        }
         if (safeGroup) updatedRule.exclusive_group = safeGroup;
         else delete updatedRule.exclusive_group;
         let adjustedEffortNote: string | undefined;
@@ -5818,10 +5683,6 @@ async function boot(): Promise<void> {
       }
       if (target.id === 'guard-dir-input') {
         state.guardDirDraft = (target as HTMLInputElement).value;
-        return;
-      }
-      if (target.id === 'cfg-browser-path-input') {
-        state.browserPathDraft = (target as HTMLInputElement).value;
         return;
       }
       if (target.id === 'direct-prompt-input') {

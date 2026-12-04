@@ -75,8 +75,14 @@ test('direct and followup workers use explicit browser and approval settings ahe
   let original;
   await startDirectRun(pluginRoot, dataDir, body, async req => {
     original = readPendingRun(dataDir, req.run_id);
-    assert.deepEqual([req.browser, req.approval_policy], [true, 'ask']);
+    assert.deepEqual([req.browser, req.approval_policy], [undefined, undefined]);
   });
+  await followup(pluginRoot, dataDir, original, { action: 'resume' }, async req => {
+    assert.deepEqual([req.browser, req.approval_policy], [undefined, undefined]);
+  });
+  const inherited = await startDirectRun(pluginRoot, dataDir, body);
+  const result = await waitForRun(inherited.run_id, 10, { dataDir, pluginRoot });
+  assert.equal(result.agent_messages, 'true ask', result.error);
   for (const start of [
     () => startDirectRun(pluginRoot, dataDir, { ...body, ...overrides }),
     () => followup(pluginRoot, dataDir, original, { action: 'resume', ...overrides }),
@@ -247,10 +253,14 @@ test('sidecar describes configured DSH tools and persists gateway, rule and doct
   const overview = await get('engines/overview');
   assert.equal(overview.gateways.find(g => g.id === 'vision').deepseek_official, true);
   for (const id of ['minimax-m4', 'camera']) assert.ok(overview.dsh_image_models.vision.includes(id));
-  const config = { dsh_approval_policy: 'ask', browser_path: 'test/chrome' };
+  const browserRows = async () => (await get('tool-surface', { backend: 'dsh' })).tools.filter(t => t.category === 'browser');
+  assert.equal((await get('doctor')).defaults.dsh_browser_enabled, true);
+  assert.ok((await browserRows()).some(row => row.status === 'available'));
+  const config = { dsh_browser_enabled: false, dsh_approval_policy: 'ask', browser_path: 'test/chrome' };
   await post('config', config);
   const doctor = await get('doctor');
   for (const [key, value] of Object.entries(config)) assert.equal(doctor.defaults[key], value);
+  assert.deepEqual(await browserRows(), []);
   assert.ok((await get('tool-surface')).ok);
   const tools = (await get('tool-surface', { backend: 'dsh', gateway_id: 'vision', model: 'camera',
     session_mode: 'compact', sandbox: 'read-only', browser: 'true', approval_policy: 'ask' })).tools;

@@ -452,7 +452,8 @@ export function prepareRunSetup(
     responsibility,
     pinnedAccountId: req.codex_account_id || scope.codex_account_id,
     backend: route.backend,
-    browserEnabled: route.backend === 'dsh' && Boolean(req.browser ?? effectiveResponsibility?.browser),
+    browserEnabled: route.backend === 'dsh' && effectiveSandbox !== 'read-only'
+      && Boolean(req.browser ?? effectiveResponsibility?.browser ?? config.dsh_browser_enabled ?? true),
     approvalPolicy: route.backend === 'dsh'
       ? req.approval_policy ?? effectiveResponsibility?.approval_policy ?? config.dsh_approval_policy ?? 'never'
       : 'never' as const,
@@ -1070,7 +1071,7 @@ async function runProcessExecution(
 
       rlOut.on('line', (rawLine) => {
         if (rawLine.trim()) touchActivity();
-        const parsed = adapter.parseStreamLine(rawLine, streamState);
+        const parsed = adapter.parseStreamLine(rawLine, streamState, prepared.isolatedHomeDir);
         if (parsed.completed) completedTurn = true;
         if (parsed.sessionId) {
           try { confirmSession(redact(parsed.sessionId)); }

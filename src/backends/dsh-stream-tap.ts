@@ -4,6 +4,8 @@
  * on stdout so live reasoning and answer drafting stream smoothly before commit.
  */
 
+import { realpathSync } from 'node:fs';
+
 export const name = 'agy-hub-stream-tap';
 
 interface StreamFrame {
@@ -17,7 +19,18 @@ interface StreamFrame {
 }
 
 interface StreamTapContext {
-  on?: (event: string, listener: (...args: unknown[]) => void) => unknown;
+  on?: (event: string, listener: (...args: unknown[]) => void, prepend?: boolean) => unknown;
+  get?: (name: 'attachments') => { imageHostPath(ref: TapAttachment): string | undefined } | undefined;
+}
+
+interface TapAttachment {
+  mediaType?: string;
+}
+
+interface TapBlock {
+  type: string;
+  text?: string;
+  attachment?: TapAttachment;
 }
 
 interface TapSession {
@@ -32,7 +45,7 @@ interface TapToolEvent {
     callId?: string;
     name?: string;
     arguments?: string;
-    message?: { toolCallId?: string; toolName?: string; isError?: boolean; content?: { type: string; text?: string }[] };
+    message?: { toolCallId?: string; toolName?: string; isError?: boolean; content?: TapBlock[] };
   };
 }
 
@@ -155,8 +168,31 @@ export function installStreamTap(
     }
   };
 
+  function getAttachments() {
+    try {
+      const store = ctx.get?.('attachments');
+      if (typeof store?.imageHostPath === 'function') return store;
+    } catch { /* The service may register after the tap. */ }
+  }
+  let attachments = getAttachments();
+  function resultImages(content: TapBlock[]) {
+    const images = new Map<string, { path: string; mime_type?: string }>();
+    for (const block of content) {
+      if (block?.type !== 'image' || !block.attachment) continue;
+      try {
+        attachments ??= getAttachments();
+        const hostPath = attachments?.imageHostPath(block.attachment);
+        if (hostPath) {
+          const path = realpathSync(hostPath);
+          images.set(path, { path, mime_type: block.attachment.mediaType });
+        }
+      } catch { /* Some attachments have no accessible host file. */ }
+    }
+    return [...images.values()];
+  }
+
   const childCalls = new Map<string, Map<string, string>>();
-  function emitChild(fields: Record<string, unknown>) {
+  function emit(fields: Record<string, unknown>) {
     try {
       writeSink(JSON.stringify(fields) + '\n');
     } catch {
@@ -167,41 +203,51 @@ export function installStreamTap(
     const info = raw as { id?: string; parentSessionId?: string } | null;
     if (!info?.id) return;
     if (type === 'subagent_end') childCalls.delete(info.id);
-    emitChild({ type, agent_id: info.id, parent_agent_id: info.parentSessionId });
+    emit({ type, agent_id: info.id, parent_agent_id: info.parentSessionId });
   }
   function onSessionEvent(rawSession: unknown, rawEvent: unknown) {
     const session = rawSession as TapSession | null;
-    if (session?.header?.origin !== 'subagent' || !session.id) return;
+    if (!session) return;
+    const child = session.header?.origin === 'subagent';
     const event = rawEvent as TapToolEvent | null;
     const data = event?.data;
     if (!data) return;
-    const agent = { agent_id: session.id, parent_agent_id: session.header.parentSessionId };
+    const agent = { agent_id: session.id, parent_agent_id: session.header?.parentSessionId };
     if (event?.type === 'tool/call' && data.name && data.callId) {
+      if (!child || !session.id) return;
       const calls = childCalls.get(session.id) ?? new Map<string, string>();
       calls.set(data.callId, data.name);
       childCalls.set(session.id, calls);
-      emitChild({ type: 'subagent_tool_call', ...agent, callId: data.callId, tool: data.name,
+      emit({ type: 'subagent_tool_call', ...agent, callId: data.callId, tool: data.name,
         input: data.arguments?.slice(0, MAX_CHUNK_CHARS) });
     } else if (event?.type === 'tool/result' && event.surfaceOp === 'append') {
       const message = data.message;
       if (!message?.toolCallId) return;
+      const content = Array.isArray(message.content) ? message.content : [];
+      const images = resultImages(content);
+      if (!child) {
+        if (images.length) emit({ stream_tap: 'tool_media', call_id: message.toolCallId, tool_name: message.toolName, images });
+        return;
+      }
+      if (!session.id) return;
       const calls = childCalls.get(session.id);
       const tool = calls?.get(message.toolCallId) ?? message.toolName;
       calls?.delete(message.toolCallId);
       let result = '';
-      for (const block of message.content ?? []) {
-        if (block.type === 'text') result += block.text?.slice(0, MAX_CHUNK_CHARS - result.length) ?? '';
+      for (const block of content) {
+        if (block?.type === 'text') result += block.text?.slice(0, MAX_CHUNK_CHARS - result.length) ?? '';
         if (result.length >= MAX_CHUNK_CHARS) break;
       }
-      emitChild({ type: 'subagent_tool_result', ...agent, callId: message.toolCallId, tool,
-        status: message.isError ? 'error' : 'completed', result });
+      emit({ type: 'subagent_tool_result', ...agent, callId: message.toolCallId, tool,
+        status: message.isError ? 'error' : 'completed', result, ...(images.length ? { images } : {}) });
     }
   }
   const subscriptions = [
     ctx.on?.('agent/assistant-stream', onFrame),
     ctx.on?.('subagent/start', info => lifecycle('subagent_start', info)),
     ctx.on?.('subagent/end', info => lifecycle('subagent_end', info)),
-    ctx.on?.('session/event', onSessionEvent),
+    // Publish attachment paths before the headless listener writes its text-only root result.
+    ctx.on?.('session/event', onSessionEvent, true),
   ];
   const disposeAll = () => {
     try {

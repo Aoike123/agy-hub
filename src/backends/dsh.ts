@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
-import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { atomicWriteText } from '../core/fs-atomic.js';
 import { approvalDirForRun } from '../core/approvals.js';
@@ -16,6 +16,7 @@ import type {
   BackendAdapter,
   ParsedLineOutput,
   PreparedIsolation,
+  StreamImageRef,
 } from './base.js';
 
 interface ActiveDshCall {
@@ -32,6 +33,7 @@ interface DshStreamTracker {
   reasoningBuffer: string;
   textBuffer: string;
   activeCalls: Map<string, ActiveDshCall>;
+  rootMedia: Map<string, { tool?: string; images: StreamImageRef[] }>;
 }
 
 const dshTrackers = new WeakMap<AdapterStreamState, DshStreamTracker>();
@@ -43,6 +45,7 @@ function getTracker(state: AdapterStreamState): DshStreamTracker {
       reasoningBuffer: '',
       textBuffer: '',
       activeCalls: new Map<string, ActiveDshCall>(),
+      rootMedia: new Map(),
     };
     dshTrackers.set(state, tracker);
   }
@@ -97,6 +100,21 @@ function formatDshToolCall(
 ): { kind: 'command' | 'step'; title: string; command: string; text?: string; ignoreResult?: boolean; imagePath?: string } {
   const inputObj = parseInputObject(payload.input);
   const directCmd = typeof payload.command === 'string' ? payload.command.trim() : '';
+
+  if (toolKey.startsWith('mcp__chrome__')) {
+    const action = toolKey.slice('mcp__chrome__'.length);
+    const url = strField(inputObj, ['url']);
+    if ((action === 'navigate_page' || action === 'new_page') && url) {
+      return { kind: 'command', title: 'Browse', command: `Browse ${url}` };
+    }
+    if (action === 'take_screenshot') {
+      const imagePath = strField(inputObj, ['filePath']);
+      const target = shortenPath(imagePath) || strField(inputObj, ['uid']);
+      return { kind: 'command', title: 'Screenshot', command: target ? `Screenshot ${target}` : 'Screenshot', imagePath };
+    }
+    if (action === 'take_snapshot') return { kind: 'command', title: 'Snapshot page', command: 'Snapshot page' };
+    return { kind: 'command', title: 'Browser', command: `Browser · ${action.replaceAll('_', ' ')}` };
+  }
 
   if (toolKey === 'pwsh' || toolKey === 'bash' || toolKey === 'powershell' || toolKey === 'sh' || toolKey === 'terminal_send') {
     const cmd = directCmd || strField(inputObj, ['command', 'cmd', 'script', 'input']);
@@ -245,6 +263,30 @@ function formatDshToolCall(
     title: toolName,
     command: clipped ? `${toolName} ${clipped}` : toolName,
   };
+}
+
+function tapImages(raw: unknown): StreamImageRef[] {
+  if (!Array.isArray(raw)) return [];
+  const images: StreamImageRef[] = [];
+  for (const item of raw) {
+    if (typeof item?.path !== 'string' || !item.path.trim()) continue;
+    const image = streamImageRef(item.path, 'tool');
+    if (typeof item.mime_type === 'string') image.mime = item.mime_type;
+    images.push(image);
+  }
+  return images;
+}
+
+function mergeImages(...groups: StreamImageRef[][]): StreamImageRef[] {
+  const images = new Map<string, StreamImageRef>();
+  for (const group of groups) {
+    for (const image of group) {
+      const path = normalize(image.path);
+      const key = process.platform === 'win32' ? path.toLowerCase() : path;
+      images.set(key, { ...images.get(key), ...image });
+    }
+  }
+  return [...images.values()];
 }
 
 function readImageResult(text: string, fallback?: string) {
@@ -605,7 +647,7 @@ export const dshAdapter = {
     return { args, stdinText };
   },
 
-  parseStreamLine(line: string, state: AdapterStreamState): ParsedLineOutput {
+  parseStreamLine(line: string, state: AdapterStreamState, isolatedHomeDir?: string): ParsedLineOutput {
     const out: ParsedLineOutput = { events: [], errors: [], finalMessages: [] };
     const trimmed = line.trim();
     if (!trimmed) return out;
@@ -662,6 +704,17 @@ export const dshAdapter = {
     }
     const id = String(payload.callId ?? payload.id ?? payload.call_id ?? '');
     const callId = id && JSON.stringify([agent.agent_id ?? null, id]);
+    if (payload.stream_tap === 'tool_media') {
+      const images = tapImages(payload.images);
+      if (callId && images.length) {
+        const previous = tracker.rootMedia.get(callId);
+        tracker.rootMedia.set(callId, {
+          tool: strField(payload, ['tool_name']) || previous?.tool,
+          images: mergeImages(previous?.images ?? [], images),
+        });
+      }
+      return out;
+    }
     const tool = strField(payload, ['tool', 'name']) || undefined;
     const rawText = String(payload.text ?? payload.content ?? payload.message ?? payload.output ?? '');
     const textVal = rawText.trim();
@@ -709,6 +762,7 @@ export const dshAdapter = {
 
     if (evType === 'status') {
       const phase = String(payload.phase ?? '').trim().toLowerCase();
+      if (phase === 'turn_end') tracker.rootMedia.clear();
       if (phase === 'turn_start' || phase === 'step_start') {
         tracker.reasoningBuffer = '';
         tracker.textBuffer = '';
@@ -787,7 +841,7 @@ export const dshAdapter = {
           title,
           tool, ...agent,
           command: mapped.command || textVal,
-          ...(mapped.imagePath ? { images: [streamImageRef(mapped.imagePath, 'tool')] } : {}),
+          ...(mapped.imagePath && tool?.toLowerCase() === 'read_image' ? { images: [streamImageRef(mapped.imagePath, 'tool')] } : {}),
           raw_type: evType,
         });
       }
@@ -795,6 +849,8 @@ export const dshAdapter = {
     }
 
     if (evType === 'tool_result' || evType === 'command_output' || evType === 'tool.completed' || evType === 'subagent_tool_result') {
+      const media = tracker.rootMedia.get(callId);
+      tracker.rootMedia.delete(callId);
       const activeCall = callId ? tracker.activeCalls.get(callId) : undefined;
       if (callId) tracker.activeCalls.delete(callId);
       const startMono = activeCall?.startMono ?? (callId ? state.itemStartTimes.get(callId) : undefined);
@@ -807,10 +863,10 @@ export const dshAdapter = {
       const exitCode = typeof payload.exit_code === 'number'
         ? payload.exit_code
         : (String(payload.status || '').toLowerCase() === 'error' ? 1 : 0);
-      if (!childEvent && activeCall?.ignoreResult && exitCode === 0) {
+      if (!childEvent && activeCall?.ignoreResult && exitCode === 0 && !media) {
         return out;
       }
-      const resultTool = tool ?? activeCall?.tool;
+      const resultTool = tool ?? activeCall?.tool ?? media?.tool;
       if (!childEvent && exitCode === 0 && (resultTool === 'subagent' || resultTool === 'subagent_fork')) {
         const child = /^started subagent\s+(\S+)/i.exec(resultText.trim());
         if (child) {
@@ -819,11 +875,18 @@ export const dshAdapter = {
         }
       }
       const toolKey = (activeCall?.tool ?? resultTool)?.toLowerCase();
-      const image = toolKey === 'read_image' && exitCode === 0 ? readImageResult(resultText, activeCall?.imagePath) : undefined;
+      let image: StreamImageRef | undefined;
+      if (exitCode === 0 && toolKey === 'read_image') {
+        image = readImageResult(resultText, activeCall?.imagePath);
+      } else if (exitCode === 0 && toolKey === 'mcp__chrome__take_screenshot' && activeCall?.imagePath) {
+        const path = activeCall.imagePath;
+        image = streamImageRef(isolatedHomeDir ? resolve(isolatedHomeDir, path) : path, 'tool');
+      }
+      const images = mergeImages(media?.images ?? [], tapImages(payload.images), image ? [image] : []);
       out.events.push({
         kind: 'command_output',
         tool: resultTool, ...agent,
-        ...(image ? { images: [image] } : {}),
+        ...(images.length ? { images } : {}),
         title: activeCall?.title || String(payload.tool || 'Tool output'),
         command: activeCall?.command || String(payload.command || payload.tool || ''),
         text: resultText,

@@ -12,6 +12,22 @@ function fixture(t) {
   return dir;
 }
 
+test('the DSH browser defaults on and retains file and environment overrides across config updates', async t => {
+  const { loadRuntimeConfig, updateRuntimeConfig } = await import('../dist/core/config.js');
+  const dataDir = fixture(t);
+  const options = { dataDir, pluginRoot: dataDir, includeToml: false, env: {} };
+  const enabled = () => loadRuntimeConfig(options).dsh_browser_enabled;
+  assert.equal(enabled(), true);
+  options.env.AGY_HUB_DSH_BROWSER_ENABLED = 'false';
+  assert.equal(enabled(), false);
+  updateRuntimeConfig({ timeout_seconds: 90 }, options);
+  delete options.env.AGY_HUB_DSH_BROWSER_ENABLED;
+  assert.equal(enabled(), true);
+  updateRuntimeConfig({ dsh_browser_enabled: false }, options);
+  options.env.AGY_HUB_DSH_BROWSER_ENABLED = 'true';
+  assert.equal(enabled(), false);
+});
+
 test('overlapping config patches retain both changes', async (t) => {
   const { loadRuntimeConfig, updateRuntimeConfig } = await import('../dist/core/config.js');
   const dir = fixture(t);

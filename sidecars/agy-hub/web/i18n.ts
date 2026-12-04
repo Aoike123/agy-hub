@@ -251,6 +251,7 @@ const DICT = {
     toolCatRead: 'Read',
     toolCatSearch: 'Search',
     toolCatEdit: 'Edit',
+    toolCatBrowser: 'Browser',
     toolCatTool: 'Tool',
     toolRunning: 'Running',
     toolGroupSummary: (total: number, breakdown: string) =>
@@ -918,6 +919,7 @@ const DICT = {
     toolCatRead: '读取',
     toolCatSearch: '搜索',
     toolCatEdit: '修改',
+    toolCatBrowser: '浏览器',
     toolCatTool: '工具',
     toolRunning: '执行中',
     toolGroupSummary: (total: number, breakdown: string) =>

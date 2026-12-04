@@ -428,6 +428,7 @@ export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof im
             engine_enabled: DEFAULT_RUNTIME_CONFIG.engine_enabled,
             dsh_session_mode: DEFAULT_RUNTIME_CONFIG.dsh_session_mode,
             dsh_approval_policy: DEFAULT_RUNTIME_CONFIG.dsh_approval_policy,
+            dsh_browser_enabled: DEFAULT_RUNTIME_CONFIG.dsh_browser_enabled,
             browser_path: DEFAULT_RUNTIME_CONFIG.browser_path,
             model_params: DEFAULT_RUNTIME_CONFIG.model_params,
           },
@@ -834,9 +835,9 @@ export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof im
     const backend = data?.backend;
     const sessionMode = data?.session_mode ?? config.dsh_session_mode;
     const sandbox = data?.sandbox ?? config.default_sandbox;
-    const approvalPolicy = data?.approval_policy ?? config.dsh_approval_policy ?? 'never';
+    const approvalPolicy = data?.approval_policy ?? config.dsh_approval_policy;
     if ((backend !== undefined && !isChoice(BACKEND_IDS, backend)) || !isChoice(DSH_SESSION_MODES, sessionMode) || !isChoice(SANDBOX_MODES, sandbox)
-      || !isChoice(['never', 'ask'] as const, approvalPolicy) || typeof gatewayId !== 'string'
+      || (approvalPolicy !== undefined && !isChoice(['never', 'ask'] as const, approvalPolicy)) || typeof gatewayId !== 'string'
       || (data?.model !== undefined && typeof data.model !== 'string')) {
       return jsonResponse({ ok: false, error: 'invalid_tool_surface' }, 400);
     }
@@ -848,7 +849,9 @@ export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof im
       return jsonResponse({ ok: true, tools: describeToolSurface({
         backend: backend ?? route?.backend, dataDir, gatewayId: route?.gateway.id ?? gatewayId,
         model: data?.model || (route?.gateway ?? gateway)?.default_model || config.default_model,
-        sessionMode, sandbox, browserEnabled: truthy(data?.browser), approvalPolicy,
+        sessionMode, sandbox: config.default_sandbox === 'read-only' ? 'read-only' : sandbox,
+        browserEnabled: data?.browser === undefined ? config.dsh_browser_enabled : truthy(data.browser),
+        approvalPolicy,
       }) });
     } catch (err) {
       return jsonResponse({ ok: false, error: 'invalid_tool_surface', message: (err as Error).message }, 400);

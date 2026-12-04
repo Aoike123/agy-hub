@@ -730,21 +730,6 @@ function renderRuleEditor(
       )),
       '    </div>',
       '  </div>',
-      rule.backend === 'dsh' || rule.backend === 'auto' || !rule.backend ? [
-        '  <div class="lane-editor-row-split">',
-        '    <label class="lane-editor-check">',
-        `      <input type="checkbox" name="browser" data-testid="resp-rule-browser" ${rule.browser ? 'checked' : ''}>`,
-        `      <span>${esc(t('rolesRuleBrowser'))}</span>`,
-        '    </label>',
-        '    <label class="lane-editor-inline-select">',
-        `      <span class="lane-editor-lbl">${esc(t('rolesRuleApproval'))}</span>`,
-        '      <select name="approval_policy" class="ctrl-select" data-testid="resp-rule-approval">',
-        `        <option value="never"${rule.approval_policy !== 'ask' ? ' selected' : ''}>${esc(t('dshApprovalNever'))}</option>`,
-        `        <option value="ask"${rule.approval_policy === 'ask' ? ' selected' : ''}>${esc(t('dshApprovalAsk'))}</option>`,
-        '      </select>',
-        '    </label>',
-        '  </div>',
-      ].join('\n') : '',
     ].filter(Boolean).join('\n') : '',
     '  <div class="lane-editor-acts">',
     `    ${wrappedEditorDelete}`,
@@ -1237,42 +1222,6 @@ export function renderRolesPane(state: AppState, t: Translator): string {
     renderFlatBranch('subagent|auto||', autoRules, t('laneEmptyHint')),
     '    </section>',
     '  </div>',
-    renderToolSurfacePanel(state, t),
     '</section>',
   ].filter(Boolean).join('\n');
-}
-
-function formatToolSurfaceStatus(status: string, t: Translator): { label: string; cls: string } {
-  if (status === 'available') return { label: t('toolStatusAvailable'), cls: 'is-ok' };
-  if (status === 'disabled_by_mode') return { label: t('toolStatusDisabledMode'), cls: 'is-dim' };
-  if (status === 'blocked_by_sandbox') return { label: t('toolStatusBlockedSandbox'), cls: 'is-warn' };
-  if (status === 'needs_credential') return { label: t('toolStatusNeedsCred'), cls: 'is-warn' };
-  return { label: t('toolStatusUnsupportedModel'), cls: 'is-err' };
-}
-
-function renderToolSurfacePanel(state: AppState, t: Translator): string {
-  const open = Boolean(state.toolSurfaceOpen);
-  const items = Array.isArray(state.toolSurfaceItems) ? state.toolSurfaceItems : [];
-  const rowsHtml = state.toolSurfaceLoading
-    ? `<p class="meta" style="padding:8px 0;">${esc(t('toolSurfaceLoading'))}</p>`
-    : items.map((item) => {
-        const st = formatToolSurfaceStatus(item.status, t);
-        return [
-          '<div class="tool-surface-row">',
-          `  <code class="mono tool-surface-name">${esc(item.tool)}</code>`,
-          `  <span class="tool-surface-badge ${st.cls}">${esc(st.label)}</span>`,
-          `  <span class="tool-surface-reason">${esc(item.reason)}</span>`,
-          '</div>',
-        ].join('');
-      }).join('\n');
-
-  return [
-    `<details class="cfg-diag-details tool-surface-details" data-testid="tool-surface-panel"${open ? ' open' : ''}>`,
-    '  <summary class="cfg-diag-summary" data-action="toggle-tool-surface">',
-    `    <span class="cfg-diag-left">${CHEV_DOWN_SVG}<span>${esc(t('toolSurfaceTitle'))}</span>${items.length > 0 ? `<span class="dim num">(${items.length})</span>` : ''}</span>`,
-    `    <button type="button" class="quiet-btn" data-action="refresh-tool-surface" data-testid="refresh-tool-surface-btn">${esc(t('toolSurfaceRefresh'))}</button>`,
-    '  </summary>',
-    `  <div class="tool-surface-list">${rowsHtml}</div>`,
-    '</details>',
-  ].join('\n');
 }

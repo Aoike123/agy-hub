@@ -193,6 +193,7 @@ export interface ModelParamConfig {
 }
 
 export interface RuntimeConfig {
+  dsh_browser_enabled: boolean;
   dsh_approval_policy?: ApprovalPolicy;
   browser_path?: string;
   schema_version: 2;
@@ -217,6 +218,7 @@ export interface RuntimeConfig {
 }
 
 export interface ConfigPatch {
+  dsh_browser_enabled?: boolean;
   dsh_approval_policy?: ApprovalPolicy;
   browser_path?: string;
   default_backend?: BackendSelection;
@@ -275,6 +277,8 @@ export interface StreamEvent {
   tool?: string;
   agent_id?: string;
   parent_agent_id?: string;
+  agent_title?: string;
+  browser_session_id?: string;
   seq: number;
   ts: string;
   kind: StreamEventKind;
@@ -510,6 +514,7 @@ export interface DoctorReport {
     auto_update_engines?: boolean;
     engine_enabled?: Record<BackendId, boolean>;
     dsh_session_mode?: DshSessionMode;
+    dsh_browser_enabled?: boolean;
     dsh_approval_policy?: ApprovalPolicy;
     browser_path?: string;
     model_params?: Record<string, ModelParamConfig>;

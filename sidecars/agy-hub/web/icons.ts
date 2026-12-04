@@ -176,3 +176,8 @@ export const SHIELD_SVG =
   + '<path d="M8 2.2l5 2v3.6c0 3.1-2.1 5.5-5 6.4-2.9-.9-5-3.3-5-6.4V4.2l5-2z"/>'
   + '<path d="M6.1 8.1l1.4 1.4 2.7-2.8"/>'
   + '</svg>';
+
+export const PLUS_SVG =
+  '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+  + '<path d="M8 3v10M3 8h10"/>'
+  + '</svg>';

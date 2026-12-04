@@ -25,7 +25,7 @@ export function shortenPath(raw: string): string {
   return parts.length <= 2 ? cleaned : parts.slice(-2).join('/');
 }
 
-export interface CanonicalEvent extends Pick<StreamEvent, 'images' | 'tool' | 'agent_id' | 'parent_agent_id' | 'approval_id'> {
+export interface CanonicalEvent extends Pick<StreamEvent, 'images' | 'tool' | 'agent_id' | 'parent_agent_id' | 'agent_title' | 'browser_session_id' | 'approval_id'> {
   kind: 'step' | 'command' | 'command_output' | 'message' | 'reconnect' | 'warning' | 'error' | 'status' | 'approval_requested' | 'approval_decided';
   title?: string;
   text?: string;
@@ -110,5 +110,5 @@ export interface BackendAdapter {
     stdinText: string;
   };
 
-  parseStreamLine(line: string, state: AdapterStreamState): ParsedLineOutput;
+  parseStreamLine(line: string, state: AdapterStreamState, isolatedHomeDir?: string): ParsedLineOutput;
 }

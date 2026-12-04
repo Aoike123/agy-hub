@@ -3467,7 +3467,8 @@ details[open] > summary .chev { transform: rotate(90deg); }
   transition: opacity .15s var(--ease);
 }
 .tool-cat-ico.is-read,
-.tool-cat-ico.is-search {
+.tool-cat-ico.is-search,
+.tool-cat-ico.is-browser {
   color: var(--accent, #6ea8fe);
 }
 .tool-cat-ico.is-edit {
@@ -6778,20 +6779,37 @@ select, option {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 18px;
-  height: 18px;
+  width: 20px;
+  height: 20px;
+  padding: 0;
   border: 0;
-  border-radius: 4px;
+  border-radius: 50%;
   background: transparent;
   color: var(--dim);
   cursor: pointer;
   flex: none;
 }
-.composer-att-del:hover {
-  background: var(--raise-strong);
-  color: var(--fg);
+.composer-att-del svg {
+  width: 11px;
+  height: 11px;
+  flex: none;
+  display: block;
 }
-.composer-img-btn svg,
+.composer-att-del:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--crit) 16%, transparent);
+  color: var(--crit);
+}
+.composer-img-btn {
+  padding: 0;
+  width: 24px;
+  height: 24px;
+  justify-content: center;
+}
+.composer-img-btn svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
 .composer-opt-pill svg {
   width: 13px;
   height: 13px;

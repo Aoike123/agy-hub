@@ -700,6 +700,8 @@ export interface StreamEvent {
   tool?: string;
   agent_id?: string;
   parent_agent_id?: string;
+  agent_title?: string;
+  browser_session_id?: string;
   approval_id?: string;
   [key: string]: unknown;
 }

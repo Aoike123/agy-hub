@@ -73,17 +73,25 @@ test('MCP rejects incomplete tasks before recording them and refuses new work on
   const listening = server.listen();
   t.after(async () => { stdin.end(); await listening; replies.close(); });
   let id = 0;
-  async function call(name, args) {
+  async function rpc(method, params) {
     const reply = once(replies, 'line');
-    stdin.write(JSON.stringify({ jsonrpc: '2.0', id: ++id, method: 'tools/call', params: { name, arguments: args } }) + '\n');
+    stdin.write(JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params }) + '\n');
     const [line] = await reply;
     const msg = JSON.parse(line);
     assert.equal(msg.id, id);
     return msg.result;
   }
+  const call = (name, args) => rpc('tools/call', { name, arguments: args });
+  const { tools } = await rpc('tools/list', {});
+  const delegateFields = ['PROMPT', 'cd', 'backend', 'gateway', 'responsibility_id', 'sandbox', 'SESSION_ID',
+    'model', 'reasoning_effort', 'response_mode', 'timeout_seconds', 'source', 'conversation_id', 'title',
+    'return_all_messages', 'image'].sort();
+  for (const name of ['delegate', 'delegate_start']) {
+    const tool = tools.find(tool => tool.name === name);
+    assert.deepEqual(Object.keys(tool.inputSchema.properties).sort(), delegateFields, name);
+  }
   for (const args of [{ cd: root, title: 'only a title' }, { PROMPT: ' \n ', cd: root },
-    { PROMPT: 'read', cd: root, yolo: 'false' }, { PROMPT: 'read', cd: root, browser: 'false' },
-    { PROMPT: 'read', cd: root, approval_policy: 'unknown' }]) {
+    { PROMPT: 'read', cd: root, return_all_messages: 'false' }]) {
     const result = await call('delegate_start', args);
     assert.equal(result.isError, true);
     assert.equal(result.structuredContent.error_code, 'invalid_arguments');
@@ -101,6 +109,9 @@ test('MCP rejects incomplete tasks before recording them and refuses new work on
 test('MCP stays connected after an on-disk plugin upgrade instead of self-exiting when idle', async t => {
   const root = tempDir(t);
   const dataDir = path.join(root, 'data');
+  fs.mkdirSync(dataDir);
+  const engineDefaults = { dsh_session_mode: 'ptc', dsh_browser_enabled: false, dsh_approval_policy: 'ask', browser_path: '/test/chrome' };
+  fs.writeFileSync(path.join(dataDir, 'config.json'), JSON.stringify({ ...engineDefaults, timeout_seconds: 90 }));
   const manifest = path.join(root, 'plugin.json');
   fs.writeFileSync(manifest, '{"version":"1.0.0"}');
   const child = spawn(process.execPath, [path.join(__dirname, '../dist/mcp/server.mjs')], {
@@ -139,6 +150,8 @@ test('MCP stays connected after an on-disk plugin upgrade instead of self-exitin
 
     fs.writeFileSync(manifest, '{"version":"1.0.1"}');
     const firstDoc = await call('delegate_doctor', {});
+    assert.equal(firstDoc.defaults.timeout_seconds, 90);
+    for (const key of Object.keys(engineDefaults)) assert.equal(Object.hasOwn(firstDoc.defaults, key), false, key);
     assert.equal(firstDoc.running_mcp_version, '1.0.0');
     assert.equal(firstDoc.disk_plugin_version, '1.0.1');
     assert.ok(firstDoc.issues.some((issue) => /reload/i.test(issue) && !/auto-restart/i.test(issue)));
@@ -188,6 +201,9 @@ test('CLI worker validates and forwards native browser and approval settings fro
   }
   const valid = worker({ browser: true, approval_policy: 'ask' });
   assert.equal(valid.status, 0, valid.stderr);
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ dsh_approval_policy: 'ask' }));
+  const defaults = worker({ run_id: 'worker-defaults' });
+  assert.equal(defaults.status, 0, defaults.stderr);
 });
 
 test('CLI wait distinguishes an expired wait from task completion', t => {

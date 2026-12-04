@@ -222,6 +222,47 @@ test('DSH appends image instructions only to stdin and retains full read_image m
   assert.equal(parse({ type: 'tool_result', status: 'error', error: 'missing' }).images, undefined);
 });
 
+test('DSH browser labels preserve tool names and merge images per session and call', async t => {
+  const { dshAdapter } = await import('../dist/backends/dsh.js');
+  const { createAdapterStreamState } = await import('../dist/backends/base.js');
+  const { root } = fixture(t);
+  const state = createAdapterStreamState();
+  const parse = payload => dshAdapter.parseStreamLine(JSON.stringify(payload), state, root).events;
+  for (const [action, input, command] of [
+    ['navigate_page', { url: 'https://example.test/' }, 'Browse https://example.test/'],
+    ['new_page', { url: 'about:blank' }, 'Browse about:blank'],
+    ['take_screenshot', {}, 'Screenshot'], ['take_snapshot', {}, 'Snapshot page'],
+    ['press_key', {}, 'Browser · press key'],
+  ]) {
+    const tool = 'mcp__chrome__' + action;
+    const [event] = parse({ type: 'tool_call', tool, input: JSON.stringify(input) });
+    assert.deepEqual([event.command, event.tool], [command, tool]);
+  }
+  const callId = 'shared';
+  const tool = 'mcp__chrome__take_screenshot';
+  const file = path.join(root, 'shot.png');
+  const attachment = path.join(root, 'attachment.png');
+  const image = path => ({ path, mime_type: 'image/png' });
+  const ref = filePath => ({ path: filePath, name: path.basename(filePath), source: 'tool', mime: 'image/png' });
+  const [shot] = parse({ type: 'tool_call', callId, tool, input: { filePath: 'shot.png' } });
+  assert.equal(shot.command, 'Screenshot shot.png');
+  assert.equal(shot.images, undefined);
+  assert.deepEqual(parse({ stream_tap: 'tool_media', call_id: callId, tool_name: tool,
+    images: [image(attachment), image(file), image(attachment)] }), []);
+  const child = { callId, agent_id: 'child' };
+  parse({ type: 'subagent_tool_call', ...child, tool: 'read_image', input: { path: file } });
+  const [read] = parse({ type: 'subagent_tool_result', ...child, images: [image(file), image(file)],
+    result: '<content>2x3 px, 20 bytes</content>' });
+  assert.deepEqual(read.images, [{ ...ref(file), width: 2, height: 3, bytes: 20 }]);
+  const [output] = parse({ type: 'tool_result', callId, result: 'saved' });
+  assert.deepEqual([output.kind, output.tool, output.text], ['command_output', tool, 'saved']);
+  assert.deepEqual(output.images, [ref(attachment), ref(file)]);
+  parse({ type: 'tool_call', callId, tool, input: { filePath: 'missing.png' } });
+  assert.equal(parse({ type: 'tool_result', callId, status: 'error' })[0].images, undefined);
+  parse({ type: 'tool_call', callId, tool, input: { filePath: 'saved.png' } });
+  assert.equal(parse({ type: 'tool_result', callId })[0].images[0].path, path.join(root, 'saved.png'));
+});
+
 test('DSH effort uses the accepted levels for each known model', async () => {
   const { clampDshEffort } = await import('../dist/core/model-efforts.js');
   for (const [model, expected] of [['deepseek-v4.1-flash', 'max'], ['kimi-k3.1-pro', 'max'], ['minimax-m4', 'xhigh']]) {
@@ -243,7 +284,7 @@ test('runner accepts cache-only gateway models and records the effort sent to DS
     if (!patch.includes('model: "kimi-k3.1-pro"') || !patch.includes('reasoningEffort: "max"')) process.exit(2);
     let prompt = '';
     process.stdin.on('data', s => prompt += s).on('end', () => {
-      if (!prompt.includes('[Attached image files') || !prompt.endsWith('\\n- sample.png')) process.exit(3);
+      if (!prompt.includes('[Attached image files') || !prompt.includes('\\n- sample.png\\n') || !patch.includes('id: mcp-chrome')) process.exit(3);
       console.log(JSON.stringify({ type: 'final', text: 'done ' + process.env.AGY_HUB_DEEPSEEK_SEARCH_KEY }));
     });
   `);
@@ -255,7 +296,9 @@ test('runner accepts cache-only gateway models and records the effort sent to DS
     auth_type: 'env', secret_ref: 'SEARCH_FIXTURE_KEY', deepseek_official: true }] }));
   options.env.SEARCH_FIXTURE_KEY = 'private-search-fixture';
   fs.writeFileSync(path.join(options.dataDir, 'gateway-models-cache.json'), JSON.stringify({ local: { models: ['kimi-k3.1-pro'] } }));
-  const result = await (await runner).executeRun({ prompt: 'test', cd: root, backend: 'dsh', gateway: 'local',
+  const cd = path.join(root, 'workspace');
+  fs.mkdirSync(cd);
+  const result = await (await runner).executeRun({ prompt: 'test', cd, backend: 'dsh', gateway: 'local',
     model: 'kimi-k3.1-pro', image: ['sample.png'], reasoning_effort: 'xhigh' }, options);
   assert.equal(result.status, 'completed', result.error);
   assert.equal(result.reasoning_effort, 'max');

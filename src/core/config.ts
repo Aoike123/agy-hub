@@ -54,6 +54,7 @@ export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = {
   auto_update_engines: true,
   engine_enabled: { dsh: true, codex: true },
   dsh_session_mode: 'standard',
+  dsh_browser_enabled: true,
   dsh_approval_policy: 'never',
   model_params: {},
   updated_at: '',
@@ -327,6 +328,8 @@ export function loadRuntimeConfig(options: LoadConfigOptions = {}): RuntimeConfi
     auto_update_engines: parseBool(stored.auto_update_engines, parseBool(env.AGY_HUB_AUTO_UPDATE_ENGINES, true)),
     engine_enabled: normalizeEngineEnabled(stored.engine_enabled),
     dsh_session_mode,
+    dsh_browser_enabled: parseBool(stored.dsh_browser_enabled,
+      parseBool(env.AGY_HUB_DSH_BROWSER_ENABLED, DEFAULT_RUNTIME_CONFIG.dsh_browser_enabled)),
     dsh_approval_policy: stored.dsh_approval_policy === 'ask' ? 'ask' : 'never',
     ...(typeof stored.browser_path === 'string' && stored.browser_path.trim()
       ? { browser_path: stored.browser_path.trim() } : {}),
@@ -505,6 +508,10 @@ function applyConfigPatch(
     if (typeof patch.browser_path !== 'string') throw new Error('browser_path must be a string');
     next.browser_path = patch.browser_path.trim() || undefined;
   }
+  if (patch.dsh_browser_enabled !== undefined) {
+    if (typeof patch.dsh_browser_enabled !== 'boolean') throw new Error('dsh_browser_enabled must be a boolean');
+    next.dsh_browser_enabled = patch.dsh_browser_enabled;
+  }
   if (patch.dsh_approval_policy !== undefined) {
     if (patch.dsh_approval_policy !== 'ask' && patch.dsh_approval_policy !== 'never') {
       throw new Error('dsh_approval_policy must be ask or never');
@@ -539,7 +546,10 @@ function applyConfigPatch(
   }
 
   next.updated_at = new Date().toISOString();
-  atomicWriteJson(getConfigFilePath(dataDir), next);
+  // An unrelated panel change must not turn the browser environment fallback into a stored override.
+  const configPath = getConfigFilePath(dataDir);
+  const storedBrowser = patch.dsh_browser_enabled ?? readJsonSafe<ConfigPatch>(configPath)?.dsh_browser_enabled;
+  atomicWriteJson(configPath, { ...next, dsh_browser_enabled: storedBrowser });
 
   let hookEnabled = readHooksState(pluginRoot).enabled;
   if (patch.hook_enabled !== undefined) {

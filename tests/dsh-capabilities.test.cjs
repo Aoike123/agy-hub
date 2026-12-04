@@ -79,7 +79,7 @@ test('gateway probe caches image modalities per gateway and declares only suppor
   assert.throws(() => dshAdapter.buildCommand({ ...input, image: paths }, textOnly), /glm-5\.3.*minimax-m4.*kimi-k3\.1-pro.*deepseek-v4\.1-flash/);
 });
 
-test('DSH injects isolated native Chrome MCP and appends instructions only on opt-in', async t => {
+test('DSH injects isolated native Chrome MCP and appends instructions when enabled by the runner', async t => {
   const { dshAdapter } = await import('../dist/backends/dsh.js');
   const input = fixture(t);
   input.baseEnv = { Path: path.join(input.dataDir, 'workspace', 'node_modules', '.bin'),
@@ -147,11 +147,13 @@ test('browser choice inherits the matched DSH rule, accepts explicit false, and 
     const setup = prepareRunSetup({ prompt: 'inspect', cd: dataDir, backend: 'dsh', gateway: gateway.id, ...overrides }, options);
     return [setup.browserEnabled, setup.approvalPolicy];
   }
-  assert.deepEqual(choice({}), [false, 'never']);
+  assert.deepEqual(choice({}), [true, 'never']);
+  assert.deepEqual(choice({ sandbox: 'read-only', browser: true }), [false, 'never']);
   assert.deepEqual(choice({ responsibility_id: 'browse' }), [true, 'ask']);
   assert.deepEqual(choice({ responsibility_id: 'browse', browser: false, approval_policy: 'never' }), [false, 'never']);
-  updateRuntimeConfig({ dsh_approval_policy: 'ask' }, options);
+  updateRuntimeConfig({ dsh_approval_policy: 'ask', dsh_browser_enabled: false }, options);
   assert.deepEqual(choice({}), [false, 'ask']);
+  assert.deepEqual(choice({ responsibility_id: 'browse' }), [true, 'ask']);
   assert.deepEqual(choice({ backend: 'codex', gateway: 'native', browser: true }), [false, 'never']);
 });
 
@@ -176,7 +178,7 @@ test('tool descriptions match the P1 standard catalog, session mode, credential,
   const p1 = 'create_goal edit get_goal glob grep job_kill job_list job_output list_agents pwsh read read_image send_message skill subagent subagent_fork todo_write update_goal wait_agent web_fetch workflow working_directory write'.split(' ');
   const surface = opts => describeToolSurface({ dataDir, gatewayId: 'chat', model: 'minimax-m4', ...opts });
   const status = (opts, tool) => surface(opts).find(row => row.tool === tool)?.status;
-  assert.deepEqual(surface({}).filter(row => row.status === 'available').map(row => row.tool).sort(), p1);
+  assert.deepEqual(surface({ browserEnabled: false }).filter(row => row.status === 'available').map(row => row.tool).sort(), p1);
   assert.equal(status({ sessionMode: 'compact' }, 'subagent'), 'disabled_by_mode');
   assert.equal(status({ sessionMode: 'compact' }, 'pwsh'), 'available');
   assert.equal(status({ sessionMode: 'ptc' }, 'workflow'), 'disabled_by_mode');
@@ -185,11 +187,57 @@ test('tool descriptions match the P1 standard catalog, session mode, credential,
   assert.equal(status({ model: 'glm-5.3' }, 'read_image'), 'unsupported_model');
   assert.equal(status({}, 'web_search'), 'needs_credential');
   assert.equal(status({ hasOfficialSearch: true }, 'web_search'), 'available');
-  assert.equal(status({}, 'mcp__chrome__navigate_page'), undefined);
-  assert.equal(status({ browserEnabled: true }, 'mcp__chrome__navigate_page'), 'available');
+  assert.equal(status({}, 'mcp__chrome__navigate_page'), 'available');
+  assert.equal(status({ browserEnabled: false }, 'mcp__chrome__navigate_page'), undefined);
   assert.equal(status({ browserEnabled: true }, 'mcp__chrome__emulate'), undefined);
   assert.match(surface({ approvalPolicy: 'ask' }).find(row => row.tool === 'pwsh').reason, /sandbox_permissions/);
   assert.equal(status({ backend: 'codex', sandbox: 'read-only' }, 'apply_patch'), 'blocked_by_sandbox');
+});
+
+test('stream tap resolves root and child images after late attachment registration', async t => {
+  const { installStreamTap } = await import('../dist/backends/dsh-stream-tap.js');
+  const { dataDir } = fixture(t);
+  const hostPath = path.join(dataDir, 'capture.png');
+  fs.writeFileSync(hostPath, 'test image');
+  let service;
+  let sessionPrepend;
+  const hooks = new Map();
+  const lines = [];
+  const dispose = installStreamTap({
+    on(event, fn, prepend) {
+      if (event === 'session/event') sessionPrepend = prepend;
+      hooks.set(event, fn);
+      return () => hooks.delete(event);
+    },
+    get(name) {
+      assert.equal(name, 'attachments');
+      if (!service) throw new Error('not registered yet');
+      return service;
+    },
+  }, line => lines.push(JSON.parse(line)));
+  t.after(dispose);
+  assert.equal(sessionPrepend, true);
+  const image = id => ({ type: 'image', attachment: { attachmentId: id, mediaType: 'image/png' } });
+  const tool = 'mcp__chrome__take_screenshot';
+  const result = { type: 'tool/result', surfaceOp: 'append', data: { message: { toolCallId: 'shared', toolName: tool,
+    content: [{ type: 'text', text: 'x'.repeat(5000) }, image('missing'), image('invalid'), image('ok'), image('alias')] } } };
+  const sessionEvent = hooks.get('session/event');
+  sessionEvent({ id: 'root' }, result);
+  assert.deepEqual(lines, []);
+  service = { imageHostPath(ref) {
+    if (ref.attachmentId === 'invalid') throw new Error('invalid attachment');
+    if (ref.attachmentId === 'missing') return path.join(dataDir, 'missing');
+    return ref.attachmentId === 'alias' ? dataDir + '/./capture.png' : hostPath;
+  } };
+  sessionEvent({ id: 'root' }, result);
+  sessionEvent({ id: 'child', header: { origin: 'subagent', parentSessionId: 'root' } }, result);
+  sessionEvent({ id: 'root' }, { ...result, surfaceOp: 'update' });
+  const images = [{ path: fs.realpathSync(hostPath), mime_type: 'image/png' }];
+  assert.deepEqual(lines, [
+    { stream_tap: 'tool_media', call_id: 'shared', tool_name: tool, images },
+    { type: 'subagent_tool_result', agent_id: 'child', parent_agent_id: 'root', callId: 'shared', tool,
+      status: 'completed', result: 'x'.repeat(4096), images },
+  ]);
 });
 
 test('P5 root subagent/wait sequence and Cordis child events retain independent call identities', async () => {

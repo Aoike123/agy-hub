@@ -28,6 +28,7 @@ import {
   FOLDER_SVG,
   GLOBE_SVG,
   IMAGE_SVG,
+  PLUS_SVG,
   SEARCH_SVG,
   SEND_SVG,
   SHIELD_SVG,
@@ -466,13 +467,15 @@ function pickStr(obj: Record<string, unknown> | null, keys: readonly string[]): 
   return '';
 }
 
-function describeToolEvent(command: string, title: string, t: Translator): DescribedTool {
+function describeToolEvent(command: string, title: string, t: Translator, tool = ''): DescribedTool {
   const raw = String(command || '').trim();
   const ttl = String(title || '').trim();
   const ttlLower = ttl.toLowerCase();
+  const toolLower = String(tool || '').trim().toLowerCase();
   const jsonObj = parseLegacyToolJson(raw);
 
   const badgeFor = (category: ToolCategory): string => {
+    if (category === 'browser') return t('toolCatBrowser');
     if (category === 'read') return t('toolCatRead');
     if (category === 'search') return t('toolCatSearch');
     if (category === 'edit') return t('toolCatEdit');
@@ -519,8 +522,15 @@ function describeToolEvent(command: string, title: string, t: Translator): Descr
   if (ttlLower === 'read image' || ttlLower === 'generated image' || /^(?:read_image|view_image|image_generation)\b/.test(lowerCmd)) {
     return { category: 'image', badge: badgeFor('read'), label: raw || ttl || 'image', copyText: raw || ttl || 'image' };
   }
-  if (/^mcp__chrome__/i.test(raw) || /^mcp__chrome__/i.test(ttl)) {
-    return { category: 'browser', badge: 'MCP', label: raw || ttl, copyText: raw || ttl };
+  if (
+    /^mcp__chrome__/i.test(toolLower)
+    || /^mcp__chrome__/i.test(raw)
+    || /^mcp__chrome__/i.test(ttl)
+    || /^(?:browse\b|screenshot\b|snapshot page\b|browser\s*·)/i.test(raw)
+    || /^(?:browser\b|browse\b|screenshot\b|snapshot page\b)/i.test(ttl)
+  ) {
+    const lbl = raw || ttl || tool || t('toolCatBrowser');
+    return { category: 'browser', badge: badgeFor('browser'), label: lbl, copyText: lbl };
   }
   if (ttlLower === 'read' || /^read\b/.test(lowerCmd)) {
     return { category: 'read', badge: badgeFor('read'), label: raw || 'read', copyText: raw || 'read' };
@@ -735,7 +745,7 @@ function renderCompactToolItem(
   isRunning: boolean,
 ): string {
   const cmdKey = `cmd:${runId}:${item.seq}`;
-  const desc = describeToolEvent(item.command, item.title, t);
+  const desc = describeToolEvent(item.command, item.title, t, item.tool);
   const exitCode = item.exit_code;
   const isToolActive = exitCode === null && isRunning;
   const statusBadge = exitCode === 0
@@ -788,7 +798,7 @@ function renderToolGroup(
   let activeLabel = '';
 
   for (const item of group) {
-    const desc = describeToolEvent(item.command, item.title, t);
+    const desc = describeToolEvent(item.command, item.title, t, item.tool);
     counts.set(desc.badge, (counts.get(desc.badge) ?? 0) + 1);
     if (item.duration_ms > 0) totalDur += item.duration_ms;
     if (item.exit_code !== null) {
@@ -1227,8 +1237,6 @@ function appendTurnStreamItems(
       html: `<div class="stream-response" data-run-id="${esc(turnRun.run_id)}" data-testid="stream-message"><div class="stream-message md-body">${formatMessageMarkdownHtml(turnRun.summary, t('copyCmd'))}</div></div>`,
     });
   }
-  const toolStatsCard = renderToolTimelineCard(turnRun.run_id, events, state, t);
-  if (toolStatsCard) items.push(toolStatsCard);
   const subagentCard = renderSubagentTreeCard(turnRun.run_id, events, state, t);
   if (subagentCard) items.push(subagentCard);
   if (turnRunning && Array.isArray(state.pendingApprovals)) {
@@ -1454,8 +1462,6 @@ export function renderDirectFooter(state: AppState, t: Translator): string {
   const directAttHtml = renderComposerAttachmentsHtml(directImages, 'direct', t);
   const isDsh = route.backend === 'dsh';
   const showVisionHint = isDsh && directImages.length > 0 && !isDshVisionModel(state, route.gatewayId, route.model);
-  const directBrowserOn = Boolean(state.directBrowser);
-  const directAskOn = state.directApprovalPolicy === 'ask';
 
   return [
     noteHtml,
@@ -1466,7 +1472,7 @@ export function renderDirectFooter(state: AppState, t: Translator): string {
     '  <div class="composer-bar">',
     '    <div class="composer-tools">',
     `      <input type="file" id="direct-image-input" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden data-composer-file="direct">`,
-    `      <button type="button" class="pill quick-trigger composer-img-btn" data-action="pick-composer-image" data-composer="direct" data-testid="direct-attach-image-btn" title="${esc(t('attachImage'))}" aria-label="${esc(t('attachImage'))}"${busyAttr}>${IMAGE_SVG}</button>`,
+    `      <button type="button" class="pill quick-trigger composer-img-btn" data-action="pick-composer-image" data-composer="direct" data-testid="direct-attach-image-btn" title="${esc(t('attachImage'))}" aria-label="${esc(t('attachImage'))}"${busyAttr}>${PLUS_SVG}</button>`,
     '      <div class="quick-field">',
     `        <button type="button" class="pill quick-trigger" data-action="toggle-quick-menu" data-menu="direct-model" data-testid="direct-model-trigger" aria-haspopup="listbox" aria-expanded="${modelOpen}"${busyAttr}>`,
     `          <span class="conc-dot ${route.dotCls}" aria-hidden="true"></span>`,
@@ -1491,10 +1497,6 @@ export function renderDirectFooter(state: AppState, t: Translator): string {
     '        </button>',
     sandboxMenuHtml,
     '      </div>',
-    isDsh ? [
-      `      <button type="button" class="pill quick-trigger composer-opt-pill" data-action="toggle-composer-browser" data-composer="direct" data-testid="direct-browser-toggle" aria-pressed="${directBrowserOn}"${busyAttr}>${GLOBE_SVG}<span>${esc(t('dshBrowserMcpToggle'))}</span></button>`,
-      `      <button type="button" class="pill quick-trigger composer-opt-pill" data-action="toggle-composer-approval" data-composer="direct" data-testid="direct-approval-toggle" aria-pressed="${directAskOn}"${busyAttr}>${SHIELD_SVG}<span>${esc(t('dshApprovalAskToggle'))}</span></button>`,
-    ].join('\n') : '',
     '    </div>',
     '    <div class="composer-acts">',
     `      <button type="button" class="composer-send is-icon" data-action="send-direct-submit" data-testid="send-direct-btn" aria-label="${esc(state.directSending ? t('directLaunchingBtn') : t('directLaunchBtn'))}" title="${esc(t('sendHint'))}"${sendDisabledAttr}>${SEND_SVG}</button>`,
@@ -1825,8 +1827,6 @@ export function renderDetailFooter(state: AppState, t: Translator): string {
   const followupAttHtml = renderComposerAttachmentsHtml(followupImages, 'followup', t);
   const isDshRun = runBackend === 'dsh';
   const showFollowupVisionHint = isDshRun && followupImages.length > 0 && !isDshVisionModel(state, run.gateway_id || '', effectiveModel);
-  const followupBrowserOn = Boolean(state.followupBrowser);
-  const followupAskOn = state.followupApprovalPolicy === 'ask';
 
   const composerHtml = [
     '<div class="composer" data-composer-drop="followup" data-testid="followup-box">',
@@ -1837,7 +1837,7 @@ export function renderDetailFooter(state: AppState, t: Translator): string {
     '  <div class="composer-bar">',
     '    <div class="composer-tools">',
     `      <input type="file" id="followup-image-input" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden data-composer-file="followup">`,
-    `      <button type="button" class="pill quick-trigger composer-img-btn" data-action="pick-composer-image" data-composer="followup" data-testid="followup-attach-image-btn" title="${esc(t('attachImage'))}" aria-label="${esc(t('attachImage'))}"${busyAttr}>${IMAGE_SVG}</button>`,
+    `      <button type="button" class="pill quick-trigger composer-img-btn" data-action="pick-composer-image" data-composer="followup" data-testid="followup-attach-image-btn" title="${esc(t('attachImage'))}" aria-label="${esc(t('attachImage'))}"${busyAttr}>${PLUS_SVG}</button>`,
     '      <div class="quick-field">',
     `        <button type="button" class="pill quick-trigger" data-action="toggle-quick-menu" data-menu="followup-model" data-testid="followup-model-trigger" aria-haspopup="listbox" aria-expanded="${modelOpen}"${busyAttr}>`,
     `          <span class="dim">${esc(t('followupModelLabel'))}</span>`,
@@ -1862,10 +1862,6 @@ export function renderDetailFooter(state: AppState, t: Translator): string {
     '        </button>',
     sandboxMenuHtml,
     '      </div>',
-    isDshRun ? [
-      `      <button type="button" class="pill quick-trigger composer-opt-pill" data-action="toggle-composer-browser" data-composer="followup" data-testid="followup-browser-toggle" aria-pressed="${followupBrowserOn}"${busyAttr}>${GLOBE_SVG}<span>${esc(t('dshBrowserMcpToggle'))}</span></button>`,
-      `      <button type="button" class="pill quick-trigger composer-opt-pill" data-action="toggle-composer-approval" data-composer="followup" data-testid="followup-approval-toggle" aria-pressed="${followupAskOn}"${busyAttr}>${SHIELD_SVG}<span>${esc(t('dshApprovalAskToggle'))}</span></button>`,
-    ].join('\n') : '',
     '    </div>',
     '    <div class="composer-acts">',
     `      ${composerActHtml}`,
@@ -1903,38 +1899,6 @@ function renderPendingApprovalCard(ap: PendingApproval, state: AppState, t: Tran
     sig: `${ap.id}:${ap.command || ''}:${ap.reason || ''}:${deciding ? '1' : '0'}:${Math.floor(remSec / 5)}:${state.lang}`,
     html,
   };
-}
-
-function renderToolTimelineCard(runId: string, events: StreamEvent[], state: AppState, t: Translator): ReconcileItem | null {
-  const agg = new Map<string, { count: number; failed: number; durMs: number }>();
-  for (const ev of events) {
-    if (ev.kind !== 'command_output') continue;
-    const rawTool = String(ev.tool || ev.command || ev.title || '').trim();
-    if (!rawTool) continue;
-    const name = rawTool.split(/\s+/)[0];
-    const cur = agg.get(name) || { count: 0, failed: 0, durMs: 0 };
-    cur.count += 1;
-    if (typeof ev.exit_code === 'number' && ev.exit_code !== 0) cur.failed += 1;
-    if (typeof ev.duration_ms === 'number' && ev.duration_ms > 0) cur.durMs += ev.duration_ms;
-    agg.set(name, cur);
-  }
-  if (agg.size === 0) return null;
-  const totalCalls = [...agg.values()].reduce((s, v) => s + v.count, 0);
-  if (totalCalls < 2 && ![...agg.keys()].some((k) => k.startsWith('mcp__chrome__'))) return null;
-
-  const chips = [...agg.entries()].map(([name, info]) => {
-    const isMcp = name.startsWith('mcp__chrome__');
-    const dur = info.durMs > 0 ? ` · ${fmtDuration(info.durMs, state.lang)}` : '';
-    const err = info.failed > 0 ? ` · ×${info.failed}!` : '';
-    return `<span class="tool-timeline-chip${isMcp ? ' is-mcp' : ''}${info.failed > 0 ? ' is-err' : ''}"><code class="mono">${esc(name)}</code><span class="num dim">×${info.count}${esc(dur)}${esc(err)}</span></span>`;
-  }).join('');
-  const html = [
-    `<details class="tool-timeline-card" data-testid="tool-timeline" ${detailsAttrs(`tl:${runId}`, state, false)}>`,
-    `  <summary class="tool-timeline-head">${CHEV_SVG}<span>${esc(t('toolTimelineTitle', agg.size))}</span></summary>`,
-    `  <div class="tool-timeline-chips">${chips}</div>`,
-    '</details>',
-  ].join('\n');
-  return { key: `tl:${runId}`, sig: `${totalCalls}:${agg.size}:${state.lang}:${html.length}`, html };
 }
 
 function renderSubagentTreeCard(runId: string, events: StreamEvent[], state: AppState, t: Translator): ReconcileItem | null {
