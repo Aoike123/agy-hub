@@ -128,6 +128,71 @@ test('read-only never starts Chrome or advertises host file access', async t => 
   }
 });
 
+test('Codex starts the pinned Chrome MCP directly with approval and a required handshake', async t => {
+  const { codexAdapter } = await import('../dist/backends/codex.js');
+  const { dataDir } = fixture(t);
+  const entry = path.join(dataDir, 'runtimes', 'chrome-mcp', 'node_modules', 'chrome-devtools-mcp', 'build', 'src', 'index.js');
+  fs.mkdirSync(path.dirname(entry), { recursive: true });
+  fs.writeFileSync(entry, '');
+  const browserPath = path.join(dataDir, 'Chrome Test');
+  for (const browserUrl of [undefined, 'http://127.0.0.1:9222']) {
+    const input = { dataDir, sandbox: 'workspace-write', browser: true, browserPath, cd: dataDir, prompt: 'inspect', image: [],
+      gateway: { protocol: 'native-oauth' }, baseEnv: { CODEX_HOME: dataDir, AGY_HUB_BROWSER_URL: browserUrl } };
+    const { args } = codexAdapter.buildCommand(input, codexAdapter.prepareIsolation(input));
+    const config = args.filter((_, i) => args[i - 1] === '-c');
+    assert.ok(config.includes('mcp_servers.chrome.command=' + JSON.stringify(process.execPath)));
+    assert.ok(config.includes('mcp_servers.chrome.args=' + JSON.stringify([entry,
+      ...(browserUrl ? ['--browserUrl', browserUrl] : ['--headless', '--isolated']),
+      '--no-category-emulation', '--no-category-performance', '--no-category-network', '--executablePath', browserPath])));
+    for (const setting of ['approval_policy="never"', 'mcp_servers.chrome.default_tools_approval_mode="approve"',
+      'mcp_servers.chrome.startup_timeout_sec=30', 'mcp_servers.chrome.required=true']) assert.ok(config.includes(setting), setting);
+  }
+});
+
+test('Chrome MCP installation is opt-out, locked, idempotent and falls back to npx offline', async t => {
+  const { ensureChromeMcpInstalled, resolveChromeMcpLaunchSpec } = await import('../dist/backends/chrome-mcp.js');
+  const { dataDir } = fixture(t);
+  const prefix = path.join(dataDir, 'runtimes', 'chrome-mcp');
+  const entry = path.join(prefix, 'node_modules', 'chrome-devtools-mcp', 'build', 'src', 'index.js');
+  const bin = path.join(dataDir, 'bin');
+  fs.mkdirSync(bin);
+  const npm = path.join(bin, 'fake-npm.cjs');
+  fs.writeFileSync(path.join(bin, 'run-node.cjs'), 'exports.findNode24 = () => ({ bin: process.execPath }); exports.findNpmCli = () => ' + JSON.stringify(npm));
+  const calls = path.join(dataDir, 'calls.jsonl');
+  fs.writeFileSync(npm, [
+    "const fs = require('node:fs');",
+    'fs.appendFileSync(' + JSON.stringify(calls) + ', JSON.stringify({ args: process.argv.slice(2), locks: fs.readdirSync('
+      + JSON.stringify(prefix + '.lock.lock.d') + ') }) + "\\n");',
+    'fs.mkdirSync(' + JSON.stringify(path.dirname(entry)) + ', { recursive: true });',
+    'fs.writeFileSync(' + JSON.stringify(entry) + ', "");',
+    'if (process.env.AGY_HUB_TEST_NPM_OFFLINE) process.exit(1);',
+  ].join('\n'));
+  const ensure = env => ensureChromeMcpInstalled(dataDir, dataDir, { ...process.env, AGY_HUB_DISABLE_AUTO_PULL: '0', ...env });
+  await ensure({ AGY_HUB_DISABLE_AUTO_PULL: '1' });
+  assert.equal(fs.existsSync(calls), false);
+  await ensure({ AGY_HUB_TEST_NPM_OFFLINE: '1' });
+  const fallback = resolveChromeMcpLaunchSpec({ dataDir, isolatedHomeDir: dataDir, env: {} });
+  assert.equal(path.basename(fallback.args[0]), 'npx-cli.js');
+  assert.deepEqual(fallback.args.slice(1, 3), ['-y', 'chrome-devtools-mcp@0.12.0']);
+  const exec = require('node:util').promisify(require('node:child_process').execFile);
+  const install = "import { ensureChromeMcpInstalled } from './dist/backends/chrome-mcp.js';"
+    + 'await ensureChromeMcpInstalled(process.argv[1], process.argv[1], process.env);';
+  const worker = () => exec(process.execPath, ['--input-type=module', '-e', install, dataDir], {
+    cwd: path.join(__dirname, '..'), env: { ...process.env, AGY_HUB_DISABLE_AUTO_PULL: '0' }, windowsHide: true,
+  });
+  await Promise.all([worker(), worker()]);
+  await ensure({});
+  assert.ok(fs.existsSync(entry));
+  const installs = fs.readFileSync(calls, 'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(installs.length, 2);
+  for (const { args, locks } of installs) {
+    assert.equal(args[0], 'install');
+    assert.equal(args[args.indexOf('--prefix') + 1], prefix);
+    assert.ok(args.includes('chrome-devtools-mcp@0.12.0'));
+    assert.ok(locks.length > 0);
+  }
+});
+
 test('browser choice inherits the matched rule across DSH and Codex, accepts explicit false, and disables read-only', async t => {
   const { prepareRunSetup } = await import('../dist/core/runner.js');
   const { loadRuntimeConfig, updateRuntimeConfig } = await import('../dist/core/config.js');
@@ -252,7 +317,7 @@ test('P5 root subagent/wait sequence and Cordis child events retain independent 
   const root = payload => parse(JSON.stringify(payload));
   const listeners = new Map();
   const dispose = installStreamTap({ on(name, fn) { listeners.set(name, fn); return () => listeners.delete(name); } }, parse);
-  const child = { id: 'session-child', header: { origin: 'subagent', parentSessionId: 'session-root', delegationDepth: 1 } };
+  const child = { id: '84f22d69-b909-40f3-a032-d28fb4aefe3a', header: { origin: 'subagent', parentSessionId: 'session-root', delegationDepth: 1 } };
   const life = { id: child.id, parentSessionId: child.header.parentSessionId };
   const call = { type: 'tool/call', data: { callId: 'shared', name: 'read', arguments: '{"path":"src/test.ts"}' } };
   root({ type: 'session', sessionId: 'session-root' });
@@ -272,7 +337,7 @@ test('P5 root subagent/wait sequence and Cordis child events retain independent 
   dispose();
   assert.deepEqual(events.map(e => [e.raw_type, e.tool, e.agent_id, e.parent_agent_id]), [
     ['session'], ['tool_call', 'subagent'], ['subagent_start', undefined, child.id, 'session-root'],
-    ['subagent_tool_call', 'read', child.id, 'session-root'], ['tool_result', 'subagent', 'inspector', 'session-root'],
+    ['subagent_tool_call', 'read', child.id, 'session-root'], ['tool_result', 'subagent', child.id, 'session-root'],
     ['tool_call', 'wait_agent'], ['subagent_tool_result', 'read', child.id, 'session-root'],
     ['subagent_end', undefined, child.id, 'session-root'], ['tool_result', 'wait_agent'],
   ].map(([type, tool, agent, parent]) => [type, tool, agent, parent]));
@@ -297,9 +362,11 @@ test('DSH correlates concurrent spawn results by call ID and keeps agent titles 
   assert.equal(parse({ type: 'subagent_start', parent_agent_id: 'root', agent_id: 'fork-session', callId: 'b' }).agent_title,
     prefix + '…');
   const spawnResult = (callId, id) => parse({ type: 'tool_result', callId, result: 'started subagent ' + id });
-  assert.equal(spawnResult('b', 'second').agent_title, prefix + '…');
-  assert.equal(spawnResult('a', 'first').agent_title, 'Audit');
-  for (const [id, title] of [['first', 'Audit'], ['second', prefix + '…']]) {
+  const fork = spawnResult('b', 'second');
+  assert.deepEqual([fork.agent_id, fork.agent_title], ['fork-session', prefix + '…']);
+  const first = spawnResult('a', 'first');
+  assert.deepEqual([first.agent_id, first.agent_title], ['first', 'Audit']);
+  for (const [id, title] of [['first', 'Audit'], ['fork-session', prefix + '…']]) {
     assert.equal(parse({ type: 'subagent_start', agent_id: id }).agent_title, title);
     assert.equal(parse({ type: 'subagent_end', agent_id: id }).agent_title, title);
   }
@@ -309,4 +376,36 @@ test('DSH correlates concurrent spawn results by call ID and keeps agent titles 
     'Inspect headers');
   assert.equal(parse({ type: 'subagent_tool_call', agent_id: 'first', tool: 'read', callId: 'a' }, other).agent_title,
     'Inspect headers');
+});
+
+test('Codex collab results pair missing receivers by item and end only the relevant subagents', async () => {
+  const { codexAdapter } = await import('../dist/backends/codex.js');
+  const { createAdapterStreamState } = await import('../dist/backends/base.js');
+  const state = createAdapterStreamState();
+  const parse = (type, tool, item = {}) => codexAdapter.parseStreamLine(JSON.stringify({
+    type: 'item.' + type, item: { type: 'collab_tool_call', id: 'i1', sender_thread_id: 'root', tool,
+      receiver_thread_ids: [], agents_states: {}, ...item },
+  }), state).events;
+  for (const tool of ['wait', 'wait_agent', 'close_agent']) {
+    const [start] = parse('started', tool);
+    assert.ok(start.agent_id);
+    if (tool !== 'close_agent') assert.equal(start.agent_title, 'Subagent');
+    assert.notEqual(parse('started', tool, { id: 'i2' })[0].agent_id, start.agent_id);
+    const result = parse('completed', tool, { status: 'failed' });
+    assert.deepEqual(result.map(e => [e.kind, e.agent_id, e.parent_agent_id]), [
+      ['command_output', start.agent_id, 'root'], ['status', start.agent_id, 'root'],
+    ]);
+    assert.equal(result[0].exit_code, 1);
+    assert.equal(result[1].title, 'Subagent ' + start.agent_id + ' ended');
+  }
+  const events = parse('completed', 'spawn_agent', { prompt: 'Review', receiver_thread_ids: ['a', 'b'],
+    agents_states: { a: { status: 'completed', message: 'done' }, b: { status: 'running' } } });
+  assert.deepEqual(events.filter(e => e.tool === 'subagent').map(e => [e.agent_id, e.agent_title, e.exit_code]),
+    [['a', 'Review', 0], ['b', 'Review', 0]]);
+  assert.deepEqual(events.filter(e => e.kind === 'status').map(e => [e.title, e.agent_id, e.parent_agent_id, e.text]),
+    [['Subagent a ended', 'a', 'root', 'done']]);
+  for (const status of ['errored', 'interrupted', 'shutdown', 'not_found', 'closed']) {
+    assert.deepEqual(parse('completed', 'spawn_agent', { agents_states: { a: { status } } }).map(e => e.kind),
+      ['command_output', 'status'], status);
+  }
 });

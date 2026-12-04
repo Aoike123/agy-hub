@@ -195,6 +195,142 @@ test('browser routes report unavailable without a controller', async t => {
   }
 });
 
+async function connectLoopbackFixture(t, server) {
+  const { once } = require('node:events');
+  const { duplexPair } = require('node:stream');
+  const net = require('node:net');
+  const port = server.address().port;
+  const probe = net.connect(port, '127.0.0.1');
+  try { await once(probe, 'connect'); return; }
+  catch (err) { if (err.code !== 'EACCES' && err.code !== 'EPERM') throw err; }
+  finally { probe.destroy(); }
+  t.diagnostic('Loopback TCP denied. Exercising the HTTP server over an in-memory duplex pair.');
+  const connect = net.connect;
+  t.mock.method(net, 'connect', function(options, ...rest) {
+    if (options.host !== '127.0.0.1' || Number(options.port) !== port) return connect.call(this, options, ...rest);
+    const [client, peer] = duplexPair();
+    for (const stream of [client, peer]) {
+      for (const key of ['setKeepAlive', 'setNoDelay', 'setTimeout', 'ref', 'unref']) stream[key] = () => stream;
+    }
+    peer.once('finish', () => peer.destroy());
+    peer.once('close', () => client.destroy());
+    client.once('close', () => peer.destroy());
+    process.nextTick(() => { server.emit('connection', peer); client.emit('connect'); });
+    return client;
+  });
+}
+
+test('the listening sidecar publishes an authenticated, run-scoped browser bridge', async t => {
+  const browserUrl = 'http://127.0.0.1:9222';
+  const session = { run_id: 'run-a', session_id: 'tab-a' };
+  const browserController = { getBrowserUrl: async () => browserUrl, ensureTab: t.mock.fn(async () => session),
+    closeRunSessions: t.mock.fn(async () => {}), closeAll: async () => {} };
+  const server = require('node:http').createServer((_, res) => { res.writeHead(403); res.end(); });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  await connectLoopbackFixture(t, server);
+  const { dir } = await scopeSidecar(t, false, undefined, { browserController, server });
+  const file = join(dir, 'browser-bridge.json');
+  const bridge = JSON.parse(readFileSync(file, 'utf8'));
+  assert.equal(bridge.pid, process.pid);
+  assert.equal(bridge.url, 'http://127.0.0.1:' + port);
+  assert.match(bridge.token, /^[0-9a-f]{32}$/);
+  assert.ok(Number.isFinite(Date.parse(bridge.updated_at)));
+  if (process.platform !== 'win32') assert.equal(require('node:fs').statSync(file).mode & 0o777, 0o600);
+  const post = (route, token, body = { run_id: session.run_id }) => fetch(bridge.url + '/api/browser/' + route, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Connection: 'close', ...(token && { 'x-agy-bridge-token': token }) },
+    body: JSON.stringify(body),
+  });
+  for (const route of ['ensure', 'release']) {
+    for (const token of [undefined, 'short', bridge.token.replace(/./, c => c === '0' ? '1' : '0')]) {
+      assert.equal((await post(route, token)).status, 401);
+    }
+    assert.equal((await post(route, bridge.token, {})).status, 400);
+  }
+  assert.equal(browserController.ensureTab.mock.callCount(), 0);
+  assert.equal(browserController.closeRunSessions.mock.callCount(), 0);
+  assert.deepEqual(await (await post('ensure', bridge.token)).json(), { ok: true, browser_url: browserUrl, session });
+  assert.deepEqual(await (await post('release', bridge.token)).json(), { ok: true });
+  assert.deepEqual(browserController.ensureTab.mock.calls.map(c => c.arguments), [[{ runId: session.run_id }]]);
+  assert.deepEqual(browserController.closeRunSessions.mock.calls.map(c => c.arguments), [[session.run_id]]);
+  assert.equal((await post('takeover', bridge.token)).status, 403);
+  await new Promise(resolve => server.close(resolve));
+  assert.equal(existsSync(file), false);
+});
+
+test('runner binds browser events to its acquired session and releases even when preparation fails', async t => {
+  const { executeRun, acquireSidecarBrowserBridge, releaseSidecarBrowserBridge } = await import('../dist/core/runner.js');
+  const dataDir = tempDir(t);
+  const pluginRoot = join(__dirname, '..');
+  const cd = join(dataDir, 'workspace');
+  mkdirSync(cd);
+  const env = { ...process.env, CODEX_HOME: join(dataDir, 'home'), AGY_HUB_CODEX_BIN: '', CODEX_BIN: '',
+    AGY_HUB_DISABLE_AUTO_PULL: '1', AGY_HUB_BROWSER_URL: '', AGY_HUB_BROWSER_SESSION_ID: '' };
+  const pkg = join(dataDir, 'runtimes', 'codex', 'node_modules', '@openai', 'codex');
+  mkdirSync(pkg, { recursive: true });
+  writeFileSync(join(pkg, 'package.json'), JSON.stringify({ bin: 'fixture.cjs' }));
+  writeFileSync(join(pkg, 'fixture.cjs'), [
+    "console.log(JSON.stringify({type:'item.completed',item:{type:'mcp_tool_call',server:'chrome',tool:'take_snapshot'}}));",
+    "const text = JSON.stringify([process.env.AGY_HUB_BROWSER_URL, process.env.AGY_HUB_BROWSER_SESSION_ID, process.argv.slice(2)]);",
+    "console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text}}));",
+  ].join('\n'));
+  const file = join(dataDir, 'browser-bridge.json');
+  const bridge = { pid: process.pid, url: 'http://127.0.0.1:8011', token: 'a'.repeat(32) };
+  const browserUrl = 'http://127.0.0.1:9222';
+  const calls = [];
+  const bridgeFetch = t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(options.method, 'POST');
+    assert.equal(new Headers(options.headers).get('x-agy-bridge-token'), bridge.token);
+    assert.ok(options.signal instanceof AbortSignal);
+    const { run_id } = JSON.parse(options.body);
+    calls.push([String(url).slice(bridge.url.length), run_id]);
+    return Response.json({ ok: true, browser_url: browserUrl, session: { run_id, session_id: 'tab' } });
+  });
+  assert.equal(await acquireSidecarBrowserBridge(dataDir, 'absent'), null);
+  writeFileSync(file, JSON.stringify({ ...bridge, pid: 2147483647 }));
+  assert.equal(await acquireSidecarBrowserBridge(dataDir, 'stale'), null);
+  assert.deepEqual(calls, []);
+  writeFileSync(file, JSON.stringify(bridge));
+  const request = { run_id: 'live', prompt: 'inspect', cd, browser: true, backend: 'codex', response_mode: 'full' };
+  const options = { dataDir, pluginRoot, env };
+  const live = await executeRun(request, options);
+  assert.equal(live.status, 'completed', live.error);
+  const [url, id, args] = JSON.parse(live.agent_messages);
+  assert.deepEqual([url, id], [browserUrl, 'tab']);
+  assert.ok(args.some(arg => arg.startsWith('mcp_servers.chrome.args=') && arg.includes(JSON.stringify(browserUrl))));
+  const events = readFileSync(live.events_path, 'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(events.find(e => e.tool === 'mcp__chrome__take_snapshot').browser_session_id, 'tab');
+  assert.deepEqual([env.AGY_HUB_BROWSER_URL, env.AGY_HUB_BROWSER_SESSION_ID], ['', '']);
+  writeFileSync(join(dataDir, 'bad-home'), 'file');
+  const failed = await executeRun({ ...request, run_id: 'failed' }, { ...options, env: { ...env, CODEX_HOME: join(dataDir, 'bad-home') } });
+  assert.equal(failed.status, 'error');
+  assert.deepEqual(calls, ['live', 'failed'].flatMap(id => [['/api/browser/ensure', id], ['/api/browser/release', id]]));
+
+  const { readRunEvents } = await import('../dist/core/history.js');
+  require('node:child_process').execFileSync(process.execPath, [join(pluginRoot, 'dist', 'cli.mjs'), 'worker'], {
+    env: { ...env, AGY_HUB_DATA_DIR: dataDir, AGY_HUB_PLUGIN_ROOT: pluginRoot,
+      AGY_HUB_BROWSER_URL: browserUrl, AGY_HUB_BROWSER_SESSION_ID: 'inherited-id' },
+    input: JSON.stringify({ ...request, run_id: 'worker', browser_session_id: 'requested-id' }), windowsHide: true,
+  });
+  assert.equal(readRunEvents(dataDir, 'worker').find(e => e.tool === 'mcp__chrome__take_snapshot').browser_session_id, 'requested-id');
+  const timeout = t.mock.method(AbortSignal, 'timeout');
+  bridgeFetch.mock.mockImplementation(async () => { throw new Error('unreachable'); });
+  assert.equal(await acquireSidecarBrowserBridge(dataDir, 'offline'), null);
+  assert.equal(await releaseSidecarBrowserBridge(dataDir, 'offline'), null);
+  assert.deepEqual(timeout.mock.calls.map(c => c.arguments), [[15000], [3000]]);
+});
+
+test('shutting down the sidecar preserves a bridge descriptor published by another process', async t => {
+  const server = require('node:http').createServer((_, res) => res.end());
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { dir } = await scopeSidecar(t, false, undefined, { browserController: { closeAll: async () => {} }, server });
+  const file = join(dir, 'browser-bridge.json');
+  const replacement = { ...JSON.parse(readFileSync(file, 'utf8')), pid: process.pid + 1 };
+  writeFileSync(file, JSON.stringify(replacement));
+  await new Promise(resolve => server.close(resolve));
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), replacement);
+});
+
 test('browser routes delegate controls and cancel the session owner only on successful stop', async t => {
   const session = { session_id: 'tab-1', run_id: 'run-1', mode: 'agent' };
   const other = { session_id: 'tab-2', run_id: 'run-2', mode: 'agent' };
@@ -774,6 +910,7 @@ test('sidecar /api/gateways/probe migrates legacy secret_ref and edit-save witho
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise((resolve) => server.close(resolve)));
+  await connectLoopbackFixture(t, server);
   const addr = server.address();
   const baseUrl = `http://127.0.0.1:${addr.port}/v1`;
 

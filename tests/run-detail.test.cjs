@@ -661,8 +661,8 @@ test('auto-collapse keeps only active worked-block and active tool-group open, a
   assert.match(afterReplyHtml, /<details class="worked-block" data-key="wb:auto-collapse:2" data-testid="worked-block">/);
 });
 
-test('detail stream removes response label, uses clickable prompt capsule, renders turn changes card inline, and removes detail-foot-row', async () => {
-  const { buildDetailStreamItems, renderDetailHeader, renderDetailFooter } = await import('../sidecars/agy-hub/dist/web/views/run-detail.js');
+test('detail stream removes response label, uses clickable prompt capsule, renders turn changes card in detail dock, and removes detail-foot-row', async () => {
+  const { buildDetailStreamItems, renderDetailDock, renderDetailFooter, renderDetailHeader } = await import('../sidecars/agy-hub/dist/web/views/run-detail.js');
   const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
 
   const longPrompt = 'Line 1\nLine 2\nLine 3\nLine 4 with details.';
@@ -717,13 +717,17 @@ test('detail stream removes response label, uses clickable prompt capsule, rende
   assert.doesNotMatch(collapsedHtml, /detail-title/);
   assert.doesNotMatch(collapsedHtml, /stream-lbl|引擎回复|Assistant/);
   assert.doesNotMatch(collapsedHtml, /toggle-prompt-btn|stream-prompt-foot/);
+  assert.doesNotMatch(collapsedHtml, /data-testid="turn-changes-card"/);
   assert.match(collapsedHtml, /<div class="stream-prompt-body is-clamped">/);
   assert.match(collapsedHtml, /data-action="expand-prompt" data-run-id="callouts:1" data-testid="prompt-bubble" aria-expanded="false"/);
-  assert.match(collapsedHtml, /data-testid="turn-changes-card"/);
-  assert.match(collapsedHtml, /data-testid="files-changed-count">[^<]*<span>改动 2 个文件<\/span><span class="turn-changes-diff num"><span class="diff-stat-add">\+91<\/span><span class="diff-stat-del">-58<\/span>/);
-  assert.match(collapsedHtml, /data-action="open-drawer" data-run-id="callouts" data-testid="review-btn"/);
   assert.match(collapsedHtml, /class="stream-banner is-warn"[\s\S]*class="stream-banner-ico"[\s\S]*data-testid="stream-warning"[\s\S]*<code class="inline-pill">suppress_unstable_features_warning = true<\/code>/);
   assert.match(collapsedHtml, /class="stream-banner is-crit"[\s\S]*class="stream-banner-ico"[\s\S]*data-testid="stream-error">Execution failed cleanly\./);
+
+  const dockHtml = renderDetailDock(collapsedState, t);
+  assert.match(dockHtml, /data-testid="detail-dock-card"/);
+  assert.match(dockHtml, /data-testid="turn-changes-card"/);
+  assert.match(dockHtml, /data-testid="files-changed-count">[^<]*<span>改动 2 个文件<\/span><span class="turn-changes-diff num"><span class="diff-stat-add">\+91<\/span><span class="diff-stat-del">-58<\/span>/);
+  assert.match(dockHtml, /data-action="open-drawer" data-run-id="callouts" data-testid="review-btn"/);
 
   const expandedHtml = buildDetailStreamItems(makeState(true, true), t).items.map((i) => i.html).join('\n');
   assert.doesNotMatch(expandedHtml, /stream-lbl|引擎回复|Assistant/);
@@ -1669,9 +1673,9 @@ test('markdown & stream render remote, data-url, and local images, thinking thum
   };
   const html = buildDetailStreamItems(state, t).items.map((item) => item.html).join('\n');
   assert.match(html, /class="prompt-images-grid" data-run-id="img-run"[^>]*data-testid="prompt-images-grid"/);
-  assert.match(html, /class="tool-image-strip" data-run-id="img-run"[^>]*data-testid="tool-image-strip"/);
-  assert.match(html, /class="worked-media-strip" data-run-id="img-run"[^>]*data-testid="worked-media-strip"/);
-  assert.match(html, /思考中查看了 1 张图片/);
+  assert.match(html, /<details class="work-cmd[^"]*"[^>]*data-item-key="2"[^>]*>[\s\S]*class="tool-image-strip" data-run-id="img-run"[^>]*data-testid="tool-image-strip"[\s\S]*<\/details>/);
+  assert.doesNotMatch(html, /cmd-output-empty/);
+  assert.doesNotMatch(html, /data-testid="worked-media-strip"|思考中查看了/);
 
   const lbHtml = renderLightboxHtml({
     copiedKey: '',
@@ -1690,7 +1694,7 @@ test('markdown & stream render remote, data-url, and local images, thinking thum
 });
 
 test('DSH UI surfaces: engine-neutral composers/config/rules, browser stream & automatic screenshots, and 814b070 effort/ranking deltas', async () => {
-  const { buildDetailStreamItems, renderDetailFooter } = await import('../sidecars/agy-hub/dist/web/views/run-detail.js');
+  const { buildDetailStreamItems, renderDetailDock, renderDetailFooter } = await import('../sidecars/agy-hub/dist/web/views/run-detail.js');
   const { computeWorkedBlocks } = await import('../sidecars/agy-hub/dist/web/worked-blocks.js');
   const { renderSessionTree } = await import('../sidecars/agy-hub/dist/web/views/run-tree.js');
   const { renderStatusStrip } = await import('../sidecars/agy-hub/dist/web/views/status-strip.js');
@@ -1804,16 +1808,32 @@ test('DSH UI surfaces: engine-neutral composers/config/rules, browser stream & a
   assert.match(streamHtml, /data-testid="approval-reject-apr-1"/);
   assert.doesNotMatch(streamHtml, /data-testid="tool-timeline"/);
   assert.doesNotMatch(streamHtml, /data-testid="subagent-tree"/);
+  assert.match(streamHtml, /data-testid="tool-group"/);
   assert.match(streamHtml, /data-testid="browser-card"/);
   assert.match(streamHtml, /example\.com/);
   assert.match(streamHtml, /data-action="open-browser-lightbox"/);
-  assert.match(streamHtml, /data-testid="browser-card-counter"[^>]*>1\/1</);
+  assert.doesNotMatch(streamHtml, /browser-card-counter/, 'single screenshot omits 1/1 pager noise');
+  assert.doesNotMatch(streamHtml, /browser-card-dots|browser-card-drawer/, 'no fake macOS dots or duplicate trajectory drawer');
   assert.match(streamHtml, /data-img-cleaned-label="临时截图已清理"/);
-  assert.match(streamHtml, /data-testid="subagent-card"/);
-  assert.match(streamHtml, /Inspect child worker logs/);
-  assert.match(streamHtml, /data-agent-id="agent-child-1"/);
+  assert.doesNotMatch(streamHtml, /data-testid="subagent-card"/);
 
-  // Clean-room browser card with no screenshots stays compact without empty dark box
+  const dockHtml = renderDetailDock(baseState, t);
+  assert.match(dockHtml, /class="work-tool-group subagent-group is-turn-level"[^>]*data-testid="subagent-card"/);
+  assert.match(dockHtml, /Inspect child worker logs/);
+  assert.match(dockHtml, /data-agent-id="agent-child-1"/);
+
+  // Multi-screenshot browser group shows minimal ‹ 2/2 › pager in header
+  const twoShotEvents = [
+    ...events.slice(0, 3),
+    { seq: 35, kind: 'command_output', phase_id: 'p1', tool: 'mcp__chrome__take_screenshot', command: 'Screenshot 2', images: [{ path: 'media/shot-2.png', mime_type: 'image/png' }], exit_code: 0, duration_ms: 85 },
+  ];
+  const twoShotHtml = buildDetailStreamItems({
+    ...baseState,
+    detailCache: new Map([['dsh-ui-1', { run, events: twoShotEvents, workedBlocks: computeWorkedBlocks(twoShotEvents) }]]),
+  }, t).items.map((i) => i.html).join('\n');
+  assert.match(twoShotHtml, /data-testid="browser-card-counter"[^>]*>2\/2</);
+
+  // Browser command with no screenshots renders purely as native work-cmd without heavy card box
   const noShotEvents = [
     { seq: 1, kind: 'prompt', phase_id: '', text: 'Check snapshot' },
     { seq: 2, kind: 'command_output', phase_id: 'p1', tool: 'mcp__chrome__navigate_page', command: 'Browse https://example.com/health', exit_code: 0, duration_ms: 120 },
@@ -1822,8 +1842,9 @@ test('DSH UI surfaces: engine-neutral composers/config/rules, browser stream & a
     ...baseState,
     detailCache: new Map([['dsh-ui-1', { run, events: noShotEvents, workedBlocks: computeWorkedBlocks(noShotEvents) }]]),
   }, t).items.map((i) => i.html).join('\n');
-  assert.match(noShotHtml, /data-testid="browser-card"/);
-  assert.match(noShotHtml, /browser-card-compact-steps/);
+  assert.match(noShotHtml, /data-testid="merged-command"/);
+  assert.match(noShotHtml, /class="tool-cat-ico is-browser"/);
+  assert.doesNotMatch(noShotHtml, /data-testid="browser-card"/);
   assert.doesNotMatch(noShotHtml, /browser-card-viewport/);
 
   // Tier 2 Live Built-in Browser Viewport: Live Cursor, Red Stop Takeover, Toolbar & Sign-in Handoff
@@ -2030,4 +2051,200 @@ test('hydrateLocalImages maps HTTP 404 not_found responses to cleaned state inst
   assert.match(el.innerHTML, /media-img-cleaned/);
   assert.match(el.innerHTML, /临时截图已清理/);
   assert.equal(getCachedLocalImage('run-404', 'temp/expired.png')?.status, 'cleaned');
+});
+
+test('browser tools use native work-cmd errors, lightweight media frames, CSS-gated strip, and deduplicated reasoning', async () => {
+  const { readFileSync } = require('node:fs');
+  const { join } = require('node:path');
+  const { buildDetailStreamItems } = await import('../sidecars/agy-hub/dist/web/views/run-detail.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+  const { computeWorkedBlocks } = await import('../dist/core/history.js');
+  const t = createTranslator('zh');
+  const events = [
+    { seq: 1, kind: 'prompt', phase_id: '', text: 'Browse local page' },
+    { seq: 2, kind: 'command', phase_id: 'p1', tool: 'mcp__chrome__new_page', command: 'Browse http://127.0.0.1:54959/' },
+    {
+      seq: 3,
+      kind: 'command_output',
+      phase_id: 'p1',
+      tool: 'mcp__chrome__new_page',
+      command: 'Browse http://127.0.0.1:54959/',
+      exit_code: 0,
+      duration_ms: 120,
+      text: '1: http://127.0.0.1:54959/ [selected]',
+    },
+    { seq: 4, kind: 'step', phase_id: 'p1', title: 'Reasoning', raw_type: 'item.updated', text: 'All' },
+    { seq: 5, kind: 'step', phase_id: 'p1', title: 'Reasoning', raw_type: 'item.updated', text: 'All 5 steps succeeded.' },
+    { seq: 6, kind: 'step', phase_id: 'p1', title: 'Drafting response', raw_type: 'item.updated', text: 'Working...' },
+    { seq: 7, kind: 'step', phase_id: 'p1', title: 'Reasoning', raw_type: 'thinking', text: 'All 5 steps succeeded.' },
+    { seq: 8, kind: 'command', phase_id: 'p1', tool: 'mcp__chrome__evaluate_script', command: 'Browser · evaluate script' },
+    {
+      seq: 9,
+      kind: 'command_output',
+      phase_id: 'p1',
+      tool: 'mcp__chrome__evaluate_script',
+      command: 'Browser · evaluate script',
+      exit_code: 1,
+      duration_ms: 15,
+      text: 'MCP tool call requires approval, but approval policy is never',
+    },
+    { seq: 10, kind: 'command', phase_id: 'p1', tool: 'mcp__chrome__take_screenshot', command: 'Screenshot' },
+    {
+      seq: 11,
+      kind: 'command_output',
+      phase_id: 'p1',
+      tool: 'mcp__chrome__take_screenshot',
+      command: 'Screenshot',
+      exit_code: 0,
+      duration_ms: 210,
+      images: [{ path: 'shots/page.png', name: 'page.png', mime: 'image/png' }],
+    },
+  ];
+  const run = {
+    run_id: 'ui-browser-fix',
+    timestamp: '2026-12-05T02:50:00Z',
+    status: 'completed',
+    duration_ms: 500,
+    session_id: 'sid-b1',
+    mode: 'dsh',
+    model: 'deepseek-v4.1-flash',
+    title: 'Browser fix',
+    prompt_preview: 'Browse local page',
+    error: '',
+  };
+  const state = {
+    lang: 'zh',
+    selectedRunId: 'ui-browser-fix',
+    gateways: [],
+    expandedPrompts: new Set(),
+    openKeys: new Set(['wb:ui-browser-fix:2']),
+    closedKeys: new Set(),
+    sessions: [{ session_key: 'session:dsh:sid-b1', latest_run_id: 'ui-browser-fix', runs: [run] }],
+    detailCache: new Map([['ui-browser-fix', { run, events, workedBlocks: computeWorkedBlocks(events) }]]),
+  };
+  const html = buildDetailStreamItems(state, t).items.map((item) => item.html).join('\n');
+  assert.match(html, /class="work-cmd is-compact is-failed"[^>]*data-item-key="8"[^>]*>[\s\S]*<pre class="cmd-output">MCP tool call requires approval, but approval policy is never<\/pre>/);
+  const urlMatches = html.match(/127\.0\.0\.1:54959\//g) || [];
+  assert.ok(urlMatches.length >= 2, 'subsequent browser viewport inherits URL across reasoning split');
+  assert.doesNotMatch(html, /browser-card-dots|browser-card-drawer|browser-step-error|browser-card-counter/);
+  assert.doesNotMatch(html, /<span class="mono ellipsis">浏览器<\/span>/);
+  const reasonCount = (html.match(/data-testid="reasoning-block"/g) || []).length;
+  assert.equal(reasonCount, 1);
+
+  assert.doesNotMatch(html, /data-testid="worked-media-strip"|思考中查看了/);
+});
+
+test('subagents and diff render in elevated Detail Dock above composer, default closed, outside stream', async () => {
+  const { buildDetailStreamItems, renderDetailDock } = await import('../sidecars/agy-hub/dist/web/views/run-detail.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+  const { computeWorkedBlocks } = await import('../dist/core/history.js');
+  const t = createTranslator('zh');
+
+  const codexEvents = [
+    { seq: 1, kind: 'prompt', phase_id: '', text: 'Spawn child' },
+    { seq: 2, kind: 'command', phase_id: 'p1', tool: 'subagent', command: 'wait', agent_id: 'codex-subagent-item_2', parent_agent_id: 'root-1', agent_title: 'Subagent' },
+    { seq: 3, kind: 'command_output', phase_id: 'p1', tool: 'subagent', command: 'wait', exit_code: 0, duration_ms: 900, agent_id: 'codex-subagent-item_2', parent_agent_id: 'root-1', agent_title: 'Subagent' },
+    { seq: 4, kind: 'status', phase_id: 'p1', title: 'Subagent codex-subagent-item_2 ended', agent_id: 'codex-subagent-item_2', parent_agent_id: 'root-1' },
+  ];
+  const codexRun = { run_id: 'sub-codex', timestamp: '2026-12-05T02:50:00Z', status: 'running', duration_ms: 0, session_id: 'root-1', mode: 'codex', model: 'gpt-6.2-astra', title: 'Sub', prompt_preview: 'Spawn child', error: '' };
+  const codexState = {
+    lang: 'zh',
+    selectedRunId: 'sub-codex',
+    gateways: [],
+    expandedPrompts: new Set(),
+    openKeys: new Set(),
+    closedKeys: new Set(),
+    sessions: [{ session_key: 'session:codex:root-1', latest_run_id: 'sub-codex', runs: [codexRun] }],
+    detailCache: new Map([['sub-codex', { run: codexRun, events: codexEvents, workedBlocks: computeWorkedBlocks(codexEvents) }]]),
+  };
+  const codexStreamHtml = buildDetailStreamItems(codexState, t).items.map((item) => item.html).join('\n');
+  const codexDockHtml = renderDetailDock(codexState, t);
+  assert.doesNotMatch(codexStreamHtml, /data-testid="worked-block"|data-testid="subagent-card"/);
+  assert.match(codexDockHtml, /data-testid="detail-dock-card"/);
+  assert.match(codexDockHtml, /class="work-tool-group subagent-group is-turn-level"[^>]*data-testid="subagent-card"/);
+  assert.match(codexDockHtml, /subagent-status-done/);
+  assert.doesNotMatch(codexDockHtml, /subagent-status-live/);
+  assert.doesNotMatch(codexDockHtml, /等待子代理步骤/);
+  assert.match(codexDockHtml, /子代理已完成/);
+
+  const dshEvents = [
+    { seq: 1, kind: 'prompt', phase_id: '', text: 'Spawn DSH child' },
+    { seq: 2, kind: 'command', phase_id: 'p1', tool: 'subagent', command: 'subagent fixture-reader' },
+    { seq: 3, kind: 'status', phase_id: 'p1', title: 'Subagent uuid-child-1 started', agent_id: 'uuid-child-1', parent_agent_id: 'root-dsh', agent_title: 'Read fixture' },
+    { seq: 4, kind: 'command_output', phase_id: 'p1', tool: 'subagent', command: 'subagent fixture-reader', text: 'started subagent fixture-reader', exit_code: 0, duration_ms: 15, agent_id: 'uuid-child-1', parent_agent_id: 'root-dsh', agent_title: 'Read fixture' },
+    { seq: 5, kind: 'command', phase_id: 'p1', tool: 'read', command: 'read fixture.txt', agent_id: 'uuid-child-1', agent_title: 'Read fixture' },
+    { seq: 6, kind: 'command_output', phase_id: 'p1', tool: 'read', command: 'read fixture.txt', text: 'ALPHA-9173', exit_code: 0, duration_ms: 5, agent_id: 'uuid-child-1', agent_title: 'Read fixture' },
+    { seq: 7, kind: 'status', phase_id: 'p1', title: 'Subagent uuid-child-1 ended', agent_id: 'uuid-child-1', parent_agent_id: 'root-dsh', agent_title: 'Read fixture' },
+  ];
+  const dshRun = { run_id: 'sub-dsh', timestamp: '2026-12-05T02:50:00Z', status: 'completed', duration_ms: 50, session_id: 'root-dsh', mode: 'dsh', model: 'deepseek-v4.1-flash', title: 'Sub DSH', prompt_preview: 'Spawn', error: '' };
+  const dshState = {
+    lang: 'zh',
+    selectedRunId: 'sub-dsh',
+    gateways: [],
+    expandedPrompts: new Set(),
+    openKeys: new Set(),
+    closedKeys: new Set(),
+    sessions: [{ session_key: 'session:dsh:root-dsh', latest_run_id: 'sub-dsh', runs: [dshRun] }],
+    detailCache: new Map([['sub-dsh', { run: dshRun, events: dshEvents, workedBlocks: computeWorkedBlocks(dshEvents) }]]),
+  };
+  const dshStreamHtml = buildDetailStreamItems(dshState, t).items.map((item) => item.html).join('\n');
+  const dshDockHtml = renderDetailDock(dshState, t);
+  const cards = dshDockHtml.match(/data-testid="subagent-card"/g) || [];
+  assert.equal(cards.length, 1);
+  assert.doesNotMatch(dshStreamHtml, /data-testid="worked-block"|data-testid="subagent-card"/);
+  assert.match(dshDockHtml, /class="work-tool-group subagent-group is-turn-level"[^>]*data-testid="subagent-card"/);
+  assert.match(dshDockHtml, /read fixture\.txt/);
+  assert.doesNotMatch(dshDockHtml, /等待子代理步骤/);
+
+  // Multi-phase concurrent async subagents: stream stays pure parent only, while dock holds subagent-list strictly above diff (both default closed)
+  const asyncEvents = [
+    { seq: 1, kind: 'prompt', phase_id: '', text: 'Run parent and two async subagents' },
+    { seq: 2, kind: 'command', phase_id: 'p1', tool: 'read', command: 'read a.ts' },
+    { seq: 3, kind: 'command_output', phase_id: 'p1', tool: 'read', command: 'read a.ts', text: 'A', exit_code: 0, duration_ms: 1000 },
+    { seq: 4, kind: 'command', phase_id: 'p1', tool: 'subagent', command: 'subagent worker-a' },
+    { seq: 5, kind: 'status', phase_id: 'p1', title: 'Subagent agent-a started', agent_id: 'agent-a', parent_agent_id: 'root-async', agent_title: 'Worker A' },
+    { seq: 6, kind: 'command_output', phase_id: 'p1', tool: 'subagent', command: 'subagent worker-a', text: 'started agent-a', exit_code: 0, duration_ms: 20, agent_id: 'agent-a', parent_agent_id: 'root-async', agent_title: 'Worker A' },
+    { seq: 7, kind: 'command', phase_id: 'p1', tool: 'read', command: 'read child-a.ts', agent_id: 'agent-a', agent_title: 'Worker A' },
+    { seq: 8, kind: 'command', phase_id: 'p1', tool: 'subagent', command: 'subagent worker-b' },
+    { seq: 9, kind: 'status', phase_id: 'p1', title: 'Subagent agent-b started', agent_id: 'agent-b', parent_agent_id: 'root-async', agent_title: 'Worker B' },
+    { seq: 10, kind: 'command_output', phase_id: 'p1', tool: 'subagent', command: 'subagent worker-b', text: 'started agent-b', exit_code: 0, duration_ms: 20, agent_id: 'agent-b', parent_agent_id: 'root-async', agent_title: 'Worker B' },
+    { seq: 11, kind: 'command', phase_id: 'p1', tool: 'read', command: 'read b.ts' },
+    { seq: 12, kind: 'command_output', phase_id: 'p1', tool: 'read', command: 'read b.ts', text: 'B', exit_code: 0, duration_ms: 1000 },
+    { seq: 13, kind: 'message', phase_id: 'p1', text: 'Parent phase 1 finished; waiting on background workers.' },
+    { seq: 14, kind: 'command_output', phase_id: 'p2', tool: 'read', command: 'read child-a.ts', text: 'done', exit_code: 0, duration_ms: 12000, agent_id: 'agent-a', agent_title: 'Worker A' },
+    { seq: 15, kind: 'status', phase_id: 'p2', title: 'Subagent agent-a ended', agent_id: 'agent-a', parent_agent_id: 'root-async', agent_title: 'Worker A' },
+    { seq: 16, kind: 'command', phase_id: 'p2', tool: 'grep', command: 'grep foo', agent_id: 'agent-b', agent_title: 'Worker B' },
+  ];
+  const asyncRun = { run_id: 'async-multi', timestamp: '2026-12-05T03:45:00Z', status: 'running', duration_ms: 0, session_id: 'root-async', mode: 'dsh', model: 'deepseek-v4.1-flash', title: 'Async', prompt_preview: 'Run', error: '', changed_files_count: 2, changed_files: ['M a.ts', 'M b.ts'] };
+  const asyncState = {
+    lang: 'zh',
+    selectedRunId: 'async-multi',
+    gateways: [],
+    expandedPrompts: new Set(),
+    openKeys: new Set(),
+    closedKeys: new Set(),
+    sessions: [{ session_key: 'session:dsh:root-async', latest_run_id: 'async-multi', runs: [asyncRun] }],
+    detailCache: new Map([['async-multi', { run: asyncRun, events: asyncEvents, workedBlocks: computeWorkedBlocks(asyncEvents) }]]),
+  };
+  const asyncHtml = buildDetailStreamItems(asyncState, t).items.map((i) => i.html).join('\n');
+  const asyncDockHtml = renderDetailDock(asyncState, t);
+
+  // Stream contains pure parent worked-block (2s duration, 2 grouped reads) and ZERO subagent-list / turn-changes-card
+  const wbMatches = asyncHtml.match(/data-testid="worked-block"/g) || [];
+  assert.equal(wbMatches.length, 1, 'phase 2 pure-subagent events must not produce an empty worked-block');
+  assert.match(asyncHtml, /<summary class="worked-summary">[\s\S]*思考与执行 · 2 秒（2 步）<\/span><\/summary>/);
+  assert.match(asyncHtml, /执行了 2 个工具 · 读取 ×2/);
+  assert.doesNotMatch(asyncHtml, /data-testid="subagent-list"|data-testid="turn-changes-card"/);
+
+  // Dock places subagent-list directly above turn-changes-card (diff), both default closed
+  const subListIdx = asyncDockHtml.indexOf('data-testid="subagent-list"');
+  const diffIdx = asyncDockHtml.indexOf('data-testid="turn-changes-card"');
+  assert.ok(subListIdx >= 0 && diffIdx > subListIdx, 'subagent-list sits in dock strictly above diff');
+  assert.equal((asyncDockHtml.match(/data-agent-id="agent-a"/g) || []).length, 1);
+  assert.equal((asyncDockHtml.match(/data-agent-id="agent-b"/g) || []).length, 1);
+  const [agentASection, agentBSection] = asyncDockHtml.split('<details class="work-tool-group subagent-group is-turn-level"').slice(1);
+  assert.match(agentASection, /subagent-status-done/);
+  assert.doesNotMatch(agentASection, /open data-rendered-open/, 'subagents default closed');
+  assert.match(agentBSection, /subagent-status-live/);
+  assert.doesNotMatch(agentBSection, /open data-rendered-open/, 'active async subagents also default closed until opened');
 });

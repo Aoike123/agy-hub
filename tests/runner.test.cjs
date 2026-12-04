@@ -222,11 +222,14 @@ test('Codex injects Chrome MCP launch overrides and browser instructions only in
   };
   const active = await run('workspace-write');
   const overrides = active.args.filter((arg, i) => active.args[i - 1] === '-c' && arg.startsWith('mcp_servers.chrome.'));
-  assert.equal(overrides.length, 3);
+  assert.equal(overrides.length, 6);
   const setting = name => {
     const prefix = 'mcp_servers.chrome.' + name + '=';
     return overrides.find(arg => arg.startsWith(prefix)).slice(prefix.length);
   };
+  assert.equal(JSON.parse(setting('default_tools_approval_mode')), 'approve');
+  assert.equal(Number(setting('startup_timeout_sec')), 30);
+  assert.equal(setting('required'), 'true');
   assert.ok(path.isAbsolute(JSON.parse(setting('command'))));
   const [npx, ...args] = JSON.parse(setting('args'));
   assert.equal(path.basename(npx), 'npx-cli.js');

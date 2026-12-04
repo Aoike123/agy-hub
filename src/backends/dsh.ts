@@ -21,7 +21,7 @@ import type {
 
 interface ActiveDshCall {
   tool?: string;
-  spawn?: { title: string; parentId?: string; started?: boolean };
+  spawn?: { title: string; parentId?: string; agentId?: string };
   imagePath?: string;
   title: string;
   command: string;
@@ -103,11 +103,11 @@ function trackSubagentStart(tracker: DshStreamTracker, agentId: string, parentId
   const calls = id == null ? tracker.activeCalls.values()
     : [tracker.activeCalls.get(JSON.stringify([parentId === tracker.rootId ? null : parentId, String(id)]))];
   const pending = Array.from(calls, call => call?.spawn).filter(spawn =>
-    spawn && !spawn.started && (!parentId || !spawn.parentId || spawn.parentId === parentId));
+    spawn && !spawn.agentId && (!parentId || !spawn.parentId || spawn.parentId === parentId));
   const spawn = pending.length === 1 ? pending[0] : undefined;
   const title = spawn?.title || directTitle;
   if (spawn) {
-    spawn.started = true;
+    spawn.agentId = agentId;
     spawn.title ||= directTitle;
   }
   if (title) tracker.agentTitles.set(agentId, title);
@@ -883,12 +883,12 @@ export const dshAdapter = {
       }
       const resultTool = tool ?? activeCall?.tool ?? media?.tool;
       if (exitCode === 0 && (resultTool === 'subagent' || resultTool === 'subagent_fork')) {
-        const child = /^started subagent\s+(\S+)/i.exec(resultText.trim());
+        const child = activeCall?.spawn?.agentId || /^started subagent\s+(\S+)/i.exec(resultText.trim())?.[1];
         if (child) {
-          const title = activeCall?.spawn?.title || tracker.agentTitles.get(child[1]);
-          if (title) tracker.agentTitles.set(child[1], title);
+          const title = activeCall?.spawn?.title || tracker.agentTitles.get(child);
+          if (title) tracker.agentTitles.set(child, title);
           if (!childEvent) {
-            agent.agent_id = child[1];
+            agent.agent_id = child;
             agent.parent_agent_id = tracker.rootId;
             if (title) agent.agent_title = title;
           }

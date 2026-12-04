@@ -21,7 +21,7 @@
 | 能力项 | Codex 现状 | DSH 现状 | 统一目标 / 待补齐项 |
 | :--- | :--- | :--- | :--- |
 | 提示词附图上传 / 粘贴 | 支持传入本地图片路径 | 按网关视觉模型清单支持传入 | ✅ 已拉齐（发送框统一 `+` 入口与删除按钮） |
-| 读图 / 生图内联展示与 Lightbox | 解析 `image_view`、`image_generation` | 解析 `read_image`、附件引用 | ✅ 通用缩略图与 Lightbox 已拉齐 |
+| 读图 / 生图内联展示与 Lightbox | 解析 `image_view`、`image_generation` | 解析 `read_image`、附件引用 | ✅ 缩略图收于各自 `<details class="work-cmd">` 工具折叠内展示（展开即看、收起不占屏），支持全局 Lightbox 预览且移除思考块外独立图片条 |
 | MCP 截图自动入流与清理展示 | ✅ 已补齐 `mcp_tool_call` base64 图片写入运行临时目录入流 | ✅ 通过 `dsh-stream-tap` 提取 `imageHostPath` | ✅ 已拉齐（不永久囤积历史截图；临时图被清理后前端温和展示 `.media-img-cleaned`「图片已清理」占位，零裂图） |
 
 ---
@@ -30,10 +30,10 @@
 
 | 能力项 | Codex 现状 | DSH 现状 | 统一目标 / 待补齐项 |
 | :--- | :--- | :--- | :--- |
-| 原生隔离无头 Chrome MCP | ✅ 可写沙箱通过 `-c mcp_servers.chrome.*` 自动接入（只读禁用） | ✅ 可写沙箱默认开启 `chrome-devtools-mcp`（只读禁用） | ✅ 已拉齐（共享 `src/backends/chrome-mcp.ts`，支持 `AGY_HUB_BROWSER_URL` 接入托管 Chrome 或回退独立 `--headless --isolated`） |
+| 原生隔离无头 Chrome MCP | ✅ 可写沙箱通过 `-c mcp_servers.chrome.*` 自动接入（含 `default_tools_approval_mode="approve"`，只读禁用） | ✅ 可写沙箱默认开启 `chrome-devtools-mcp`（只读禁用） | ✅ 已拉齐（共享 `src/backends/chrome-mcp.ts` 直连预装 `runtimes/chrome-mcp` 与 `<dataDir>/browser-bridge.json` `/api/browser/ensure` 桥接，支持接入托管 Chrome 或回退独立 `--headless --isolated`） |
 | 浏览器动作流事件解析 | ✅ 全量 `mcp_tool_call`（`Browse` / `Screenshot` / `Snapshot page` / `Browser · <action>`）已入流 | ✅ 格式化为 `Browse <url>`、`Screenshot`、`Snapshot page`、`Browser · <action>` | ✅ 已拉齐 |
 | 联网搜索 / 网页抓取 | ✅ 已解析原生 `web_search` 事件入流 | ✅ 支持 `web_fetch` 与官方 Key 下的 `web_search` | ✅ 已拉齐 |
-| 对话流「全宽迷你浏览器卡」+ 档位 2 内置浏览器 | ✅ 统一接入 `browser-card` + `browser-pane` | ✅ 统一接入 `browser-card` + `browser-pane` | ✅ **已按第 7 章落地（双引擎共用）** |
+| 原生工具流 + 轻量浏览器视口与档位 2 实时交互 | ✅ 统一走原生 `.work-cmd` / `.work-tool-group` + 按需轻量 `browser-card` 视口 + `browser-pane` | ✅ 统一走原生 `.work-cmd` / `.work-tool-group` + 按需轻量 `browser-card` 视口 + `browser-pane` | ✅ **已按第 7 章落地（双引擎共用）**：无实时流且无截图时仅保留原生工具折叠，零重框嵌套 |
 
 ---
 
@@ -43,7 +43,7 @@
 | :--- | :--- | :--- | :--- |
 | 底层子代理派生与协同 | ✅ CLI 原生支持 `collab_tool_call` | ✅ 支持 `subagent` / `subagent_fork` | ✅ 底层均具备 |
 | 子代理事件归一化 | ✅ `codex.ts` 已解析 `collab_tool_call` 映射到 `agent_id`、`parent_agent_id`、`agent_title` | ✅ `dsh-stream-tap.ts` 上报 `agent_id` / `parent_agent_id`、`dsh.ts` 传递 `agent_title` | ✅ 已拉齐 |
-| 对话流「内联子代理任务卡片」 | ✅ 统一渲染 `subagent-card` | ✅ 统一渲染 `subagent-card` | ✅ **已按第 8 章落地（双引擎共用）**：已移除底部 `subagent-tree`，收敛为时间线内联可折叠任务卡 |
+| 底部托盘 · 异步子代理列表 | ✅ 统一渲染 `detail-dock-card` -> `subagent-list` + `subagent-group.is-turn-level` | ✅ 统一渲染 `detail-dock-card` -> `subagent-list` + `subagent-group.is-turn-level` | ✅ **已按第 8 章落地（双引擎共用）**：按 `agent_id` 跨阶段全局聚合，移出 `detail-stream` 并常驻悬浮托盘（`#region-detail-dock`）贴近输入框上方、高一个视觉层级，默认关闭且与 Diff 同语法对齐 |
 
 ---
 
@@ -73,7 +73,7 @@
 > 参考并对齐 Google Antigravity App（`v2.30.0+`）官方内置浏览器交互范式（`docs/browser.md`、`docs/side-panel.md`、`docs/subagents.md`），由 Agy Hub 提供跨引擎统一的原生实现（不依赖宿主专用 API，兼容插件态与未来独立桌面态）。
 
 ### 7.1 统一托管浏览器内核（双引擎共用底座）
-- **集中托管生命周期（`src/core/browser-session.ts`）**：不再让 Codex / DSH 各自黑盒拉起孤立 Chrome 进程，而是由 Agy Hub 按需懒启动托管无头 Chrome 实例，通过 `--browserUrl` / DevTools WebSocket 同时接入 Codex 与 DSH 的 `chrome-devtools-mcp`。
+- **集中托管生命周期（`src/core/browser-session.ts`）**：不再让 Codex / DSH 各自黑盒拉起孤立 Chrome 进程，而是由 Agy Hub 按需懒启动托管无头 Chrome 实例，并通过 Sidecar 本地桥接文件 `<dataDir>/browser-bridge.json`（搭配受 Token 保护的 `/api/browser/ensure` 与 `/api/browser/release` 路由）及 `AGY_HUB_BROWSER_URL` 同时接入跨进程 Codex 与 DSH 的 `chrome-devtools-mcp`；运行结束时通过 `closeRunSessions(runId)` 仅回收本轮关联标签页。
 - **独立持久用户目录（Isolated Persistent Profile）**：维护独立于用户日常系统 Chrome 的持久 Profile（保存站内登录会话 Cookie，跨任务/重启复用且互不污染）。
 - **干净退出与零残留**：会话或运行结束且无活动连接时自动回收托管浏览器进程，确保无 `--headless` / `--isolated` 僵尸进程残留。
 
@@ -81,12 +81,10 @@
 - **按意图自动决定**：静态文档检索优先走直接文本读取；当任务涉及**实时网页渲染、表单填写与点击交互、响应式视口检查、视觉截图验收、Console/Network 报错排查或已登录页核验**时，Agent 在可写模式下自动启用内置浏览器能力（无需用户每次手动点开关或输入命令前缀）。
 - **只读保护**：`read-only` 沙箱一律禁用带页面写操控与脚本求值的浏览器工具，确保安全边界。
 
-### 7.3 双层视图联动（对话流卡片 + 完整交互视口）
-1. **对话流内 · 全宽迷你浏览器视口卡**：
-   - 全宽对齐正文列；运行中顶部呈现 2px 微光加载进度条；
-   - 居中网址胶囊支持一键复制，右侧配状态指示、`放大看大图（Lightbox）` 与 `收起/展开画面` 按钮；
-   - 视口展示当前实时帧（通过 CDP `Page.startScreencast` 推送压缩帧，并持久留存关键帧供历史回看），底部悬浮轻磨砂联动条（显示当前步骤 + 耗时 + `‹ n/m ›` 切帧）；
-   - 下方带折叠「浏览轨迹」，点击带图步骤可直接跳转对应画面帧；纯操作未截图时自动折叠为双行紧凑态，不留空黑框。
+### 7.3 极简 Quiet Editorial 视图联动（原生工具流 + 轻量实时/截图视口）
+1. **对话流内 · 原生工具流 + 按需轻量视口（`browser-card`）**：
+   - 所有浏览器动作（`Browse`、`Snapshot`、`evaluate_script`、`Screenshot`）统一复用原生 `.work-cmd.is-compact` / `.work-tool-group`，点击任意步骤即可展开 `<pre class="cmd-output">` 查看完整输出与报错，无任何嵌套步骤抽屉与重复步数角标；
+   - 仅当存在活跃实时流或截图帧时，在对应工具组下方附带极简 `1px` 细线 `browser-card`：顶部单行展示域名路径、实时状态/互动切换、多图时（`>1` 帧）的 `‹ n/m ›` 翻页、Lightbox 放大与折叠按钮（零伪 macOS 三圆点、单图隐藏 `1/1`）；无实时流且无截图时仅渲染原生工具折叠行，零多余外框。
 2. **展开 / 侧边交互浏览器视口（档位 2 手动交互）**：
    - 提供**后退、前进、刷新、地址栏导航、截图附入对话、在外部浏览器打开**完整工具栏；
    - 基于同一条 CDP 连接转发页面鼠标（点击、移动、滚轮、拖拽）与键盘输入（`Input.dispatchMouseEvent` / `Input.dispatchKeyEvent`），不受网站 `X-Frame-Options` / CSP 限制，可渲染任意站内/外站及 `localhost` 页面。
@@ -114,21 +112,21 @@
 
 ---
 
-## 八、内联子代理卡片规范 & 分阶段实施路线图
+## 八、输入框上方抬升托盘（子代理列表 + Diff）& 交付状态
 
-### 8.1 内联子代理任务卡片规范（双引擎共用）
-- **彻底移除旧版底部 `subagent-tree`（`tool-timeline` 已移除）**：对话流底部只保留「改动文件 + Diff 审查」卡。
-- **按时间线内联折叠**：主代理派发子代理时，在对话流当前位置渲染紧凑的子代理任务卡（多路并发时自然成组叠放）：
-  - 顶栏展示子代理**任务标题 / 角色摘要**（非截断随机 ID）与「子代理」徽标；运行中右侧实时刷新当前正在执行的步骤，完成后收敛为 `✓ N 步 · 耗时`；
-  - 默认折叠，点开卡片查看该子代理独立的缩进时间线与最终结论摘要，不再把几十条子步骤混进主代理「思考与执行」流里。
+### 8.1 独立悬浮托盘定位与统一样式规范（双引擎共用）
+- **彻底移出滚动正文流、高一层级驻留输入框正上方**：`subagent-list` 与 `turn-changes-card` 不再混在 `detail-stream` 的滚动思考/工具行里，而是通过独立的 `renderDetailDock`（`#region-detail-dock` / `.detail-dock-card`）作为一层圆角悬浮面板固定在底栏输入框（`.composer`）正上方，形成「对话滚动流 -> 抬升汇总托盘（子代理列表 + Diff）-> 底部输入框」三层清晰层级。
+- **异步并发全局聚合 & 置顶于 Diff**：子代理按 `agent_id` 在会话跨阶段全局提取并独立配对命令与输出（不打断父工具组、不累加父耗时）；托盘内 `.subagent-list` 位于 Diff 行正上方：
+  - 默认折叠关闭（保持清爽紧凑），顶栏左置旋转箭头 + 子代理图标 + 任务摘要 + `子代理` 徽标，运行中右侧实时刷新当前步骤，完成后显示 `N 步 · 耗时 ✓`，点开沿 `1px` 左竖线查看子步骤或摘要；
+  - 下方的「改动文件（Diff）」共用同一套无框细线折叠语法（左置旋转箭头、图标、`1px` 竖线缩进文件行与紧凑 `看改动` 按钮），不再嵌套另一层独立卡片边框。
 
 ### 8.2 两阶段实施路线图与交付状态
-1. ✅ **Phase 1 · 底座收口 + 双引擎基础能力与新卡片落地**
+1. ✅ **Phase 1 · 底座收口 + Quiet Editorial 对话流统一重构**
    - ✅ 恢复 `src/mcp/server.ts` 中 `delegate_doctor` 完整 `defaults` 诊断字段透出（保留 16 项统一入参净化）。
-   - ✅ 补齐已清理图片温和提示：不永久复制历史截图避免会话体积膨胀，临时截图被清理后前端展示温和的「图片已清理」占位（零破图/裂图）。
-   - ✅ 补齐 Codex 原生能力与事件流：可写默认接入托管无头 `chrome-devtools-mcp`（只读禁用），在 `src/backends/codex.ts` 补齐 `mcp_tool_call`（含无图动作格式化与 base64 图片写入临时隔离目录入流）、`web_search` 与 `collab_tool_call` 子代理事件归一化。
-   - ✅ 落地双引擎共用的「全宽迷你浏览器卡片（`browser-card`）」与「内联子代理任务卡片（`subagent-card`）」，移除旧版底部 `subagent-tree`。
-2. ✅ **Phase 2 · 档位 2 完整内置浏览器引擎**
-   - ✅ 实现 `src/core/browser-session.ts`（`BrowserSessionManager`）+ `src/core/browser-guardrails.ts`：统一托管 `--headless=new --window-size=1280,800` Chrome 内核、独立持久 `<dataDir>/browser-profile`、并发独立前景窗隔离（`newWindow: true, background: false`）与进程安全回收（`closeAll()`）。
-   - ✅ 接入 CDP `Page.startScreencast` 实时推流通道、SSE `/api/browser/stream`、Live Cursor + 状态胶囊叠加与关键帧留存。
-   - ✅ 打通内置浏览器交互视口工具栏（前进/后退/刷新/地址栏/截图入流/外链打开）与 CDP `Input.dispatchMouseEvent` / `dispatchKeyEvent` 键鼠转发（Sidecar 路由透传 `'human'` 操作者）、一键红色 **Stop 接管**（级联取消运行并锁定代理变更）、`sign_in_handoff` / `payment_blocked` / `blocked_ssrf` / `blocked_download` 及凭据脱敏护栏；同步打通 `chrome-mcp.ts` 与 `codex.ts` / `dsh.ts` 对 `AGY_HUB_BROWSER_URL` 的接入能力（独立无 Sidecar 上下文的 MCP 运行按设计回退 `--headless --isolated`；跨进程共享 Sidecar `browserUrl` 自动透传可作为后续增强按需扩展）。
+   - ✅ 工具读图/生图缩略图收于 `<details class="work-cmd">` 折叠内部并支持 `.media-img-cleaned`「图片已清理」占位（移除思考外独立图片条）。
+   - ✅ 补齐 Codex / DSH 原生浏览器与子代理能力：统一共享预装 `chrome-devtools-mcp`、`collab_tool_call` 与 DSH `subagent_start`/`subagent_tool_*` 真实 UUID 归一化；
+   - ✅ 落地「原生浏览器工具流 + 按需轻量 `browser-card` 视口」，并将异步子代理列表与 Diff 共同移出正文流至输入框上方高一层级的 `.detail-dock-card` 托盘。
+2. ✅ **Phase 2 · 档位 2 完整内置浏览器引擎 & 跨进程桥接**
+   - ✅ 实现 `src/core/browser-session.ts`（`BrowserSessionManager`）+ `src/core/browser-guardrails.ts`：统一托管 `--headless=new --window-size=1280,800` Chrome 内核、独立持久 `<dataDir>/browser-profile`、并发独立前景窗隔离与按运行释放（`closeRunSessions(runId)`）。
+   - ✅ 打通 Sidecar localhost 桥接（`browser-bridge.json` + `/api/browser/ensure` & `/api/browser/release`）与 `runner.ts` / `cli.ts` 生命周期联动，实现跨进程 Codex / DSH MCP 工具自动接入实时托管浏览器视口。
+   - ✅ 接入 CDP `Page.startScreencast` 实时推流通道、SSE `/api/browser/stream`、Live Cursor + 状态胶囊、键鼠接管与转发、一键红色 **Stop 接管**、`sign_in_handoff` / `payment_blocked` / `blocked_ssrf` / `blocked_download` 及凭据脱敏护栏。

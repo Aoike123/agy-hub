@@ -1,9 +1,12 @@
+import { timingSafeEqual } from 'node:crypto';
 import { IncomingMessage, type ServerResponse } from 'node:http';
 import type {
   BrowserSessionController, BrowserInputPayload, BrowserNavigatePayload,
 } from '../../../dist/core/browser-types.js';
 
 export const browserRoutes = {
+  '/api/browser/ensure': 'POST',
+  '/api/browser/release': 'POST',
   '/api/browser/sessions': 'GET',
   '/api/browser/stream': 'GET',
   '/api/browser/input': 'POST',
@@ -14,8 +17,13 @@ export const browserRoutes = {
 
 interface BrowserRouteContext {
   controller: BrowserSessionController | null;
+  bridgeToken: string;
   onTakeoverStop?: (runId: string) => void | Promise<void>;
   shutdown?: AbortSignal;
+}
+
+export function isBrowserBridgeRoute(path: string): boolean {
+  return path === '/api/browser/ensure' || path === '/api/browser/release';
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -42,7 +50,7 @@ export async function handleBrowserRoute(
   req: IncomingMessage | { method: string; body: unknown },
   res: ServerResponse | null,
   url: URL,
-  { controller, onTakeoverStop, shutdown }: BrowserRouteContext,
+  { controller, bridgeToken, onTakeoverStop, shutdown }: BrowserRouteContext,
 ) {
   function json(status: number, payload: unknown) {
     const response = { status, body: JSON.stringify(payload), contentType: 'application/json; charset=utf-8', headers: { 'Cache-Control': 'no-store' } };
@@ -55,6 +63,12 @@ export async function handleBrowserRoute(
   const fail = (status: number, error: string) => json(status, { ok: false, error });
 
   if (!Object.hasOwn(browserRoutes, url.pathname)) return fail(404, 'not_found');
+  const bridge = isBrowserBridgeRoute(url.pathname);
+  if (bridge) {
+    const token = req instanceof IncomingMessage && req.headers['x-agy-bridge-token'];
+    if (typeof token !== 'string' || Buffer.byteLength(token) !== bridgeToken.length
+      || !timingSafeEqual(Buffer.from(token), Buffer.from(bridgeToken))) return fail(401, 'unauthorized');
+  }
   if (req.method !== browserRoutes[url.pathname as keyof typeof browserRoutes]) return fail(405, 'method_not_allowed');
   if (!controller) return fail(503, 'browser_unavailable');
 
@@ -77,6 +91,19 @@ export async function handleBrowserRoute(
       }
     }
     if (!isObject(body)) return fail(400, 'invalid_body');
+    if (bridge) {
+      const runId = typeof body.run_id === 'string' && body.run_id.trim();
+      if (!runId) return fail(400, 'missing_run_id');
+      if (url.pathname === '/api/browser/release') {
+        await controller.closeRunSessions(runId);
+        return json(200, { ok: true });
+      }
+      const browserUrl = await controller.getBrowserUrl();
+      if (!browserUrl || shutdown?.aborted || res?.destroyed) return fail(503, 'browser_unavailable');
+      const session = await controller.ensureTab({ runId });
+      if (res?.destroyed) { await controller.closeRunSessions(runId); return; }
+      return json(200, { ok: true, browser_url: browserUrl, session });
+    }
     const { session_id, ...payload } = body;
     const id = req.method === 'GET' ? url.searchParams.get('session_id') : session_id;
     if (typeof id !== 'string' || !id.trim()) return fail(400, 'missing_session_id');

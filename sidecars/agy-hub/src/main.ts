@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { Server, type RequestListener } from 'node:http';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
@@ -60,6 +60,7 @@ import { compareModelSlugs, invalidateDoctorCache, patchCachedDoctor, readCodexM
 import { approvalDirForRun, assertApprovalId, listPendingApprovals, writeApprovalDecision } from '../../../dist/core/approvals.js';
 import type { BrowserSessionController } from '../../../dist/core/browser-types.js';
 import { BrowserSessionManager } from '../../../dist/core/browser-session.js';
+import { atomicWriteJson, readJsonSafe, withFileLock } from '../../../dist/core/fs-atomic.js';
 import { describeToolSurface } from '../../../dist/core/dsh-capabilities.js';
 import { collectAvailableModelPool, dshImageModels } from '../../../dist/core/model-pool.js';
 import {
@@ -146,7 +147,7 @@ import {
   type DirectLauncher,
 } from './actions.js';
 import { resolveAntigravityConversations, resolveAntigravityDir } from './antigravity.js';
-import { browserRoutes, handleBrowserRoute } from './browser-routes.js';
+import { browserRoutes, handleBrowserRoute, isBrowserBridgeRoute } from './browser-routes.js';
 import {
   checkForUpdate,
   compareSemver,
@@ -355,6 +356,7 @@ export async function startSidecarApp(
   const shutdown = new AbortController();
   const browserContext = {
     controller: browserController,
+    bridgeToken: randomBytes(16).toString('hex'),
     shutdown: shutdown.signal,
     async onTakeoverStop(runId: string) {
       const result = await cancelRun(resolveDataDir(), runId);
@@ -1748,10 +1750,21 @@ export async function startSidecarApp(
   const runtimeTimer = setInterval(() => { void reconcileRuntimes(); }, 6 * 60 * 60_000).unref();
 
   const close = app.close.bind(app);
+  const bridgeFile = join(quotaDataDir, 'browser-bridge.json');
+  let bridgePublished = false;
   let closingBrowser: Promise<void> | undefined;
   function closeBrowser() {
     shutdown.abort();
-    return closingBrowser ??= browserController?.closeAll() ?? Promise.resolve();
+    return closingBrowser ??= (async () => {
+      try {
+        if (bridgePublished && existsSync(bridgeFile)) {
+          withFileLock(bridgeFile, () => {
+            const owner = readJsonSafe<{ pid: number; token: string }>(bridgeFile);
+            if (owner?.pid === process.pid && owner.token === browserContext.bridgeToken) rmSync(bridgeFile, { force: true });
+          });
+        }
+      } finally { await browserController?.closeAll(); }
+    })();
   }
   app.close = async () => {
     codexLoginHandle?.cancel();
@@ -1764,17 +1777,32 @@ export async function startSidecarApp(
   try {
     const server = await app.run();
     if (browserController && server instanceof Server) {
-      // SDK Responses are buffered. Route only the streaming GET around the SDK
-      // handler so that every POST still passes through its token validation.
-      const sdkRequest = server.listeners('request')[0] as RequestListener;
-      server.removeListener('request', sdkRequest);
+      // The SDK buffers SSE and does not expose raw headers for bridge authentication.
+      const sdkRequest = server.listeners('request')[0] as RequestListener | undefined;
+      if (sdkRequest) server.removeListener('request', sdkRequest);
       server.prependListener('request', (req, res) => {
-        if (req.method === 'GET' && req.url?.split('?', 1)[0] === '/api/browser/stream') {
+        const path = req.url?.split('?', 1)[0] ?? '';
+        if (req.url && (isBrowserBridgeRoute(path) || (req.method === 'GET' && path === '/api/browser/stream'))) {
           void handleBrowserRoute(req, res, new URL(req.url, 'http://localhost'), browserContext);
-        } else {
+        } else if (sdkRequest) {
           sdkRequest.call(server, req, res);
+        } else {
+          res.writeHead(404).end();
         }
       });
+      const publishBridge = () => {
+        const address = server.address();
+        if (!address || typeof address === 'string' || shutdown.signal.aborted) return;
+        try {
+          withFileLock(bridgeFile, () => atomicWriteJson(bridgeFile, {
+            pid: process.pid, url: 'http://127.0.0.1:' + address.port, token: browserContext.bridgeToken,
+            updated_at: new Date().toISOString(),
+          }, 0o600));
+          bridgePublished = true;
+        } catch (err) { console.error('Could not publish browser bridge:', err); }
+      };
+      if (server.listening) publishBridge();
+      else server.once('listening', publishBridge);
     }
     if (server instanceof EventEmitter) {
       server.once('close', () => {

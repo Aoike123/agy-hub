@@ -80,6 +80,7 @@ export interface BrowserSessionController {
   listSessions(): BrowserTabSnapshot[];
   getSession(sessionId: string): BrowserTabSnapshot | undefined;
   ensureTab(options: { runId?: string; url?: string }): Promise<BrowserTabSnapshot>;
+  closeRunSessions(runId: string): Promise<void>;
   subscribe(
     sessionId: string,
     listener: (ev: { type: BrowserStreamEventType; data: unknown }) => void,

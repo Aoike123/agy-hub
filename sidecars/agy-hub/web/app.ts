@@ -138,6 +138,7 @@ import {
   findSelectedSession,
   getReviewRunRecord,
   getSelectedRunRecord,
+  renderDetailDock,
   renderDetailFooter,
   renderDetailHeader,
   renderLightboxHtml,
@@ -595,6 +596,7 @@ async function boot(): Promise<void> {
 
     const isDshDrill = state.mobilePane === 'detail' && state.detailMode === 'dsh-provider' && Boolean(state.dshProviderDraft);
     const detailRes = isDshDrill ? null : buildDetailStreamItems(state, t);
+    const dockHtml = isDshDrill ? '' : renderDetailDock(state, t);
     const streamHtml = isDshDrill
       ? renderDshProviderDrilldown(state.dshProviderDraft!, state, t)
       : (detailRes!.mode === 'items'
@@ -623,6 +625,7 @@ async function boot(): Promise<void> {
       `    <header class="detail-bar" id="region-detail-bar"${isDshDrill ? ' hidden' : ''}>${isDshDrill ? '' : renderDetailHeader(state, t)}</header>`,
       `    <div class="detail-stream${isDshDrill ? ' is-drilldown' : ''}" id="region-detail-stream" data-testid="detail-stream">${streamHtml}</div>`,
       `    <button type="button" id="jump-latest-btn" class="jump-latest-btn" data-action="jump-latest" data-testid="jump-latest-btn"${!isDshDrill && state.hasNewBelow && selectedRun?.status === 'running' && !state.stickToBottom ? '' : ' hidden'}>${CHEV_DOWN_SVG}<span>${esc(t('jumpToLatest'))}</span></button>`,
+      `    <div class="detail-dock" id="region-detail-dock" data-testid="detail-dock"${isDshDrill || !dockHtml ? ' hidden' : ''}>${dockHtml}</div>`,
       `    <footer class="detail-foot" id="region-detail-foot"${isDshDrill ? ' hidden' : ''}>${isDshDrill ? '' : renderDetailFooter(state, t)}</footer>`,
       `    <aside class="review-drawer" id="region-review-drawer" data-testid="review-drawer" role="dialog" aria-modal="false"${!isDshDrill && state.reviewDrawerOpen && selectedRun ? '' : ' hidden'}>`,
       !isDshDrill ? renderReviewDrawerShell(selectedRun, state, t) : '',
@@ -1141,11 +1144,13 @@ async function boot(): Promise<void> {
     const detailBarEl = getElById('region-detail-bar');
     const streamEl = getElById('region-detail-stream');
     const jumpBtn = getElById('jump-latest-btn');
+    const detailDockEl = getElById('region-detail-dock');
     const detailFootEl = getElById('region-detail-foot');
     const drawerEl = getElById('region-review-drawer');
 
     if (isDshDrill && state.dshProviderDraft) {
       if (detailBarEl) detailBarEl.hidden = true;
+      if (detailDockEl) detailDockEl.hidden = true;
       if (detailFootEl) detailFootEl.hidden = true;
       if (jumpBtn) jumpBtn.hidden = true;
       if (drawerEl) {
@@ -1265,6 +1270,14 @@ async function boot(): Promise<void> {
       : (selectedRun
           ? `${selectedRun.run_id}:${selectedRun.status}:${state.followupQueue.length}:${followupAttSig}`
           : '');
+    if (detailDockEl) {
+      const dockHtml = renderDetailDock(state, t);
+      detailDockEl.hidden = !dockHtml;
+      if (patchRegion(detailDockEl, dockHtml, dockHtml) && dockHtml) {
+        hydrateLocalImages(detailDockEl, t('imageLoadFailed'), t('screenshotCleaned'));
+      }
+    }
+
     if (detailFootEl && (detailFootEl.dataset.context !== footContext || forceInteractive || !isFocusedWithin(detailFootEl))) {
       const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
       const activeComposerId = activeEl && (activeEl.id === 'followup-input' || activeEl.id === 'direct-prompt-input')

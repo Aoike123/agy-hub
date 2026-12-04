@@ -6,6 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { createAdapterStreamState, getBackendAdapter } from '../backends/index.js';
 import { dshImageError } from '../backends/dsh.js';
+import { ensureChromeMcpInstalled } from '../backends/chrome-mcp.js';
 import { approvalTimeoutMs, cleanupRunApprovals } from './approvals.js';
 import { isDshImageModel } from './model-pool.js';
 import { bindSessionToCodexAccount, loadCodexAccountsStore, markCodexAccountCooldown, selectCodexAccount } from './codex-accounts.js';
@@ -539,6 +540,33 @@ function buildRecoveryHint(
   };
 }
 
+async function requestSidecarBrowserBridge(dataDir: string, runId: string, action: 'ensure' | 'release') {
+  try {
+    const bridge = readJsonSafe<{ pid: number; url: string; token: string }>(join(dataDir, 'browser-bridge.json'));
+    if (!bridge || !Number.isSafeInteger(bridge.pid) || bridge.pid <= 0
+      || typeof bridge.url !== 'string' || !/^http:\/\/127\.0\.0\.1:\d+$/.test(bridge.url)
+      || typeof bridge.token !== 'string' || !/^[a-f\d]{32}$/i.test(bridge.token)) return null;
+    process.kill(bridge.pid, 0);
+    const response = await fetch(bridge.url + '/api/browser/' + action, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'x-agy-bridge-token': bridge.token },
+      body: JSON.stringify({ run_id: runId }), signal: AbortSignal.timeout(action === 'ensure' ? 15_000 : 3000), redirect: 'error',
+    });
+    if (!response.ok) return null;
+    return await response.json() as { ok?: boolean; browser_url?: string; session?: { session_id?: string } } | null;
+  } catch { return null; }
+}
+
+export async function acquireSidecarBrowserBridge(dataDir: string, runId: string) {
+  const result = await requestSidecarBrowserBridge(dataDir, runId, 'ensure');
+  if (result?.ok !== true || typeof result.browser_url !== 'string' || !result.browser_url.trim()
+    || typeof result.session?.session_id !== 'string' || !result.session.session_id.trim()) return null;
+  return { browserUrl: result.browser_url.trim(), sessionId: result.session.session_id.trim() };
+}
+
+export function releaseSidecarBrowserBridge(dataDir: string, runId: string) {
+  return requestSidecarBrowserBridge(dataDir, runId, 'release');
+}
+
 async function prepareBackendProcess(req: ExecuteRequest, setup: ReturnType<typeof prepareRunSetup>, codexHomeOverride?: string) {
   const { dataDir, pluginRoot, env } = setup;
   let binInfo = resolveBackendBinary(setup.backend, { dataDir, pluginRoot, env });
@@ -561,6 +589,10 @@ async function prepareBackendProcess(req: ExecuteRequest, setup: ReturnType<type
     );
   }
 
+  if (setup.browserEnabled) {
+    try { await ensureChromeMcpInstalled(dataDir, pluginRoot, env); }
+    catch { /* Proceed with the npx fallback. */ }
+  }
   const adapter = getBackendAdapter(setup.backend);
   const baseEnv = buildModernCliEnv(env, pluginRoot);
   delete baseEnv.AGY_HUB_WORKER_BROWSER;
@@ -694,7 +726,7 @@ async function runProcessExecution(
   const resolvedSource = resolveCallSource(req.source, prompt);
   const conversationId = String(req.conversation_id || env.ANTIGRAVITY_CONVERSATION_ID || '').trim();
   const cleanedSession = String(req.session_id || '').trim();
-  const browserSessionId = req.browser_session_id?.trim() || env.AGY_HUB_BROWSER_SESSION_ID?.trim();
+  let browserSessionId = req.browser_session_id?.trim() || env.AGY_HUB_BROWSER_SESSION_ID?.trim();
   const cdStr = typeof req.cd === 'string' ? req.cd.trim() : '';
   const images = (req.image ?? []).map(raw => {
     const path = resolve(cdStr, raw);
@@ -873,7 +905,8 @@ async function runProcessExecution(
   };
 
   const cancelledFailure = () => makeFailure('Run cancelled by user.', 'cancelled', { cancelled: true });
-  let launch: Awaited<ReturnType<typeof prepareBackendProcess>>;
+  const prepareLaunch = () => prepareBackendProcess({ ...req, run_id: runId, session_id: effectiveSessionId }, setup,
+    currentAccount ? selection?.homeDir : undefined);
   try {
     if (!prompt.trim()) {
       return makeFailure('`PROMPT` must be a non-empty task description.');
@@ -923,16 +956,17 @@ async function runProcessExecution(
     }
 
     if (options.signal?.aborted || isRunCancelled(dataDir, recorder.runId)) return cancelledFailure();
-    launch = await prepareBackendProcess({ ...req, run_id: runId, session_id: effectiveSessionId }, setup, currentAccount ? selection?.homeDir : undefined);
   } catch (err) {
     if (options.signal?.aborted || isRunCancelled(dataDir, runId)) return cancelledFailure();
     return makeFailure((err as Error).message);
   }
   if (pending) {
-    if (launch.prepared.patchFilePath) removeRunFile(launch.prepared.patchFilePath);
     try {
+      const launch = await prepareLaunch();
+      if (launch.prepared.patchFilePath) removeRunFile(launch.prepared.patchFilePath);
       await launchDetachedWorker({ ...req, run_id: runId, cd: resolve(cdStr), source: resolvedSource, response_mode: responseMode }, setup, pending);
     } catch (err) {
+      if (options.signal?.aborted || isRunCancelled(dataDir, runId)) return cancelledFailure();
       return makeFailure((err as Error).message);
     }
     return {
@@ -948,6 +982,8 @@ async function runProcessExecution(
     };
   }
 
+  let launch: Awaited<ReturnType<typeof prepareBackendProcess>>;
+  let bridgeAcquired = false;
   async function runAttempt() {
     const { adapter, prepared, stdinText, spec } = launch;
     const redact = (value: string) => redactSecrets(value, dataDir, prepared.secrets);
@@ -1195,6 +1231,15 @@ async function runProcessExecution(
   }
 
   const execPromise = (async (): Promise<ExecutionResult> => {
+    if (setup.browserEnabled && !env.AGY_HUB_BROWSER_URL?.trim()) {
+      const bridge = await acquireSidecarBrowserBridge(dataDir, runId);
+      if (bridge) {
+        bridgeAcquired = true;
+        browserSessionId = bridge.sessionId;
+        setup.env = { ...env, AGY_HUB_BROWSER_URL: bridge.browserUrl, AGY_HUB_BROWSER_SESSION_ID: browserSessionId };
+      }
+    }
+    launch = await prepareLaunch();
     const gitBefore = setup.reportedSandbox === 'read-only' ? null : await captureGitSnapshot(cdStr);
     if (options.signal?.aborted || isRunCancelled(dataDir, recorder.runId)) return cancelledFailure();
     const triedAccountIds = new Set<string>();
@@ -1336,8 +1381,12 @@ async function runProcessExecution(
     };
 
     return finalResult;
-  })().catch((err: Error) => makeFailure(err.message)).finally(() => {
-    if (launch.prepared.patchFilePath) removeRunFile(launch.prepared.patchFilePath);
+  })().catch((err: Error) => {
+    if (options.signal?.aborted || isRunCancelled(dataDir, runId)) return cancelledFailure();
+    return makeFailure(err.message);
+  }).finally(async () => {
+    if (bridgeAcquired) await releaseSidecarBrowserBridge(dataDir, runId);
+    if (launch?.prepared.patchFilePath) removeRunFile(launch.prepared.patchFilePath);
     if (setup.backend === 'dsh' && setup.approvalPolicy === 'ask') {
       try { cleanupRunApprovals(dataDir, runId); }
       catch (err) { console.error('Failed to clean up DSH approvals:', (err as Error).message); }

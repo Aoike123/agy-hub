@@ -23,6 +23,7 @@ interface CodexIsolation extends PreparedIsolation {
 }
 
 const RECONNECTING_RE = /^Reconnecting\.\.\.\s+\d+\/\d+/;
+const terminalAgentStates = new Set(['completed', 'failed', 'errored', 'interrupted', 'shutdown', 'not_found', 'closed', 'cancelled']);
 
 // Codex exec emits this startup notice as an item of type "error", even on successful turns.
 export function isCodexFeatureWarning(message: string): boolean {
@@ -204,18 +205,25 @@ function codexToolEvents(item: Record<string, unknown>, completed: boolean, home
     const states = record(item.agents_states);
     const receivers = Array.isArray(item.receiver_thread_ids) ? item.receiver_thread_ids.map(stringField) : [];
     const ids = new Set([...receivers, ...Object.keys(states), stringField(item.agent_id)].filter(Boolean));
-    const agentTitle = (stringField(item.agent_title) || stringField(item.prompt) || command).slice(0, 48).trimEnd();
-    // Spawn starts can arrive before Codex assigns a child thread.
-    if (!ids.size) ids.add('');
-    return [...ids].map(id => {
-      const message = stringField(record(states[id]).message);
-      return {
-        kind, title: 'Subagent', tool: 'subagent', command, agent_title: agentTitle,
-        ...(id ? { agent_id: id } : {}),
-        ...(parent ? { parent_agent_id: parent } : {}),
+    const wait = command === 'wait' || command === 'wait_agent';
+    const agentTitle = (stringField(item.agent_title) || stringField(item.prompt) || (wait ? 'Subagent' : command)).slice(0, 48).trimEnd();
+    if (!ids.size) ids.add('codex-subagent-' + (stringField(item.id) || '1'));
+    const events: CanonicalEvent[] = [];
+    for (const id of ids) {
+      const agent = { agent_id: id, ...(parent ? { parent_agent_id: parent } : {}) };
+      const state = record(states[id]);
+      const message = stringField(state.message);
+      events.push({
+        kind, title: 'Subagent', tool: 'subagent', command, agent_title: agentTitle, ...agent,
+        ...(completed ? { exit_code: item.status === 'failed' ? 1 : 0 } : {}),
         ...(completed && message ? { text: message } : {}),
-      };
-    });
+      });
+      const status = stringField(state.status);
+      if (completed && (wait || command === 'close_agent' || terminalAgentStates.has(status))) {
+        events.push({ kind: 'status', title: 'Subagent ' + id + ' ended', ...agent, text: message || status });
+      }
+    }
+    return events;
   }
   const image = codexImageEvent(item, completed);
   return image ? [image] : [];
@@ -299,7 +307,10 @@ export const codexAdapter: BackendAdapter = {
       const envEntries = Object.entries(chrome.env).map(([key, value]) => JSON.stringify(key) + ' = ' + JSON.stringify(value));
       args.push('-c', 'mcp_servers.chrome.command=' + JSON.stringify(chrome.command),
         '-c', 'mcp_servers.chrome.args=' + JSON.stringify(chrome.args),
-        '-c', 'mcp_servers.chrome.env={ ' + envEntries.join(', ') + ' }');
+        '-c', 'mcp_servers.chrome.env={ ' + envEntries.join(', ') + ' }',
+        '-c', 'mcp_servers.chrome.default_tools_approval_mode="approve"',
+        '-c', 'mcp_servers.chrome.startup_timeout_sec=30',
+        '-c', 'mcp_servers.chrome.required=true');
       stdinText += '\n\nUse the native Chrome MCP tools (mcp__chrome__*) for browser navigation, screenshots, snapshots, and page evaluation.';
     }
     if (input.yolo) {

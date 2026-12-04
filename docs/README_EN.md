@@ -80,9 +80,9 @@ curl -fsSL https://raw.githubusercontent.com/Aoike123/agy-hub/main/scripts/insta
 
 | Tab | What You Can Do |
 | :--- | :--- |
-| **Sessions** | Send tasks straight to Codex or DSH bound to your current workspace with image paste/drag/upload (up to 8 images), live thinking-stage thumbnails, Markdown image rendering, and global lightbox preview; opt in per run to DSH native MCP browser control and interactive per-command human approval cards; inspect changed files and restore any file individually. |
+| **Sessions** | Send tasks straight to Codex or DSH bound to your current workspace with image paste/drag/upload (up to 8 images); expand tool folds to inspect inline read/generated image thumbnails & Markdown images with global lightbox preview; get automatic writable-mode managed browser live view & takeover, an elevated dock directly above the composer input grouping default-collapsed concurrent async subagents right above the aligned changed-files diff row, and interactive approval cards when needed; inspect and restore any file individually. |
 | **Engines** | Install, update, or remove Codex and DSH; sign in, switch accounts, or import host login for Codex; configure and test multiple DSH API providers concurrently (with DeepSeek Official Search & dynamic vision capability detection). |
-| **Config** | Switch between 3 built-in schemes or save custom schemes (with per-rule MCP browser & approval overrides plus the collapsible DSH Tool Surface Matrix); shift burn priority and fallback order; tune idle timeout, global DSH approval default, custom browser executable path, and directory edit guards. |
+| **Config** | Switch between 3 built-in schemes or save custom schemes with priority-order auto-fallback chains; shift burn priority and fallback order; tune idle timeout and directory edit guards. |
 | **Stats** | Monitor Codex 5-hour and weekly limits, cycle reset cards, activity heatmaps, and **Auto-wake on reset**; track dispatch latency, success rate, and usage across engines and providers. |
 
 ---

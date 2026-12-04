@@ -115,6 +115,7 @@ async function fixture(t) {
           assert.equal(params.height, 800);
           const targetId = 'target-' + (++nextTarget);
           targets.set(targetId, 'cdp-' + targetId);
+          publish('Target.targetCreated', { targetInfo: { targetId, type: 'page', url: 'about:blank', title: '' } });
           reply({ targetId });
           break;
         }
@@ -358,6 +359,74 @@ test('direct navigations, intercepted redirects and attachment responses pass th
   assert.equal((await m.ensureTab({ url: 'https://appleid.apple.com/' })).mode, 'paused_handoff');
   await assert.rejects(m.ensureTab({ url: 'file:///private.txt' }), /HTTP/);
   assert.equal(f.targets.size, 2);
+});
+
+test('the first direct CDP document can grant one loopback port on a blank managed tab', async t => {
+  const f = await fixture(t);
+  const tab = await f.manager.ensureTab({ runId: 'local' });
+  const session = f.targets.get(tab.target_id);
+  const local = 'http://127.0.0.1:8123';
+  async function check(id, expected, url = local, fields = {}) {
+    f.publish('Fetch.requestPaused', { requestId: id, frameId: tab.target_id, resourceType: 'Document',
+      request: { url }, ...fields }, session);
+    await f.waitCommand('Fetch.' + expected, c => c.sessionId === session && c.params.requestId === id);
+  }
+  await check('subframe', 'failRequest', local, { frameId: 'iframe' });
+  await check('resource', 'failRequest', local, { resourceType: 'Script' });
+  await check('response', 'failRequest', local, { responseHeaders: [] });
+  await check('redirect-chain', 'failRequest', local, { redirectedRequestId: 'previous' });
+  await check('external-origin', 'failRequest', local, { request: { url: local, headers: { Origin: 'https://example.org' } } });
+  await check('private', 'failRequest', 'http://192.168.0.1');
+  await check('direct', 'continueRequest');
+  await check('same-port', 'continueRequest', 'http://localhost:8123/resource', { resourceType: 'Script' });
+  await check('cross-port', 'failRequest', 'http://localhost:8124');
+  await check('external', 'continueRequest', 'https://example.org');
+  await check('redirect-back', 'failRequest');
+});
+
+test('MCP-created pages follow the blank managed session and release closes only its run', async t => {
+  const f = await fixture(t);
+  f.overrides.set('Target.setDiscoverTargets', (_cmd, reply) => {
+    f.targets.set('startup', 'cdp-startup');
+    f.publish('Target.targetCreated', { targetInfo: { targetId: 'startup', type: 'page', url: 'about:blank', title: '' } });
+    reply({});
+  });
+  const session = await f.manager.ensureTab({ runId: 'active' });
+  let finishNavigation;
+  f.overrides.set('Page.navigate', ({ params, sessionId }, reply) => {
+    const frameId = sessionId.slice(4);
+    finishNavigation = () => {
+      f.publish('Page.frameNavigated', { frame: { id: frameId, url: params.url } }, sessionId);
+      reply({ frameId });
+    };
+  });
+  const otherTab = f.manager.ensureTab({ runId: 'other', url: 'https://example.org' });
+  await f.waitCommand('Page.navigate');
+  const observed = [];
+  f.manager.subscribe(session.session_id, event => observed.push(event));
+  const targetId = 'mcp-page';
+  const cdp = 'cdp-' + targetId;
+  f.targets.set(targetId, cdp);
+  const targetInfo = { targetId, type: 'page', url: 'about:blank', title: '' };
+  f.publish('Target.targetCreated', { targetInfo });
+  f.publish('Target.targetCreated', { targetInfo });
+  try { await f.waitCommand('Fetch.enable', c => c.sessionId === cdp); }
+  finally { finishNavigation(); }
+  const other = await otherTab;
+  await f.waitCommand('Page.startScreencast', c => c.sessionId === cdp);
+  f.publish('Page.frameNavigated', { frame: { id: targetId, url: 'https://example.org/managed' } }, cdp);
+  f.publish('Page.screencastFrame', { sessionId: 8, data: jpeg, metadata: { deviceWidth: 8, deviceHeight: 6 } }, cdp);
+  await f.waitCommand('Page.screencastFrameAck', c => c.sessionId === cdp);
+  const current = f.manager.getSession(session.session_id);
+  assert.deepEqual([current.target_id, current.run_id, current.url], [targetId, 'active', 'https://example.org/managed']);
+  assert.equal(observed.at(-1).data.data_base64, jpeg);
+  assert.equal(f.commands.filter(c => c.method === 'Target.attachToTarget' && c.params.targetId === targetId).length, 1);
+  assert.equal(f.commands.some(c => c.method === 'Target.attachToTarget' && c.params.targetId === 'startup'), false);
+  await f.manager.closeRunSessions('active');
+  assert.deepEqual([...f.targets.keys()], ['startup', other.target_id]);
+  assert.deepEqual(f.manager.listSessions().map(t => t.session_id), [other.session_id]);
+  assert.equal(observed.at(-1).type, 'closed');
+  await f.manager.closeRunSessions('active');
 });
 
 test('owned Chrome launches once, reads its debug endpoint from stderr and exits on shutdown', async t => {
