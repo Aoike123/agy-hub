@@ -542,9 +542,14 @@ test('responsibility API exposes preset rules and saves templates independently 
     assert.equal((await bind({ scope_type: 'session', key: 'chat', ...fields })).status, 400);
   }
   await post('config', { engine_enabled: { codex: false } });
-  assert.match(readFileSync(agents, 'utf8'), /\| `core-build-kimi` .* ↪ 替补 \|/);
+  const dshWhenCodexOff = readFileSync(agents, 'utf8');
+  assert.match(dshWhenCodexOff, /\| `core-build-kimi` /);
+  assert.doesNotMatch(dshWhenCodexOff, /\| `core-build-kimi` .* ↪ 替补 \|/);
   await post('config', { engine_enabled: { codex: true } });
   assert.ok(readFileSync(agents, 'utf8').includes(saved.compiled_preview));
+  await post('responsibilities/save', { config: { ...saved.config, usage_priority: 'matrix' } });
+  await post('config', { engine_enabled: { codex: false } });
+  assert.match(readFileSync(agents, 'utf8'), /\| `core-build-kimi` .* ↪ 替补 \|/);
 });
 
 test('both login routes isolate staging homes and clean up on success, error and cancellation', async t => {

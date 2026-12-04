@@ -669,6 +669,29 @@ test('legacy global default_reasoning_effort and lock_reasoning_effort do not ov
   assert.equal(callerLow.effectiveEffort, 'low');
 });
 
+test('dispatching a grouped role uses the active member under DSH priority and Codex quota fallback', async t => {
+  const { options, root } = fixture(t);
+  const { prepareRunSetup } = await runner;
+  const { buildPresetConfig } = await import('../dist/core/responsibilities.js');
+  fs.writeFileSync(path.join(options.dataDir, 'gateways.json'), JSON.stringify({
+    gateways: [{ id: 'gw', protocol: 'openai-completions', base_url: 'http://localhost', models: ['kimi-k3.1-pro'] }],
+  }));
+  const config = buildPresetConfig('flagship', { usage_priority: 'dsh' });
+  const configPath = path.join(options.dataDir, 'responsibilities.json');
+  const dispatch = () => {
+    const setup = prepareRunSetup({ cd: root, responsibility_id: 'hard-fix' }, options);
+    return [setup.responsibility.id, setup.backend, setup.gateway.id, setup.effectiveModel, setup.effectiveEffort];
+  };
+  const kimi = ['hard-fix-kimi', 'dsh', 'gw', 'kimi-k3.1-pro', 'high'];
+  fs.writeFileSync(configPath, JSON.stringify(config));
+  assert.deepEqual(dispatch(), kimi);
+  fs.writeFileSync(configPath, JSON.stringify({ ...config, usage_priority: 'codex' }));
+  fs.writeFileSync(path.join(options.dataDir, 'quota-guard.json'), JSON.stringify({ paused: true, resets_at: Date.now() + 60_000 }));
+  assert.deepEqual(dispatch(), kimi);
+  fs.writeFileSync(configPath, JSON.stringify({ ...config, usage_priority: 'codex', auto_substitute: false }));
+  assert.throws(dispatch, /Codex 暂不可用，职责 "hard-fix" 已暂停派发/);
+});
+
 test('responsibility rule danger-full-access sandbox applies when global sandbox is not read-only', async t => {
   const { options, request } = fixture(t);
   const { prepareRunSetup } = await runner;

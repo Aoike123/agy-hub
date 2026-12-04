@@ -27,6 +27,7 @@ description: >-
 | Scenario | Preferred Parameters & Flow | Reference |
 | :--- | :--- | :--- |
 | Dynamic role routing / diagnostics / stats | Pass `responsibility_id`; run `delegate_doctor` for open-model discovery or troubleshooting | Read `references/delegate.md` |
+| Configure or audit fallback groups & all-in modes | Design `exclusive_group` rank chains, `usage_priority` (`matrix`/`antigravity`/`codex`/`dsh`), or `responsibilities.json` | Read `references/responsibility-groups.md` |
 | OpenAI / Anthropic-compatible third-party models | Pass `backend="dsh"` (omit `model` for default, or pick from `delegate_doctor`) | Read `references/dsh.md` |
 | Codex native subscription, deep algorithms, or cross-review | Pass `backend="codex"` and target `model` | Read `references/codex.md` |
 | `/plan`, `/swarm`, or `/teamwork` workflows | Annotate external-engine waves in plans; pass isolated workspace/worktree `cd` and `source="teamwork"` for parallel edits | Read `references/teamwork.md` |

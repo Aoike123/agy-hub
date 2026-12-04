@@ -436,23 +436,51 @@ export function isRuleEngineAvailable(rule: ResponsibilityRule, opts: RuleEngine
   return opts.codexAvailable || opts.dshAvailable !== false;
 }
 
+function resolveUsagePriority(raw: UsagePriority | undefined, opts: RuleEngineAvailability): UsagePriority {
+  return raw && ALLOWED_USAGE_PRIORITIES.has(raw) && isPriorityEngineAvailable(raw, opts) ? raw : 'matrix';
+}
+
 export function resolveEffectiveRules(config: ResponsibilityConfig, opts: RuleEngineAvailability): {
-  rules: ResponsibilityRule[]; substituted: string[];
+  rules: ResponsibilityRule[]; substituted: string[]; rerouted: string[]; prioritySelected: string[];
 } {
+  const priority = resolveUsagePriority(config.usage_priority, opts);
+  const preferredBackend = priority === 'codex' || priority === 'dsh' ? priority : undefined;
   const substituted: string[] = [];
-  const groups = new Map<string, 'waiting' | 'settled'>();
+  const rerouted: string[] = [];
+  const prioritySelected: string[] = [];
   const rules = config.rules.map(rule => ({ ...rule, path_globs: [...rule.path_globs] }));
   // Stable sort keeps the user's order for candidates with equal priority.
-  for (const rule of [...rules].sort((a, b) => a.priority - b.priority)) {
-    if (!rule.enabled) continue;
-    const group = rule.exclusive_group;
-    const state = group && groups.get(group);
-    rule.enabled = state !== 'settled' && isRuleEngineAvailable(rule, opts);
-    if (!group || state === 'settled') continue;
-    if (rule.enabled && state === 'waiting') substituted.push(rule.id);
-    groups.set(group, rule.enabled || config.auto_substitute === false ? 'settled' : 'waiting');
+  const candidates = rules.filter(rule => rule.enabled).sort((a, b) => a.priority - b.priority);
+  const groups = new Map<string, ResponsibilityRule[]>();
+  for (const rule of candidates) {
+    if (!rule.exclusive_group) continue;
+    const members = groups.get(rule.exclusive_group);
+    if (members) members.push(rule);
+    else groups.set(rule.exclusive_group, [rule]);
   }
-  return { rules, substituted };
+
+  for (const members of groups.values()) {
+    const preferred = preferredBackend && members.find(rule => rule.owner === 'subagent'
+      && rule.backend === preferredBackend && isRuleEngineAvailable(rule, opts));
+    const pool = config.auto_substitute === false ? members.slice(0, 1) : members;
+    const winner = preferred || pool.find(rule => isRuleEngineAvailable(rule, opts));
+    if (winner && winner !== members[0]) {
+      if (preferred) prioritySelected.push(winner.id);
+      else substituted.push(winner.id);
+    }
+    for (const rule of members) rule.enabled = rule === winner;
+  }
+
+  for (const rule of candidates) {
+    if (!rule.enabled) continue;
+    if (preferredBackend && rule.owner === 'subagent' && rule.backend !== preferredBackend) {
+      Object.assign(rule, { backend: preferredBackend, gateway_id: '', model: '', reasoning_effort: '' });
+      rerouted.push(rule.id);
+    } else if (!rule.exclusive_group) {
+      rule.enabled = isRuleEngineAvailable(rule, opts);
+    }
+  }
+  return { rules, substituted, rerouted, prioritySelected };
 }
 
 export function compileAgentsRoutingBlock(config: ResponsibilityConfig, opts?: { codexAvailable?: boolean; dshAvailable?: boolean; quotaGuard?: QuotaGuard | null } | string): string {
@@ -463,10 +491,7 @@ export function compileAgentsRoutingBlock(config: ResponsibilityConfig, opts?: {
     .filter((r) => r.enabled)
     .sort((a, b) => a.priority - b.priority);
 
-  const usagePriority: UsagePriority = config.usage_priority && ALLOWED_USAGE_PRIORITIES.has(config.usage_priority)
-    && isPriorityEngineAvailable(config.usage_priority, availability)
-    ? config.usage_priority
-    : 'matrix';
+  const usagePriority = resolveUsagePriority(config.usage_priority, availability);
   const baselineCallout = '> **Execution Baseline**: Route by task nature (never rigid paths) · minimal edits (avoid unsolicited refactors or extra abstraction layers) · **risk-targeted tests only**: skip unit tests for pure UI/config/docs (close with typecheck, build, and live smoke); add 1 minimal Red->Green behavior test for non-obvious bugs or core/state/concurrency changes; avoid over-mocking, testing internals, or relaxing existing assertions; fail fast via `typecheck/lint -> affected tests -> build` with concise output (`--only-failures`); run narrow checks in inner loop, full fast suite once at handoff or shared-core changes, and avoid slow E2E/live paid API tests unless requested; parallel workers run only assigned local checks while the main assistant runs cross-module/full and live verification after merging; report unrelated pre-existing failures without out-of-scope edits · pause and report root cause plus options after 2 blocked/rework rounds.';
   const priorityCallout = usagePriority === 'antigravity'
     ? '> **Usage Priority Override: Antigravity Main Assistant**. Prioritize handling tasks directly in the Antigravity main assistant without restricting by task type; honor explicit `backend`/gateway/model requests.'
@@ -474,7 +499,10 @@ export function compileAgentsRoutingBlock(config: ResponsibilityConfig, opts?: {
       ? `> **Usage Priority Override: ${usagePriority === 'codex' ? 'Codex' : 'DSH'}**. Prefer routing tasks via \`delegate_start\` with \`backend="${usagePriority}"\` (using \`sandbox="read-only"\` for read-only tasks) across routine \`antigravity\` rules as well, without hardcoding UI vs. backend task splits. Explicit \`backend="${usagePriority === 'codex' ? 'dsh' : 'codex'}"\`/gateway/model calls remain honored.`
       : '';
   const fallbackLabel = config.fallback_owner === 'subagent' ? 'concurrent engine subagent' : 'Antigravity main assistant';
-  const dispatchCallout = `> **Dispatch Contract**: Honor explicit \`backend\` and role assignments. Tasks matching an external-engine role MUST be dispatched via \`delegate_start\` (uppercase \`PROMPT\`, absolute \`cd\`, \`responsibility_id\`)—never silently edited locally in the main assistant; leave unmatched tasks on ${fallbackLabel}. Write concise English \`PROMPT\`s using precise engineering terms (\`concurrency race\`, \`state consistency\`, \`resource lifecycle\`, \`error handling\`; append \`Reply in Chinese.\` for Chinese chats). Run each returned \`wait_command\` once in host background shell—once \`task_id\` is returned, wait for the exit notification and avoid polling (\`schedule\`, \`manage_task\`, duplicate waits, or heartbeats; use \`delegate_wait\` only with no shell and no active waiter). Read \`final_output_path\` or \`cli.mjs result <run_id>\` on demand for full output, reuse \`SESSION_ID\` for follow-ups, and use a relay subagent only if host constraints require it (returning solely \`run_id\`, \`SESSION_ID\`, \`final_output_path\`). On an upstream policy decline for a benign local task, clarify technical scope and narrow target files (at most 2 attempts); pause and report if still declined (read-only audits may fall back locally). On any non-retryable or blocking MCP/engine failure (such as \`stale_mcp\`, quota exhaustion, auth/config errors, or unavailable backend), STOP immediately and report the blocker to the user—NEVER silently fall back to local edits in the main assistant without explicit user approval.`;
+  const dispatchPolicy = usagePriority === 'antigravity'
+    ? 'Handle routine work directly in the Antigravity Main Assistant and leave unmatched tasks on Antigravity main assistant. Use external `delegate_start` when the user explicitly specifies an engine/gateway/model or for a non-routine handoff (uppercase `PROMPT`, absolute `cd`, `responsibility_id`).'
+    : `Honor explicit \`backend\` and role assignments. Tasks matching an external-engine role MUST be dispatched via \`delegate_start\` (uppercase \`PROMPT\`, absolute \`cd\`, \`responsibility_id\`)—never silently edited locally in the main assistant; leave unmatched tasks on ${fallbackLabel}.`;
+  const dispatchCallout = `> **Dispatch Contract**: ${dispatchPolicy} Write concise English \`PROMPT\`s using precise engineering terms (\`concurrency race\`, \`state consistency\`, \`resource lifecycle\`, \`error handling\`; append \`Reply in Chinese.\` for Chinese chats). Run each returned \`wait_command\` once in host background shell—once \`task_id\` is returned, wait for the exit notification and avoid polling (\`schedule\`, \`manage_task\`, duplicate waits, or heartbeats; use \`delegate_wait\` only with no shell and no active waiter). Read \`final_output_path\` or \`cli.mjs result <run_id>\` on demand for full output, reuse \`SESSION_ID\` for follow-ups, and use a relay subagent only if host constraints require it (returning solely \`run_id\`, \`SESSION_ID\`, \`final_output_path\`). On an upstream policy decline for a benign local task, clarify technical scope and narrow target files (at most 2 attempts); pause and report if still declined (read-only audits may fall back locally). On any non-retryable or blocking MCP/engine failure (such as \`stale_mcp\`, quota exhaustion, auth/config errors, or unavailable backend), STOP immediately and report the blocker to the user—NEVER silently fall back to local edits in the main assistant without explicit user approval.`;
   const hasAnyGlobs = activeRules.some((r) => r.path_globs.length > 0);
   const guardResetText = options?.quotaGuard && new Date(options.quotaGuard.resets_at).toLocaleString();
   const lines = [

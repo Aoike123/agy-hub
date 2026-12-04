@@ -317,6 +317,50 @@ test('engine priority survives validation and preset changes without a matching 
   }
 });
 
+test('DSH priority selects enabled group members with their pinned routes intact', async () => {
+  const { buildPresetConfig, resolveEffectiveRules, compileAgentsRoutingBlock } = await import('../dist/core/responsibilities.js');
+  const config = buildPresetConfig('flagship', { usage_priority: 'dsh' }, {
+    dshGateways: [{ id: 'pinned', models: ['kimi-k3.1-pro', 'minimax-m4'] }],
+  });
+  const original = structuredClone(config.rules);
+  const result = resolveEffectiveRules(config, { codexAvailable: true });
+  assert.deepEqual(result.prioritySelected, ['hard-fix-kimi', 'code-review-m4']);
+  assert.deepEqual(result.substituted, []);
+  assert.deepEqual(result.rerouted, []);
+  assert.deepEqual(result.rules.filter(r => r.enabled && r.exclusive_group),
+    original.filter(r => r.backend === 'dsh' && r.exclusive_group));
+  assert.deepEqual(config.rules, original);
+  assert.doesNotMatch(compileAgentsRoutingBlock(config), /↪ 替补/);
+});
+
+test('Codex priority reroutes standalone roles and group winners without a Codex candidate to Auto-Auto', async () => {
+  const { buildPresetConfig, resolveEffectiveRules } = await import('../dist/core/responsibilities.js');
+  const config = buildPresetConfig('flagship', { usage_priority: 'codex' });
+  config.rules.find(r => r.id === 'code-review').enabled = false;
+  const research = config.rules.find(r => r.id === 'research-dsh');
+  Object.assign(research, { gateway_id: 'research', path_globs: ['src/**'], strict_guard: true });
+  const original = structuredClone(config.rules);
+  const result = resolveEffectiveRules(config, { codexAvailable: true });
+  assert.deepEqual(result.rerouted.sort(), ['code-review-m4', 'research-dsh']);
+  for (const id of result.rerouted) {
+    assert.deepEqual(result.rules.find(r => r.id === id), {
+      ...original.find(r => r.id === id), backend: 'codex', gateway_id: '', model: '', reasoning_effort: '', sandbox: 'read-only',
+    });
+  }
+  assert.deepEqual(resolveEffectiveRules(config, { codexAvailable: true, dshAvailable: false }).rerouted, [research.id]);
+  assert.deepEqual(config.rules, original);
+});
+
+test('Antigravity dispatch keeps routine work local and describes explicit external handoffs', async () => {
+  const { buildPresetConfig, compileAgentsRoutingBlock } = await import('../dist/core/responsibilities.js');
+  const block = compileAgentsRoutingBlock(buildPresetConfig('flagship', { usage_priority: 'antigravity' }));
+  const contract = block.split('\n').find(line => line.startsWith('> **Dispatch Contract**'));
+  assert.match(contract, /routine work directly in (?:the )?Antigravity main assistant/i);
+  assert.match(contract, /delegate_start.*explicit.*engine\/gateway\/model/i);
+  assert.match(contract, /leave unmatched tasks on Antigravity main assistant/);
+  assert.doesNotMatch(contract, /MUST be dispatched/);
+});
+
 test('migration retries when the legacy data arrives after a prior empty check', async (t) => {
   const { migrateFromLegacyAgyCodex } = await import('../dist/core/migration.js');
   const dir = fixture(t);
@@ -362,6 +406,9 @@ test('effective rules substitute the highest priority alternative and preserve s
   const off = { codexAvailable: false };
   const effective = resolveEffectiveRules(config, off);
   assert.deepEqual(effective.substituted, ['hard-fix-kimi']);
+  assert.deepEqual(effective.prioritySelected, []);
+  assert.deepEqual(effective.rerouted, []);
+  assert.deepEqual(effective.rules.find(r => r.id === 'research-dsh'), original.find(r => r.id === 'research-dsh'));
   assert.deepEqual(effective.rules.filter(r => r.enabled).map(r => r.id), ['main-daily', 'hard-fix-kimi', 'research-dsh']);
   assert.deepEqual(config.rules, original);
   const paused = resolveEffectiveRules({ ...config, auto_substitute: false }, off);

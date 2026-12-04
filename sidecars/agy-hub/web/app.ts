@@ -150,9 +150,10 @@ import {
   collectRuleEffortChoices,
   decodeRouteTarget,
   hasEnabledRuleInLane,
+  moveRuleInGroup,
   planCrossEngineTransfer,
   promoteRuleInGroup,
-  reorderFallbackPrimaryMode,
+  reorderRuleInGroup,
   resolveGlobalSchemeKey,
   resolveWorkbenchState,
 } from './views/responsibilities.js';
@@ -4358,17 +4359,21 @@ async function boot(): Promise<void> {
         syncEditingRuleDraftFromDom();
         const targetStr = editRouteBtn.dataset.target || '';
         const nextRouted = decodeRouteTarget(targetStr);
-        if (state.respEditingRule.owner === 'subagent'
-          && nextRouted.owner === 'subagent'
-          && nextRouted.backend === state.respEditingRule.backend) {
-          state.respEditingRule = applyTargetToRule(state.respEditingRule, targetStr);
-          if (state.respEditingRule.model && state.respMigration) {
-            state.respMigration = {
-              ...state.respMigration,
-              issues: state.respMigration.issues.filter((it) => it.kind !== 'model'),
-            };
+        if (state.respEditingRule.owner === 'subagent' && nextRouted.owner === 'subagent') {
+          if (nextRouted.backend === state.respEditingRule.backend) {
+            state.respEditingRule = applyTargetToRule(state.respEditingRule, targetStr);
+            if (state.respEditingRule.model && state.respMigration) {
+              state.respMigration = {
+                ...state.respMigration,
+                issues: state.respMigration.issues.filter((it) => it.kind !== 'model'),
+              };
+            }
+            clearResolvedMigrationEffort();
+          } else {
+            const { nextRule, migration } = planCrossEngineTransfer(state.respEditingRule, targetStr, state);
+            state.respEditingRule = applyTargetToRule(nextRule, targetStr);
+            state.respMigration = migration;
           }
-          clearResolvedMigrationEffort();
         }
         state.openHubMenu = '';
         render(true);
@@ -4412,11 +4417,91 @@ async function boot(): Promise<void> {
         return;
       }
 
-      const fallbackOrderBtn = target.closest('[data-action="resp-fallback-order"]') as HTMLElement | null;
-      if (fallbackOrderBtn && fallbackOrderBtn.dataset.mode && state.responsibilities && !state.respSaving) {
-        const mode = fallbackOrderBtn.dataset.mode === 'substitute' ? 'substitute' : 'codex';
+      const moveInGroupBtn = target.closest('[data-action="resp-move-in-group"]') as HTMLElement | null;
+      if (moveInGroupBtn && moveInGroupBtn.dataset.ruleId && state.responsibilities && !state.respSaving) {
+        const rid = moveInGroupBtn.dataset.ruleId;
+        const delta: -1 | 1 = Number(moveInGroupBtn.dataset.dir) < 0 ? -1 : 1;
         const wb = resolveWorkbenchState(state);
-        updateDraftRules(reorderFallbackPrimaryMode(wb.viewingRules, mode));
+        updateDraftRules(moveRuleInGroup(wb.viewingRules, rid, delta));
+        return;
+      }
+
+      const addBackupBtn = target.closest('[data-action="resp-add-backup"]') as HTMLElement | null;
+      if (addBackupBtn && addBackupBtn.dataset.groupId && state.responsibilities && !state.respSaving) {
+        const gId = addBackupBtn.dataset.groupId;
+        const wb = resolveWorkbenchState(state);
+        const members = wb.viewingRules
+          .filter((r) => (r.exclusive_group?.trim() || '') === gId)
+          .sort((a, b) => a.priority - b.priority);
+        const primary = members[0];
+        const maxPri = members.reduce((m, r) => Math.max(m, r.priority || 0), wb.viewingRules.reduce((m, r) => Math.max(m, r.priority || 0), 0));
+        const hasCodex = members.some((r) => r.backend === 'codex');
+        const nextBackend = hasCodex ? 'dsh' : 'codex';
+        state.respIsNewRule = true;
+        state.respMigration = null;
+        state.respQuickAddLane = null;
+        state.respQuickAddTarget = '';
+        state.openHubMenu = '';
+        state.respEditingRule = {
+          id: `${gId}-b-${Date.now().toString(36)}`,
+          name: primary?.name || gId,
+          enabled: true,
+          priority: maxPri + 1,
+          exclusive_group: gId,
+          match_description: primary?.match_description || '',
+          path_globs: primary?.path_globs ? [...primary.path_globs] : [],
+          owner: 'subagent',
+          backend: nextBackend,
+          gateway_id: '',
+          model: '',
+          sandbox: primary?.sandbox || 'workspace-write',
+          reasoning_effort: 'high',
+          strict_guard: Boolean(primary?.strict_guard),
+          notes: primary?.notes || '',
+        };
+        render(true);
+        requestAnimationFrame(() => getElById('resp-rule-form')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }));
+        return;
+      }
+
+      const makeGroupBtn = target.closest('[data-action="resp-make-group"]') as HTMLElement | null;
+      if (makeGroupBtn && makeGroupBtn.dataset.ruleId && state.responsibilities && !state.respSaving) {
+        const rid = makeGroupBtn.dataset.ruleId;
+        const wb = resolveWorkbenchState(state);
+        const source = wb.viewingRules.find((r) => r.id === rid);
+        if (!source || source.owner !== 'subagent') return;
+        const slugBase = source.id.replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 48) || 'group';
+        const usedGroups = new Set(wb.viewingRules.map((r) => r.exclusive_group?.trim()).filter(Boolean));
+        let gId = `grp-${slugBase}`;
+        let suffix = 2;
+        while (usedGroups.has(gId)) gId = `grp-${slugBase}-${suffix++}`;
+        const updated = wb.viewingRules.map((r) => (r.id === source.id ? { ...r, exclusive_group: gId } : r));
+        updateDraftRules(updated);
+        const nextBackend = source.backend === 'codex' ? 'dsh' : 'codex';
+        state.respIsNewRule = true;
+        state.respMigration = null;
+        state.respQuickAddLane = null;
+        state.respQuickAddTarget = '';
+        state.openHubMenu = '';
+        state.respEditingRule = {
+          id: `${gId}-b-${Date.now().toString(36)}`,
+          name: source.name,
+          enabled: true,
+          priority: source.priority + 1,
+          exclusive_group: gId,
+          match_description: source.match_description || '',
+          path_globs: [...(source.path_globs || [])],
+          owner: 'subagent',
+          backend: nextBackend,
+          gateway_id: '',
+          model: '',
+          sandbox: source.sandbox,
+          reasoning_effort: 'high',
+          strict_guard: Boolean(source.strict_guard),
+          notes: source.notes || '',
+        };
+        render(true);
+        requestAnimationFrame(() => getElById('resp-rule-form')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }));
         return;
       }
 
@@ -5711,9 +5796,15 @@ async function boot(): Promise<void> {
       }
     });
 
-    // Drag-and-drop transfers for Config rules & Codex account pool ordering
+    // Drag-and-drop ordering for Config fallback groups & Codex account pool
     let dragRuleId = '';
+    let dragRuleGroup = '';
     let dragCodexAcctId = '';
+    const clearDropIndicators = () => {
+      root.querySelectorAll('.is-drag-over, .is-drop-before, .is-drop-after').forEach((el) => {
+        el.classList.remove('is-drag-over', 'is-drop-before', 'is-drop-after');
+      });
+    };
     root.addEventListener('dragstart', (ev: DragEvent) => {
       const targetEl = ev.target as HTMLElement | null;
       if (targetEl?.closest?.('input, button, select, textarea, .lane-editor, .hub-popover-menu')) {
@@ -5733,6 +5824,7 @@ async function boot(): Promise<void> {
       const row = targetEl?.closest('[data-drag-rule-id]') as HTMLElement | null;
       if (!row || !row.dataset.dragRuleId) return;
       dragRuleId = row.dataset.dragRuleId;
+      dragRuleGroup = row.dataset.dragGroup || '';
       state.openHubMenu = '';
       row.classList.add('is-dragging');
       if (ev.dataTransfer) {
@@ -5742,9 +5834,10 @@ async function boot(): Promise<void> {
     });
     root.addEventListener('dragend', () => {
       dragRuleId = '';
+      dragRuleGroup = '';
       dragCodexAcctId = '';
       root.querySelectorAll('.is-dragging').forEach((el) => el.classList.remove('is-dragging'));
-      root.querySelectorAll('.is-drag-over').forEach((el) => el.classList.remove('is-drag-over'));
+      clearDropIndicators();
     });
     root.addEventListener('dragover', (ev: DragEvent) => {
       const targetEl = ev.target as HTMLElement | null;
@@ -5768,13 +5861,23 @@ async function boot(): Promise<void> {
         dropAcct.classList.add('is-drag-over');
         return;
       }
+      if (dragRuleId && dragRuleGroup) {
+        const dstRow = targetEl?.closest('[data-drag-rule-id]') as HTMLElement | null;
+        if (dstRow && dstRow.dataset.dragGroup === dragRuleGroup && dstRow.dataset.dragRuleId !== dragRuleId) {
+          ev.preventDefault();
+          if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
+          const rect = dstRow.getBoundingClientRect();
+          const placeAfter = ev.clientY > rect.top + rect.height / 2;
+          clearDropIndicators();
+          dstRow.classList.add(placeAfter ? 'is-drop-after' : 'is-drop-before');
+          return;
+        }
+      }
       const dropEl = targetEl?.closest('[data-drop-target]') as HTMLElement | null;
       if (!dropEl || !dragRuleId) return;
       ev.preventDefault();
       if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
-      root.querySelectorAll('.is-drag-over').forEach((el) => {
-        if (el !== dropEl) el.classList.remove('is-drag-over');
-      });
+      clearDropIndicators();
       dropEl.classList.add('is-drag-over');
     });
     root.addEventListener('dragleave', (ev: DragEvent) => {
@@ -5786,6 +5889,10 @@ async function boot(): Promise<void> {
       const dropAcct = targetEl?.closest('[data-drop-codex-account]') as HTMLElement | null;
       if (dropAcct && !dropAcct.contains(ev.relatedTarget as Node | null)) {
         dropAcct.classList.remove('is-drag-over');
+      }
+      const dstRow = targetEl?.closest('[data-drag-rule-id]') as HTMLElement | null;
+      if (dstRow && !dstRow.contains(ev.relatedTarget as Node | null)) {
+        dstRow.classList.remove('is-drop-before', 'is-drop-after');
       }
       const dropEl = targetEl?.closest('[data-drop-target]') as HTMLElement | null;
       if (dropEl && !dropEl.contains(ev.relatedTarget as Node | null)) {
@@ -5806,7 +5913,7 @@ async function boot(): Promise<void> {
       }
       if (dragCodexAcctId) {
         const dropAcct = targetEl?.closest('[data-drop-codex-account]') as HTMLElement | null;
-        root.querySelectorAll('.is-drag-over').forEach((el) => el.classList.remove('is-drag-over'));
+        clearDropIndicators();
         root.querySelectorAll('.is-dragging').forEach((el) => el.classList.remove('is-dragging'));
         const srcId = dragCodexAcctId;
         const dstId = dropAcct?.dataset.dropCodexAccount || '';
@@ -5837,17 +5944,35 @@ async function boot(): Promise<void> {
           });
         return;
       }
+      if (dragRuleId && dragRuleGroup) {
+        const dstRow = targetEl?.closest('[data-drag-rule-id]') as HTMLElement | null;
+        const rid = dragRuleId;
+        const rGroup = dragRuleGroup;
+        dragRuleId = '';
+        dragRuleGroup = '';
+        const placeAfter = dstRow ? ev.clientY > dstRow.getBoundingClientRect().top + dstRow.getBoundingClientRect().height / 2 : false;
+        clearDropIndicators();
+        root.querySelectorAll('.is-dragging').forEach((el) => el.classList.remove('is-dragging'));
+        if (dstRow && dstRow.dataset.dragGroup === rGroup && dstRow.dataset.dragRuleId && dstRow.dataset.dragRuleId !== rid && state.responsibilities) {
+          ev.preventDefault();
+          const wb = resolveWorkbenchState(state);
+          updateDraftRules(reorderRuleInGroup(wb.viewingRules, rid, dstRow.dataset.dragRuleId, placeAfter ? 'after' : 'before'));
+        }
+        return;
+      }
       const dropEl = targetEl?.closest('[data-drop-target]') as HTMLElement | null;
-      root.querySelectorAll('.is-drag-over').forEach((el) => el.classList.remove('is-drag-over'));
+      clearDropIndicators();
       root.querySelectorAll('.is-dragging').forEach((el) => el.classList.remove('is-dragging'));
       if (!dropEl || !dragRuleId || !state.responsibilities) {
         dragRuleId = '';
+        dragRuleGroup = '';
         return;
       }
       ev.preventDefault();
       const targetStr = dropEl.dataset.dropTarget;
       const rid = dragRuleId;
       dragRuleId = '';
+      dragRuleGroup = '';
       if (!targetStr) return;
       handleRuleRouteTransfer(rid, targetStr);
     });

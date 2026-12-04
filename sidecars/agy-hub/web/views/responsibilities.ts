@@ -40,9 +40,10 @@ function normalizeBuiltinPresetId(raw: string | undefined): BuiltinPresetId | nu
 }
 
 export interface RuleChainState {
-  state: 'active' | 'standby' | 'promoted' | 'paused' | 'disabled';
+  state: 'active' | 'standby' | 'promoted' | 'priority' | 'rerouted' | 'paused' | 'disabled';
   rank?: number;
   groupSize?: number;
+  reroutedTo?: 'codex' | 'dsh';
   unavailableReason?: 'quota' | 'disabled';
 }
 
@@ -75,63 +76,126 @@ export function resolveLiveEngineAvailability(
   return { codexAvailable, dshAvailable, codexReason };
 }
 
+function isRuleAvailableNow(
+  rule: ResponsibilityRule,
+  opts: { codexAvailable: boolean; dshAvailable: boolean; codexReason?: '' | 'quota' | 'disabled' },
+): { available: boolean; unavailableReason?: 'quota' | 'disabled' } {
+  if (rule.owner !== 'subagent') return { available: true };
+  if (rule.backend === 'codex') {
+    return opts.codexAvailable
+      ? { available: true }
+      : { available: false, unavailableReason: opts.codexReason === 'quota' ? 'quota' : 'disabled' };
+  }
+  if (rule.backend === 'dsh') {
+    return opts.dshAvailable ? { available: true } : { available: false, unavailableReason: 'disabled' };
+  }
+  if (opts.codexAvailable || opts.dshAvailable) return { available: true };
+  return { available: false, unavailableReason: opts.codexReason === 'quota' ? 'quota' : 'disabled' };
+}
+
 export function computeRuleChainStates(
   rules: ResponsibilityRule[],
-  opts: { codexAvailable: boolean; dshAvailable: boolean; codexReason?: '' | 'quota' | 'disabled'; autoSubstitute: boolean },
+  opts: {
+    codexAvailable: boolean;
+    dshAvailable: boolean;
+    codexReason?: '' | 'quota' | 'disabled';
+    autoSubstitute: boolean;
+    usagePriority?: UsagePriority;
+  },
 ): Map<string, RuleChainState> {
   const result = new Map<string, RuleChainState>();
-  const groupCounts = new Map<string, number>();
-  for (const r of rules) {
-    const g = r.exclusive_group?.trim();
-    if (g && r.enabled) groupCounts.set(g, (groupCounts.get(g) || 0) + 1);
-  }
-  const trackers = new Map<string, { rankCounter: number; status: 'init' | 'waiting' | 'settled' }>();
+  const allByGroup = new Map<string, ResponsibilityRule[]>();
+  const standalone: ResponsibilityRule[] = [];
   for (const rule of [...rules].sort((a, b) => a.priority - b.priority)) {
-    const group = rule.exclusive_group?.trim() || '';
-    const groupSize = group ? groupCounts.get(group) : undefined;
-    if (!rule.enabled) {
-      result.set(rule.id, { state: 'disabled', ...(groupSize ? { groupSize } : {}) });
-      continue;
-    }
-    let available = true;
-    let unavailableReason: 'quota' | 'disabled' | undefined;
-    if (rule.owner === 'subagent') {
-      if (rule.backend === 'codex') {
-        available = opts.codexAvailable;
-        if (!available) unavailableReason = opts.codexReason === 'quota' ? 'quota' : 'disabled';
-      } else if (rule.backend === 'dsh') {
-        available = opts.dshAvailable;
-        if (!available) unavailableReason = 'disabled';
-      } else {
-        available = opts.codexAvailable || opts.dshAvailable;
-        if (!available) unavailableReason = opts.codexReason === 'quota' && !opts.dshAvailable ? 'quota' : 'disabled';
-      }
-    }
-    if (!group) {
-      result.set(rule.id, available ? { state: 'active' } : { state: 'paused', unavailableReason });
-      continue;
-    }
-    let tracker = trackers.get(group);
-    if (!tracker) {
-      tracker = { rankCounter: 0, status: 'init' };
-      trackers.set(group, tracker);
-    }
-    const rank = ++tracker.rankCounter;
-    if (!available) {
-      result.set(rule.id, { state: 'paused', rank, groupSize, unavailableReason });
-      if (tracker.status === 'init') {
-        tracker.status = opts.autoSubstitute ? 'waiting' : 'settled';
-      }
-      continue;
-    }
-    if (tracker.status === 'init') {
-      tracker.status = 'settled';
-      result.set(rule.id, { state: 'active', rank, groupSize });
-    } else if (tracker.status === 'waiting') {
-      tracker.status = 'settled';
-      result.set(rule.id, { state: 'promoted', rank, groupSize });
+    const g = rule.exclusive_group?.trim() || '';
+    if (g) {
+      const list = allByGroup.get(g) || [];
+      list.push(rule);
+      allByGroup.set(g, list);
     } else {
-      result.set(rule.id, { state: 'standby', rank, groupSize });
+      standalone.push(rule);
+    }
+  }
+
+  const rawPri = opts.usagePriority || 'matrix';
+  const effectivePriority: UsagePriority = (rawPri === 'codex' && !opts.codexAvailable)
+    || (rawPri === 'dsh' && !opts.dshAvailable)
+    ? 'matrix'
+    : rawPri;
+  const allInTarget = effectivePriority === 'codex' || effectivePriority === 'dsh' ? effectivePriority : null;
+
+  for (const rule of standalone) {
+    if (!rule.enabled) {
+      result.set(rule.id, { state: 'disabled' });
+      continue;
+    }
+    if (allInTarget && rule.owner === 'subagent') {
+      if (rule.backend !== allInTarget) {
+        result.set(rule.id, { state: 'rerouted', reroutedTo: allInTarget });
+      } else {
+        result.set(rule.id, { state: 'active' });
+      }
+      continue;
+    }
+    const avail = isRuleAvailableNow(rule, opts);
+    result.set(rule.id, avail.available ? { state: 'active' } : { state: 'paused', unavailableReason: avail.unavailableReason });
+  }
+
+  for (const list of allByGroup.values()) {
+    const enabledList = list.filter((r) => r.enabled);
+    const groupSize = enabledList.length;
+    if (allInTarget) {
+      const preferred = enabledList.find(
+        (r) => r.owner === 'subagent' && r.backend === allInTarget && isRuleAvailableNow(r, opts).available,
+      );
+      if (preferred) {
+        let rankCounter = 0;
+        for (const r of list) {
+          if (!r.enabled) {
+            result.set(r.id, { state: 'disabled', groupSize });
+            continue;
+          }
+          const rank = ++rankCounter;
+          if (r.id === preferred.id) {
+            result.set(r.id, { state: 'priority', rank, groupSize, reroutedTo: allInTarget });
+          } else {
+            result.set(r.id, { state: 'standby', rank, groupSize });
+          }
+        }
+        continue;
+      }
+    }
+
+    let rankCounter = 0;
+    let status: 'init' | 'waiting' | 'settled' = 'init';
+    for (const r of list) {
+      if (!r.enabled) {
+        result.set(r.id, { state: 'disabled', groupSize });
+        continue;
+      }
+      const rank = ++rankCounter;
+      const avail = isRuleAvailableNow(r, opts);
+      if (allInTarget && status !== 'settled' && r.owner === 'subagent') {
+        status = 'settled';
+        result.set(r.id, { state: 'rerouted', rank, groupSize, reroutedTo: allInTarget });
+        continue;
+      }
+      if (!avail.available) {
+        result.set(r.id, { state: 'paused', rank, groupSize, unavailableReason: avail.unavailableReason });
+        if (status === 'init') {
+          status = opts.autoSubstitute ? 'waiting' : 'settled';
+        }
+        continue;
+      }
+      if (status === 'init') {
+        status = 'settled';
+        result.set(r.id, { state: 'active', rank, groupSize });
+      } else if (status === 'waiting') {
+        status = 'settled';
+        result.set(r.id, { state: 'promoted', rank, groupSize });
+      } else {
+        result.set(r.id, { state: 'standby', rank, groupSize });
+      }
     }
   }
   return result;
@@ -210,6 +274,53 @@ export function promoteRuleInGroup(rules: ResponsibilityRule[], ruleId: string):
     r.priority = slots[idx];
   });
   return cloned.sort((a, b) => a.priority - b.priority);
+}
+
+export function reorderRuleInGroup(
+  rules: ResponsibilityRule[],
+  draggedId: string,
+  targetId: string,
+  position: 'before' | 'after' = 'before',
+): ResponsibilityRule[] {
+  const cloned = rules.map((r) => ({ ...r, path_globs: [...r.path_globs] }));
+  if (!draggedId || !targetId || draggedId === targetId) return cloned;
+  const src = cloned.find((r) => r.id === draggedId);
+  const dst = cloned.find((r) => r.id === targetId);
+  const group = src?.exclusive_group?.trim() || '';
+  if (!src || !dst || !group || (dst.exclusive_group?.trim() || '') !== group) {
+    return cloned;
+  }
+  const list = cloned
+    .filter((r) => (r.exclusive_group?.trim() || '') === group)
+    .sort((a, b) => a.priority - b.priority);
+  const slots = list.map((r) => r.priority).sort((a, b) => a - b);
+  const withoutSrc = list.filter((r) => r.id !== draggedId);
+  const dstIdx = withoutSrc.findIndex((r) => r.id === targetId);
+  if (dstIdx < 0) return cloned;
+  const insertAt = position === 'after' ? dstIdx + 1 : dstIdx;
+  withoutSrc.splice(insertAt, 0, src);
+  withoutSrc.forEach((r, idx) => {
+    r.priority = slots[idx];
+  });
+  return cloned.sort((a, b) => a.priority - b.priority);
+}
+
+export function moveRuleInGroup(
+  rules: ResponsibilityRule[],
+  ruleId: string,
+  delta: -1 | 1,
+): ResponsibilityRule[] {
+  const sorted = [...rules].sort((a, b) => a.priority - b.priority);
+  const target = sorted.find((r) => r.id === ruleId);
+  const group = target?.exclusive_group?.trim() || '';
+  if (!target || !group) return rules.map((r) => ({ ...r, path_globs: [...r.path_globs] }));
+  const groupList = sorted.filter((r) => (r.exclusive_group?.trim() || '') === group);
+  const idx = groupList.findIndex((r) => r.id === ruleId);
+  const swapIdx = idx + delta;
+  if (idx < 0 || swapIdx < 0 || swapIdx >= groupList.length) {
+    return rules.map((r) => ({ ...r, path_globs: [...r.path_globs] }));
+  }
+  return reorderRuleInGroup(rules, ruleId, groupList[swapIdx].id, delta < 0 ? 'before' : 'after');
 }
 
 export function resolveGlobalSchemeKey(cfg: ResponsibilityConfig): string {
@@ -768,7 +879,7 @@ function renderModelPopover(
   t: Translator,
   pickAction = 'edit-rule-route',
 ): string {
-  if (rule.owner !== 'subagent' || (rule.backend !== 'codex' && rule.backend !== 'dsh')) {
+  if (rule.owner !== 'subagent') {
     return '';
   }
   const cur = encodeRouteTarget(rule);
@@ -776,23 +887,17 @@ function renderModelPopover(
     `<button type="button" class="hub-menu-item${indent ? ' is-indent' : ''}${selectedOverride || cur === target ? ' is-selected' : ''}" data-action="${esc(pickAction)}" data-rule-id="${esc(rule.id)}" data-target="${esc(target)}">${esc(label)}</button>`
   );
 
-  if (rule.backend === 'codex') {
-    return [
-      `<div class="hub-popover-menu" data-testid="move-menu-${esc(rule.id)}">`,
-      item('subagent|codex||', t('laneDefaultModel')),
-      renderPopoverGroupWithOverflow(slots.codexModels, (s) => item(s.target, s.label), t('laneMoreModels')),
-      '</div>',
-    ].filter(Boolean).join('\n');
-  }
+  const codexDefaultLabel = `${t('laneCodexTitle')} · ${t('laneDefaultModel')}`;
+  const dshDefaultLabel = `${t('laneDshTitle')} · ${t('laneDefaultModel')}`;
+  const autoLabel = `${t('laneAutoTitle')} (${t('laneAutoModelShort')})`;
 
-  // Sub-group DSH slots by gateway so multi-provider pools stay organized
   const dshByGw = new Map<string, TreeSlotOption[]>();
   for (const s of slots.dshModels) {
     const arr = dshByGw.get(s.gatewayName) || [];
     arr.push(s);
     dshByGw.set(s.gatewayName, arr);
   }
-  const singleModelSlotTarget = !rule.gateway_id && rule.model
+  const singleModelSlotTarget = rule.backend === 'dsh' && !rule.gateway_id && rule.model
     ? (() => {
         const matched = slots.dshModels.filter((x) => x.model === rule.model);
         return matched.length === 1 ? matched[0].target : '';
@@ -812,8 +917,14 @@ function renderModelPopover(
 
   return [
     `<div class="hub-popover-menu" data-testid="move-menu-${esc(rule.id)}">`,
-    item('subagent|dsh||', t('laneDefaultModel')),
+    `<div class="hub-menu-subgroup">${esc(t('laneCodexTitle'))}</div>`,
+    item('subagent|codex||', codexDefaultLabel, true),
+    renderPopoverGroupWithOverflow(slots.codexModels, (s) => item(s.target, s.label, true), t('laneMoreModels')),
+    `<div class="hub-menu-subgroup">${esc(t('laneDshTitle'))}</div>`,
+    item('subagent|dsh||', dshDefaultLabel, true),
     dshGroupsHtml,
+    `<div class="hub-menu-subgroup">${esc(t('laneAutoTitle'))}</div>`,
+    item('subagent|auto||', autoLabel, true),
     '</div>',
   ].filter(Boolean).join('\n');
 }
@@ -859,6 +970,73 @@ function formatGroupLabel(group: string, t: Translator): string {
   return group;
 }
 
+function routeDotClass(rule: ResponsibilityRule): string {
+  if (rule.owner === 'antigravity') return 'is-agy';
+  if (rule.backend === 'codex') return 'is-codex';
+  if (rule.backend === 'dsh') return 'is-dsh';
+  return 'is-auto';
+}
+
+function backendShortLabel(backend: string, t: Translator): string {
+  if (backend === 'codex') return t('laneCodexTitle');
+  if (backend === 'dsh') return t('laneDshTitle');
+  return t('laneAutoTitle');
+}
+
+function buildRuleMetaText(rule: ResponsibilityRule, state: AppState, includeBackend = false): string {
+  const parts: string[] = [];
+  if (rule.owner === 'subagent') {
+    if (includeBackend) parts.push(backendShortLabel(rule.backend, createStubTranslatorIfEmpty(state.lang)));
+    if (rule.model) {
+      if (rule.backend === 'dsh' && rule.gateway_id && state.gateways.filter((g) => g.protocol !== 'native-oauth' && g.enabled).length > 1) {
+        const gwName = state.gateways.find((g) => g.id === rule.gateway_id)?.name || rule.gateway_id;
+        parts.push(`${gwName} · ${rule.model}`);
+      } else {
+        parts.push(rule.model);
+      }
+    }
+    if (rule.reasoning_effort) parts.push(fmtEffort(rule.reasoning_effort, state.lang));
+    if (rule.sandbox === 'read-only') parts.push(state.lang === 'zh' ? '只读' : 'Read-only');
+    else if (rule.sandbox === 'danger-full-access') parts.push(state.lang === 'zh' ? '完全访问' : 'Full access');
+  }
+  return parts.join(' · ');
+}
+
+function createStubTranslatorIfEmpty(lang: AppState['lang']): Translator {
+  return ((key: string) => {
+    if (key === 'laneCodexTitle') return 'Codex';
+    if (key === 'laneDshTitle') return 'DSH';
+    return lang === 'zh' ? '自动' : 'Auto';
+  }) as Translator;
+}
+
+function formatChainBadgeHtml(
+  rule: ResponsibilityRule,
+  chain: RuleChainState | undefined,
+  t: Translator,
+): string {
+  if (!chain) return '';
+  if (chain.state === 'paused') {
+    const pauseLbl = chain.unavailableReason === 'quota' ? t('respStateQuotaPaused') : t('respStateEngineOff');
+    return `<span class="lane-status-pill is-paused" data-testid="resp-paused-${esc(rule.id)}">${esc(pauseLbl)}</span>`;
+  }
+  if (chain.state === 'priority' && chain.reroutedTo) {
+    const eng = chain.reroutedTo === 'codex' ? t('laneCodexTitle') : t('laneDshTitle');
+    return `<span class="lane-status-pill is-priority" data-testid="resp-priority-${esc(rule.id)}">⚡ ${esc(t('respPriorityHit', eng))}</span>`;
+  }
+  if (chain.state === 'rerouted' && chain.reroutedTo) {
+    const eng = chain.reroutedTo === 'codex' ? t('laneCodexTitle') : t('laneDshTitle');
+    return `<span class="lane-status-pill is-rerouted" data-testid="resp-rerouted-${esc(rule.id)}">↪ ${esc(t('respReroutedAuto', eng))}</span>`;
+  }
+  if (chain.state === 'promoted') {
+    return `<span class="lane-status-pill is-promoted" data-testid="resp-promoted-${esc(rule.id)}">${SWAP_SVG}<span>${esc(t('respRankPromoted'))}</span></span>`;
+  }
+  if (chain.state === 'standby') {
+    return `<span class="lane-mutex-pill is-standby">${esc(t('respStandbyShort'))}</span>`;
+  }
+  return '';
+}
+
 function renderLaneItem(
   rule: ResponsibilityRule,
   slots: { codexModels: TreeSlotOption[]; dshModels: TreeSlotOption[] },
@@ -866,6 +1044,7 @@ function renderLaneItem(
   t: Translator,
   guards: LaneGuardInfo,
   chainStates: Map<string, RuleChainState>,
+  opts: { mode?: 'group' | 'standalone' | 'main'; groupId?: string; groupIndex?: number; groupLen?: number } = {},
 ): string {
   const { canDelete, canDisable, canDrag } = getAgyRuleGuards(rule, guards);
   const isEditing = state.respEditingRule && !state.respIsNewRule && state.respEditingRule.id === rule.id;
@@ -873,72 +1052,75 @@ function renderLaneItem(
     return renderRuleEditor(state.respEditingRule, slots, state, t, canDelete);
   }
 
-  const metaParts: string[] = [];
-  if (rule.owner === 'subagent') {
-    if (rule.model) {
-      if (rule.backend === 'dsh' && rule.gateway_id && state.gateways.filter((g) => g.protocol !== 'native-oauth' && g.enabled).length > 1) {
-        const gwName = state.gateways.find((g) => g.id === rule.gateway_id)?.name || rule.gateway_id;
-        metaParts.push(`${gwName} · ${rule.model}`);
-      } else {
-        metaParts.push(rule.model);
-      }
-    }
-    if (rule.reasoning_effort) metaParts.push(fmtEffort(rule.reasoning_effort, state.lang));
-    if (rule.sandbox === 'read-only') metaParts.push(t('laneReadOnlyShort'));
-    else if (rule.sandbox === 'danger-full-access') metaParts.push(t('laneFullAccessShort'));
-  }
-  const metaText = metaParts.join(' · ');
-
+  const mode = opts.mode || (rule.exclusive_group?.trim() ? 'group' : (rule.owner === 'antigravity' ? 'main' : 'standalone'));
   const chain = chainStates.get(rule.id);
-  const group = rule.exclusive_group?.trim() || '';
-  const groupLabel = group ? formatGroupLabel(group, t) : '';
-  let chainBadgeHtml = '';
-  if (chain?.state === 'paused') {
-    const pauseLbl = chain.unavailableReason === 'quota' ? t('respStateQuotaPaused') : t('respStateEngineOff');
-    chainBadgeHtml = `<span class="lane-status-pill is-paused" data-testid="resp-paused-${esc(rule.id)}">${esc(groupLabel ? `${groupLabel} · ${pauseLbl}` : pauseLbl)}</span>`;
-  } else if (chain?.state === 'promoted') {
-    chainBadgeHtml = `<span class="lane-status-pill is-promoted" data-testid="resp-promoted-${esc(rule.id)}">${SWAP_SVG}<span>${esc(groupLabel ? `${groupLabel} · ${t('respRankPromoted')}` : t('respRankPromoted'))}</span></span>`;
-  } else if (group && chain && (chain.groupSize || 0) > 1) {
-    if (chain.state === 'active') {
-      chainBadgeHtml = `<span class="lane-mutex-pill is-primary">${SWAP_SVG}<span>${esc(`${groupLabel} · ${t('respRankPrimary')}`)}</span></span>`;
-    } else if (chain.state === 'standby') {
-      chainBadgeHtml = `<span class="lane-mutex-pill is-standby">${esc(`${groupLabel} · ${t('respRankStandby', chain.rank || 2)}`)}</span>`;
-    }
-  } else if (group && rule.enabled) {
-    chainBadgeHtml = `<span class="lane-mutex-pill">${SWAP_SVG}<span>${esc(groupLabel)}</span></span>`;
-  }
-
-  const canPromote = Boolean(group && rule.enabled && chain && chain.state === 'standby');
-  const promoteBtnHtml = canPromote
-    ? `<button type="button" class="btn-xs lane-promote-btn" data-action="resp-promote-rule" data-rule-id="${esc(rule.id)}" data-testid="resp-promote-${esc(rule.id)}"${state.respSaving ? ' disabled' : ''}>${esc(t('respPromoteBtn'))}</button>`
-    : '';
+  const chainBadgeHtml = formatChainBadgeHtml(rule, chain, t);
+  const metaText = mode === 'group'
+    ? buildRuleMetaText(rule, state, false)
+    : buildRuleMetaText(rule, state, false);
 
   const toggleEl = `<input type="checkbox" class="hub-rule-toggle" data-action="resp-toggle-rule" data-rule-id="${esc(rule.id)}" ${rule.enabled ? 'checked' : ''}${state.respSaving || !canDisable ? ' disabled' : ''} aria-label="${esc(t('rolesRuleEnabled'))}">`;
   const wrappedToggle = !canDisable
     ? `<span class="hub-tip-wrap is-tip-l" data-tip="${esc(t('laneAgyKeepOne'))}">${toggleEl}</span>`
     : toggleEl;
+
   const delHtml = canDelete
-    ? `<div class="lane-item-acts"><button type="button" class="row-del-btn lane-del-btn" data-action="resp-delete-rule" data-rule-id="${esc(rule.id)}" aria-label="${esc(t('rolesDeleteRule'))}" title="${esc(t('rolesDeleteRule'))}"${state.respSaving ? ' disabled' : ''}>${CROSS_SVG}</button></div>`
+    ? `<button type="button" class="row-del-btn lane-del-btn" data-action="resp-delete-rule" data-rule-id="${esc(rule.id)}" aria-label="${esc(t('rolesDeleteRule'))}" title="${esc(t('rolesDeleteRule'))}"${state.respSaving ? ' disabled' : ''}>${CROSS_SVG}</button>`
     : '';
 
   const itemCls = [
     'lane-item',
+    mode === 'group' ? 'is-group-member' : '',
     !rule.enabled ? 'is-disabled' : '',
     chain?.state === 'paused' ? 'is-unavailable' : '',
     chain?.state === 'standby' ? 'is-standby' : '',
+    chain?.state === 'priority' ? 'is-priority-hit' : '',
   ].filter(Boolean).join(' ');
 
+  if (mode === 'group') {
+    const gId = opts.groupId || rule.exclusive_group || '';
+    const rankNum = chain?.rank || ((opts.groupIndex ?? 0) + 1);
+    const isFirst = (opts.groupIndex ?? 0) === 0;
+    const isLast = (opts.groupIndex ?? 0) >= Math.max(0, (opts.groupLen ?? 1) - 1);
+    const rankHtml = rule.enabled
+      ? `<span class="fb-rank-pill${rankNum === 1 ? ' is-first' : ''}" data-testid="resp-rank-${esc(rule.id)}">${esc(t('respRankSlot', rankNum))}</span>`
+      : '';
+    const moveBtns = (opts.groupLen ?? 0) > 1
+      ? [
+          `<button type="button" class="quiet-btn fb-move-btn" data-action="resp-move-in-group" data-rule-id="${esc(rule.id)}" data-dir="-1" aria-label="${esc(t('respMoveUpAria'))}" title="${esc(t('respMoveUpAria'))}"${isFirst || state.respSaving ? ' disabled' : ''}>↑</button>`,
+          `<button type="button" class="quiet-btn fb-move-btn" data-action="resp-move-in-group" data-rule-id="${esc(rule.id)}" data-dir="1" aria-label="${esc(t('respMoveDownAria'))}" title="${esc(t('respMoveDownAria'))}"${isLast || state.respSaving ? ' disabled' : ''}>↓</button>`,
+        ].join('')
+      : '';
+    const engLabel = backendShortLabel(rule.backend, t);
+
+    return [
+      `<div class="${itemCls}" draggable="${canDrag && !state.respSaving ? 'true' : 'false'}" data-drag-rule-id="${esc(rule.id)}" data-drag-group="${esc(gId)}" data-testid="resp-rule-${esc(rule.id)}">`,
+      `  <span class="lane-grip" aria-hidden="true">${GRIP_SVG}</span>`,
+      rankHtml ? `  ${rankHtml}` : '',
+      `  ${wrappedToggle}`,
+      `  <button type="button" class="lane-item-btn" data-action="resp-edit-rule" data-rule-id="${esc(rule.id)}"${state.respSaving ? ' disabled' : ''}>`,
+      `    <span class="fb-member-route"><span class="conc-dot ${routeDotClass(rule)}" aria-hidden="true"></span><span class="lane-item-name ellipsis">${esc(engLabel)}</span></span>`,
+      chainBadgeHtml ? `    ${chainBadgeHtml}` : '',
+      metaText ? `    <span class="lane-item-meta ellipsis">${esc(metaText)}</span>` : '',
+      '  </button>',
+      (moveBtns || delHtml) ? `  <div class="lane-item-acts">${moveBtns}${delHtml}</div>` : '',
+      '</div>',
+    ].filter(Boolean).join('\n');
+  }
+
+  const makeGroupBtn = mode === 'standalone'
+    ? `<button type="button" class="quiet-btn fb-backup-btn" data-action="resp-make-group" data-rule-id="${esc(rule.id)}" data-testid="resp-make-group-${esc(rule.id)}"${state.respSaving ? ' disabled' : ''}>${esc(t('respMakeGroupBtn'))}</button>`
+    : '';
+
   return [
-    `<div class="${itemCls}" draggable="${canDrag && !state.respSaving ? 'true' : 'false'}" data-drag-rule-id="${esc(rule.id)}" data-testid="resp-rule-${esc(rule.id)}">`,
-    `  <span class="lane-grip" aria-hidden="true">${GRIP_SVG}</span>`,
+    `<div class="${itemCls}" data-testid="resp-rule-${esc(rule.id)}">`,
     `  ${wrappedToggle}`,
     `  <button type="button" class="lane-item-btn" data-action="resp-edit-rule" data-rule-id="${esc(rule.id)}"${state.respSaving ? ' disabled' : ''}>`,
-    `    <span class="ellipsis lane-item-name">${esc(rule.name)}</span>`,
+    `    <span class="fb-member-route">${rule.owner === 'subagent' ? `<span class="conc-dot ${routeDotClass(rule)}" aria-hidden="true"></span>` : ''}<span class="ellipsis lane-item-name">${esc(rule.name)}</span></span>`,
     chainBadgeHtml,
-    metaText ? `    <span class="lane-item-meta ellipsis">${esc(metaText)}</span>` : '',
+    metaText ? `    <span class="lane-item-meta ellipsis">${esc(rule.owner === 'subagent' ? `${backendShortLabel(rule.backend, t)} · ${metaText}` : metaText)}</span>` : '',
     '  </button>',
-    promoteBtnHtml ? `  ${promoteBtnHtml}` : '',
-    delHtml ? `  ${delHtml}` : '',
+    (makeGroupBtn || delHtml) ? `  <div class="lane-item-acts">${makeGroupBtn}${delHtml}</div>` : '',
     '</div>',
   ].filter(Boolean).join('\n');
 }
@@ -976,17 +1158,14 @@ export function renderRolesPane(state: AppState, t: Translator): string {
   const slots = collectNestedTreeSlots(state, rules);
 
   const agyRules = rules.filter((r) => r.owner === 'antigravity');
-  const codexRules = rules.filter((r) => r.owner === 'subagent' && r.backend === 'codex');
-  const dshRules = rules.filter((r) => r.owner === 'subagent' && r.backend === 'dsh');
-  const autoRules = rules.filter((r) => r.owner === 'subagent' && r.backend !== 'codex' && r.backend !== 'dsh');
 
   const enabledAgyCount = agyRules.filter((r) => r.enabled).length;
   const laneGuards: LaneGuardInfo = { agyTotal: agyRules.length, enabledAgyCount };
 
+  const usagePriority: UsagePriority = wb.viewingPriority;
   const liveAvail = resolveLiveEngineAvailability(state);
   const autoSubstitute = cfg.auto_substitute !== false;
-  const chainStates = computeRuleChainStates(rules, { ...liveAvail, autoSubstitute });
-  const fallbackMode = detectFallbackPrimaryMode(rules);
+  const chainStates = computeRuleChainStates(rules, { ...liveAvail, autoSubstitute, usagePriority });
   const liveStatusTags: string[] = [];
   if (!liveAvail.codexAvailable) {
     liveStatusTags.push(liveAvail.codexReason === 'quota' ? t('respLiveCodexQuota') : t('respLiveCodexOff'));
@@ -994,39 +1173,20 @@ export function renderRolesPane(state: AppState, t: Translator): string {
   if (!liveAvail.dshAvailable) {
     liveStatusTags.push(t('respLiveDshOff'));
   }
-  const fallbackDescText = fallbackMode === 'substitute'
-    ? t('respFallbackDescSub')
-    : fallbackMode === 'mixed'
-      ? t('respFallbackDescMixed')
-      : t('respFallbackDescCodex');
 
   const fallbackBoxHtml = [
     '<div class="resp-engine-box" data-testid="resp-fallback-box">',
-    fallbackMode !== 'none' ? [
-      '  <div class="usage-priority-head">',
-      `    <span class="usage-priority-lbl">${esc(t('respFallbackOrderLbl'))}</span>`,
-      liveStatusTags.length ? `    <span class="lane-status-pill is-paused">${esc(liveStatusTags.join(' · '))}</span>` : '',
-      '  </div>',
-      '  <div class="seg seg-2" role="group">',
-      `    <button type="button" class="seg-btn" data-action="resp-fallback-order" data-mode="codex" data-testid="fallback-order-codex" aria-selected="${fallbackMode === 'codex'}"${state.respSaving ? ' disabled' : ''}>${esc(t('respFallbackCodex'))}</button>`,
-      `    <button type="button" class="seg-btn" data-action="resp-fallback-order" data-mode="substitute" data-testid="fallback-order-substitute" aria-selected="${fallbackMode === 'substitute'}"${state.respSaving ? ' disabled' : ''}>${esc(t('respFallbackSub'))}</button>`,
-      '  </div>',
-      `  <p class="usage-priority-desc">${esc(fallbackDescText)}</p>`,
-    ].filter(Boolean).join('\n') : (
-      liveStatusTags.length
-        ? `  <div class="usage-priority-head"><span class="lane-status-pill is-paused">${esc(liveStatusTags.join(' · '))}</span></div>`
-        : ''
-    ),
-    `  <div class="resp-auto-sub-row${fallbackMode !== 'none' || liveStatusTags.length ? ' has-sep' : ''}">`,
-    `    <span class="resp-auto-sub-lbl">${esc(t('respAutoSubLbl'))}</span>`,
+    '  <div class="resp-auto-sub-row">',
+    '    <div class="resp-auto-sub-meta">',
+    `      <span class="resp-auto-sub-lbl">${esc(t('respAutoSubLbl'))}</span>`,
+    liveStatusTags.length ? `      <span class="lane-status-pill is-paused">${esc(liveStatusTags.join(' · '))}</span>` : '',
+    '    </div>',
     `    <button type="button" class="wake-toggle" role="switch" aria-checked="${autoSubstitute}" data-action="resp-auto-substitute" data-testid="resp-auto-substitute-toggle"${state.respSaving ? ' disabled' : ''}>`,
     '      <span class="switch-track" aria-hidden="true"></span>',
     '    </button>',
     '  </div>',
     '</div>',
   ].filter(Boolean).join('\n');
-
-  const usagePriority: UsagePriority = wb.viewingPriority;
   const resetCreditCount = state.quota?.reset_credits?.available_count ?? 0;
   const hasCodexReset = resetCreditCount > 0;
   const priorityOpts: Array<{ id: UsagePriority; label: string; desc: string }> = [
@@ -1153,15 +1313,60 @@ export function renderRolesPane(state: AppState, t: Translator): string {
     '</div>',
   ].filter(Boolean).join('\n');
 
-  const renderFlatBranch = (targetStr: string, list: ResponsibilityRule[], emptyHint: string) => {
-    const adding = state.respQuickAddTarget === targetStr;
+  const groupedBuckets = new Map<string, ResponsibilityRule[]>();
+  const standaloneRules: ResponsibilityRule[] = [];
+  for (const r of rules) {
+    if (r.owner === 'antigravity') continue;
+    const g = r.exclusive_group?.trim() || '';
+    if (g) {
+      const list = groupedBuckets.get(g) || [];
+      list.push(r);
+      groupedBuckets.set(g, list);
+    } else {
+      standaloneRules.push(r);
+    }
+  }
+  const newRuleDraft = state.respIsNewRule && state.respEditingRule ? state.respEditingRule : null;
+  if (newRuleDraft && newRuleDraft.owner === 'subagent' && newRuleDraft.exclusive_group?.trim()) {
+    const g = newRuleDraft.exclusive_group.trim();
+    if (!groupedBuckets.has(g)) groupedBuckets.set(g, []);
+  }
+
+  const groupCardsHtml = [...groupedBuckets.entries()].map(([g, list]) => {
+    const title = list[0]?.name || newRuleDraft?.name || formatGroupLabel(g, t);
+    const shortTag = formatGroupLabel(g, t);
+    const showTag = shortTag && shortTag !== title;
+    const addingInGroup = Boolean(newRuleDraft && (newRuleDraft.exclusive_group?.trim() || '') === g);
+    const membersHtml = list.map((r, idx) => renderLaneItem(r, slots, state, t, laneGuards, chainStates, {
+      mode: 'group',
+      groupId: g,
+      groupIndex: idx,
+      groupLen: list.length,
+    })).join('\n');
     return [
-      adding ? renderQuickForm(targetStr, t) : '',
-      list.length > 0
-        ? `<div class="lane-items">${list.map((r) => renderLaneItem(r, slots, state, t, laneGuards, chainStates)).join('\n')}</div>`
-        : (!adding ? `<div class="lane-empty">${esc(emptyHint)}</div>` : ''),
+      `    <section class="lane-sec fb-group-card" data-group-card="${esc(g)}" data-testid="resp-group-${esc(g)}">`,
+      '      <header class="lane-head fb-group-head">',
+      '        <div class="lane-title-wrap">',
+      `          <span class="fb-group-ico" aria-hidden="true">${SWAP_SVG}</span>`,
+      `          <span class="lane-title ellipsis">${esc(title)}</span>`,
+      showTag ? `          <span class="subagent-role-pill">${esc(shortTag)}</span>` : '',
+      '        </div>',
+      `        <button type="button" class="quiet-btn lane-add-btn" data-action="resp-add-backup" data-group-id="${esc(g)}" data-testid="resp-add-backup-${esc(g)}"${state.respSaving ? ' disabled' : ''}>${esc(t('respAddBackupBtn'))}</button>`,
+      '      </header>',
+      list.length > 0 ? `      <div class="lane-items fb-group-items">${membersHtml}</div>` : '',
+      addingInGroup && newRuleDraft ? `      <div class="fb-group-editor">${renderRuleEditor(newRuleDraft, slots, state, t, false)}</div>` : '',
+      '    </section>',
     ].filter(Boolean).join('\n');
-  };
+  }).join('\n');
+
+  const addingAgy = state.respQuickAddTarget === 'antigravity';
+  const addingStandalone = state.respQuickAddTarget === 'subagent|dsh||' || state.respQuickAddTarget === 'subagent|codex||' || state.respQuickAddTarget === 'subagent|auto||';
+  const newStandaloneEditor = newRuleDraft && !newRuleDraft.exclusive_group?.trim() && newRuleDraft.owner === 'subagent'
+    ? renderRuleEditor(newRuleDraft, slots, state, t, false)
+    : '';
+  const newAgyEditor = newRuleDraft && newRuleDraft.owner === 'antigravity'
+    ? renderRuleEditor(newRuleDraft, slots, state, t, false)
+    : '';
 
   return [
     '<section class="pane-sec" data-testid="roles-pane">',
@@ -1173,8 +1378,7 @@ export function renderRolesPane(state: AppState, t: Translator): string {
     fallbackBoxHtml,
     priorityBarHtml,
     '  <div class="lane-board" data-testid="resp-rules-list">',
-    // 1. Main Assistant
-    `    <section class="lane-sec" data-drop-target="antigravity" data-testid="lane-antigravity">`,
+    '    <section class="lane-sec" data-testid="lane-antigravity">',
     '      <header class="lane-head">',
     '        <div class="lane-title-wrap">',
     '          <span class="conc-dot is-agy" aria-hidden="true"></span>',
@@ -1183,43 +1387,27 @@ export function renderRolesPane(state: AppState, t: Translator): string {
     '        </div>',
     `        <button type="button" class="quiet-btn lane-add-btn" data-action="lane-add" data-target="antigravity" data-testid="lane-add-antigravity"${state.respSaving ? ' disabled' : ''}>${esc(t('laneAddBtn'))}</button>`,
     '      </header>',
-    renderFlatBranch('antigravity', agyRules, t('laneEmptyHint')),
+    addingAgy ? renderQuickForm('antigravity', t) : '',
+    newAgyEditor,
+    agyRules.length > 0
+      ? `<div class="lane-items">${agyRules.map((r) => renderLaneItem(r, slots, state, t, laneGuards, chainStates, { mode: 'main' })).join('\n')}</div>`
+      : (!addingAgy && !newAgyEditor ? `<div class="lane-empty">${esc(t('laneEmptyHint'))}</div>` : ''),
     '    </section>',
-    // 2. Codex (Scheme A: engine group + clickable model pills, zero empty model rows)
-    `    <section class="lane-sec" data-drop-target="subagent|codex||" data-testid="lane-codex">`,
-    '      <header class="lane-head">',
-    '        <div class="lane-title-wrap">',
-    '          <span class="conc-dot is-codex" aria-hidden="true"></span>',
-    `          <span class="lane-title">${esc(t('laneCodexTitle'))}</span>`,
-    `          <span class="lane-count num">${codexRules.length}</span>`,
-    '        </div>',
-    `        <button type="button" class="quiet-btn lane-add-btn" data-action="lane-add" data-target="subagent|codex||" data-testid="lane-add-codex"${state.respSaving ? ' disabled' : ''}>${esc(t('laneAddBtn'))}</button>`,
-    '      </header>',
-    renderFlatBranch('subagent|codex||', codexRules, t('laneEmptyHint')),
-    '    </section>',
-    // 3. DSH (Scheme A: engine group + clickable model pills, zero empty model rows)
-    `    <section class="lane-sec" data-drop-target="subagent|dsh||" data-testid="lane-dsh">`,
+    groupCardsHtml,
+    '    <section class="lane-sec" data-testid="lane-standalone">',
     '      <header class="lane-head">',
     '        <div class="lane-title-wrap">',
     '          <span class="conc-dot is-dsh" aria-hidden="true"></span>',
-    `          <span class="lane-title">${esc(t('laneDshTitle'))}</span>`,
-    `          <span class="lane-count num">${dshRules.length}</span>`,
+    `          <span class="lane-title">${esc(t('respStandaloneTitle'))}</span>`,
+    `          <span class="lane-count num">${standaloneRules.length}</span>`,
     '        </div>',
-    `        <button type="button" class="quiet-btn lane-add-btn" data-action="lane-add" data-target="subagent|dsh||" data-testid="lane-add-dsh"${state.respSaving ? ' disabled' : ''}>${esc(t('laneAddBtn'))}</button>`,
+    `        <button type="button" class="quiet-btn lane-add-btn" data-action="lane-add" data-target="subagent|dsh||" data-testid="lane-add-standalone"${state.respSaving ? ' disabled' : ''}>${esc(t('laneAddBtn'))}</button>`,
     '      </header>',
-    renderFlatBranch('subagent|dsh||', dshRules, t('laneEmptyHint')),
-    '    </section>',
-    // 4. Auto Dispatch
-    `    <section class="lane-sec" data-drop-target="subagent|auto||" data-testid="lane-auto">`,
-    '      <header class="lane-head">',
-    '        <div class="lane-title-wrap">',
-    '          <span class="conc-dot is-auto" aria-hidden="true"></span>',
-    `          <span class="lane-title">${esc(t('laneAutoTitle'))}</span>`,
-    `          <span class="lane-count num">${autoRules.length}</span>`,
-    '        </div>',
-    `        <button type="button" class="quiet-btn lane-add-btn" data-action="lane-add" data-target="subagent|auto||" data-testid="lane-add-auto"${state.respSaving ? ' disabled' : ''}>${esc(t('laneAddBtn'))}</button>`,
-    '      </header>',
-    renderFlatBranch('subagent|auto||', autoRules, t('laneEmptyHint')),
+    addingStandalone ? renderQuickForm(state.respQuickAddTarget, t) : '',
+    newStandaloneEditor,
+    standaloneRules.length > 0
+      ? `<div class="lane-items">${standaloneRules.map((r) => renderLaneItem(r, slots, state, t, laneGuards, chainStates, { mode: 'standalone' })).join('\n')}</div>`
+      : (!addingStandalone && !newStandaloneEditor ? `<div class="lane-empty">${esc(t('laneEmptyHint'))}</div>` : ''),
     '    </section>',
     '  </div>',
     '</section>',

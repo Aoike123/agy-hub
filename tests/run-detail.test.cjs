@@ -384,15 +384,15 @@ test('planCrossEngineTransfer detects non-portable options and renders migration
       updated_at: '2026-12-03T00:00:00Z',
     },
   }, t);
-  const dshSection = rolesHtml.slice(rolesHtml.indexOf('data-testid="lane-dsh"'), rolesHtml.indexOf('data-testid="lane-auto"'));
-  assert.match(dshSection, /class="lane-editor is-migrating"/);
-  assert.match(dshSection, /data-testid="resp-migration-banner"/);
-  assert.match(dshSection, /data-testid="resp-model-repick-badge"/);
-  assert.match(dshSection, /class="lane-editor-route-pill is-migration-attention"/);
-  assert.match(dshSection, /DSH 权限模式/);
-  assert.match(dshSection, /data-testid="resp-effort-warn"/);
-  assert.match(dshSection, /data-effort="max"[^>]*data-testid="resp-effort-fix"/);
-  assert.match(dshSection, /data-action="edit-rule-effort" data-effort="ultra"[^>]*data-unsupported="true"/);
+  const standaloneSection = rolesHtml.slice(rolesHtml.indexOf('data-testid="lane-standalone"'));
+  assert.match(standaloneSection, /class="lane-editor is-migrating"/);
+  assert.match(standaloneSection, /data-testid="resp-migration-banner"/);
+  assert.match(standaloneSection, /data-testid="resp-model-repick-badge"/);
+  assert.match(standaloneSection, /class="lane-editor-route-pill is-migration-attention"/);
+  assert.match(standaloneSection, /DSH 权限模式/);
+  assert.match(standaloneSection, /data-testid="resp-effort-warn"/);
+  assert.match(standaloneSection, /data-effort="max"[^>]*data-testid="resp-effort-fix"/);
+  assert.match(standaloneSection, /data-action="edit-rule-effort" data-effort="ultra"[^>]*data-unsupported="true"/);
 
   // DSH (step-5 + max) -> Codex Sol should report effort downgrade without model reset
   const dshMaxRule = { ...codexUltraRule, backend: 'dsh', gateway_id: 'wb', model: 'step-5', reasoning_effort: 'max' };
@@ -1399,21 +1399,65 @@ test('fallback chain helpers, DSH effort filtering, and legacy main-dsh renderin
       updated_at: '',
     },
   };
+  const { reorderRuleInGroup, moveRuleInGroup } = await import('../sidecars/agy-hub/dist/web/views/responsibilities.js');
   const normalRolesHtml = renderRolesPane(baseRolesState, t);
   assert.match(normalRolesHtml, /data-testid="resp-preset-flagship"/);
   assert.match(normalRolesHtml, /data-testid="resp-preset-balanced"/);
   assert.match(normalRolesHtml, /data-testid="resp-preset-budget"/);
   assert.doesNotMatch(normalRolesHtml, /data-testid="resp-preset-main-dsh"/);
-  assert.match(normalRolesHtml, /data-testid="fallback-order-codex" aria-selected="true"/);
+  assert.doesNotMatch(normalRolesHtml, /fallback-order-codex|fallback-order-substitute/);
   assert.match(normalRolesHtml, /aria-checked="true"[^>]*data-testid="resp-auto-substitute-toggle"/);
-  assert.match(normalRolesHtml, /data-testid="resp-promote-hard-fix-kimi"/);
+  assert.match(normalRolesHtml, /data-testid="resp-group-hard"/);
+  assert.match(normalRolesHtml, /data-testid="lane-standalone"/);
+  assert.match(normalRolesHtml, /data-testid="resp-rank-hard-fix"[^>]*>#1 首选</);
+  assert.match(normalRolesHtml, /data-testid="resp-rank-hard-fix-kimi"[^>]*>#2 备选</);
+
+  const twoGroupRules = [
+    ...rules,
+    { ...hardCodex, id: 'code-review', exclusive_group: 'review', priority: 30, sandbox: 'read-only' },
+    { ...hardKimi, id: 'code-review-m4', exclusive_group: 'review', priority: 31, sandbox: 'read-only' },
+  ];
+  const reorderedRules = reorderRuleInGroup(twoGroupRules, 'hard-fix-kimi', 'hard-fix', 'before');
+  assert.deepEqual(
+    reorderedRules.filter((r) => r.exclusive_group === 'hard').map((r) => [r.id, r.priority]),
+    [['hard-fix-kimi', 20], ['hard-fix', 21]],
+  );
+  assert.deepEqual(
+    reorderedRules.filter((r) => r.exclusive_group === 'review').map((r) => [r.id, r.priority]),
+    [['code-review', 30], ['code-review-m4', 31]],
+  );
+  const movedBack = moveRuleInGroup(reorderedRules, 'hard-fix', -1);
+  assert.deepEqual(
+    movedBack.filter((r) => r.exclusive_group === 'hard').map((r) => r.id),
+    ['hard-fix', 'hard-fix-kimi'],
+  );
+
+  const dshAllInHtml = renderRolesPane({
+    ...baseRolesState,
+    responsibilities: { ...baseRolesState.responsibilities, usage_priority: 'dsh' },
+  }, t);
+  assert.match(dshAllInHtml, /data-testid="resp-rank-hard-fix"[^>]*>#1 首选</);
+  assert.match(dshAllInHtml, /data-testid="resp-priority-hard-fix-kimi"[^>]*>⚡ 全力 DSH</);
+
+  const codexAllInHtml = renderRolesPane({
+    ...baseRolesState,
+    responsibilities: {
+      ...baseRolesState.responsibilities,
+      usage_priority: 'codex',
+      rules: [
+        ...rules,
+        { id: 'research-dsh', name: '大仓只读调研', enabled: true, priority: 40, match_description: '扫库', path_globs: [], owner: 'subagent', backend: 'dsh', gateway_id: '', model: 'deepseek-v4.1-flash', reasoning_effort: 'high', sandbox: 'read-only', strict_guard: false, notes: '' },
+      ],
+    },
+  }, t);
+  assert.match(codexAllInHtml, /data-testid="resp-rerouted-research-dsh"[^>]*>↪ 临时走 Codex · 自动</);
 
   const pausedRolesHtml = renderRolesPane({
     ...baseRolesState,
     respCodexAvailable: false,
     respCodexUnavailableReason: 'quota',
   }, t);
-  assert.match(pausedRolesHtml, /class="lane-item is-unavailable"[^>]*data-testid="resp-rule-hard-fix"/);
+  assert.match(pausedRolesHtml, /class="[^"]*\bis-unavailable\b[^"]*"[^>]*data-testid="resp-rule-hard-fix"/);
   assert.match(pausedRolesHtml, /data-testid="resp-paused-hard-fix"[^>]*>[^<]*额度用尽/);
   assert.match(pausedRolesHtml, /data-testid="resp-promoted-hard-fix-kimi"/);
 

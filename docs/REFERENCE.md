@@ -3,7 +3,8 @@
 <p>
   <a href="../README.md">← 返回首页</a> ·
   <a href="README_EN.md">English README</a> ·
-  <a href="WORKFLOWS.md">实用玩法</a>
+  <a href="WORKFLOWS.md">实用玩法</a> ·
+  <a href="../skills/agy-hub/references/responsibility-groups.md">职责配置组指南</a>
 </p>
 
 > **读者说明**：如果你只是日常使用 Agy Hub，直接通过侧边栏「配置」和「引擎」页面可视化操作即可；本页主要面向需要深度定制环境变量、排障或参与本地开发构建的进阶用户与开发者（对应 **`v1.4.0`**）。

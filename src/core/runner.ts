@@ -331,18 +331,24 @@ export function prepareRunSetup(
   const codexAvailable = config.engine_enabled?.codex !== false && !readQuotaGuard(dataDir);
   const dshAvailable = config.engine_enabled?.dsh !== false;
   const availability = { codexAvailable, dshAvailable };
-  const { rules } = resolveEffectiveRules(scope.responsibilities, availability);
+  const { rules, substituted, prioritySelected } = resolveEffectiveRules(scope.responsibilities, availability);
   const respConfig = { ...scope.responsibilities, rules };
   let responsibility = req.responsibility_id
     ? findResponsibilityRule(respConfig, req.responsibility_id)
     : undefined;
   if (!responsibility && req.responsibility_id) {
     const rawRule = findResponsibilityRule(scope.responsibilities, req.responsibility_id);
-    if (rawRule && !isRuleEngineAvailable(rawRule, availability)) {
+    if (rawRule?.exclusive_group) {
+      const winner = respConfig.rules.find(rule => rule.enabled && rule.exclusive_group === rawRule.exclusive_group);
+      if (winner && (prioritySelected.includes(winner.id) || substituted.includes(winner.id))) {
+        responsibility = winner;
+      }
+    }
+    if (!responsibility && rawRule && !isRuleEngineAvailable(rawRule, availability)) {
       const engine = rawRule.backend === 'codex' ? 'Codex' : rawRule.backend === 'dsh' ? 'DSH' : '引擎';
       throw new Error(`${engine} 暂不可用，职责 "${req.responsibility_id}" 已暂停派发。`);
     }
-    responsibility = rawRule;
+    responsibility ??= rawRule;
   }
 
   const availableBackends = new Set<BackendId>();
@@ -353,25 +359,11 @@ export function prepareRunSetup(
   const usagePriority = respConfig.usage_priority || 'matrix';
   let prioritizedBackend: string | undefined = req.backend;
   let effectiveResponsibility = responsibility;
-  if (!hasExplicitTarget) {
-    if (
-      usagePriority === 'codex'
-      && availableBackends.has('codex')
-      && config.engine_enabled?.codex !== false
-    ) {
-      prioritizedBackend = 'codex';
-      if (effectiveResponsibility && effectiveResponsibility.backend === 'dsh') {
-        effectiveResponsibility = { ...effectiveResponsibility, backend: 'codex', gateway_id: '', model: '' };
-      }
-    } else if (
-      usagePriority === 'dsh'
-      && availableBackends.has('dsh')
-      && config.engine_enabled?.dsh !== false
-    ) {
-      prioritizedBackend = 'dsh';
-      if (effectiveResponsibility && effectiveResponsibility.backend === 'codex') {
-        effectiveResponsibility = { ...effectiveResponsibility, backend: 'dsh', gateway_id: '', model: '' };
-      }
+  if (!hasExplicitTarget && (usagePriority === 'codex' || usagePriority === 'dsh')
+    && availableBackends.has(usagePriority) && config.engine_enabled?.[usagePriority] !== false) {
+    prioritizedBackend = usagePriority;
+    if (effectiveResponsibility?.owner === 'subagent' && effectiveResponsibility.backend !== usagePriority) {
+      effectiveResponsibility = { ...effectiveResponsibility, backend: usagePriority, gateway_id: '', model: '', reasoning_effort: '' };
     }
   }
 

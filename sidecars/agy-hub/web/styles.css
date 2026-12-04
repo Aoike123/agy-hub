@@ -5089,6 +5089,13 @@ select, option {
   justify-content: space-between;
   gap: 8px;
 }
+.resp-auto-sub-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
 .resp-auto-sub-row.has-sep {
   margin-top: 8px;
   padding-top: 8px;
@@ -5151,6 +5158,79 @@ select, option {
   border-radius: 7px;
   border: 1px solid transparent;
   transition: border-color .14s var(--ease), background .14s var(--ease);
+}
+.fb-group-card {
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--surface) 74%, var(--raise));
+}
+.fb-group-head {
+  padding-bottom: 6px;
+}
+.fb-group-ico {
+  display: inline-flex;
+  align-items: center;
+  color: var(--accent);
+  flex: none;
+}
+.fb-group-items {
+  margin-left: 0;
+  padding-left: 0;
+  border-left: 0;
+}
+.fb-group-editor {
+  margin-top: 6px;
+}
+.fb-rank-pill {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--dim);
+  font-size: var(--fs-micro);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.35;
+}
+.fb-rank-pill.is-first {
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--line));
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+  font-weight: 500;
+}
+.fb-member-route {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.lane-item.is-priority-hit {
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
+}
+.lane-item.is-drop-before {
+  box-shadow: inset 0 2px 0 0 var(--accent);
+}
+.lane-item.is-drop-after {
+  box-shadow: inset 0 -2px 0 0 var(--accent);
+}
+.fb-move-btn,
+.fb-backup-btn {
+  padding: 1px 5px;
+  font-size: var(--fs-micro);
+  line-height: 1.25;
+  opacity: 0;
+  transition: opacity .12s var(--ease);
+}
+.lane-item:hover .fb-move-btn,
+.lane-item:focus-within .fb-move-btn,
+.lane-item:hover .fb-backup-btn,
+.lane-item:focus-within .fb-backup-btn {
+  opacity: 1;
+}
+.fb-move-btn:disabled {
+  opacity: 0 !important;
+  pointer-events: none;
 }
 .lane-sec.is-drag-over,
 .tree-branch.is-drag-over {
@@ -5303,6 +5383,17 @@ select, option {
   border: 1px solid color-mix(in srgb, var(--ok) 36%, transparent);
   background: color-mix(in srgb, var(--ok) 14%, transparent);
   color: var(--ok);
+}
+.lane-status-pill.is-priority {
+  border: 1px solid color-mix(in srgb, var(--accent) 42%, transparent);
+  background: color-mix(in srgb, var(--accent) 13%, transparent);
+  color: var(--accent);
+  font-weight: 500;
+}
+.lane-status-pill.is-rerouted {
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  color: var(--fg);
 }
 .lane-promote-btn {
   flex: none;

@@ -84,7 +84,9 @@ test('legacy presets resolve through the scoped model pool and dispatch the disc
   writeFileSync(join(dataDir, 'config.json'), JSON.stringify({ engine_enabled: { codex: false } }));
   const setup = prepareRunSetup({ cd: dataDir, responsibility_id: 'hard-fix-kimi' }, { dataDir, pluginRoot: dataDir });
   assert.deepEqual([setup.backend, setup.gateway.id, setup.effectiveModel, setup.effectiveEffort], ['dsh', 'gw', 'kimi-k3.1-pro', 'high']);
-  assert.throws(() => prepareRunSetup({ cd: dataDir, responsibility_id: 'hard-fix' }, { dataDir, pluginRoot: dataDir }), /hard-fix.*暂停派发/);
+  const redirected = prepareRunSetup({ cd: dataDir, responsibility_id: 'hard-fix' }, { dataDir, pluginRoot: dataDir });
+  assert.deepEqual([redirected.backend, redirected.gateway.id, redirected.effectiveModel, redirected.effectiveEffort],
+    ['dsh', 'gw', 'kimi-k3.1-pro', 'high']);
   const standby = () => prepareRunSetup({ cd: dataDir, responsibility_id: 'hard-fix-kimi' }, { dataDir, pluginRoot: dataDir });
   writeFileSync(join(dataDir, 'config.json'), JSON.stringify({ engine_enabled: { dsh: false } }));
   assert.throws(standby, /DSH 暂不可用，职责 "hard-fix-kimi" 已暂停派发/);
@@ -102,7 +104,8 @@ test('scoped DSH priority can use an available standby and resets when DSH is di
   assert.equal(resolve().usage_priority, 'dsh');
   const online = compileScopedInjectionMessage(resolve(), dataDir).text;
   assert.match(online, /Usage Priority Override: DSH/);
-  assert.doesNotMatch(online, /\| `hard-fix-kimi`/);
+  assert.match(online, /\| `hard-fix-kimi`/);
+  assert.doesNotMatch(online, /\| `hard-fix` \|/);
   writeFileSync(join(dataDir, 'config.json'), JSON.stringify({ engine_enabled: { dsh: false } }));
   assert.equal(resolve().usage_priority, 'matrix');
   assert.match(compileScopedInjectionMessage(resolve(), dataDir).text, /DSH 暂不可用/);
