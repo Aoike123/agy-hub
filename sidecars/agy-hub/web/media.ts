@@ -11,7 +11,7 @@ export const ALLOWED_CLIENT_IMAGE_TYPES = new Set([
 ]);
 
 export interface CachedLocalImage {
-  status: 'loaded' | 'error';
+  status: 'loaded' | 'cleaned' | 'error';
   dataUrl?: string;
   mime?: string;
   bytes?: number;
@@ -78,8 +78,17 @@ function applyResolvedImageToElement(el: HTMLElement, entry: CachedLocalImage, r
   if (entry.status === 'loaded' && entry.dataUrl) {
     el.setAttribute('data-img-state', 'loaded');
     const resolvedPath = entry.path || rawSrc;
-    const imgCls = variant === 'thumb' ? 'media-thumb-img' : 'md-img';
+    const imgCls = variant === 'browser'
+      ? 'browser-vp-img'
+      : (variant === 'thumb' ? 'media-thumb-img' : 'md-img');
     el.innerHTML = `<img class="${imgCls}" src="${esc(entry.dataUrl)}" alt="${esc(alt)}" loading="lazy" data-action="open-lightbox" data-img-src="${esc(entry.dataUrl)}" data-img-alt="${esc(alt)}" data-img-path="${esc(resolvedPath)}" data-img-group="${esc(group)}">`;
+    return;
+  }
+
+  if (entry.status === 'cleaned') {
+    el.setAttribute('data-img-state', 'cleaned');
+    const cleanedLabel = el.getAttribute('data-img-cleaned-label') || 'Image cleaned up';
+    el.innerHTML = `<span class="media-img-cleaned${variant === 'browser' ? ' is-browser' : ''}" data-testid="media-img-cleaned" title="${esc(rawSrc)}">${esc(cleanedLabel)}</span>`;
     return;
   }
 
@@ -88,16 +97,23 @@ function applyResolvedImageToElement(el: HTMLElement, entry: CachedLocalImage, r
   el.innerHTML = `<span class="media-img-err" title="${esc(rawSrc)}">${esc(alt || label)}</span>`;
 }
 
-export function hydrateLocalImages(root: HTMLElement | null, errorLabel = 'Image unavailable'): void {
+export function hydrateLocalImages(
+  root: HTMLElement | null,
+  errorLabel = 'Image unavailable',
+  cleanedLabel = 'Image cleaned up',
+): void {
   if (!root || typeof root.querySelectorAll !== 'function') return;
   const targets = root.querySelectorAll<HTMLElement>('[data-local-img-src]');
   for (const el of targets) {
     const stateAttr = el.getAttribute('data-img-state');
-    if (stateAttr === 'loaded' || stateAttr === 'error') continue;
+    if (stateAttr === 'loaded' || stateAttr === 'cleaned' || stateAttr === 'error') continue;
     const rawSrc = el.getAttribute('data-local-img-src') || '';
     if (!rawSrc) continue;
     if (errorLabel && !el.getAttribute('data-img-err-label')) {
       el.setAttribute('data-img-err-label', errorLabel);
+    }
+    if (cleanedLabel && !el.getAttribute('data-img-cleaned-label')) {
+      el.setAttribute('data-img-cleaned-label', cleanedLabel);
     }
 
     const runCarrier = el.closest?.('[data-run-id]') as HTMLElement | null;
@@ -125,6 +141,12 @@ export function hydrateLocalImages(root: HTMLElement | null, errorLabel = 'Image
             bytes: res.bytes,
             path: res.path || rawSrc,
             name: res.name,
+          });
+        }
+        if (res?.error === 'not_found') {
+          return setCacheEntry(key, {
+            status: 'cleaned',
+            error: cleanedLabel,
           });
         }
         return setCacheEntry(key, {

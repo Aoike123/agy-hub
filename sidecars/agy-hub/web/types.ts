@@ -1130,6 +1130,8 @@ export interface AppState {
   directNote: string;
   directNoteErr: boolean;
   lightbox?: LightboxState;
+  browserCardFrames?: Record<string, number>;
+  browserCardCollapsed?: Set<string>;
   pendingApprovals?: PendingApproval[];
   approvalsDecidingIds?: Set<string>;
   toolSurfaceOpen?: boolean;

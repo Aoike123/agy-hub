@@ -63,6 +63,7 @@ import {
 import { normalizeWorkspaceList, resolveDefaultScope } from './scope.js';
 import {
   ALLOWED_CLIENT_IMAGE_TYPES,
+  getCachedLocalImage,
   hydrateLocalImages,
   MAX_CLIENT_IMAGE_BYTES,
   MAX_CLIENT_IMAGES,
@@ -431,6 +432,8 @@ async function boot(): Promise<void> {
     directImages: [],
     followupImages: [],
     lightbox: undefined,
+    browserCardFrames: {},
+    browserCardCollapsed: new Set<string>(),
     pendingApprovals: [],
     approvalsDecidingIds: new Set<string>(),
     wakeState: null,
@@ -1042,7 +1045,7 @@ async function boot(): Promise<void> {
       renderQuotaBanner();
       renderRespToast();
       renderLightbox();
-      hydrateLocalImages(root, t('imageLoadFailed'));
+      hydrateLocalImages(root, t('imageLoadFailed'), t('imageCleaned'));
       syncComposerHeight();
       updateLiveDurations();
       updateRelativeTimes();
@@ -1296,7 +1299,7 @@ async function boot(): Promise<void> {
     renderQuotaBanner();
     renderRespToast();
     renderLightbox();
-    hydrateLocalImages(root, t('imageLoadFailed'));
+    hydrateLocalImages(root, t('imageLoadFailed'), t('imageCleaned'));
     syncComposerHeight();
     syncDirectComposerHeight();
     updateLiveDurations();
@@ -3528,6 +3531,83 @@ async function boot(): Promise<void> {
         if (skey) {
           state.expandedShowAllSessions.add(skey);
           render();
+        }
+        return;
+      }
+
+      const browserFrameBtn = target.closest('[data-action="browser-card-frame"]') as HTMLElement | null;
+      if (browserFrameBtn) {
+        const cardKey = browserFrameBtn.dataset.browserCardKey || '';
+        const count = Number(browserFrameBtn.dataset.frameCount || '0');
+        const dir = Number(browserFrameBtn.dataset.dir || '1');
+        if (cardKey && count > 0) {
+          state.browserCardFrames ??= {};
+          const cur = typeof state.browserCardFrames[cardKey] === 'number'
+            ? state.browserCardFrames[cardKey]
+            : count - 1;
+          state.browserCardFrames[cardKey] = (cur + dir + count) % count;
+          render(true);
+        }
+        return;
+      }
+
+      const browserJumpBtn = target.closest('[data-action="browser-card-jump"]') as HTMLElement | null;
+      if (browserJumpBtn) {
+        const cardKey = browserJumpBtn.dataset.browserCardKey || '';
+        const nextIdx = Number(browserJumpBtn.dataset.frameIndex || '0');
+        if (cardKey && Number.isFinite(nextIdx)) {
+          state.browserCardFrames ??= {};
+          state.browserCardFrames[cardKey] = Math.max(0, nextIdx);
+          state.browserCardCollapsed?.delete(cardKey);
+          render(true);
+        }
+        return;
+      }
+
+      const browserToggleBtn = target.closest('[data-action="toggle-browser-viewport"]') as HTMLElement | null;
+      if (browserToggleBtn) {
+        const cardKey = browserToggleBtn.dataset.browserCardKey || '';
+        if (cardKey) {
+          if (!state.browserCardCollapsed) state.browserCardCollapsed = new Set<string>();
+          if (state.browserCardCollapsed.has(cardKey)) state.browserCardCollapsed.delete(cardKey);
+          else state.browserCardCollapsed.add(cardKey);
+          render(true);
+        }
+        return;
+      }
+
+      const openBrowserLbBtn = target.closest('[data-action="open-browser-lightbox"]') as HTMLElement | null;
+      if (openBrowserLbBtn) {
+        ev.preventDefault();
+        const runId = openBrowserLbBtn.dataset.runId || '';
+        const startIdx = Math.max(0, Number(openBrowserLbBtn.dataset.frameIndex || '0'));
+        let specs: Array<{ path?: string; alt?: string }> = [];
+        try {
+          const parsed = JSON.parse(openBrowserLbBtn.dataset.browserFrames || '[]');
+          if (Array.isArray(parsed)) specs = parsed;
+        } catch {
+          specs = [];
+        }
+        const items: LightboxItem[] = [];
+        let targetIdx = 0;
+        for (let i = 0; i < specs.length; i += 1) {
+          const sp = specs[i];
+          const rawPath = String(sp?.path || '').trim();
+          if (!rawPath) continue;
+          const isInline = /^https?:\/\//i.test(rawPath) || /^data:image\//i.test(rawPath);
+          const cached = !isInline ? getCachedLocalImage(runId, rawPath) : undefined;
+          const src = isInline ? rawPath : (cached?.status === 'loaded' ? (cached.dataUrl || '') : '');
+          if (!src) continue;
+          if (i <= startIdx) targetIdx = items.length;
+          items.push({
+            src,
+            alt: String(sp?.alt || 'screenshot'),
+            path: cached?.path || rawPath,
+          });
+        }
+        if (items.length > 0) {
+          state.lightbox = { items, index: Math.min(targetIdx, items.length - 1) };
+          render(true);
         }
         return;
       }

@@ -24,6 +24,7 @@ import {
   CROSS_SVG,
   EDIT_SVG,
   ERR_SVG,
+  EXPAND_SVG,
   FILE_SVG,
   FOLDER_SVG,
   GLOBE_SVG,
@@ -34,6 +35,7 @@ import {
   SHIELD_SVG,
   SPARK_SVG,
   STOP_SVG,
+  SUBAGENT_SVG,
   TERMINAL_SVG,
   TODO_SVG,
   WARN_SVG,
@@ -159,6 +161,9 @@ interface MergedCommandEvent {
   exit_code: number | null;
   duration_ms: number;
   images: StreamImageRef[];
+  agent_id?: string;
+  parent_agent_id?: string;
+  agent_title?: string;
 }
 
 type BlockDisplayItem =
@@ -233,6 +238,13 @@ function renderMediaThumbHtml(runId: string, img: StreamImageRef, group: string,
       '</div>',
     ].filter(Boolean).join('');
   }
+  if (cached?.status === 'cleaned') {
+    return [
+      `<div class="media-thumb is-cleaned" title="${esc(t('imageCleaned'))}" data-img-state="cleaned" data-testid="media-thumb-cleaned">`,
+      `  <span class="media-img-cleaned">${esc(t('imageCleaned'))}</span>`,
+      '</div>',
+    ].join('');
+  }
   if (cached?.status === 'error') {
     return [
       `<div class="media-thumb is-error" title="${esc(rawPath)}" data-img-state="error">`,
@@ -242,7 +254,7 @@ function renderMediaThumbHtml(runId: string, img: StreamImageRef, group: string,
   }
 
   return [
-    `<div class="media-thumb is-local" title="${esc(metaTitle)}" data-run-id="${esc(runId)}" data-local-img-src="${esc(rawPath)}" data-img-alt="${esc(alt)}" data-img-variant="thumb" data-img-group="${esc(group)}" data-img-err-label="${esc(t('imageLoadFailed'))}">`,
+    `<div class="media-thumb is-local" title="${esc(metaTitle)}" data-run-id="${esc(runId)}" data-local-img-src="${esc(rawPath)}" data-img-alt="${esc(alt)}" data-img-variant="thumb" data-img-group="${esc(group)}" data-img-err-label="${esc(t('imageLoadFailed'))}" data-img-cleaned-label="${esc(t('imageCleaned'))}">`,
     `  <span class="media-thumb-skel">${IMAGE_SVG}<span class="ellipsis">${esc(alt)}</span></span>`,
     meta ? `  <span class="media-thumb-meta">${esc(meta)}</span>` : '',
     '</div>',
@@ -604,6 +616,9 @@ function mergeBlockEvents(events: StreamEvent[]): BlockDisplayItem[] {
         exit_code: typeof ev.exit_code === 'number' ? ev.exit_code : null,
         duration_ms: typeof ev.duration_ms === 'number' ? ev.duration_ms : 0,
         images: dedupStreamImages([ev.images]),
+        ...(ev.agent_id ? { agent_id: ev.agent_id } : {}),
+        ...(ev.parent_agent_id ? { parent_agent_id: ev.parent_agent_id } : {}),
+        ...(ev.agent_title ? { agent_title: ev.agent_title } : {}),
       };
       out.push(entry);
       enqueuePending(entry);
@@ -619,6 +634,9 @@ function mergeBlockEvents(events: StreamEvent[]): BlockDisplayItem[] {
         if (ev.text) target.text = String(ev.text);
         if (typeof ev.exit_code === 'number') target.exit_code = ev.exit_code;
         if (typeof ev.duration_ms === 'number' && ev.duration_ms > 0) target.duration_ms = ev.duration_ms;
+        if (!target.agent_id && ev.agent_id) target.agent_id = ev.agent_id;
+        if (!target.parent_agent_id && ev.parent_agent_id) target.parent_agent_id = ev.parent_agent_id;
+        if (!target.agent_title && ev.agent_title) target.agent_title = ev.agent_title;
         if (Array.isArray(ev.images) && ev.images.length > 0) {
           target.images = dedupStreamImages([target.images, ev.images]);
         }
@@ -634,6 +652,9 @@ function mergeBlockEvents(events: StreamEvent[]): BlockDisplayItem[] {
           exit_code: typeof ev.exit_code === 'number' ? ev.exit_code : null,
           duration_ms: typeof ev.duration_ms === 'number' ? ev.duration_ms : 0,
           images: dedupStreamImages([ev.images]),
+          ...(ev.agent_id ? { agent_id: ev.agent_id } : {}),
+          ...(ev.parent_agent_id ? { parent_agent_id: ev.parent_agent_id } : {}),
+          ...(ev.agent_title ? { agent_title: ev.agent_title } : {}),
         });
       }
       continue;
@@ -840,6 +861,275 @@ function renderToolGroup(
   ].join('\n');
 }
 
+function extractBrowserUrl(group: MergedCommandEvent[]): string {
+  for (let i = group.length - 1; i >= 0; i -= 1) {
+    const src = `${group[i].command || ''} ${group[i].text || ''}`;
+    const m = /(https?:\/\/[^\s"'<>)]+|(?:localhost|127\.0\.0\.1):\d+[^\s"'<>)]*)/i.exec(src);
+    if (m) return m[1];
+  }
+  return '';
+}
+
+function renderBrowserViewportImageHtml(
+  runId: string,
+  img: StreamImageRef,
+  altLabel: string,
+  cardKey: string,
+  t: Translator,
+): string {
+  const rawPath = String(img.path || '').trim();
+  const alt = altLabel || img.name || 'screenshot';
+  const group = `browser:${cardKey}`;
+  const isInline = /^https?:\/\//i.test(rawPath) || /^data:image\//i.test(rawPath);
+  if (isInline) {
+    return `<img class="browser-vp-img" src="${esc(rawPath)}" alt="${esc(alt)}" loading="lazy" referrerpolicy="no-referrer" data-action="open-lightbox" data-img-src="${esc(rawPath)}" data-img-alt="${esc(alt)}" data-img-path="${esc(rawPath)}" data-img-group="${esc(group)}">`;
+  }
+  const cached = getCachedLocalImage(runId, rawPath);
+  if (cached?.status === 'loaded' && cached.dataUrl) {
+    return `<img class="browser-vp-img" src="${esc(cached.dataUrl)}" alt="${esc(alt)}" loading="lazy" data-action="open-lightbox" data-img-src="${esc(cached.dataUrl)}" data-img-alt="${esc(alt)}" data-img-path="${esc(cached.path || rawPath)}" data-img-group="${esc(group)}">`;
+  }
+  if (cached?.status === 'cleaned') {
+    return `<div class="media-img-cleaned is-browser" data-img-state="cleaned" data-testid="browser-vp-cleaned">${IMAGE_SVG}<span>${esc(t('screenshotCleaned'))}</span></div>`;
+  }
+  if (cached?.status === 'error') {
+    return `<div class="media-img-err is-browser" data-img-state="error">${esc(t('imageLoadFailed'))}</div>`;
+  }
+  return `<div class="browser-vp-stage" data-run-id="${esc(runId)}" data-local-img-src="${esc(rawPath)}" data-img-alt="${esc(alt)}" data-img-variant="browser" data-img-group="${esc(group)}" data-img-err-label="${esc(t('imageLoadFailed'))}" data-img-cleaned-label="${esc(t('screenshotCleaned'))}"><span class="browser-vp-skel">${IMAGE_SVG}<span>${esc(alt)}</span></span></div>`;
+}
+
+function renderBrowserCardHtml(
+  runId: string,
+  group: MergedCommandEvent[],
+  state: AppState,
+  t: Translator,
+  isRunning: boolean,
+): string {
+  const cardKey = `bc:${runId}:${group[0].seq}`;
+  const drawerKey = `bcd:${runId}:${group[0].seq}`;
+  const fullUrl = extractBrowserUrl(group);
+  const urlDisplay = fullUrl ? fullUrl.replace(/^https?:\/\//i, '') : t('toolCatBrowser');
+
+  const frames: Array<{ img: StreamImageRef; stepIdx: number; label: string; durMs: number }> = [];
+  const stepFrameIndex = new Map<number, number>();
+  let totalDur = 0;
+  let failedCount = 0;
+  let doneCount = 0;
+  let activeStepLabel = '';
+
+  const steps = group.map((item, idx) => {
+    const desc = describeToolEvent(item.command, item.title, t, item.tool);
+    if (item.duration_ms > 0) totalDur += item.duration_ms;
+    if (item.exit_code !== null) {
+      doneCount += 1;
+      if (item.exit_code !== 0) failedCount += 1;
+    } else if (!activeStepLabel) {
+      activeStepLabel = desc.label;
+    }
+    if (item.images.length > 0 && !stepFrameIndex.has(idx)) {
+      stepFrameIndex.set(idx, frames.length);
+    }
+    for (const img of item.images) {
+      frames.push({ img, stepIdx: idx, label: desc.label, durMs: item.duration_ms });
+    }
+    return { item, desc, idx };
+  });
+
+  const isCardActive = isRunning && doneCount < group.length;
+  const hasShots = frames.length > 0;
+  const storedIdx = state.browserCardFrames?.[cardKey];
+  const frameIdx = hasShots
+    ? Math.max(0, Math.min(typeof storedIdx === 'number' ? storedIdx : frames.length - 1, frames.length - 1))
+    : 0;
+  const vpCollapsed = Boolean(state.browserCardCollapsed?.has(cardKey));
+  const durStr = totalDur > 0 ? fmtDuration(totalDur, state.lang) : '';
+
+  const statusHtml = isCardActive
+    ? `<span class="browser-status-live"><span class="tool-run-dot" aria-hidden="true"></span><span>${esc(t('browserActive'))}</span></span>`
+    : failedCount > 0
+      ? `<span class="exit-pill is-err">${esc(t('toolGroupFailed', failedCount))}</span>`
+      : `<span class="browser-status-done">${CHECK_SVG}<span>${esc(t('browserStepsSummary', group.length, durStr))}</span></span>`;
+
+  const copyBtnHtml = fullUrl
+    ? `<button type="button" class="mini-copy-btn browser-url-copy" data-copy-text="${esc(fullUrl)}" data-copy-key="url:${esc(cardKey)}" data-copied="${state.copiedKey === `url:${cardKey}`}" title="${esc(t('copyCmd'))}" aria-label="${esc(t('copyCmd'))}">${COPY_SVG}</button>`
+    : '';
+
+  const frameSpecs = frames.map((f) => ({ path: f.img.path, alt: f.label }));
+  const mediaActsHtml = hasShots
+    ? [
+        `<button type="button" class="icon-btn browser-act-btn" data-action="open-browser-lightbox" data-browser-card-key="${esc(cardKey)}" data-run-id="${esc(runId)}" data-browser-frames="${esc(JSON.stringify(frameSpecs))}" data-frame-index="${frameIdx}" title="${esc(t('expandPrompt'))}" aria-label="${esc(t('expandPrompt'))}">${EXPAND_SVG}</button>`,
+        `<button type="button" class="icon-btn browser-act-btn${vpCollapsed ? ' is-collapsed' : ''}" data-action="toggle-browser-viewport" data-browser-card-key="${esc(cardKey)}" aria-expanded="${!vpCollapsed}" title="${esc(vpCollapsed ? t('browserViewportShow') : t('browserViewportHide'))}" aria-label="${esc(vpCollapsed ? t('browserViewportShow') : t('browserViewportHide'))}">${CHEV_SVG}</button>`,
+      ].join('')
+    : '';
+
+  const topHtml = [
+    '<div class="browser-card-top">',
+    isCardActive ? '  <div class="browser-card-progress" aria-hidden="true"><div class="browser-card-progress-bar"></div></div>' : '',
+    '  <div class="browser-card-dots" aria-hidden="true"><span></span><span></span><span></span></div>',
+    '  <div class="browser-url-pill">',
+    `    <span class="browser-url-main" title="${esc(fullUrl || urlDisplay)}">${GLOBE_SVG}<span class="mono ellipsis">${esc(urlDisplay)}</span></span>`,
+    copyBtnHtml ? `    ${copyBtnHtml}` : '',
+    '  </div>',
+    `  <div class="browser-card-acts">${statusHtml}${mediaActsHtml}</div>`,
+    '</div>',
+  ].filter(Boolean).join('\n');
+
+  const activeFrame = hasShots ? frames[frameIdx] : undefined;
+  const viewportHtml = (hasShots && !vpCollapsed && activeFrame)
+    ? [
+        `<div class="browser-card-viewport" data-run-id="${esc(runId)}" data-browser-live-slot="${esc(cardKey)}">`,
+        renderBrowserViewportImageHtml(runId, activeFrame.img, activeFrame.label, cardKey, t),
+        '  <div class="browser-vp-overlay">',
+        `    <span class="browser-vp-step mono ellipsis">${esc(activeFrame.label)}${activeFrame.durMs > 0 ? ` · ${esc(fmtDuration(activeFrame.durMs, state.lang))}` : ''}</span>`,
+        '    <div class="browser-vp-pager num">',
+        `      <button type="button" class="browser-pg-btn" data-action="browser-card-frame" data-browser-card-key="${esc(cardKey)}" data-frame-count="${frames.length}" data-dir="-1" aria-label="${esc(t('lightboxPrev'))}">‹</button>`,
+        `      <span data-testid="browser-card-counter">${frameIdx + 1}/${frames.length}</span>`,
+        `      <button type="button" class="browser-pg-btn" data-action="browser-card-frame" data-browser-card-key="${esc(cardKey)}" data-frame-count="${frames.length}" data-dir="1" aria-label="${esc(t('lightboxNext'))}">›</button>`,
+        '    </div>',
+        '  </div>',
+        '</div>',
+      ].join('\n')
+    : '';
+
+  const stepRowsHtml = steps.map(({ item, desc, idx }) => {
+    const fIdx = stepFrameIndex.get(idx);
+    const hasShot = typeof fIdx === 'number' && fIdx >= 0;
+    const isStepActive = isRunning && item.exit_code === null;
+    const icon = isStepActive
+      ? '<span class="tool-run-dot" aria-hidden="true"></span>'
+      : (item.exit_code !== null && item.exit_code !== 0
+          ? `<span class="browser-step-err">${CROSS_SVG}</span>`
+          : `<span class="browser-step-ok">${CHECK_SVG}</span>`);
+    const dur = item.duration_ms > 0 ? `<span class="dim num">${esc(fmtDuration(item.duration_ms, state.lang))}</span>` : (isStepActive ? `<span class="dim">${esc(t('toolRunning'))}</span>` : '');
+    if (hasShot) {
+      const isCur = frameIdx === fIdx;
+      return `<button type="button" class="browser-step-row is-jump${isCur ? ' is-current' : ''}" data-action="browser-card-jump" data-browser-card-key="${esc(cardKey)}" data-frame-index="${fIdx}"><span class="browser-step-l">${icon}<span class="mono ellipsis">${esc(desc.label)}</span><span class="browser-shot-tag num">[${fIdx + 1}]</span></span>${dur}</button>`;
+    }
+    return `<div class="browser-step-row"><span class="browser-step-l">${icon}<span class="mono ellipsis">${esc(desc.label)}</span></span>${dur}</div>`;
+  }).join('\n');
+
+  const footerHtml = hasShots
+    ? [
+        `<details class="browser-card-drawer" ${detailsAttrs(drawerKey, state, false)}>`,
+        `  <summary class="browser-drawer-sum">${CHEV_SVG}<span>${esc(t('browserStepsDrawer', group.length))}${vpCollapsed ? ` · ${esc(t('browserViewportHiddenNote'))}` : ''}</span>${durStr ? `<span class="dim num">${esc(durStr)}</span>` : ''}</summary>`,
+        `  <div class="browser-drawer-steps">${stepRowsHtml}</div>`,
+        '</details>',
+      ].join('\n')
+    : `<div class="browser-card-compact-steps">${stepRowsHtml}</div>`;
+
+  return [
+    `<div class="browser-card" data-testid="browser-card" data-browser-card-key="${esc(cardKey)}" data-run-id="${esc(runId)}">`,
+    topHtml,
+    viewportHtml,
+    footerHtml,
+    '</div>',
+  ].filter(Boolean).join('\n');
+}
+
+function renderSubagentCardHtml(
+  runId: string,
+  group: { agentId: string; parentAgentId: string; agentTitle: string; items: BlockDisplayItem[]; finished: boolean },
+  state: AppState,
+  t: Translator,
+  isRunning: boolean,
+): string {
+  const subKey = `sub:${runId}:${group.agentId}`;
+  let stepCount = 0;
+  let totalDur = 0;
+  let failedCount = 0;
+  let activeStepLabel = '';
+  let lastTextSummary = '';
+  const innerChunks: string[] = [];
+  let pendingTools: MergedCommandEvent[] = [];
+
+  const flushSubTools = () => {
+    if (pendingTools.length === 0) return;
+    innerChunks.push(renderToolSegments(runId, pendingTools, state, t, isRunning && !group.finished, false));
+    pendingTools = [];
+  };
+
+  for (const it of group.items) {
+    if (it.type === 'command') {
+      const desc = describeToolEvent(it.command, it.title, t, it.tool);
+      stepCount += 1;
+      if (it.duration_ms > 0) totalDur += it.duration_ms;
+      if (it.exit_code !== null && it.exit_code !== 0) failedCount += 1;
+      if (it.exit_code === null) activeStepLabel = desc.label;
+      if (it.tool === 'subagent' || it.tool === 'subagent_fork') {
+        if (it.text && it.text.trim()) lastTextSummary = it.text.trim();
+        continue;
+      }
+      pendingTools.push(it);
+      continue;
+    }
+    flushSubTools();
+    const ev = it.event;
+    if (ev.kind === 'status' && /^Subagent\s/i.test(String(ev.title || ''))) {
+      if (ev.text && ev.text.trim()) lastTextSummary = ev.text.trim();
+      continue;
+    }
+    if (ev.text && ev.text.trim()) lastTextSummary = ev.text.trim();
+    const title = ev.title || ev.kind;
+    innerChunks.push([
+      `<div class="work-step" data-item-key="${ev.seq}">`,
+      `  <div class="work-step-head"><span>${esc(title)}</span></div>`,
+      ev.text ? `  <div class="dim">${formatInlineCodeHtml(ev.text)}</div>` : '',
+      '</div>',
+    ].filter(Boolean).join('\n'));
+  }
+  flushSubTools();
+
+  const title = group.agentTitle || activeStepLabel || shortSessionId(group.agentId) || t('subagentBadge');
+  const activeNow = isRunning && !group.finished;
+  const durStr = totalDur > 0 ? fmtDuration(totalDur, state.lang) : '';
+  const statusHtml = activeNow
+    ? `<span class="subagent-status-live"><span class="tool-run-dot" aria-hidden="true"></span><span class="ellipsis">${esc(activeStepLabel || t('subagentRunning'))}</span></span>`
+    : failedCount > 0
+      ? `<span class="exit-pill is-err">${esc(t('toolGroupFailed', failedCount))}</span>`
+      : `<span class="subagent-status-done">${CHECK_SVG}<span>${esc(t('subagentStepsSummary', Math.max(1, stepCount), durStr))}</span></span>`;
+
+  const bodyHtml = innerChunks.length > 0
+    ? innerChunks.join('\n')
+    : `<div class="cmd-output-empty dim">${esc(t('subagentEmpty'))}</div>`;
+  const summaryFooter = (!activeNow && lastTextSummary && !innerChunks.some((c) => c.includes(lastTextSummary.slice(0, 24))))
+    ? `<div class="subagent-card-summary">${esc(lastTextSummary.slice(0, 220))}</div>`
+    : '';
+
+  return [
+    `<details class="subagent-card" data-testid="subagent-card" data-agent-id="${esc(group.agentId)}" ${detailsAttrs(subKey, state, false)}>`,
+    '  <summary class="subagent-card-head">',
+    `    <span class="subagent-card-l">${SUBAGENT_SVG}<span class="subagent-card-title ellipsis">${esc(title)}</span><span class="subagent-role-pill">${esc(t('subagentBadge'))}</span></span>`,
+    `    <span class="subagent-card-r">${statusHtml}${CHEV_SVG}</span>`,
+    '  </summary>',
+    `  <div class="subagent-card-body">${bodyHtml}${summaryFooter}</div>`,
+    '</details>',
+  ].join('\n');
+}
+
+function renderToolSegments(
+  runId: string,
+  tools: MergedCommandEvent[],
+  state: AppState,
+  t: Translator,
+  isRunning: boolean,
+  autoOpenToolGroup: boolean,
+): string {
+  const runs: Array<{ isBrowser: boolean; items: MergedCommandEvent[] }> = [];
+  for (const item of tools) {
+    const isBrowser = describeToolEvent(item.command, item.title, t, item.tool).category === 'browser';
+    const last = runs[runs.length - 1];
+    if (last && last.isBrowser === isBrowser) {
+      last.items.push(item);
+    } else {
+      runs.push({ isBrowser, items: [item] });
+    }
+  }
+  return runs.map((run) => (
+    run.isBrowser
+      ? renderBrowserCardHtml(runId, run.items, state, t, isRunning)
+      : renderToolGroup(runId, run.items, state, t, isRunning, autoOpenToolGroup)
+  )).join('\n');
+}
+
 function renderWorkedBlock(
   runId: string,
   block: WorkedBlock,
@@ -865,10 +1155,13 @@ function renderWorkedBlock(
   const key = `wb:${runId}:${block.start_seq}`;
   const label = fmtWorkedBlockLabel(block.duration_ms, displayItems.length, state.lang);
 
+  type SubagentGroupData = { agentId: string; parentAgentId: string; agentTitle: string; items: BlockDisplayItem[]; finished: boolean };
   type BlockSegment =
     | { type: 'tools'; items: MergedCommandEvent[] }
+    | { type: 'subagent'; group: SubagentGroupData }
     | { type: 'event'; event: StreamEvent };
   const segments: BlockSegment[] = [];
+  const subagentsById = new Map<string, SubagentGroupData>();
   let pendingTools: MergedCommandEvent[] = [];
   const flushTools = () => {
     if (pendingTools.length === 0) return;
@@ -876,6 +1169,27 @@ function renderWorkedBlock(
     pendingTools = [];
   };
   for (const item of displayItems) {
+    const agentId = String(item.type === 'command' ? (item.agent_id || '') : (item.event.agent_id || '')).trim();
+    if (agentId) {
+      flushTools();
+      let grp = subagentsById.get(agentId);
+      if (!grp) {
+        const parentAgentId = String(item.type === 'command' ? (item.parent_agent_id || '') : (item.event.parent_agent_id || '')).trim();
+        const agentTitle = String(item.type === 'command' ? (item.agent_title || '') : (item.event.agent_title || '')).trim();
+        grp = { agentId, parentAgentId, agentTitle, items: [], finished: false };
+        subagentsById.set(agentId, grp);
+        segments.push({ type: 'subagent', group: grp });
+      }
+      if (!grp.agentTitle) {
+        const nextTitle = String(item.type === 'command' ? (item.agent_title || '') : (item.event.agent_title || '')).trim();
+        if (nextTitle) grp.agentTitle = nextTitle;
+      }
+      if (item.type === 'event' && item.event.kind === 'status' && /\bended\b/i.test(String(item.event.title || ''))) {
+        grp.finished = true;
+      }
+      grp.items.push(item);
+      continue;
+    }
     if (item.type === 'command') {
       pendingTools.push(item);
       continue;
@@ -899,7 +1213,11 @@ function renderWorkedBlock(
   const chunks: string[] = [];
   for (const [segIdx, seg] of segments.entries()) {
     if (seg.type === 'tools') {
-      chunks.push(renderToolGroup(runId, seg.items, state, t, isRunning, autoOpenBlock && segIdx === activeToolGroupIdx));
+      chunks.push(renderToolSegments(runId, seg.items, state, t, isRunning, autoOpenBlock && segIdx === activeToolGroupIdx));
+      continue;
+    }
+    if (seg.type === 'subagent') {
+      chunks.push(renderSubagentCardHtml(runId, seg.group, state, t, isRunning));
       continue;
     }
 
@@ -1237,8 +1555,6 @@ function appendTurnStreamItems(
       html: `<div class="stream-response" data-run-id="${esc(turnRun.run_id)}" data-testid="stream-message"><div class="stream-message md-body">${formatMessageMarkdownHtml(turnRun.summary, t('copyCmd'))}</div></div>`,
     });
   }
-  const subagentCard = renderSubagentTreeCard(turnRun.run_id, events, state, t);
-  if (subagentCard) items.push(subagentCard);
   if (turnRunning && Array.isArray(state.pendingApprovals)) {
     const runApprovals = state.pendingApprovals.filter((ap) => ap.run_id === turnRun.run_id);
     for (const ap of runApprovals) {
@@ -1899,37 +2215,6 @@ function renderPendingApprovalCard(ap: PendingApproval, state: AppState, t: Tran
     sig: `${ap.id}:${ap.command || ''}:${ap.reason || ''}:${deciding ? '1' : '0'}:${Math.floor(remSec / 5)}:${state.lang}`,
     html,
   };
-}
-
-function renderSubagentTreeCard(runId: string, events: StreamEvent[], state: AppState, t: Translator): ReconcileItem | null {
-  const byAgent = new Map<string, { parentId: string; events: StreamEvent[] }>();
-  for (const ev of events) {
-    const aid = typeof ev.agent_id === 'string' ? ev.agent_id.trim() : '';
-    if (!aid) continue;
-    let node = byAgent.get(aid);
-    if (!node) {
-      node = { parentId: typeof ev.parent_agent_id === 'string' ? ev.parent_agent_id.trim() : '', events: [] };
-      byAgent.set(aid, node);
-    }
-    node.events.push(ev);
-  }
-  if (byAgent.size === 0) return null;
-  const rows = [...byAgent.entries()].map(([aid, node]) => {
-    const toolCount = node.events.filter((e) => e.kind === 'command' || e.kind === 'command_output').length;
-    const parentNote = node.parentId ? ` ← ${shortSessionId(node.parentId)}` : '';
-    return [
-      `<div class="subagent-node" data-agent-id="${esc(aid)}">`,
-      `  <div class="subagent-node-head"><code class="mono">${esc(shortSessionId(aid) || aid)}</code>${parentNote ? `<span class="dim num">${esc(parentNote)}</span>` : ''}<span class="dim num">×${toolCount}</span></div>`,
-      '</div>',
-    ].join('');
-  }).join('\n');
-  const html = [
-    `<details class="subagent-tree-card" data-testid="subagent-tree" ${detailsAttrs(`sub:${runId}`, state, false)}>`,
-    `  <summary class="subagent-tree-head">${CHEV_SVG}<span>${esc(t('subagentTreeTitle', byAgent.size))}</span></summary>`,
-    `  <div class="subagent-tree-list">${rows}</div>`,
-    '</details>',
-  ].join('\n');
-  return { key: `sub:${runId}`, sig: `${byAgent.size}:${events.length}:${state.lang}`, html };
 }
 
 export function renderLightboxHtml(state: AppState, t: Translator): string {

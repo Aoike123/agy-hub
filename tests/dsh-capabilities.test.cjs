@@ -127,7 +127,7 @@ test('read-only never starts Chrome or advertises host file access', async t => 
   }
 });
 
-test('browser choice inherits the matched DSH rule, accepts explicit false, and ignores Codex', async t => {
+test('browser choice inherits the matched rule across DSH and Codex, accepts explicit false, and disables read-only', async t => {
   const { prepareRunSetup } = await import('../dist/core/runner.js');
   const { loadRuntimeConfig, updateRuntimeConfig } = await import('../dist/core/config.js');
   const { dataDir, gateway } = fixture(t);
@@ -154,7 +154,8 @@ test('browser choice inherits the matched DSH rule, accepts explicit false, and 
   updateRuntimeConfig({ dsh_approval_policy: 'ask', dsh_browser_enabled: false }, options);
   assert.deepEqual(choice({}), [false, 'ask']);
   assert.deepEqual(choice({ responsibility_id: 'browse' }), [true, 'ask']);
-  assert.deepEqual(choice({ backend: 'codex', gateway: 'native', browser: true }), [false, 'never']);
+  assert.deepEqual(choice({ backend: 'codex', gateway: 'native', browser: true }), [true, 'never']);
+  assert.deepEqual(choice({ backend: 'codex', gateway: 'native', sandbox: 'read-only', browser: true }), [false, 'never']);
 });
 
 test('DSH enables the bridge only for an identified ask run and drops stale approval environment', async t => {

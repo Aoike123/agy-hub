@@ -1562,7 +1562,7 @@ test('DSH UI surfaces: engine-neutral composers/config/rules, browser stream & a
     { seq: 1, kind: 'prompt', phase_id: '', text: 'Browse example.com' },
     { seq: 2, kind: 'command_output', phase_id: 'p1', tool: 'mcp__chrome__navigate_page', command: 'Browse https://example.com', exit_code: 0, duration_ms: 210 },
     { seq: 3, kind: 'command_output', phase_id: 'p1', tool: 'mcp__chrome__take_screenshot', command: 'Screenshot', images: [{ path: 'media/shot.png', mime_type: 'image/png' }], exit_code: 0, duration_ms: 95 },
-    { seq: 4, kind: 'command_output', phase_id: 'p1', tool: 'pwsh', agent_id: 'agent-child-1', parent_agent_id: 'agent-root', command: 'echo ok', exit_code: 0, duration_ms: 35 },
+    { seq: 4, kind: 'command_output', phase_id: 'p1', tool: 'pwsh', agent_id: 'agent-child-1', parent_agent_id: 'agent-root', agent_title: 'Inspect child worker logs', command: 'echo ok', exit_code: 0, duration_ms: 35 },
   ];
   const pendingApprovals = [{
     id: 'apr-1',
@@ -1646,11 +1646,28 @@ test('DSH UI surfaces: engine-neutral composers/config/rules, browser stream & a
   assert.match(streamHtml, /data-testid="approval-allow-apr-1"/);
   assert.match(streamHtml, /data-testid="approval-reject-apr-1"/);
   assert.doesNotMatch(streamHtml, /data-testid="tool-timeline"/);
-  assert.match(streamHtml, /tool-cat-ico is-browser/);
-  assert.match(streamHtml, /data-testid="tool-image-strip"/);
-  assert.match(streamHtml, /media%2Fshot\.png|media\/shot\.png/);
-  assert.match(streamHtml, /data-testid="subagent-tree"/);
+  assert.doesNotMatch(streamHtml, /data-testid="subagent-tree"/);
+  assert.match(streamHtml, /data-testid="browser-card"/);
+  assert.match(streamHtml, /example\.com/);
+  assert.match(streamHtml, /data-action="open-browser-lightbox"/);
+  assert.match(streamHtml, /data-testid="browser-card-counter"[^>]*>1\/1</);
+  assert.match(streamHtml, /data-img-cleaned-label="临时截图已清理"/);
+  assert.match(streamHtml, /data-testid="subagent-card"/);
+  assert.match(streamHtml, /Inspect child worker logs/);
   assert.match(streamHtml, /data-agent-id="agent-child-1"/);
+
+  // Clean-room browser card with no screenshots stays compact without empty dark box
+  const noShotEvents = [
+    { seq: 1, kind: 'prompt', phase_id: '', text: 'Check snapshot' },
+    { seq: 2, kind: 'command_output', phase_id: 'p1', tool: 'mcp__chrome__navigate_page', command: 'Browse https://example.com/health', exit_code: 0, duration_ms: 120 },
+  ];
+  const noShotHtml = buildDetailStreamItems({
+    ...baseState,
+    detailCache: new Map([['dsh-ui-1', { run, events: noShotEvents, workedBlocks: computeWorkedBlocks(noShotEvents) }]]),
+  }, t).items.map((i) => i.html).join('\n');
+  assert.match(noShotHtml, /data-testid="browser-card"/);
+  assert.match(noShotHtml, /browser-card-compact-steps/);
+  assert.doesNotMatch(noShotHtml, /browser-card-viewport/);
 
   const treeHtml = renderSessionTree(baseState, t);
   assert.match(treeHtml, /data-testid="session-approval-badge"/);

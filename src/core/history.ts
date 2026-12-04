@@ -854,6 +854,8 @@ function appendEventLines(snapshot: EventSnapshot, raw: string): void {
       ...(typeof obj.tool === 'string' ? { tool: obj.tool } : {}),
       ...(typeof obj.agent_id === 'string' ? { agent_id: obj.agent_id } : {}),
       ...(typeof obj.parent_agent_id === 'string' ? { parent_agent_id: obj.parent_agent_id } : {}),
+      ...(typeof obj.agent_title === 'string' ? { agent_title: obj.agent_title } : {}),
+      ...(typeof obj.browser_session_id === 'string' ? { browser_session_id: obj.browser_session_id } : {}),
       ...(typeof obj.approval_id === 'string' ? { approval_id: obj.approval_id } : {}),
       ...(typeof obj.is_final_message === 'boolean' ? { is_final_message: obj.is_final_message } : {}),
       ...(images.length ? { images } : {}),
@@ -1360,7 +1362,7 @@ export class RunStreamRecorder {
     });
   }
 
-  emitEvent(params: Pick<StreamEvent, 'images' | 'tool' | 'agent_id' | 'parent_agent_id' | 'approval_id'> & {
+  emitEvent(params: Pick<StreamEvent, 'images' | 'tool' | 'agent_id' | 'parent_agent_id' | 'agent_title' | 'browser_session_id' | 'approval_id'> & {
     kind: string;
     phase_id?: string;
     duration_ms?: number;
@@ -1386,6 +1388,8 @@ export class RunStreamRecorder {
       ...(params.tool !== undefined ? { tool: params.tool } : {}),
       ...(params.agent_id !== undefined ? { agent_id: params.agent_id } : {}),
       ...(params.parent_agent_id !== undefined ? { parent_agent_id: params.parent_agent_id } : {}),
+      ...(params.agent_title !== undefined ? { agent_title: params.agent_title } : {}),
+      ...(params.browser_session_id !== undefined ? { browser_session_id: params.browser_session_id } : {}),
       ...(params.approval_id !== undefined ? { approval_id: params.approval_id } : {}),
       ...(params.is_final_message !== undefined ? { is_final_message: params.is_final_message } : {}),
       ...(params.images?.length ? { images: params.images } : {}),

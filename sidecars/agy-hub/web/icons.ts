@@ -181,3 +181,16 @@ export const PLUS_SVG =
   '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
   + '<path d="M8 3v10M3 8h10"/>'
   + '</svg>';
+
+export const EXPAND_SVG =
+  '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+  + '<path d="M10 2.5h3.5V6M6 13.5H2.5V10M13.5 2.5L9.5 6.5M2.5 13.5l4-4"/>'
+  + '</svg>';
+
+export const SUBAGENT_SVG =
+  '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+  + '<circle cx="4.5" cy="4" r="1.5"/>'
+  + '<circle cx="4.5" cy="12" r="1.5"/>'
+  + '<circle cx="11.5" cy="8" r="1.5"/>'
+  + '<path d="M4.5 5.5v5M6 4.5c2.2 0 3 1.4 4 2.5"/>'
+  + '</svg>';

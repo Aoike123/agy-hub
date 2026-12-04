@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -22,7 +22,6 @@ import {
   readPendingRun,
   type RunStartParams,
   RunStreamRecorder,
-  utcIsoNow,
 } from './history.js';
 import {
   assertSafeRunId,
@@ -51,7 +50,6 @@ import type {
   ResponsibilityConfig,
   RunStatus,
   SandboxMode,
-  StreamEvent,
 } from './types.js';
 
 // A Windows process tree cannot be recovered from the DSH PID after DSH
@@ -677,18 +675,6 @@ async function launchDetachedWorker(
   }).finally(() => child.unref());
 }
 
-class BackendRunRecorder extends RunStreamRecorder {
-  recordEvent(event: Omit<StreamEvent, 'seq' | 'phase_id' | 'ts'>): void {
-    if (event.agent_title === undefined && event.browser_session_id === undefined) {
-      this.emitEvent(event);
-      return;
-    }
-    // emitEvent projects onto the legacy field set. Keep the complete event in the same JSONL sequence.
-    const row: StreamEvent = { ...event, seq: ++this.seq, phase_id: 'phase-' + this.phaseIndex, ts: utcIsoNow() };
-    appendFileSync(this.eventsPath, JSON.stringify(row) + '\n', 'utf8');
-  }
-}
-
 async function runProcessExecution(
   req: ExecuteRequest,
   options: { dataDir?: string; pluginRoot?: string; env?: NodeJS.ProcessEnv; background?: boolean; signal?: AbortSignal; parentOverrides?: string[] } = {},
@@ -699,7 +685,7 @@ async function runProcessExecution(
   const responseMode: ResponseMode = req.response_mode === 'full' ? 'full' : 'summary';
 
   const runId = req.run_id ? assertSafeRunId(req.run_id) : makeRunId();
-  const recorder = new BackendRunRecorder({ dataDir, runId });
+  const recorder = new RunStreamRecorder({ dataDir, runId });
   const artifactPaths = { events_path: recorder.eventsPath, final_output_path: getRunFinalOutputPath(dataDir, runId) };
   if (req.run_id && options.background) {
     if (existsSync(recorder.eventsPath) || existsSync(join(getPendingDirPath(dataDir), runId + '.json'))) {
@@ -1123,7 +1109,7 @@ async function runProcessExecution(
             recorder.advancePhase();
           }
           const text = redact(ev.text || '');
-          recorder.recordEvent({
+          recorder.emitEvent({
             kind: ev.kind,
             title: redact(ev.title || ''),
             text: ev.kind === 'command_output' && text.length > 8000 ? text.slice(0, 8000) + '\n... [truncated]' : text,
