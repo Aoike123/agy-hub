@@ -71,6 +71,8 @@ const DELEGATE_INPUT_SCHEMA: Record<string, unknown> = {
     return_all_messages: { type: 'boolean', description: 'Include full intermediate message array.' },
     yolo: { type: 'boolean', description: 'Bypass sandbox approvals (isolated envs only).' },
     image: { type: 'array', items: { type: 'string' }, description: 'Optional image paths.' },
+    browser: { type: 'boolean', description: 'Enable isolated Chrome MCP tools for DSH. Defaults to the responsibility rule.' },
+    approval_policy: { type: 'string', enum: ['never', 'ask'], description: 'DSH per-command escalation policy. Defaults to the responsibility rule or runtime setting.' },
   },
   required: ['PROMPT', 'cd'],
 };
@@ -138,7 +140,11 @@ function parseAndValidateDelegateArgs(
   }
 
   const rawSessionId = args.SESSION_ID !== undefined ? args.SESSION_ID : args.session_id;
-  for (const key of ['skip_git_repo_check', 'return_all_messages', 'yolo']) {
+  const approvalPolicy = args.approval_policy;
+  if (approvalPolicy !== undefined && approvalPolicy !== 'ask' && approvalPolicy !== 'never') {
+    return { ok: false, error: 'Invalid arguments: "approval_policy" must be "never" or "ask".' };
+  }
+  for (const key of ['skip_git_repo_check', 'return_all_messages', 'yolo', 'browser']) {
     if (args[key] !== undefined && typeof args[key] !== 'boolean') {
       return { ok: false, error: `Invalid arguments: "${key}" must be a boolean.` };
     }
@@ -158,6 +164,8 @@ function parseAndValidateDelegateArgs(
       return_all_messages: args.return_all_messages === true,
       response_mode: responseMode,
       image,
+      browser: args.browser as boolean | undefined,
+      approval_policy: approvalPolicy,
       model: typeof args.model === 'string' ? args.model : '',
       reasoning_effort: reasoningEffort,
       timeout_seconds: timeoutSeconds,

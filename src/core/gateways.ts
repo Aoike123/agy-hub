@@ -158,6 +158,7 @@ function normalizeGatewayProfile(raw: unknown): GatewayProfile {
     models,
     extra_headers,
     preferred_backend,
+    ...(g.deepseek_official !== undefined ? { deepseek_official: g.deepseek_official === true } : {}),
     enabled: g.enabled === undefined ? true : Boolean(g.enabled),
     created_at: typeof g.created_at === 'string' ? g.created_at : undefined,
     updated_at: typeof g.updated_at === 'string' ? g.updated_at : undefined,
@@ -306,6 +307,22 @@ export function saveGatewayProfile(
   return withFileLock(getGatewaysFilePath(dataDir), () => saveProfile(dataDir, input));
 }
 
+export function resolveOfficialDeepSeekSearch(
+  dataDir: string, env: NodeJS.ProcessEnv = process.env,
+  active?: { gateway: GatewayProfile; secret: string },
+): { key: string; baseURL: string } | undefined {
+  const stored = loadGatewaysStore(dataDir).gateways;
+  const candidates = active ? [active.gateway, ...stored.filter(g => g.id !== active.gateway.id)] : stored;
+  for (const gateway of candidates) {
+    if (gateway.enabled === false || gateway.deepseek_official !== true || !gateway.base_url) continue;
+    const key = gateway === active?.gateway ? active.secret : resolveGatewaySecret(dataDir, gateway, env);
+    if (!key) continue;
+    const url = new URL(gateway.base_url);
+    const path = url.pathname.replace(/\/+$/, '');
+    return { key, baseURL: url.origin + (path.endsWith('/anthropic/v1') ? path : '/anthropic/v1') };
+  }
+}
+
 function saveProfile(dataDir: string, input: Record<string, unknown>) {
   const store = migrateGatewaySecretRefsUnlocked(dataDir);
   const normalized = normalizeGatewayProfile(input);
@@ -317,6 +334,7 @@ function saveProfile(dataDir: string, input: Record<string, unknown>) {
   const idx = store.gateways.findIndex((g) => g.id === normalized.id);
   if (idx >= 0) {
     const existing = store.gateways[idx];
+    if (input.deepseek_official === undefined) normalized.deepseek_official = existing.deepseek_official;
     const hasExplicitSecretRef = typeof input.secret_ref === 'string' && input.secret_ref.trim().length > 0;
     if (!hasExplicitSecretRef && normalized.auth_type === existing.auth_type && existing.secret_ref) {
       normalized.secret_ref = existing.secret_ref;
@@ -620,10 +638,12 @@ export interface GatewayTestResult {
   error: string;
 }
 
-export function readGatewayModelsCache(dataDir: string): Record<string, { updated_at: string; models: string[] }> {
+type GatewayModelsCache = Record<string, { updated_at: string; models: string[]; image_models?: string[] }>;
+
+export function readGatewayModelsCache(dataDir: string): GatewayModelsCache {
   const path = getGatewayModelsCachePath(dataDir);
   if (!existsSync(path)) return {};
-  return readJsonSafe<Record<string, { updated_at: string; models: string[] }>>(path) || {};
+  return readJsonSafe<GatewayModelsCache>(path) || {};
 }
 
 export interface GatewayProbeInput {
@@ -725,25 +745,31 @@ export async function probeGatewayEndpoint(
     });
     const latency_ms = Math.max(0, Date.now() - started);
     const bodyText = await resp.text();
-    let models: string[] = [];
+    const modelIds = new Set<string>();
+    const imageModels = new Set<string>();
+    let validList = false;
     try {
       const parsed = JSON.parse(bodyText) as { data?: unknown; models?: unknown };
       const rawList = Array.isArray(parsed?.data)
         ? parsed.data
         : Array.isArray(parsed?.models)
           ? parsed.models
-          : [];
-      models = [
-        ...new Set(
-          rawList
-            .map((m) => (typeof m === 'string' ? m.trim() : String((m as { id?: string })?.id || '').trim()))
-            .filter(Boolean),
-        ),
-      ];
+          : undefined;
+      validList = rawList !== undefined;
+      for (const entry of rawList ?? []) {
+        const id = typeof entry === 'string' ? entry.trim() : String(entry?.id || '').trim();
+        if (!id) continue;
+        modelIds.add(id);
+        if (entry.supports_images === true ||
+          [entry.modalities?.input, entry.input_modalities].some(list => Array.isArray(list) && list.includes('image'))) {
+          imageModels.add(id);
+        }
+      }
     } catch {
       // ignore non-JSON /models body
     }
 
+    const models = [...modelIds];
     if (!resp.ok) {
       return {
         ok: false,
@@ -756,10 +782,13 @@ export async function probeGatewayEndpoint(
       };
     }
 
-    if (input.id && models.length > 0) {
-      const cache = readGatewayModelsCache(dataDir);
-      cache[input.id] = { updated_at: new Date().toISOString(), models };
-      atomicWriteJson(getGatewayModelsCachePath(dataDir), cache);
+    if (input.id && validList) {
+      const cachePath = getGatewayModelsCachePath(dataDir);
+      withFileLock(cachePath, () => {
+        const cache = readGatewayModelsCache(dataDir);
+        cache[gatewayId] = { updated_at: new Date().toISOString(), models, image_models: [...imageModels] };
+        atomicWriteJson(cachePath, cache);
+      });
     }
 
     return {

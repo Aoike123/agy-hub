@@ -1,6 +1,8 @@
 import { win32 } from 'node:path';
 import type {
   BackendId,
+  ApprovalPolicy,
+  StreamEvent,
   DshSessionMode,
   GatewayProfile,
   GatewayProtocol,
@@ -23,9 +25,8 @@ export function shortenPath(raw: string): string {
   return parts.length <= 2 ? cleaned : parts.slice(-2).join('/');
 }
 
-export interface CanonicalEvent {
-  images?: StreamImageRef[];
-  kind: 'step' | 'command' | 'command_output' | 'message' | 'reconnect' | 'warning' | 'error' | 'status';
+export interface CanonicalEvent extends Pick<StreamEvent, 'images' | 'tool' | 'agent_id' | 'parent_agent_id' | 'approval_id'> {
+  kind: 'step' | 'command' | 'command_output' | 'message' | 'reconnect' | 'warning' | 'error' | 'status' | 'approval_requested' | 'approval_decided';
   title?: string;
   text?: string;
   command?: string;
@@ -47,6 +48,7 @@ export interface ParsedLineOutput {
 }
 
 export interface PreparedIsolation {
+  browserEnabled?: boolean;
   env: NodeJS.ProcessEnv;
   isolatedHomeDir: string;
   patchFilePath?: string;
@@ -55,6 +57,7 @@ export interface PreparedIsolation {
 }
 
 export interface AdapterExecutionInput {
+  approvalPolicy?: ApprovalPolicy;
   prompt: string;
   cd: string;
   bin: string;
@@ -87,6 +90,10 @@ export interface BackendAdapter {
   readonly supportedProtocols: ReadonlySet<GatewayProtocol>;
 
   prepareIsolation(options: {
+    approvalPolicy?: ApprovalPolicy;
+    browser?: boolean;
+    browserPath?: string;
+    runId?: string;
     codexHomeOverride?: string;
     dataDir: string;
     gateway: GatewayProfile;

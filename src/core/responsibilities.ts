@@ -235,6 +235,11 @@ export function normalizeResponsibilityRule(raw: unknown, index = 0): Responsibi
     : [];
 
   const rawPriority = Number(r.priority ?? (index + 1) * 10);
+  const approvalPolicy = r.approval_policy;
+  if (approvalPolicy !== undefined && approvalPolicy !== 'ask' && approvalPolicy !== 'never') {
+    throw new Error(`Rule "${id}" has invalid approval_policy`);
+  }
+  if (r.browser !== undefined && typeof r.browser !== 'boolean') throw new Error(`Rule "${id}" has invalid browser setting`);
   const priority = Number.isFinite(rawPriority) ? Math.round(rawPriority) : (index + 1) * 10;
 
   return {
@@ -252,6 +257,8 @@ export function normalizeResponsibilityRule(raw: unknown, index = 0): Responsibi
     sandbox: sandboxRaw as SandboxMode,
     reasoning_effort: effortRaw as ReasoningEffort,
     strict_guard: owner === 'subagent' ? Boolean(r.strict_guard) : false,
+    ...(r.browser !== undefined ? { browser: r.browser } : {}),
+    ...(approvalPolicy !== undefined ? { approval_policy: approvalPolicy } : {}),
     notes: String(r.notes || '').trim(),
   };
 }

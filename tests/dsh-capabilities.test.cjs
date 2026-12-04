@@ -1,0 +1,204 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const test = require('node:test');
+
+function fixture(t) {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-dsh-t2-'));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const gateway = { id: 'chat', protocol: 'openai-completions', enabled: true, base_url: 'https://chat.invalid/v1',
+    models: ['glm-5.3', 'minimax-m4'], default_model: 'glm-5.3' };
+  return { dataDir, gateway, secret: 'chat-fixture-key', baseEnv: {}, sandbox: 'workspace-write' };
+}
+
+test('official search follows the marked gateway independently of chat and masks its key', async t => {
+  const { dshAdapter } = await import('../dist/backends/dsh.js');
+  const { saveGatewayProfile, loadGatewaysStore, redactSecrets } = await import('../dist/core/gateways.js');
+  const input = fixture(t);
+  const key = 'official-fixture-key';
+  const official = { ...input.gateway, id: 'official', deepseek_official: true,
+    auth_type: 'env', secret_ref: 'OFFICIAL_KEY', base_url: 'https://proxy.invalid/custom/v1' };
+  const prepare = overrides => {
+    const prepared = dshAdapter.prepareIsolation({ ...input, ...overrides });
+    return { ...prepared, yaml: fs.readFileSync(prepared.patchFilePath, 'utf8') };
+  };
+  function absent(prepared) {
+    assert.equal(prepared.env.AGY_HUB_DEEPSEEK_SEARCH_KEY, undefined);
+    assert.doesNotMatch(prepared.yaml, /AGY_HUB_DEEPSEEK_SEARCH_KEY/);
+  }
+  absent(prepare({ baseEnv: { AGY_HUB_DEEPSEEK_SEARCH_KEY: 'stale' } }));
+  saveGatewayProfile(input.dataDir, official);
+  absent(prepare({})); // A marker without a resolvable key is insufficient.
+  assert.equal(loadGatewaysStore(input.dataDir).gateways.find(g => g.id === official.id).deepseek_official, true);
+  for (const [gateway, secret, expected] of [
+    [input.gateway, input.secret, 'https://proxy.invalid/anthropic/v1'],
+    [{ ...official, base_url: 'https://api.deepseek.com/v1' }, key, 'https://api.deepseek.com/anthropic/v1'],
+    [{ ...official, base_url: 'https://proxy.invalid/tenant/anthropic/v1/' }, key, 'https://proxy.invalid/tenant/anthropic/v1'],
+  ]) {
+    for (const mode of ['standard', 'compact', 'ptc']) {
+      const p = prepare({ gateway, secret, dshSessionMode: mode, baseEnv: { OFFICIAL_KEY: key } });
+      assert.equal(p.env.AGY_HUB_API_KEY, secret);
+      assert.equal(p.env.AGY_HUB_DEEPSEEK_SEARCH_KEY, key);
+      assert.match(p.yaml, /- id: web-search-deepseek\n  config:\n    apiKeyEnv: "AGY_HUB_DEEPSEEK_SEARCH_KEY"/);
+      assert.ok(p.yaml.includes('    baseURL: "' + expected + '"'));
+      assert.ok(!p.yaml.includes(key));
+      assert.ok(p.secrets.includes(key));
+      assert.ok(!redactSecrets('tool returned ' + key, input.dataDir, p.secrets).includes(key));
+    }
+  }
+  saveGatewayProfile(input.dataDir, { ...official, enabled: false });
+  absent(prepare({ baseEnv: { OFFICIAL_KEY: key } }));
+});
+
+test('gateway probe caches image modalities per gateway and declares only supported model inputs', async t => {
+  const { probeGatewayEndpoint, readGatewayModelsCache } = await import('../dist/core/gateways.js');
+  const { isDshImageModel } = await import('../dist/core/model-pool.js');
+  const { dshAdapter } = await import('../dist/backends/dsh.js');
+  const input = fixture(t);
+  const data = ['legacy', { id: 'glm-5.3', supports_images: false }, { id: 'camera', supports_images: true },
+    { id: 'iris', modalities: { input: ['text', 'image'] } }, { id: 'retina', input_modalities: ['image'] },
+    { id: 'output-only', modalities: { output: ['image'] } }];
+  const result = await probeGatewayEndpoint(input.dataDir, { ...input.gateway, api_key: input.secret }, {
+    fetchFn: async () => new Response(JSON.stringify({ data })),
+  });
+  assert.ok(result.ok);
+  assert.deepEqual(readGatewayModelsCache(input.dataDir).chat.image_models, ['camera', 'iris', 'retina']);
+  assert.equal(isDshImageModel(input.dataDir, 'chat', ' CAMERA '), true);
+  assert.equal(isDshImageModel(input.dataDir, 'other', 'camera'), false);
+  assert.equal(isDshImageModel(input.dataDir, 'other', 'Minimax-M4'), true);
+  const p = dshAdapter.prepareIsolation({ ...input, model: 'camera' });
+  const yaml = fs.readFileSync(p.patchFilePath, 'utf8');
+  assert.match(yaml, /- id: "camera"\n\s+input: \["text", "image"\]/);
+  assert.match(yaml, /- id: "minimax-m4"\n\s+input:/);
+  assert.match(yaml, /- id: "glm-5.3"\n\s+reasoningEfforts:/);
+  const paths = ['a file.png', 'b.jpg'];
+  const msg = dshAdapter.buildCommand({ ...input, model: 'camera', prompt: 'inspect', image: paths }, p);
+  assert.equal(msg.stdinText, 'inspect\n\n[Attached image files — call `read_image` on these paths before answering:]\n- a file.png\n- b.jpg');
+  const textOnly = dshAdapter.prepareIsolation(input);
+  assert.throws(() => dshAdapter.buildCommand({ ...input, image: paths }, textOnly), /glm-5\.3.*minimax-m4.*kimi-k3\.1-pro.*deepseek-v4\.1-flash/);
+});
+
+test('DSH injects isolated native Chrome MCP and appends instructions only on opt-in', async t => {
+  const { dshAdapter } = await import('../dist/backends/dsh.js');
+  const input = fixture(t);
+  for (const [browser, browserPath] of [[undefined], [false], [true], [true, '/Applications/Chrome Test']]) {
+    const p = dshAdapter.prepareIsolation({ ...input, browser, browserPath });
+    const yaml = fs.readFileSync(p.patchFilePath, 'utf8');
+    assert.equal(p.browserEnabled, browser === true);
+    assert.equal(yaml.includes('id: mcp-chrome'), browser === true);
+    const { stdinText } = dshAdapter.buildCommand({ ...input, prompt: 'inspect' }, p);
+    if (browser) {
+      assert.match(yaml, /serverName: chrome\n\s+transport: stdio\n\s+command: npx/);
+      assert.deepEqual(JSON.parse(yaml.match(/^\s+args: (.+)$/m)[1]), ['-y', 'chrome-devtools-mcp@0.12.0', '--headless',
+        '--isolated', '--no-category-emulation', '--no-category-performance', '--no-category-network',
+        ...(browserPath ? ['--executablePath', browserPath] : [])]);
+      assert.match(stdinText, /mcp__chrome__\* tools for navigation, screenshots, console inspection, and page evaluation\.$/);
+    } else {
+      assert.equal(stdinText, 'inspect');
+    }
+  }
+});
+
+test('browser choice inherits the matched DSH rule, accepts explicit false, and ignores Codex', async t => {
+  const { prepareRunSetup } = await import('../dist/core/runner.js');
+  const { loadRuntimeConfig, updateRuntimeConfig } = await import('../dist/core/config.js');
+  const { dataDir, gateway } = fixture(t);
+  const options = { dataDir, pluginRoot: dataDir, env: {} };
+  updateRuntimeConfig({ browser_path: '  /test/chrome  ' }, options);
+  assert.equal(loadRuntimeConfig(options).browser_path, '/test/chrome');
+  updateRuntimeConfig({ browser_path: '' }, options);
+  assert.equal(loadRuntimeConfig(options).browser_path, undefined);
+  fs.writeFileSync(path.join(dataDir, 'gateways.json'), JSON.stringify({ gateways: [
+    gateway, { id: 'native', protocol: 'native-oauth' },
+  ] }));
+  fs.writeFileSync(path.join(dataDir, 'responsibilities.json'), JSON.stringify({ preset: 'custom', rules: [{
+    id: 'browse', name: 'Browse', match_description: 'Browser requests', backend: 'dsh',
+    browser: true, approval_policy: 'ask', gateway_id: gateway.id,
+  }] }));
+  function choice(overrides) {
+    const setup = prepareRunSetup({ prompt: 'inspect', cd: dataDir, backend: 'dsh', gateway: gateway.id, ...overrides }, options);
+    return [setup.browserEnabled, setup.approvalPolicy];
+  }
+  assert.deepEqual(choice({}), [false, 'never']);
+  assert.deepEqual(choice({ responsibility_id: 'browse' }), [true, 'ask']);
+  assert.deepEqual(choice({ responsibility_id: 'browse', browser: false, approval_policy: 'never' }), [false, 'never']);
+  updateRuntimeConfig({ dsh_approval_policy: 'ask' }, options);
+  assert.deepEqual(choice({}), [false, 'ask']);
+  assert.deepEqual(choice({ backend: 'codex', gateway: 'native', browser: true }), [false, 'never']);
+});
+
+test('DSH enables the bridge only for an identified ask run and drops stale approval environment', async t => {
+  const { dshAdapter } = await import('../dist/backends/dsh.js');
+  const input = fixture(t);
+  for (const [approvalPolicy, runId] of [[undefined, 'run'], ['never', 'run'], ['ask', undefined], ['ask', 'run']]) {
+    const enabled = approvalPolicy === 'ask' && Boolean(runId);
+    const prepared = dshAdapter.prepareIsolation({ ...input, approvalPolicy, runId,
+      baseEnv: { AGY_HUB_APPROVAL_DIR: 'stale', AGY_HUB_RUN_ID: 'stale' } });
+    assert.equal(prepared.env.AGY_HUB_APPROVAL_DIR, enabled ? path.join(input.dataDir, 'approvals', runId) : undefined);
+    assert.equal(prepared.env.AGY_HUB_RUN_ID, enabled ? runId : undefined);
+    assert.equal(fs.readFileSync(prepared.patchFilePath, 'utf8').includes('id: agy-hub-approval-bridge'), enabled);
+    const { args } = dshAdapter.buildCommand({ ...input, approvalPolicy, prompt: 'test' }, prepared);
+    assert.equal(args[args.indexOf('--approval-policy') + 1], approvalPolicy ?? 'never');
+  }
+});
+
+test('tool descriptions match the P1 standard catalog, session mode, credential, sandbox and model', async t => {
+  const { describeToolSurface } = await import('../dist/core/dsh-capabilities.js');
+  const { dataDir } = fixture(t);
+  const p1 = 'create_goal edit get_goal glob grep job_kill job_list job_output list_agents pwsh read read_image send_message skill subagent subagent_fork todo_write update_goal wait_agent web_fetch workflow working_directory write'.split(' ');
+  const surface = opts => describeToolSurface({ dataDir, gatewayId: 'chat', model: 'minimax-m4', ...opts });
+  const status = (opts, tool) => surface(opts).find(row => row.tool === tool)?.status;
+  assert.deepEqual(surface({}).filter(row => row.status === 'available').map(row => row.tool).sort(), p1);
+  assert.equal(status({ sessionMode: 'compact' }, 'subagent'), 'disabled_by_mode');
+  assert.equal(status({ sessionMode: 'compact' }, 'pwsh'), 'available');
+  assert.equal(status({ sessionMode: 'ptc' }, 'workflow'), 'disabled_by_mode');
+  assert.equal(status({ sessionMode: 'ptc' }, 'run_code'), 'available');
+  assert.equal(status({ sandbox: 'read-only' }, 'edit'), 'blocked_by_sandbox');
+  assert.equal(status({ model: 'glm-5.3' }, 'read_image'), 'unsupported_model');
+  assert.equal(status({}, 'web_search'), 'needs_credential');
+  assert.equal(status({ hasOfficialSearch: true }, 'web_search'), 'available');
+  assert.equal(status({}, 'mcp__chrome__navigate_page'), undefined);
+  assert.equal(status({ browserEnabled: true }, 'mcp__chrome__navigate_page'), 'available');
+  assert.equal(status({ browserEnabled: true }, 'mcp__chrome__emulate'), undefined);
+  assert.match(surface({ approvalPolicy: 'ask' }).find(row => row.tool === 'pwsh').reason, /sandbox_permissions/);
+  assert.equal(status({ backend: 'codex', sandbox: 'read-only' }, 'apply_patch'), 'blocked_by_sandbox');
+});
+
+test('P5 root subagent/wait sequence and Cordis child events retain independent call identities', async () => {
+  const { installStreamTap } = await import('../dist/backends/dsh-stream-tap.js');
+  const { dshAdapter } = await import('../dist/backends/dsh.js');
+  const { createAdapterStreamState } = await import('../dist/backends/base.js');
+  const state = createAdapterStreamState();
+  const events = [];
+  const parse = line => events.push(...dshAdapter.parseStreamLine(line, state).events);
+  const root = payload => parse(JSON.stringify(payload));
+  const listeners = new Map();
+  const dispose = installStreamTap({ on(name, fn) { listeners.set(name, fn); return () => listeners.delete(name); } }, parse);
+  const child = { id: 'session-child', header: { origin: 'subagent', parentSessionId: 'session-root', delegationDepth: 1 } };
+  const life = { id: child.id, parentSessionId: child.header.parentSessionId };
+  const call = { type: 'tool/call', data: { callId: 'shared', name: 'read', arguments: '{"path":"src/test.ts"}' } };
+  root({ type: 'session', sessionId: 'session-root' });
+  root({ type: 'tool_call', callId: 'shared', tool: 'subagent', input: { task: 'inspect' } });
+  listeners.get('subagent/start')(life);
+  listeners.get('session/event')({ id: 'session-root' }, call);
+  listeners.get('agent/assistant-stream')({ agent: { session: child }, frame: { type: 'start' } });
+  listeners.get('session/event')(child, call);
+  root({ type: 'tool_result', callId: 'shared', result: 'started subagent inspector' });
+  root({ type: 'tool_call', callId: 'wait', name: 'wait_agent', input: { timeout_ms: 10000 } });
+  const data = { message: { toolCallId: 'shared', content: [{ type: 'text', text: 'result' }, { type: 'image', data: 'binary' }] } };
+  listeners.get('session/event')(child, { type: 'tool/result', surfaceOp: 'append', data });
+  listeners.get('session/event')(child, { type: 'tool/result', surfaceOp: 'update', data });
+  listeners.get('subagent/end')(life);
+  root({ type: 'tool_result', callId: 'wait', result: '{"timedOut":false}' });
+  dispose();
+  assert.deepEqual(events.map(e => [e.raw_type, e.tool, e.agent_id, e.parent_agent_id]), [
+    ['session'], ['tool_call', 'subagent'], ['subagent_start', undefined, child.id, 'session-root'],
+    ['subagent_tool_call', 'read', child.id, 'session-root'], ['tool_result', 'subagent', 'inspector', 'session-root'],
+    ['tool_call', 'wait_agent'], ['subagent_tool_result', 'read', child.id, 'session-root'],
+    ['subagent_end', undefined, child.id, 'session-root'], ['tool_result', 'wait_agent'],
+  ].map(([type, tool, agent, parent]) => [type, tool, agent, parent]));
+  assert.equal(events[6].text, 'result');
+  assert.equal(events[6].command, 'read src/test.ts');
+  assert.equal(listeners.has('session/event'), false);
+});

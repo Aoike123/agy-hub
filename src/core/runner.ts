@@ -5,6 +5,9 @@ import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { createAdapterStreamState, getBackendAdapter } from '../backends/index.js';
+import { dshImageError } from '../backends/dsh.js';
+import { approvalTimeoutMs, cleanupRunApprovals } from './approvals.js';
+import { isDshImageModel } from './model-pool.js';
 import { bindSessionToCodexAccount, loadCodexAccountsStore, markCodexAccountCooldown, selectCodexAccount } from './codex-accounts.js';
 import { ALLOWED_DSH_SESSION_MODES, loadRuntimeConfig } from './config.js';
 import { atomicWriteJson, atomicWriteText, readJsonSafe } from './fs-atomic.js';
@@ -38,6 +41,7 @@ import { drainAfterExit, killProcessTree } from './subprocess.js';
 import { buildWaitCommand } from './wait-command.js';
 import type {
   BackendId,
+  ApprovalPolicy,
   DshSessionMode,
   GatewayProtocol,
   HistoryRecord,
@@ -64,6 +68,8 @@ export interface ExecuteRequest {
   return_all_messages?: boolean;
   response_mode?: ResponseMode;
   image?: string[];
+  browser?: boolean;
+  approval_policy?: ApprovalPolicy;
   model?: string;
   reasoning_effort?: ReasoningEffort | null;
   timeout_seconds?: number | null;
@@ -385,6 +391,10 @@ export function prepareRunSetup(
     responsibility,
     pinnedAccountId: req.codex_account_id || scope.codex_account_id,
     backend: route.backend,
+    browserEnabled: route.backend === 'dsh' && Boolean(req.browser ?? effectiveResponsibility?.browser),
+    approvalPolicy: route.backend === 'dsh'
+      ? req.approval_policy ?? effectiveResponsibility?.approval_policy ?? config.dsh_approval_policy ?? 'never'
+      : 'never' as const,
     gateway: route.gateway,
     effectiveSandbox,
     reportedSandbox,
@@ -498,6 +508,8 @@ async function prepareBackendProcess(req: ExecuteRequest, setup: ReturnType<type
 
   const adapter = getBackendAdapter(setup.backend);
   const baseEnv = buildModernCliEnv(env, pluginRoot);
+  delete baseEnv.AGY_HUB_WORKER_BROWSER;
+  delete baseEnv.AGY_HUB_WORKER_APPROVAL_POLICY;
   const prepared = adapter.prepareIsolation({
     dataDir,
     gateway: setup.gateway,
@@ -508,6 +520,10 @@ async function prepareBackendProcess(req: ExecuteRequest, setup: ReturnType<type
     dshSessionMode: setup.effectiveDshSessionMode,
     baseEnv,
     codexHomeOverride,
+    browser: setup.browserEnabled,
+    browserPath: setup.config.browser_path,
+    approvalPolicy: setup.approvalPolicy,
+    runId: req.run_id,
   });
 
   try {
@@ -524,6 +540,7 @@ async function prepareBackendProcess(req: ExecuteRequest, setup: ReturnType<type
         skipGitRepoCheck: req.skip_git_repo_check !== false,
         yolo: Boolean(req.yolo && setup.reportedSandbox === 'danger-full-access'),
         image: req.image || [],
+        approvalPolicy: setup.approvalPolicy,
         gateway: setup.gateway,
         secret,
       },
@@ -554,6 +571,8 @@ async function launchDetachedWorker(
   const cliPath = existsSync(installedCli) ? installedCli : resolve(dirname(fileURLToPath(import.meta.url)), '..', 'cli.mjs');
   const resolvedNode = resolveModernNodeAndNpm(pluginRoot, dataDir);
   const childEnv: NodeJS.ProcessEnv = { ...env, AGY_HUB_DATA_DIR: dataDir, AGY_HUB_PLUGIN_ROOT: pluginRoot };
+  childEnv.AGY_HUB_WORKER_BROWSER = setup.browserEnabled ? '1' : '0';
+  childEnv.AGY_HUB_WORKER_APPROVAL_POLICY = setup.approvalPolicy;
   if (resolvedNode.isElectron) childEnv.ELECTRON_RUN_AS_NODE = '1';
   else delete childEnv.ELECTRON_RUN_AS_NODE;
   const payload = JSON.stringify({
@@ -637,6 +656,12 @@ async function runProcessExecution(
       setup.effectiveEffort = req.reasoning_effort ?? '';
       setup.effectiveDshSessionMode = req.dsh_session_mode ?? undefined;
       setup.overridesApplied = options.parentOverrides;
+      if (setup.backend === 'dsh') {
+        const browser = env.AGY_HUB_WORKER_BROWSER;
+        if (browser === '1' || browser === '0') setup.browserEnabled = browser === '1';
+        const policy = env.AGY_HUB_WORKER_APPROVAL_POLICY;
+        if (policy === 'ask' || policy === 'never') setup.approvalPolicy = policy;
+      }
     }
     if (setup.backend === 'codex' && setup.gateway.protocol === 'native-oauth' && !env.CODEX_HOME?.trim()) {
       const routing = { pinnedAccountId: setup.pinnedAccountId, sessionId: cleanedSession };
@@ -835,6 +860,9 @@ async function runProcessExecution(
     }
 
     if (setup.backend === 'dsh' && setup.gateway.protocol !== 'native-oauth') {
+      if (req.image?.length && !isDshImageModel(dataDir, setup.gateway.id, setup.effectiveModel)) {
+        return makeFailure(dshImageError(setup.effectiveModel));
+      }
       if (dshExposedModels.length > 0 && setup.effectiveModel && !dshExposedModels.includes(setup.effectiveModel)) {
         const defaultHint = setup.gateway.default_model || dshExposedModels[0];
         return makeFailure(
@@ -844,8 +872,9 @@ async function runProcessExecution(
     }
 
     if (options.signal?.aborted || isRunCancelled(dataDir, recorder.runId)) return cancelledFailure();
-    launch = await prepareBackendProcess({ ...req, session_id: effectiveSessionId }, setup, currentAccount ? selection?.homeDir : undefined);
+    launch = await prepareBackendProcess({ ...req, run_id: runId, session_id: effectiveSessionId }, setup, currentAccount ? selection?.homeDir : undefined);
   } catch (err) {
+    if (options.signal?.aborted || isRunCancelled(dataDir, runId)) return cancelledFailure();
     return makeFailure((err as Error).message);
   }
   if (pending) {
@@ -927,8 +956,12 @@ async function runProcessExecution(
       options.signal?.addEventListener('abort', cancelChild, { once: true });
       let lastActivityMs = Date.now();
       const timeoutMs = setup.effectiveTimeout * 1000;
+      const activeApprovalIds = new Set<string>();
+      let approvalKeepaliveUntil = 0;
+      const awaitingApproval = () => activeApprovalIds.size > 0 && Date.now() < approvalKeepaliveUntil;
       const timeoutChild = () => {
         if (cancelled || timedOut || child.exitCode !== null || child.signalCode !== null) return;
+        if (awaitingApproval()) return touchActivity();
         timedOut = true;
         timeoutElapsedMs = Math.max(timeoutMs, Date.now() - lastActivityMs);
         killProcessTree(child.pid);
@@ -948,11 +981,13 @@ async function runProcessExecution(
       armIdleTimer();
       const cancelWatcher = setInterval(() => {
         if (isRunCancelled(dataDir, recorder.runId)) cancelChild();
+        else if (awaitingApproval()) touchActivity();
         else if (timeoutMs > 0 && Date.now() - lastActivityMs >= timeoutMs) timeoutChild();
       }, 250);
       cancelWatcher.unref();
 
       const stopWatching = () => {
+        activeApprovalIds.clear();
         options.signal?.removeEventListener('abort', cancelChild);
         clearInterval(cancelWatcher);
         if (timeoutTimer) clearTimeout(timeoutTimer);
@@ -986,6 +1021,15 @@ async function runProcessExecution(
           errors.push(redact(errText));
         }
         for (const ev of parsed.events) {
+          if (setup.approvalPolicy === 'ask' && ev.approval_id) {
+            if (ev.kind === 'approval_requested') {
+              if (!activeApprovalIds.size) approvalKeepaliveUntil = Date.now() + approvalTimeoutMs(prepared.env) + 15000;
+              activeApprovalIds.add(ev.approval_id);
+              touchActivity();
+            } else if (ev.kind === 'approval_decided') {
+              activeApprovalIds.delete(ev.approval_id);
+            }
+          }
           if (setup.reportedSandbox !== 'read-only' &&
             (ev.kind === 'command' || ev.kind === 'command_output' || ev.raw_type === 'item.completed:file_change')) {
             hadAttemptSideEffects = true;
@@ -1003,6 +1047,10 @@ async function runProcessExecution(
             images: ev.images?.map(image => ({
               ...image, path: redact(image.path), name: image.name && redact(image.name),
             })),
+            tool: ev.tool && redact(ev.tool),
+            agent_id: ev.agent_id && redact(ev.agent_id),
+            parent_agent_id: ev.parent_agent_id && redact(ev.parent_agent_id),
+            approval_id: ev.approval_id && redact(ev.approval_id),
             exit_code: ev.exit_code ?? null,
             duration_ms: ev.duration_ms ?? 0,
             raw_type: ev.raw_type && redact(ev.raw_type),
@@ -1222,6 +1270,10 @@ async function runProcessExecution(
     return finalResult;
   })().catch((err: Error) => makeFailure(err.message)).finally(() => {
     if (launch.prepared.patchFilePath) removeRunFile(launch.prepared.patchFilePath);
+    if (setup.backend === 'dsh' && setup.approvalPolicy === 'ask') {
+      try { cleanupRunApprovals(dataDir, runId); }
+      catch (err) { console.error('Failed to clean up DSH approvals:', (err as Error).message); }
+    }
   });
 
   return applyResponseMode(await execPromise, responseMode);

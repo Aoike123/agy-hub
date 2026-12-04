@@ -137,13 +137,17 @@ test('concurrent DSH requests on one gateway use independent model and effort se
   const { dshAdapter } = await import('../dist/backends/dsh.js');
   const common = { dataDir: options.dataDir, baseEnv: {}, gateway: { id: 'test-gateway', protocol: 'openai-completions',
     name: 'Test', models: ['one', 'two'], base_url: 'http://localhost' }, secret: 'fixture', sandbox: 'read-only' };
+  fs.writeFileSync(path.join(options.dataDir, 'gateway-models-cache.json'), JSON.stringify({
+    'test-gateway': { models: ['one', 'two'], image_models: ['two'] },
+  }));
   const first = dshAdapter.prepareIsolation({ ...common, model: 'one', reasoningEffort: 'low' });
   const second = dshAdapter.prepareIsolation({ ...common, model: 'two', reasoningEffort: 'high' });
   const noneMapped = dshAdapter.prepareIsolation({ ...common, model: 'one', reasoningEffort: 'none' });
   const ultraMapped = dshAdapter.prepareIsolation({ ...common, model: 'two', reasoningEffort: 'ultra' });
   assert.equal(first.isolatedHomeDir, second.isolatedHomeDir);
   const firstYaml = fs.readFileSync(first.patchFilePath, 'utf8');
-  for (const id of ['one', 'two']) assert.ok(firstYaml.includes('- id: "' + id + '"\n            input: [text, image]'));
+  assert.match(firstYaml, /- id: "one"\n\s+reasoningEfforts:/);
+  assert.match(firstYaml, /- id: "two"\n\s+input: \["text", "image"\]/);
   assert.match(firstYaml, /reasoningEfforts:\n\s+off: null\n\s+minimal: "minimal"\n\s+low: "low"\n\s+medium: "medium"\n\s+high: "high"\n\s+xhigh: "xhigh"\n\s+max: "max"/);
   assert.match(firstYaml, /model: "one"\n    reasoningEffort: "low"/);
   assert.match(fs.readFileSync(second.patchFilePath, 'utf8'), /model: "two"\n    reasoningEffort: "high"/);
@@ -201,7 +205,7 @@ test('DSH appends image instructions only to stdin and retains full read_image m
   const { createAdapterStreamState } = await import('../dist/backends/base.js');
   const file = 'workspace/art/first.png';
   const input = { prompt: 'compare', image: [file, 'second.png'] };
-  const { stdinText, args } = dshAdapter.buildCommand(input, {});
+  const { stdinText, args } = dshAdapter.buildCommand(input, { imageCapable: true });
   assert.equal(stdinText, 'compare\n\n[Attached image files — call `read_image` on these paths before answering:]\n- ' + file + '\n- second.png');
   assert.equal(input.prompt, 'compare');
   assert.ok(!args.includes(file));
@@ -237,20 +241,33 @@ test('runner accepts cache-only gateway models and records the effort sent to DS
   fs.writeFileSync(path.join(pkg, 'fake.cjs'), `
     const patch = require('node:fs').readFileSync(process.argv[process.argv.indexOf('--patch') + 1], 'utf8');
     if (!patch.includes('model: "kimi-k3.1-pro"') || !patch.includes('reasoningEffort: "max"')) process.exit(2);
-    console.log(JSON.stringify({ type: 'final', text: 'done' }));
+    let prompt = '';
+    process.stdin.on('data', s => prompt += s).on('end', () => {
+      if (!prompt.includes('[Attached image files') || !prompt.endsWith('\\n- sample.png')) process.exit(3);
+      console.log(JSON.stringify({ type: 'final', text: 'done ' + process.env.AGY_HUB_DEEPSEEK_SEARCH_KEY }));
+    });
   `);
   Object.assign(options.env, { AGY_HUB_DSH_BIN: '', DSH_BIN: '', AGY_FIXTURE_KEY: 'fixture' });
   fs.writeFileSync(path.join(options.dataDir, 'gateways.json'), JSON.stringify({ gateways: [{
     id: 'local', protocol: 'openai-completions', base_url: 'http://localhost',
     auth_type: 'env', secret_ref: 'AGY_FIXTURE_KEY', models: ['other'], default_model: 'other',
-  }] }));
+  }, { id: 'search', protocol: 'openai-completions', base_url: 'https://api.deepseek.com',
+    auth_type: 'env', secret_ref: 'SEARCH_FIXTURE_KEY', deepseek_official: true }] }));
+  options.env.SEARCH_FIXTURE_KEY = 'private-search-fixture';
   fs.writeFileSync(path.join(options.dataDir, 'gateway-models-cache.json'), JSON.stringify({ local: { models: ['kimi-k3.1-pro'] } }));
   const result = await (await runner).executeRun({ prompt: 'test', cd: root, backend: 'dsh', gateway: 'local',
-    model: 'kimi-k3.1-pro', reasoning_effort: 'xhigh' }, options);
+    model: 'kimi-k3.1-pro', image: ['sample.png'], reasoning_effort: 'xhigh' }, options);
   assert.equal(result.status, 'completed', result.error);
   assert.equal(result.reasoning_effort, 'max');
   const records = fs.readFileSync(path.join(options.dataDir, 'history.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
   assert.deepEqual(records.map(r => r.reasoning_effort), ['max', 'max']);
+  for (const file of [result.events_path, result.final_output_path, path.join(options.dataDir, 'history.jsonl')]) {
+    assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /private-search-fixture/);
+  }
+  const rejected = await (await runner).startRunBackground({ prompt: 'inspect', cd: root, backend: 'dsh',
+    gateway: 'local', model: 'other', image: ['sample.png'], browser: true }, options);
+  assert.equal(rejected.status, 'error');
+  assert.match(rejected.error, /does not support image input.*minimax-m4/);
 });
 
 test('a read-only global setting applies to the actual backend command', async t => {
@@ -260,6 +277,61 @@ test('a read-only global setting applies to the actual backend command', async t
   const result = await executeRun({ ...request({ message: 'audit' }), sandbox: 'workspace-write', yolo: true }, options);
   assert.equal(result.status, 'completed');
   assert.equal(result.sandbox, 'read-only');
+});
+
+test('detached DSH keeps a pending approval alive and persists redacted tool, agent and approval fields', async t => {
+  const { root, options } = fixture(t);
+  const { listPendingApprovals, writeApprovalDecision } = await import('../dist/core/approvals.js');
+  const { readRunEvents } = await import('../dist/core/history.js');
+  const { startRunBackground, waitForRun } = await runner;
+  const pkg = path.join(options.dataDir, 'runtimes', 'dsh', 'node_modules', '@deepseek-ai', 'dsh');
+  fs.mkdirSync(pkg, { recursive: true });
+  fs.writeFileSync(path.join(pkg, 'package.json'), JSON.stringify({ bin: 'fake.cjs' }));
+  fs.writeFileSync(path.join(pkg, 'fake.cjs'), `
+    (async () => {
+      const patch = require('node:fs').readFileSync(process.argv[process.argv.indexOf('--patch') + 1], 'utf8');
+      if (process.argv[process.argv.indexOf('--approval-policy') + 1] !== 'ask' || !patch.includes('id: mcp-chrome')) process.exit(2);
+      const bridgeUrl = JSON.parse(patch.match(/id: agy-hub-approval-bridge\\s+name: (.+)/)[1]);
+      const listeners = new Map();
+      (await import(bridgeUrl)).apply({ on: (name, fn) => listeners.set(name, fn) });
+      const session = { id: 'worker-session' };
+      listeners.get('session/event')(session, { type: 'tool/call', data: { callId: 'build', arguments: JSON.stringify({ command: 'build ' + process.env.AGY_HUB_API_KEY }) } });
+      const outcome = await listeners.get('approval/request')({ agent: { session }, toolName: 'pwsh', callId: 'build', reason: 'approve ' + process.env.AGY_HUB_API_KEY });
+      console.log(JSON.stringify({ type: 'subagent_tool_call', tool: 'read', agent_id: 'child', parent_agent_id: session.id, callId: 'c' }));
+      console.log(JSON.stringify({ type: 'final', text: outcome }));
+    })().catch(err => { console.error(err); process.exitCode = 1; });
+  `);
+  Object.assign(options.env, { AGY_HUB_DSH_BIN: '', DSH_BIN: '', LOCAL_GATEWAY_KEY: 'private-test-key', AGY_HUB_APPROVAL_TIMEOUT_MS: '10000' });
+  fs.writeFileSync(path.join(options.dataDir, 'gateways.json'), JSON.stringify({ gateways: [{
+    id: 'local', protocol: 'openai-completions', base_url: 'http://localhost', auth_type: 'env', secret_ref: 'LOCAL_GATEWAY_KEY',
+  }] }));
+  const workspace = path.join(root, 'workspace');
+  fs.mkdirSync(workspace);
+  const started = await startRunBackground({ prompt: 'build', cd: workspace, backend: 'dsh', gateway: 'local',
+    browser: true, approval_policy: 'ask', timeout_seconds: 1 }, options);
+  assert.equal(started.status, 'running', started.error);
+  const run = started.run_id;
+  const deadline = Date.now() + 5000;
+  let req;
+  while (!req && Date.now() < deadline) {
+    [req] = listPendingApprovals(options.dataDir, run);
+    if (!req) await new Promise(resolve => setTimeout(resolve, 40));
+  }
+  assert.ok(req, 'Expected an approval from the worker');
+  await new Promise(resolve => setTimeout(resolve, 1400));
+  writeApprovalDecision(options.dataDir, run, req.id, 'allowed-once');
+  const result = await waitForRun(run, 5, options);
+  assert.equal(result.status, 'completed', result.error);
+  const events = readRunEvents(options.dataDir, run);
+  const approval = events.filter(e => e.approval_id === req.id);
+  assert.deepEqual(approval.map(e => [e.kind, e.tool]), [['approval_requested', 'pwsh'], ['approval_decided', 'pwsh']]);
+  assert.equal(approval[1].text, 'allowed-once');
+  assert.match(approval[0].command, /^build /);
+  assert.doesNotMatch(JSON.stringify(events), /private-test-key/);
+  const child = events.find(e => e.agent_id === 'child');
+  assert.equal(child.parent_agent_id, 'worker-session');
+  assert.equal(child.tool, 'read');
+  assert.equal(fs.existsSync(path.join(options.dataDir, 'approvals', run)), false);
 });
 
 test('detached worker retains the parent sandbox and model after config changes', async t => {
@@ -620,8 +692,9 @@ test('dsh_session_mode persists in config and locks continuations to original se
     }],
   }));
 
-  assert.equal(loadRuntimeConfig({ dataDir: options.dataDir, env: {} }).dsh_session_mode, 'compact');
-  assert.equal(loadRuntimeConfig({ dataDir: options.dataDir, env: { AGY_HUB_DSH_SESSION_MODE: 'standard' } }).dsh_session_mode, 'standard');
+  assert.equal(loadRuntimeConfig({ dataDir: options.dataDir, env: {} }).dsh_session_mode, 'standard');
+  updateRuntimeConfig({ dsh_session_mode: 'compact' }, { dataDir: options.dataDir, pluginRoot: root });
+  assert.equal(loadRuntimeConfig({ dataDir: options.dataDir, env: { AGY_HUB_DSH_SESSION_MODE: 'standard' } }).dsh_session_mode, 'compact');
   assert.throws(() => updateRuntimeConfig({ dsh_session_mode: 'invalid' }, { dataDir: options.dataDir, pluginRoot: root }), /Unsupported dsh_session_mode/);
 
   const updated = updateRuntimeConfig({ dsh_session_mode: 'ptc' }, { dataDir: options.dataDir, pluginRoot: root });

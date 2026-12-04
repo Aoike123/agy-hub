@@ -1,10 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { atomicWriteText } from '../core/fs-atomic.js';
+import { approvalDirForRun } from '../core/approvals.js';
+import { resolveOfficialDeepSeekSearch } from '../core/gateways.js';
+import { dshImageModels } from '../core/model-pool.js';
 import { getIsolatedHomeDir } from '../core/paths.js';
-import type { DshSessionMode, GatewayProtocol } from '../core/types.js';
+import type { DshSessionMode, GatewayProtocol, StreamEvent } from '../core/types.js';
 import { shortenPath, streamImageRef } from './base.js';
 import type {
   AdapterExecutionInput,
@@ -15,7 +18,7 @@ import type {
 } from './base.js';
 
 interface ActiveDshCall {
-  toolKey: string;
+  tool?: string;
   imagePath?: string;
   title: string;
   command: string;
@@ -24,6 +27,7 @@ interface ActiveDshCall {
 }
 
 interface DshStreamTracker {
+  rootId?: string;
   reasoningBuffer: string;
   textBuffer: string;
   activeCalls: Map<string, ActiveDshCall>;
@@ -352,7 +356,13 @@ function cleanupLegacyBrokenConfig(isolatedHomeDir: string): void {
   }
 }
 
-export const dshAdapter: BackendAdapter = {
+interface DshIsolation extends PreparedIsolation {
+  imageCapable: boolean;
+}
+
+type AgentFields = Pick<StreamEvent, 'tool' | 'agent_id' | 'parent_agent_id'>;
+
+export const dshAdapter = {
   id: 'dsh',
   supportedProtocols: new Set<GatewayProtocol>([
     'openai-completions',
@@ -360,12 +370,24 @@ export const dshAdapter: BackendAdapter = {
     'anthropic-messages',
   ]),
 
-  prepareIsolation({ dataDir, gateway, secret, model, reasoningEffort, sandbox, dshSessionMode, baseEnv }): PreparedIsolation {
+  prepareIsolation({ dataDir, gateway, secret, model, reasoningEffort, sandbox, dshSessionMode, baseEnv,
+    browser, browserPath, approvalPolicy, runId }: Parameters<BackendAdapter['prepareIsolation']>[0]): DshIsolation {
     const env: NodeJS.ProcessEnv = { ...baseEnv };
     const secrets: string[] = [];
-    const sessionMode: DshSessionMode = dshSessionMode === 'standard' || dshSessionMode === 'ptc'
-      ? dshSessionMode
-      : 'compact';
+    const sessionMode: DshSessionMode = dshSessionMode ?? 'standard';
+    const search = resolveOfficialDeepSeekSearch(dataDir, baseEnv, { gateway, secret });
+    delete env.AGY_HUB_DEEPSEEK_SEARCH_KEY;
+    delete env.AGY_HUB_APPROVAL_DIR;
+    delete env.AGY_HUB_RUN_ID;
+    if (approvalPolicy === 'ask' && runId) {
+      env.AGY_HUB_DATA_DIR = resolve(dataDir);
+      env.AGY_HUB_APPROVAL_DIR = approvalDirForRun(dataDir, runId);
+      env.AGY_HUB_RUN_ID = runId;
+    }
+    if (search) {
+      env.AGY_HUB_DEEPSEEK_SEARCH_KEY = search.key;
+      secrets.push(search.key);
+    }
 
     const isolatedHomeDir = getIsolatedHomeDir(dataDir, 'dsh', gateway.id);
     mkdirSync(isolatedHomeDir, { recursive: true });
@@ -382,12 +404,15 @@ export const dshAdapter: BackendAdapter = {
     }
 
     const dshEffort = mapDshReasoningEffort(reasoningEffort);
+    const imageModels = dshImageModels(dataDir, gateway.id);
     const headerEntries = Object.entries(gateway.extra_headers || {}).filter(([k]) => k.trim().length > 0);
     const tapUrl = new URL('./dsh-stream-tap.js', import.meta.url);
     const hasTap = existsSync(fileURLToPath(tapUrl));
     const disabledIds: string[] = [
       ...HEADLESS_ALWAYS_DISABLED_PLUGIN_IDS,
-      ...(sessionMode === 'compact' ? COMPACT_ONLY_DISABLED_PLUGIN_IDS : []),
+      ...(sessionMode === 'compact' ? COMPACT_ONLY_DISABLED_PLUGIN_IDS.filter(
+        id => !search || !['tool-web', 'web', 'web-search-deepseek'].includes(id),
+      ) : []),
       ...(sessionMode === 'ptc' ? PTC_ONLY_DISABLED_PLUGIN_IDS : []),
     ];
     const executorPinLines: string[] = sessionMode === 'ptc'
@@ -424,7 +449,7 @@ export const dshAdapter: BackendAdapter = {
       '        models:',
       ...declaredModels.flatMap((m) => [
         `          - id: ${yamlQuote(m)}`,
-        '            input: [text, image]',
+        ...(imageModels.has(m.toLowerCase()) ? ['            input: ["text", "image"]'] : []),
         '            reasoningEfforts:',
         '              off: null',
         '              minimal: "minimal"',
@@ -453,6 +478,30 @@ export const dshAdapter: BackendAdapter = {
         : []),
       ...disabledIds.flatMap((id) => [`- id: ${id}`, '  disabled: true']),
       ...executorPinLines,
+      ...(search ? [
+        '- id: web-search-deepseek',
+        '  config:',
+        '    apiKeyEnv: "AGY_HUB_DEEPSEEK_SEARCH_KEY"',
+        `    baseURL: ${yamlQuote(search.baseURL)}`,
+      ] : []),
+      ...(browser === true ? [
+        '- insert:',
+        '    - id: mcp-chrome',
+        '      name: "@deepseek-ai/dsh-mcp-client"',
+        '      config:',
+        '        serverName: chrome',
+        '        transport: stdio',
+        '        command: npx',
+        `        args: ${JSON.stringify(['-y', 'chrome-devtools-mcp@0.12.0', '--headless', '--isolated',
+          '--no-category-emulation', '--no-category-performance', '--no-category-network',
+          ...(browserPath ? ['--executablePath', browserPath] : [])])}`,
+        '        failOnStartupError: true',
+      ] : []),
+      ...(env.AGY_HUB_APPROVAL_DIR ? [
+        '- insert:',
+        '    - id: agy-hub-approval-bridge',
+        `      name: ${yamlQuote(new URL('./dsh-approval-bridge.js', import.meta.url).href)}`,
+      ] : []),
       ...(hasTap
         ? [
             '- insert:',
@@ -481,10 +530,12 @@ export const dshAdapter: BackendAdapter = {
       isolatedHomeDir,
       patchFilePath,
       secrets,
+      browserEnabled: browser === true,
+      imageCapable: imageModels.has(effectiveModel.toLowerCase()),
     };
   },
 
-  buildCommand(input: AdapterExecutionInput, prepared: PreparedIsolation): { args: string[]; stdinText: string } {
+  buildCommand(input: AdapterExecutionInput, prepared: PreparedIsolation & Partial<Pick<DshIsolation, 'imageCapable'>>): { args: string[]; stdinText: string } {
     const args: string[] = ['--profile', 'headless'];
     if (prepared.patchFilePath) {
       args.push('--patch', prepared.patchFilePath);
@@ -494,7 +545,7 @@ export const dshAdapter: BackendAdapter = {
       '--permission-mode',
       input.sandbox,
       '--approval-policy',
-      'never',
+      input.approvalPolicy ?? 'never',
     );
     if (input.sessionId) {
       args.push('--session-id', input.sessionId);
@@ -502,9 +553,13 @@ export const dshAdapter: BackendAdapter = {
     args.push('-');
 
     let stdinText = input.prompt;
-    if (input.image.length) {
+    if (input.image?.length) {
+      if (!prepared.imageCapable) throw new Error(dshImageError(input.model || input.gateway.default_model));
       stdinText += '\n\n[Attached image files — call `read_image` on these paths before answering:]\n'
         + input.image.map(path => '- ' + path).join('\n');
+    }
+    if (prepared.browserEnabled) {
+      stdinText += '\n\nBrowser automation is enabled via native MCP tools (mcp__chrome__*). Do NOT launch chrome, msedge, chromium, or playwright browsers directly in pwsh/bash (Windows sandbox blocks them); always use mcp__chrome__* tools for navigation, screenshots, console inspection, and page evaluation.';
     }
     return { args, stdinText };
   },
@@ -540,6 +595,33 @@ export const dshAdapter: BackendAdapter = {
 
     const tracker = getTracker(state);
     const evType = String(payload.type ?? payload.event ?? '').trim().toLowerCase();
+    if (evType === 'approval_requested' || evType === 'approval_decided') {
+      const approvalId = strField(payload, ['approval_id']);
+      if (/^[A-Za-z0-9_-]{8,80}$/.test(approvalId)) {
+        out.events.push({ kind: evType, approval_id: approvalId, tool: strField(payload, ['tool']),
+          command: strField(payload, ['command']), text: strField(payload, ['reason', 'outcome']),
+          title: evType === 'approval_requested' ? 'Command approval requested' : 'Command approval decided',
+          raw_type: evType });
+      }
+      return out;
+    }
+    const childEvent = evType.startsWith('subagent_');
+    const agent: AgentFields = {};
+    if (childEvent) {
+      delete out.sessionId;
+      if (typeof payload.agent_id === 'string') agent.agent_id = payload.agent_id;
+      if (typeof payload.parent_agent_id === 'string') agent.parent_agent_id = payload.parent_agent_id;
+    } else if (out.sessionId) {
+      tracker.rootId = out.sessionId;
+    }
+    if (evType === 'subagent_start' || evType === 'subagent_end') {
+      out.events.push({ kind: 'status', title: `Subagent ${agent.agent_id ?? ''} ${evType === 'subagent_start' ? 'started' : 'ended'}`,
+        ...agent, raw_type: evType });
+      return out;
+    }
+    const id = String(payload.callId ?? payload.id ?? payload.call_id ?? '');
+    const callId = id && JSON.stringify([agent.agent_id ?? null, id]);
+    const tool = strField(payload, ['tool', 'name']) || undefined;
     const rawText = String(payload.text ?? payload.content ?? payload.message ?? payload.output ?? '');
     const textVal = rawText.trim();
 
@@ -631,36 +713,38 @@ export const dshAdapter: BackendAdapter = {
       return out;
     }
 
-    if (evType === 'tool_call' || evType === 'command' || evType === 'tool.started') {
-      tracker.reasoningBuffer = '';
-      tracker.textBuffer = '';
-      const callId = String(payload.callId ?? payload.id ?? payload.call_id ?? '');
-      const toolName = String(payload.tool || payload.name || 'Tool').trim();
-      const toolKey = toolName.toLowerCase();
-      const mapped = formatDshToolCall(toolName, toolKey, payload);
+    if (evType === 'tool_call' || evType === 'command' || evType === 'tool.started' || evType === 'subagent_tool_call') {
+      if (!childEvent) {
+        tracker.reasoningBuffer = '';
+        tracker.textBuffer = '';
+      }
+      const mapped = formatDshToolCall(tool || 'Tool', tool?.toLowerCase() || '', payload);
+      const title = agent.agent_id ? `Subagent ${agent.agent_id} · ${mapped.title}` : mapped.title;
       const nowMono = performance.now();
       if (callId) {
         state.itemStartTimes.set(callId, nowMono);
         tracker.activeCalls.set(callId, {
-          toolKey,
+          tool,
+          title,
           imagePath: mapped.imagePath,
-          title: mapped.title,
           command: mapped.command,
           startMono: nowMono,
           ignoreResult: mapped.ignoreResult,
         });
       }
-      if (mapped.kind === 'step') {
+      if (mapped.kind === 'step' && !childEvent) {
         out.events.push({
           kind: 'step',
-          title: mapped.title,
+          title,
+          tool, ...agent,
           text: mapped.text || '',
           raw_type: evType,
         });
       } else {
         out.events.push({
           kind: 'command',
-          title: mapped.title,
+          title,
+          tool, ...agent,
           command: mapped.command || textVal,
           ...(mapped.imagePath ? { images: [streamImageRef(mapped.imagePath, 'tool')] } : {}),
           raw_type: evType,
@@ -669,8 +753,7 @@ export const dshAdapter: BackendAdapter = {
       return out;
     }
 
-    if (evType === 'tool_result' || evType === 'command_output' || evType === 'tool.completed') {
-      const callId = String(payload.callId ?? payload.id ?? payload.call_id ?? '');
+    if (evType === 'tool_result' || evType === 'command_output' || evType === 'tool.completed' || evType === 'subagent_tool_result') {
       const activeCall = callId ? tracker.activeCalls.get(callId) : undefined;
       if (callId) tracker.activeCalls.delete(callId);
       const startMono = activeCall?.startMono ?? (callId ? state.itemStartTimes.get(callId) : undefined);
@@ -683,13 +766,22 @@ export const dshAdapter: BackendAdapter = {
       const exitCode = typeof payload.exit_code === 'number'
         ? payload.exit_code
         : (String(payload.status || '').toLowerCase() === 'error' ? 1 : 0);
-      if (activeCall?.ignoreResult && exitCode === 0) {
+      if (!childEvent && activeCall?.ignoreResult && exitCode === 0) {
         return out;
       }
-      const toolKey = activeCall?.toolKey ?? String(payload.tool || payload.name || '').toLowerCase();
+      const resultTool = tool ?? activeCall?.tool;
+      if (!childEvent && exitCode === 0 && (resultTool === 'subagent' || resultTool === 'subagent_fork')) {
+        const child = /^started subagent\s+(\S+)/i.exec(resultText.trim());
+        if (child) {
+          agent.agent_id = child[1];
+          agent.parent_agent_id = tracker.rootId;
+        }
+      }
+      const toolKey = (activeCall?.tool ?? resultTool)?.toLowerCase();
       const image = toolKey === 'read_image' && exitCode === 0 ? readImageResult(resultText, activeCall?.imagePath) : undefined;
       out.events.push({
         kind: 'command_output',
+        tool: resultTool, ...agent,
         ...(image ? { images: [image] } : {}),
         title: activeCall?.title || String(payload.tool || 'Tool output'),
         command: activeCall?.command || String(payload.command || payload.tool || ''),
@@ -762,4 +854,8 @@ export const dshAdapter: BackendAdapter = {
 
     return out;
   },
-};
+} satisfies BackendAdapter;
+
+export function dshImageError(model: string): string {
+  return `DSH model "${model || 'deepseek-chat'}" does not support image input. Use minimax-m4, kimi-k3.1-pro, or deepseek-v4.1-flash.`;
+}
