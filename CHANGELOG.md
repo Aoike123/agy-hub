@@ -4,6 +4,12 @@
 
 ---
 
+## [v1.2.3] - 2026-12-04
+
+- **修复更新进度条回退并移除原始计数后缀**：在 `runtimes.ts` 与 `updater.ts` 维护单调递增 `maxPct`（多源回退重装与无 `Content-Length` 流式下载不再回跳百分比），在前端 `applyRuntimeProgressPayload` 与 `pollUpdateProgressOnce` 增加 `updated_at` 防乱序与 `Math.max` 单调保护；移除 `正在下载安装…` 旁令人困惑的 `(2)` / `(8)` 原始请求次数。
+- **消除更新完成瞬间按钮闪现并完善丝滑动画**：完成态调用 `triggerRuntimeDoneCelebration` 乐观同步版本并停留 `1400ms` 展示绿色完成反馈后平滑收起，彻底消除等待刷新期间重新闪现「更新」按钮或提示条的问题；引擎页轮询改为原位 DOM 局部更新进度条（`patchEnginesProgressInPlace`），顶部更新横幅增加 `max-height` / `opacity` 丝滑入场与退场过渡。
+- **胶囊化更新按钮与绿色圆圈打勾动画**：将顶部横幅更新按钮及引擎页安装/更新按钮统一改造为与方案切换一致的描边圆角胶囊样式，新增 `OK_CHECK_SVG` 绿色圆圈弹入与对勾描边动画。
+
 ## [v1.2.2] - 2026-12-04
 
 - **修复引擎更新命中旧缓存导致进度条走完不升级（Codex / DSH 共用）**：将 `installOrUpgradeBackend` 的 npm 参数从 `--prefer-offline` 改为 `--prefer-online` 以强制向源站校验 `@latest`；新增预期版本（`runtime-update-cache.json` / `targetVersion`）校验与滞后源回退机制，重试前完整清理暂存目录中的 `node_modules`、`package.json` 与 `package-lock.json`，若所有源仍低于预期版本则返回失败并保留原运行时目录。

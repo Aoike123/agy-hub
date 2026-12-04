@@ -780,6 +780,7 @@ export interface UpdateProgressResponse {
   files_total?: number;
   pct: number | null;
   error?: string;
+  updated_at?: number;
 }
 
 export interface UpdateInstallResponse {
@@ -997,6 +998,7 @@ export interface AppState {
   runtimesRegistry: string;
   runtimesProgress: RuntimeInstallProgress | null;
   runtimesProgressByBackend: Partial<Record<BackendId, RuntimeInstallProgress>>;
+  runtimesDonePhaseByBackend?: Partial<Record<BackendId, 'done' | 'leaving'>>;
   runtimesChecking: boolean;
   runtimesNote: string;
   runtimesNoteErr: boolean;

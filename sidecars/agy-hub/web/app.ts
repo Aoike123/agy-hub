@@ -57,6 +57,7 @@ import {
   normalizeLang,
 } from './i18n.js';
 import { normalizeWorkspaceList, resolveDefaultScope } from './scope.js';
+import { OK_CHECK_SVG } from './icons.js';
 import {
   ACTIVE_TABS,
   SCOPE_FILTERS,
@@ -358,6 +359,7 @@ async function boot(): Promise<void> {
     runtimesRegistry: '',
     runtimesProgress: null,
     runtimesProgressByBackend: {},
+    runtimesDonePhaseByBackend: {},
     runtimesChecking: false,
     runtimesNote: '',
     runtimesNoteErr: false,
@@ -408,6 +410,8 @@ async function boot(): Promise<void> {
   let runtimeProgressTimer: ReturnType<typeof setInterval> | null = null;
   let codexLoginTimer: ReturnType<typeof setInterval> | null = null;
   let dshAutoProbeTimer: ReturnType<typeof setTimeout> | null = null;
+  let bannerExitTimer: ReturnType<typeof setTimeout> | null = null;
+  const runtimeDoneTimers: Partial<Record<BackendId, ReturnType<typeof setTimeout>>> = {};
   let updateProgressInFlight = false;
   let runtimeProgressInFlight = false;
   let codexLoginInFlight = false;
@@ -619,18 +623,48 @@ async function boot(): Promise<void> {
     if (res.isRuntimeBanner) el.setAttribute?.('data-rt-banner-goto', 'engines');
     else el.removeAttribute?.('data-rt-banner-goto');
     if (!res.visible) {
-      el.hidden = true;
-      if (el.innerHTML !== '') el.innerHTML = '';
+      el.classList?.remove('is-entering');
+      if (el.hidden) {
+        if (el.innerHTML !== '') el.innerHTML = '';
+        return;
+      }
+      if (typeof setTimeout === 'function' && el.classList && typeof el.classList.add === 'function') {
+        if (bannerExitTimer !== null) clearTimeout(bannerExitTimer);
+        el.classList.add('is-leaving');
+        bannerExitTimer = setTimeout(() => {
+          bannerExitTimer = null;
+          el.hidden = true;
+          el.innerHTML = '';
+          el.classList?.remove('is-leaving');
+        }, 240);
+      } else {
+        el.hidden = true;
+        if (el.innerHTML !== '') el.innerHTML = '';
+      }
       return;
     }
-    if (res.isProgress) {
+    if (bannerExitTimer !== null && typeof clearTimeout === 'function') {
+      clearTimeout(bannerExitTimer);
+      bannerExitTimer = null;
+    }
+    el.classList?.remove('is-leaving');
+    const wasHidden = Boolean(el.hidden);
+    if (res.isProgress && !wasHidden) {
       const existingBar = el.querySelector?.('[data-update-progress]') as HTMLElement | null;
       const existingLabel = existingBar ? el.querySelector?.('[data-update-label]') : null;
       const existingPct = existingBar ? el.querySelector?.('[data-update-pct]') : null;
       const existingFill = existingBar ? (el.querySelector?.('[data-update-fill]') as HTMLElement | null) : null;
+      const existingIcon = existingBar ? (el.querySelector?.('[data-update-icon]') as HTMLElement | null) : null;
       if (existingBar && existingLabel && existingPct && existingFill) {
         existingLabel.textContent = res.progressLabel || '';
         existingPct.textContent = res.progressPctText || '';
+        if (existingIcon) {
+          const nextDone = res.progressDone ? '1' : '0';
+          if (existingIcon.dataset?.done !== nextDone) {
+            if (existingIcon.dataset) existingIcon.dataset.done = nextDone;
+            existingIcon.innerHTML = res.progressDone ? OK_CHECK_SVG : '<span class="spin"></span>';
+          }
+        }
         if (res.progressPct !== null && res.progressPct !== undefined) {
           existingBar.setAttribute('aria-valuenow', String(res.progressPct));
           existingFill.classList.remove('is-indeterminate');
@@ -644,6 +678,16 @@ async function boot(): Promise<void> {
         el.hidden = false;
         return;
       }
+    }
+    if (wasHidden && el.classList && typeof requestAnimationFrame === 'function') {
+      el.classList.add('is-entering');
+      el.innerHTML = res.html;
+      el.hidden = false;
+      void el.offsetHeight;
+      requestAnimationFrame(() => {
+        el.classList?.remove('is-entering');
+      });
+      return;
     }
     el.innerHTML = res.html;
     el.hidden = false;
@@ -748,7 +792,14 @@ async function boot(): Promise<void> {
       if (state.updateState !== 'installing') return;
       if (res && typeof res === 'object' && res.stage && res.stage !== 'idle') {
         if (res.active || res.stage === 'restarting' || res.stage === 'done') {
-          state.updateProgress = res;
+          const prev = state.updateProgress;
+          if (res.updated_at && prev?.updated_at && res.updated_at < prev.updated_at) return;
+          const prevPct = typeof prev?.pct === 'number' && Number.isFinite(prev.pct) ? prev.pct : null;
+          const nextPct = typeof res.pct === 'number' && Number.isFinite(res.pct) ? res.pct : null;
+          const clampedPct = prevPct !== null
+            ? (nextPct !== null ? Math.max(prevPct, nextPct) : prevPct)
+            : nextPct;
+          state.updateProgress = { ...res, pct: clampedPct };
           renderUpdateBanner();
         }
       }
@@ -1371,34 +1422,162 @@ async function boot(): Promise<void> {
     runtimeProgressInFlight = false;
   }
 
+  function clearRuntimeDonePhase(backend: BackendId): void {
+    const timer = runtimeDoneTimers[backend];
+    if (timer !== undefined && typeof clearTimeout === 'function') {
+      clearTimeout(timer);
+    }
+    delete runtimeDoneTimers[backend];
+    if (state.runtimesDonePhaseByBackend?.[backend]) {
+      const next = { ...state.runtimesDonePhaseByBackend };
+      delete next[backend];
+      state.runtimesDonePhaseByBackend = next;
+    }
+  }
+
+  function triggerRuntimeDoneCelebration(backend: BackendId): void {
+    clearRuntimeDonePhase(backend);
+    const rt = state.runtimes?.[backend];
+    if (rt) {
+      state.runtimes = {
+        ...state.runtimes!,
+        [backend]: {
+          ...rt,
+          found: true,
+          update_available: false,
+          ...(rt.latest_version ? { installed_version: rt.latest_version } : {}),
+        },
+      };
+    }
+    if (state.enginesOverview?.backends?.[backend]) {
+      const ov = state.enginesOverview.backends[backend];
+      state.enginesOverview = {
+        ...state.enginesOverview,
+        backends: {
+          ...state.enginesOverview.backends,
+          [backend]: {
+            ...ov,
+            found: true,
+            update_available: false,
+            ...(ov.latest_version ? { installed_version: ov.latest_version } : {}),
+          },
+        },
+      };
+    }
+    state.runtimesDonePhaseByBackend = {
+      ...(state.runtimesDonePhaseByBackend || {}),
+      [backend]: 'done',
+    };
+    if (typeof setTimeout === 'function') {
+      runtimeDoneTimers[backend] = setTimeout(() => {
+        state.runtimesDonePhaseByBackend = {
+          ...(state.runtimesDonePhaseByBackend || {}),
+          [backend]: 'leaving',
+        };
+        renderUpdateBanner();
+        render();
+        runtimeDoneTimers[backend] = setTimeout(() => {
+          delete runtimeDoneTimers[backend];
+          if (state.runtimesDonePhaseByBackend?.[backend]) {
+            const next = { ...state.runtimesDonePhaseByBackend };
+            delete next[backend];
+            state.runtimesDonePhaseByBackend = next;
+            renderUpdateBanner();
+            render();
+          }
+        }, 260);
+      }, 1400);
+    }
+  }
+
+  function patchEnginesProgressInPlace(): boolean {
+    if (state.activeTab !== 'engines') return true;
+    const enginesBody = getElById('region-engines-body');
+    if (!enginesBody || typeof enginesBody.querySelector !== 'function') return false;
+    for (const b of ['codex', 'dsh'] as const) {
+      const prog = state.runtimesProgressByBackend?.[b];
+      const donePhase = state.runtimesDonePhaseByBackend?.[b];
+      if (donePhase) {
+        if (!enginesBody.querySelector(`[data-testid="rt-done-${b}"]`)) return false;
+        continue;
+      }
+      if (!prog?.active) continue;
+      const wrap = enginesBody.querySelector(`[data-testid="rt-progress-${b}"]`) as HTMLElement | null;
+      if (!wrap) return false;
+      const pct = Math.max(4, Math.min(100, Math.round(prog.pct || 0)));
+      const labelEl = wrap.querySelector('[data-eng-prog-label]');
+      const pctEl = wrap.querySelector('[data-eng-prog-pct]');
+      const fillEl = wrap.querySelector('[data-eng-prog-fill]') as HTMLElement | null;
+      const btnPctEl = enginesBody.querySelector(`[data-eng-btn-pct="${b}"]`);
+      const stageLabel = prog.stage === 'cleaning'
+        ? t('engineStageCleaning')
+        : prog.stage === 'verifying'
+          ? t('engineStageVerifying')
+          : prog.stage === 'done'
+            ? t('engineStageDone')
+            : t('engineStageInstalling');
+      if (labelEl) labelEl.textContent = stageLabel;
+      if (pctEl) pctEl.textContent = `${pct}%`;
+      if (fillEl?.style) fillEl.style.width = `${pct}%`;
+      if (btnPctEl) btnPctEl.textContent = `${pct}%`;
+    }
+    return true;
+  }
+
   function applyRuntimeProgressPayload(prog: ReturnType<typeof fetchRuntimeProgress> extends Promise<infer U> ? U : never): boolean {
-    state.runtimesProgress = prog;
     const byBackend = prog.progress_by_backend || {};
     let finishedAny = false;
     let errMsg = '';
     for (const b of ['codex', 'dsh'] as const) {
       const entry = byBackend[b] || (prog.backend === b ? prog : undefined);
-      if (entry) {
-        const wasActive = prevRuntimeActive[b];
-        state.runtimesProgressByBackend = {
-          ...state.runtimesProgressByBackend,
-          [b]: entry,
-        };
-        if (wasActive && !entry.active) {
-          finishedAny = true;
-          if (entry.stage === 'error') {
-            errMsg = entry.error || entry.message || '';
-          }
+      if (!entry) continue;
+      const prev = state.runtimesProgressByBackend[b];
+      const wasActive = prevRuntimeActive[b];
+      let nextEntry = entry;
+      if (entry.active && prev?.active) {
+        if (entry.updated_at > 0 && prev.updated_at > 0 && entry.updated_at < prev.updated_at) {
+          nextEntry = prev;
+        } else {
+          nextEntry = { ...entry, pct: Math.max(prev.pct || 0, entry.pct || 0) };
         }
-        prevRuntimeActive[b] = Boolean(entry.active);
+      } else if (wasActive && !entry.active) {
+        finishedAny = true;
+        if (entry.stage === 'error') {
+          errMsg = entry.error || entry.message || '';
+          clearRuntimeDonePhase(b);
+        } else {
+          nextEntry = { ...entry, pct: 100 };
+          triggerRuntimeDoneCelebration(b);
+        }
       }
+      state.runtimesProgressByBackend = {
+        ...state.runtimesProgressByBackend,
+        [b]: nextEntry,
+      };
+      prevRuntimeActive[b] = Boolean(nextEntry.active);
+    }
+    const mergedEntries = (['codex', 'dsh'] as const)
+      .map((b) => state.runtimesProgressByBackend[b])
+      .filter((p): p is NonNullable<typeof p> => Boolean(p));
+    const activeEntries = mergedEntries.filter((p) => p.active);
+    if (activeEntries.length > 0) {
+      const avgPct = Math.round(activeEntries.reduce((s, p) => s + (p.pct || 0), 0) / activeEntries.length);
+      const latest = [...activeEntries].sort((a, b) => b.updated_at - a.updated_at)[0];
+      state.runtimesProgress = {
+        ...latest,
+        active: true,
+        backend: activeEntries.length > 1 ? 'all' : latest.backend,
+        pct: avgPct,
+      };
+    } else {
+      state.runtimesProgress = prog;
     }
     if (finishedAny) {
       if (errMsg) {
         state.enginesNote = errMsg;
         state.enginesNoteErr = true;
       } else {
-        state.enginesNote = t('saved');
+        state.enginesNote = '';
         state.enginesNoteErr = false;
       }
       void Promise.all([loadDoctor(true), loadEnginesOverview()]).then(() => {
@@ -1407,7 +1586,7 @@ async function boot(): Promise<void> {
       });
     }
     return Boolean(
-      prog.active
+      activeEntries.length > 0
       || state.runtimesProgressByBackend.codex?.active
       || state.runtimesProgressByBackend.dsh?.active,
     );
@@ -1423,7 +1602,9 @@ async function boot(): Promise<void> {
         .then((prog) => {
           const stillActive = applyRuntimeProgressPayload(prog);
           renderUpdateBanner();
-          render();
+          if (!stillActive || !patchEnginesProgressInPlace()) {
+            render();
+          }
           if (!stillActive) {
             stopRuntimeProgressPoll();
           }
@@ -1612,8 +1793,8 @@ async function boot(): Promise<void> {
     state.runtimesNoteErr = false;
     state.enginesNote = '';
     state.enginesNoteErr = false;
-    const now = Date.now();
     for (const b of backends) {
+      clearRuntimeDonePhase(b);
       prevRuntimeActive[b] = true;
       state.runtimesProgressByBackend = {
         ...state.runtimesProgressByBackend,
@@ -1623,7 +1804,7 @@ async function boot(): Promise<void> {
           stage: 'cleaning',
           message: `Preparing ${b}...`,
           pct: 8,
-          updated_at: now,
+          updated_at: 0,
         },
       };
     }
@@ -1633,7 +1814,7 @@ async function boot(): Promise<void> {
       stage: 'cleaning',
       message: 'Preparing…',
       pct: 8,
-      updated_at: now,
+      updated_at: 0,
     };
     renderUpdateBanner();
     render(true);

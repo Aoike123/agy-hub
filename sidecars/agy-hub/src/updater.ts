@@ -975,7 +975,12 @@ export async function installReleaseUpdate({
     || '0.0.0';
 
   let resolvedTarget = '';
+  let maxPct = 0;
   const emitProgress = (patch: Partial<Omit<UpdateProgress, 'active' | 'updated_at'>> & { stage: UpdateProgressStage }) => {
+    const incomingPct = patch.pct;
+    const nextPct = typeof incomingPct === 'number' && Number.isFinite(incomingPct)
+      ? (maxPct = Math.max(maxPct, Math.min(100, Math.round(incomingPct))))
+      : (maxPct > 0 ? maxPct : null);
     if (typeof onProgress !== 'function') return;
     try {
       onProgress({
@@ -984,8 +989,8 @@ export async function installReleaseUpdate({
         total: null,
         files_done: 0,
         files_total: 0,
-        pct: null,
         ...patch,
+        pct: nextPct,
       });
     } catch {
       // progress observer is best-effort

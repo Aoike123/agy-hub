@@ -1,6 +1,6 @@
 import { esc } from '../api.js';
 import { localeFor, type Translator } from '../i18n.js';
-import { CROSS_SVG, GRIP_SVG, REFRESH_SVG } from '../icons.js';
+import { CROSS_SVG, GRIP_SVG, OK_CHECK_SVG, REFRESH_SVG } from '../icons.js';
 import {
   DSH_SESSION_MODES,
   type AppState,
@@ -63,25 +63,38 @@ function formatProgressStageLabel(stage: string, pct: number, t: Translator): st
 
 function renderEngineProgress(backend: BackendId, state: AppState, t: Translator): string {
   const prog = getBackendProgress(backend, state);
-  if (!prog) return '';
-  if (prog.stage === 'error' && !prog.active) {
+  const donePhase = state.runtimesDonePhaseByBackend?.[backend];
+  if (prog?.stage === 'error' && !prog.active) {
     const errTxt = (prog.error || prog.message || '').trim();
     return errTxt
       ? `<div class="eng-prog-err" data-testid="rt-progress-err-${backend}">${esc(errTxt)}</div>`
       : '';
   }
-  if (!prog.active) return '';
+  if (!prog?.active && (donePhase === 'done' || donePhase === 'leaving')) {
+    const leaveCls = donePhase === 'leaving' ? ' is-leaving' : '';
+    return [
+      `<div class="eng-prog-wrap${leaveCls}" data-testid="rt-progress-${backend}">`,
+      '  <div class="eng-prog-head">',
+      `    <span class="ellipsis">${OK_CHECK_SVG} <span data-eng-prog-label>${esc(t('engineUpdatedDone'))}</span></span>`,
+      '    <span class="num" data-eng-prog-pct>100%</span>',
+      '  </div>',
+      '  <div class="eng-prog-track" data-testid="rt-progress">',
+      '    <div class="eng-prog-fill is-done" data-eng-prog-fill style="width:100%"></div>',
+      '  </div>',
+      '</div>',
+    ].join('\n');
+  }
+  if (!prog || !prog.active) return '';
   const pct = Math.max(4, Math.min(100, Math.round(prog.pct || 0)));
-  const countMatch = String(prog.message || '').match(/\((\d+)\)/);
-  const stageText = formatProgressStageLabel(prog.stage, pct, t) + (countMatch ? ` (${countMatch[1]})` : '');
+  const stageText = formatProgressStageLabel(prog.stage, pct, t);
   return [
     `<div class="eng-prog-wrap" data-testid="rt-progress-${backend}">`,
     '  <div class="eng-prog-head">',
-    `    <span class="ellipsis"><span class="spin" aria-hidden="true"></span> ${esc(stageText)}</span>`,
-    `    <span class="num">${pct}%</span>`,
+    `    <span class="ellipsis"><span class="spin" data-eng-prog-icon aria-hidden="true"></span> <span data-eng-prog-label>${esc(stageText)}</span></span>`,
+    `    <span class="num" data-eng-prog-pct>${pct}%</span>`,
     '  </div>',
     '  <div class="eng-prog-track" data-testid="rt-progress">',
-    `    <div class="eng-prog-fill" style="width:${pct}%"></div>`,
+    `    <div class="eng-prog-fill" data-eng-prog-fill style="width:${pct}%"></div>`,
     '  </div>',
     '</div>',
   ].join('\n');
@@ -251,6 +264,10 @@ export function renderEnginesPane(state: AppState, t: Translator): string {
   const dshProg = getBackendProgress('dsh', state);
   const codexBusy = Boolean(codexProg?.active);
   const dshBusy = Boolean(dshProg?.active);
+  const codexDonePhase = state.runtimesDonePhaseByBackend?.codex;
+  const dshDonePhase = state.runtimesDonePhaseByBackend?.dsh;
+  const codexDone = !codexBusy && (codexDonePhase === 'done' || codexDonePhase === 'leaving');
+  const dshDone = !dshBusy && (dshDonePhase === 'done' || dshDonePhase === 'leaving');
 
   const codexAccounts = [...(state.codexAccounts ?? overview?.codex_accounts ?? [])].sort((a, b) => a.order - b.order);
   const codexStrategy = state.codexAccountsStrategy ?? overview?.codex_accounts_strategy ?? 'sequential';
@@ -278,19 +295,23 @@ export function renderEnginesPane(state: AppState, t: Translator): string {
 
   const codexActionBtn = !codexInfo?.found || codexBusy
     ? !codexInfo?.found
-      ? `<button type="button" class="btn-xs btn-primary" data-action="rt-install" data-backend="codex" data-testid="rt-install-codex"${codexBusy ? ' disabled' : ''}>${codexBusy ? `<span class="spin" aria-hidden="true"></span> ${esc(t('enginesInstallingBtn'))} ${Math.round(codexProg?.pct || 0)}%` : esc(t('enginesInstallBtn'))}</button>`
-      : `<button type="button" class="btn-xs btn-primary" data-action="rt-upgrade" data-backend="codex" data-testid="rt-upgrade-codex" disabled><span class="spin" aria-hidden="true"></span> ${esc(t('enginesUpdatingBtn'))} ${Math.round(codexProg?.pct || 0)}%</button>`
-    : codexInfo.update_available
-      ? `<button type="button" class="btn-xs btn-primary" data-action="rt-upgrade" data-backend="codex" data-testid="rt-upgrade-codex">${esc(t('enginesUpdateBtn'))}</button>`
-      : '';
+      ? `<button type="button" class="eng-pill-btn" data-action="rt-install" data-backend="codex" data-testid="rt-install-codex"${codexBusy ? ' disabled' : ''}>${codexBusy ? `<span class="spin" aria-hidden="true"></span> ${esc(t('enginesInstallingBtn'))} <span data-eng-btn-pct="codex">${Math.round(codexProg?.pct || 0)}%</span>` : esc(t('enginesInstallBtn'))}</button>`
+      : `<button type="button" class="eng-pill-btn" data-action="rt-upgrade" data-backend="codex" data-testid="rt-upgrade-codex" disabled><span class="spin" aria-hidden="true"></span> ${esc(t('enginesUpdatingBtn'))} <span data-eng-btn-pct="codex">${Math.round(codexProg?.pct || 0)}%</span></button>`
+    : codexDone
+      ? `<span class="eng-done-pill${codexDonePhase === 'leaving' ? ' is-leaving' : ''}" data-testid="rt-done-codex">${OK_CHECK_SVG} ${esc(t('engineUpdatedDone'))}</span>`
+      : codexInfo.update_available
+        ? `<button type="button" class="eng-pill-btn" data-action="rt-upgrade" data-backend="codex" data-testid="rt-upgrade-codex">${esc(t('enginesUpdateBtn'))}</button>`
+        : '';
 
   const dshActionBtn = !dshInfo?.found || dshBusy
     ? !dshInfo?.found
-      ? `<button type="button" class="btn-xs btn-primary" data-action="rt-install" data-backend="dsh" data-testid="rt-install-dsh"${dshBusy ? ' disabled' : ''}>${dshBusy ? `<span class="spin" aria-hidden="true"></span> ${esc(t('enginesInstallingBtn'))} ${Math.round(dshProg?.pct || 0)}%` : esc(t('enginesInstallBtn'))}</button>`
-      : `<button type="button" class="btn-xs btn-primary" data-action="rt-upgrade" data-backend="dsh" data-testid="rt-upgrade-dsh" disabled><span class="spin" aria-hidden="true"></span> ${esc(t('enginesUpdatingBtn'))} ${Math.round(dshProg?.pct || 0)}%</button>`
-    : dshInfo.update_available
-      ? `<button type="button" class="btn-xs btn-primary" data-action="rt-upgrade" data-backend="dsh" data-testid="rt-upgrade-dsh">${esc(t('enginesUpdateBtn'))}</button>`
-      : '';
+      ? `<button type="button" class="eng-pill-btn" data-action="rt-install" data-backend="dsh" data-testid="rt-install-dsh"${dshBusy ? ' disabled' : ''}>${dshBusy ? `<span class="spin" aria-hidden="true"></span> ${esc(t('enginesInstallingBtn'))} <span data-eng-btn-pct="dsh">${Math.round(dshProg?.pct || 0)}%</span>` : esc(t('enginesInstallBtn'))}</button>`
+      : `<button type="button" class="eng-pill-btn" data-action="rt-upgrade" data-backend="dsh" data-testid="rt-upgrade-dsh" disabled><span class="spin" aria-hidden="true"></span> ${esc(t('enginesUpdatingBtn'))} <span data-eng-btn-pct="dsh">${Math.round(dshProg?.pct || 0)}%</span></button>`
+    : dshDone
+      ? `<span class="eng-done-pill${dshDonePhase === 'leaving' ? ' is-leaving' : ''}" data-testid="rt-done-dsh">${OK_CHECK_SVG} ${esc(t('engineUpdatedDone'))}</span>`
+      : dshInfo.update_available
+        ? `<button type="button" class="eng-pill-btn" data-action="rt-upgrade" data-backend="dsh" data-testid="rt-upgrade-dsh">${esc(t('enginesUpdateBtn'))}</button>`
+        : '';
 
   const dshProviders = state.gateways.filter((g) => g.protocol !== 'native-oauth');
   const dshListHtml = dshProviders.length > 0

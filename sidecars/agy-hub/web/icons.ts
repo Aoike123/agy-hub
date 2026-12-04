@@ -128,3 +128,9 @@ export const ERR_SVG =
   + '<path d="M8 5.2v3.3"/>'
   + '<circle cx="8" cy="11.1" r=".55" fill="currentColor"/>'
   + '</svg>';
+
+export const OK_CHECK_SVG =
+  '<svg class="ok-check-svg" viewBox="0 0 16 16" fill="none" aria-hidden="true">'
+  + '<circle class="ok-check-ring" cx="8" cy="8" r="6.5" stroke="currentColor" stroke-width="1.4"/>'
+  + '<path class="ok-check-mark" d="M5.1 8.2L7.1 10.2L11 6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>'
+  + '</svg>';

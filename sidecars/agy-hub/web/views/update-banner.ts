@@ -1,5 +1,6 @@
 import { esc } from '../api.js';
 import type { Translator } from '../i18n.js';
+import { OK_CHECK_SVG } from '../icons.js';
 import type { AppState, UpdateProgressResponse } from '../types.js';
 
 const SAFE_RELEASE_URL_RE = /^https:\/\/github\.com\/Aoike123\/agy-hub(?:\/|$)/;
@@ -81,7 +82,7 @@ export function buildUpdateBannerState(state: AppState, t: Translator): UpdateBa
     const fillCls = `update-progress-fill${rawPct === null ? ' is-indeterminate' : ''}${isDone ? ' is-done' : ''}`;
     const ariaVal = rawPct !== null ? ` aria-valuenow="${rawPct}"` : '';
     const html = [
-      `<div class="update-head"><span class="update-msg num"><span class="spin" aria-hidden="true"></span><span class="ellipsis" data-update-label>${esc(label)}</span></span>`,
+      `<div class="update-head"><span class="update-msg num"><span class="update-icon-slot" data-update-icon data-done="${isDone ? '1' : '0'}" aria-hidden="true">${isDone ? OK_CHECK_SVG : '<span class="spin"></span>'}</span><span class="ellipsis" data-update-label>${esc(label)}</span></span>`,
       `<span class="update-acts"><span class="update-pct num" data-update-pct>${esc(pctText)}</span></span></div>`,
       `<div class="update-progress" data-update-progress role="progressbar" aria-valuemin="0" aria-valuemax="100"${ariaVal}>`,
       `<div class="${fillCls}" data-update-fill${fillStyle}></div></div>`,
@@ -134,6 +135,7 @@ export function buildUpdateBannerState(state: AppState, t: Translator): UpdateBa
     if (state.activeTab === 'engines') {
       return { visible: false, isErr: false, isProgress: false, html: '' };
     }
+    const anyRuntimeDone = (['codex', 'dsh'] as const).some((id) => state.runtimesDonePhaseByBackend?.[id] === 'done');
     if (topRtProg && topRtProg.active) {
       const pct = Math.max(0, Math.min(100, Math.round(topRtProg.pct || 0)));
       const label = t('engineBannerUpdating');
@@ -143,12 +145,27 @@ export function buildUpdateBannerState(state: AppState, t: Translator): UpdateBa
         isErr: false,
         isProgress: true,
         isRuntimeBanner: true,
-        html: `<div class="update-head"><span class="update-msg num"><span class="spin" aria-hidden="true"></span><span class="ellipsis" data-update-label>${esc(label)}</span></span><span class="update-acts"><span class="update-pct num" data-update-pct>${esc(pctText)}</span></span></div>`
+        html: `<div class="update-head"><span class="update-msg num"><span class="update-icon-slot" data-update-icon data-done="0" aria-hidden="true"><span class="spin"></span></span><span class="ellipsis" data-update-label>${esc(label)}</span></span><span class="update-acts"><span class="update-pct num" data-update-pct>${esc(pctText)}</span></span></div>`
           + `<div class="update-progress" data-update-progress role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><div class="update-progress-fill" data-update-fill style="width:${pct}%"></div></div>`,
         progressLabel: label,
         progressPct: pct,
         progressPctText: pctText,
         progressDone: pct >= 100,
+      };
+    }
+    if (anyRuntimeDone) {
+      const label = t('engineBannerUpdated');
+      return {
+        visible: true,
+        isErr: false,
+        isProgress: true,
+        isRuntimeBanner: true,
+        html: `<div class="update-head"><span class="update-msg num"><span class="update-icon-slot" data-update-icon data-done="1" aria-hidden="true">${OK_CHECK_SVG}</span><span class="ellipsis" data-update-label>${esc(label)}</span></span><span class="update-acts"><span class="update-pct num" data-update-pct>100%</span></span></div>`
+          + `<div class="update-progress" data-update-progress role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100"><div class="update-progress-fill is-done" data-update-fill style="width:100%"></div></div>`,
+        progressLabel: label,
+        progressPct: 100,
+        progressPctText: '100%',
+        progressDone: true,
       };
     }
     const outdated = state.runtimes

@@ -939,13 +939,17 @@ export async function installOrUpgradeBackend(
   const runFn = options.runCommand || runSubprocess;
   const fetchFn = options.fetchFn || fetch;
 
+  let maxPct = 0;
   const emit = (stage: RuntimeInstallProgress['stage'], message: string, pct: number, error?: string) => {
+    const nextPct = stage !== 'error' && stage !== 'idle'
+      ? (maxPct = Math.max(maxPct, Math.min(100, Math.round(pct))))
+      : pct;
     options.onProgress?.({
       active: stage !== 'done' && stage !== 'error' && stage !== 'idle',
       backend,
       stage,
       message,
-      pct,
+      pct: nextPct,
       ...(error ? { error } : {}),
       updated_at: Date.now(),
     });
@@ -990,8 +994,7 @@ export async function installOrUpgradeBackend(
 
     for (let i = 0; i < registries.length; i += 1) {
       const reg = registries[i];
-      let currentPct = Math.min(45, 36 + i * 5);
-      let fetchedPackages = 0;
+      let currentPct = Math.max(maxPct, Math.min(45, 36 + i * 5));
       emit('installing', `Downloading ${pkgSpecs.join(', ')}...`, currentPct);
       const npmArgs = [
         npmCli,
@@ -1010,9 +1013,8 @@ export async function installOrUpgradeBackend(
       ];
       const tickTimer = setInterval(() => {
         if (currentPct < 79) {
-          currentPct = Math.min(79, currentPct + 2);
-          const countHint = fetchedPackages > 0 ? ` (${fetchedPackages})` : '';
-          emit('installing', `Downloading ${pkgSpecs.join(', ')}${countHint}...`, currentPct);
+          currentPct = Math.max(maxPct, Math.min(79, currentPct + 2));
+          emit('installing', `Downloading ${pkgSpecs.join(', ')}...`, currentPct);
         }
       }, 1200);
       tickTimer.unref?.();
@@ -1029,11 +1031,10 @@ export async function installOrUpgradeBackend(
               env: childEnv,
               timeoutMs: 420_000,
               onFetchProgress: (count) => {
-                fetchedPackages = count;
                 const mapped = Math.min(78, 38 + Math.round(Math.min(1, count / (backend === 'dsh' ? 90 : 12)) * 40));
                 if (mapped > currentPct) {
                   currentPct = mapped;
-                  emit('installing', `Downloading ${pkgSpecs.join(', ')} (${count})...`, currentPct);
+                  emit('installing', `Downloading ${pkgSpecs.join(', ')}...`, currentPct);
                 }
               },
             });

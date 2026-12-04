@@ -538,11 +538,13 @@ test('runtime upgrade uses --prefer-online, cleans stale staging files, and fall
   }));
 
   const calls = [];
+  const progressEvents = [];
   const res = await installOrUpgradeBackend('codex', {
     dataDir: dir,
     pluginRoot: dir,
     env: { ...process.env, NPM_CONFIG_USERCONFIG: path.join(dir, 'npmrc') },
     registries: ['https://mirror.example.invalid', 'https://registry.npmjs.org'],
+    onProgress: (ev) => { progressEvents.push(ev); },
     runCommand: async (command, args, options) => {
       if (!args.includes('install')) return runSubprocess(command, args, options);
       const reg = args[args.indexOf('--registry') + 1];
@@ -568,6 +570,13 @@ test('runtime upgrade uses --prefer-online, cleans stale staging files, and fall
   assert.ok(!calls[0].args.includes('--prefer-offline'));
   assert.equal(calls[1].staleLockPresent, false);
   assert.equal(calls[1].stalePkgPresent, false);
+  assert.ok(progressEvents.length >= 3);
+  for (let i = 1; i < progressEvents.length; i += 1) {
+    assert.ok(progressEvents[i].pct >= progressEvents[i - 1].pct, `pct regressed: ${progressEvents[i - 1].pct} -> ${progressEvents[i].pct}`);
+  }
+  for (const ev of progressEvents) {
+    assert.doesNotMatch(ev.message || '', /\(\d+\)/);
+  }
 });
 
 test('runtime upgrade fails and preserves existing runtime if all registries serve older than targetVersion', async t => {

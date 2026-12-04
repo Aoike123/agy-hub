@@ -970,4 +970,70 @@ test('global engine update banner hides on engines tab while staying active on o
   assert.equal(pluginUpdateOnEngines.visible, true);
   assert.equal(Boolean(pluginUpdateOnEngines.isRuntimeBanner), false);
   assert.match(pluginUpdateOnEngines.html, /data-testid="update-install-btn"/);
+
+  const doneBanner = buildUpdateBannerState({
+    ...progressState,
+    activeTab: 'live',
+    runtimesProgressByBackend: { codex: { active: false, backend: 'codex', stage: 'done', message: 'Ready', pct: 100, updated_at: 2 } },
+    runtimesDonePhaseByBackend: { codex: 'done' },
+  }, t);
+  assert.equal(doneBanner.visible, true);
+  assert.equal(doneBanner.progressDone, true);
+  assert.equal(doneBanner.progressPctText, '100%');
+  assert.match(doneBanner.html, /ok-check-svg/);
+
+  const leavingBanner = buildUpdateBannerState({
+    ...progressState,
+    activeTab: 'live',
+    runtimesProgressByBackend: {},
+    runtimesDonePhaseByBackend: { codex: 'leaving' },
+    runtimes: {
+      codex: { id: 'codex', display_name: 'OpenAI Codex CLI', found: true, installed_version: '0.174.0', latest_version: '0.174.0', update_available: false },
+    },
+  }, t);
+  assert.equal(leavingBanner.visible, false);
+});
+
+test('engines progress omits raw fetch counts and renders completion state without flashing update button', async () => {
+  const { renderEnginesPane } = await import('../sidecars/agy-hub/dist/web/views/engines.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+  const t = createTranslator('zh');
+
+  const baseState = {
+    lang: 'zh',
+    gateways: [],
+    runtimesProgress: null,
+    runtimesProgressByBackend: {
+      codex: { active: true, backend: 'codex', stage: 'installing', message: 'Downloading @openai/codex@latest (2)...', pct: 48, updated_at: 1 },
+    },
+    runtimesDonePhaseByBackend: {},
+    runtimes: {
+      codex: { id: 'codex', display_name: 'OpenAI Codex CLI', found: true, installed_version: '0.173.0', latest_version: '0.174.0', update_available: true },
+      dsh: { id: 'dsh', display_name: 'DeepSeek Harness (Minimal Headless)', found: true, installed_version: '0.2.2-rc.5', latest_version: '0.2.2-rc.5', update_available: false },
+    },
+    doctor: { defaults: { engine_enabled: { codex: true, dsh: true }, dsh_session_mode: 'compact' }, models_catalog: [] },
+  };
+
+  const activeHtml = renderEnginesPane(baseState, t);
+  assert.match(activeHtml, /正在下载安装…/);
+  assert.doesNotMatch(activeHtml, /\(2\)/);
+  assert.match(activeHtml, /data-eng-btn-pct="codex">48%/);
+
+  const upgradeBtnHtml = renderEnginesPane({
+    ...baseState,
+    runtimesProgressByBackend: {},
+  }, t);
+  assert.match(upgradeBtnHtml, /class="eng-pill-btn"[^>]*data-testid="rt-upgrade-codex"/);
+
+  const doneHtml = renderEnginesPane({
+    ...baseState,
+    runtimesProgressByBackend: {
+      codex: { active: false, backend: 'codex', stage: 'done', message: 'Ready', pct: 100, updated_at: 2 },
+    },
+    runtimesDonePhaseByBackend: { codex: 'done' },
+  }, t);
+  assert.match(doneHtml, /data-testid="rt-done-codex"/);
+  assert.match(doneHtml, /ok-check-svg/);
+  assert.match(doneHtml, /class="eng-prog-fill is-done"/);
+  assert.doesNotMatch(doneHtml, /data-testid="rt-upgrade-codex"/);
 });
