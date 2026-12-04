@@ -88,15 +88,20 @@ import {
   resolveHostCodexHome,
   resolvePluginRoot,
 } from '../../../dist/core/paths.js';
+import { KNOWN_DSH_MODEL_EFFORTS } from '../../../dist/core/model-efforts.js';
 import { readQuotaGuard, resumeQuotaGuard, syncPoolQuotaGuard, syncQuotaGuard, type QuotaSnapshot } from '../../../dist/core/quota-guard.js';
 import { clearScopeBinding, listAvailableScopeTemplates, loadScopesStore, saveScopeBinding } from '../../../dist/core/scopes.js';
 import {
   applyResponsibilityPreset,
   buildBuiltinPresetsMap,
   compileAgentsRoutingBlock,
+  compileQuotaPolicy,
+  isCodexAvailable,
+  isDshAvailable,
   loadResponsibilities,
   saveCustomTemplates,
   saveResponsibilities,
+  setAutoSubstitute,
   syncStoredRoutingPolicy,
   type AvailableModelPool,
 } from '../../../dist/core/responsibilities.js';
@@ -457,21 +462,48 @@ export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof im
     }, 'POST');
   }
 
-  function responsibilityResponse(config: ResponsibilityConfig, pool: AvailableModelPool) {
-    return jsonResponse({ ok: true, config, compiled_preview: compileAgentsRoutingBlock(config), builtin_presets: buildBuiltinPresetsMap(pool) });
+  function responsibilityPreview(dataDir: string, config: ResponsibilityConfig) {
+    const guard = readQuotaGuard(dataDir);
+    const codexAvailable = !guard && isCodexAvailable(dataDir);
+    const dshAvailable = isDshAvailable(dataDir);
+    return {
+      compiled_preview: guard ? compileQuotaPolicy(config, guard, dshAvailable)
+        : compileAgentsRoutingBlock(config, { codexAvailable, dshAvailable }),
+      dsh_model_efforts: KNOWN_DSH_MODEL_EFFORTS,
+      codex_available: codexAvailable,
+      dsh_available: dshAvailable,
+      codex_unavailable_reason: guard ? 'quota' : (codexAvailable ? '' : 'disabled'),
+    };
+  }
+
+  function responsibilityResponse(dataDir: string, config: ResponsibilityConfig, pool: AvailableModelPool) {
+    return jsonResponse({ ok: true, config, ...responsibilityPreview(dataDir, config), builtin_presets: buildBuiltinPresetsMap(pool) });
   }
 
   app.api('/api/responsibilities', async () => {
     const dataDir = resolveDataDir();
     const config = loadResponsibilities(dataDir);
-    return responsibilityResponse(config, collectAvailableModelPool(dataDir));
+    return responsibilityResponse(dataDir, config, collectAvailableModelPool(dataDir));
   }, 'GET');
 
   app.api('/api/responsibilities/preview', async () => {
     const dataDir = resolveDataDir();
     const config = loadResponsibilities(dataDir);
-    return jsonResponse({ ok: true, compiled_preview: compileAgentsRoutingBlock(config) });
+    return jsonResponse({ ok: true, ...responsibilityPreview(dataDir, config) });
   }, 'GET');
+
+  app.api('/api/responsibilities/auto-substitute', async (data, ctx) => {
+    try {
+      const payload = mergePayload(data, ctx);
+      if (typeof payload.auto_substitute !== 'boolean') throw new Error('auto_substitute must be a boolean');
+      const dataDir = resolveDataDir();
+      const saved = setAutoSubstitute(dataDir, PLUGIN_ROOT, payload.auto_substitute);
+      patchCachedDoctor(dataDir, PLUGIN_ROOT, { responsibilities: saved });
+      return responsibilityResponse(dataDir, saved, collectAvailableModelPool(dataDir));
+    } catch (err) {
+      return jsonResponse({ ok: false, error: 'invalid_responsibilities', message: (err as Error).message }, 400);
+    }
+  }, 'POST');
 
   app.api('/api/responsibilities/templates/save', async (data, ctx) => {
     try {
@@ -480,7 +512,7 @@ export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof im
       const dataDir = resolveDataDir();
       const saved = saveCustomTemplates(dataDir, templates);
       patchCachedDoctor(dataDir, PLUGIN_ROOT, { responsibilities: saved });
-      return responsibilityResponse(saved, collectAvailableModelPool(dataDir));
+      return responsibilityResponse(dataDir, saved, collectAvailableModelPool(dataDir));
     } catch (err) {
       return jsonResponse({ ok: false, error: 'invalid_responsibilities', message: (err as Error).message }, 400);
     }
@@ -495,7 +527,7 @@ export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof im
         ? { ...config, preserve_templates: payload.preserve_templates === true }
         : config);
       patchCachedDoctor(dataDir, PLUGIN_ROOT, { responsibilities: saved });
-      return responsibilityResponse(saved, collectAvailableModelPool(dataDir));
+      return responsibilityResponse(dataDir, saved, collectAvailableModelPool(dataDir));
     } catch (err) {
       return jsonResponse({ ok: false, error: 'invalid_responsibilities', message: (err as Error).message }, 400);
     }
@@ -512,7 +544,7 @@ export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof im
       const pool = collectAvailableModelPool(dataDir);
       const saved = applyResponsibilityPreset(dataDir, PLUGIN_ROOT, preset, pool);
       patchCachedDoctor(dataDir, PLUGIN_ROOT, { responsibilities: saved });
-      return responsibilityResponse(saved, pool);
+      return responsibilityResponse(dataDir, saved, pool);
     } catch (err) {
       return jsonResponse({ ok: false, error: 'failed', message: (err as Error).message }, 400);
     }
@@ -772,6 +804,7 @@ export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof im
         patch.dsh_session_mode = payload.dsh_session_mode.trim().toLowerCase() as ConfigPatch['dsh_session_mode'];
       }
       const config = updateRuntimeConfig(patch, { dataDir, pluginRoot: PLUGIN_ROOT });
+      if (patch.engine_enabled !== undefined) syncStoredRoutingPolicy(dataDir, PLUGIN_ROOT);
       invalidateDoctorCache();
       return jsonResponse({ ok: true, config });
     } catch (err) {

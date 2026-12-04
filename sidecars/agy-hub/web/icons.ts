@@ -140,3 +140,9 @@ export const ARROW_UP_RIGHT_SVG =
   + '<path d="M5 11L11 5"/>'
   + '<path d="M6 5h5v5"/>'
   + '</svg>';
+
+export const SWAP_SVG =
+  '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+  + '<path d="M3 5.5h9l-2.3-2.3"/>'
+  + '<path d="M13 10.5H4l2.3 2.3"/>'
+  + '</svg>';

@@ -73,7 +73,7 @@ function pickModelFromPool(
 
 const IMPL = '只修改分配的文件并保持最小改动；运行指定的局部检查命令；修 Bug 时补一条最小 Red→Green 行为用例，保持现有断言强度';
 const CODEX_FIX = '先写清契约边界与局部验收命令；修 Bug 或改核心逻辑时补一条最小 Red→Green 行为用例，保持现有断言强度';
-const KIMI_FIX = '先写清契约边界与局部验收命令；只做小而精确的改动，需要大段新写时输出补丁方案交由主控或实现规则落地；修 Bug 时补一条最小 Red→Green 行为用例';
+const KIMI_FIX = '先写清契约边界与局部验收命令；只做小而精确的改动，需要大段新写时输出补丁方案交由主控或实现规则落地；修 Bug 时补一条最小 Red→Green 行为用例；只读诊断时可单次升到 max';
 const REVIEW = '只读审查：只报告 P0/P1 阻断问题、并发安全问题与缺失的关键回归验证；被审代码由 minimax-m4 编写时改派 kimi-k3.1-pro 审查';
 const RESEARCH = '只读：只返回带文件路径与行号的结构化结论，保护主控上下文';
 
@@ -118,14 +118,14 @@ function makePresetRules(preset: PresetId, pool?: AvailableModelPool): Responsib
   function hardPair(priority: number, id: string, name: string, match: string, effort: ReasoningEffort): ResponsibilityRule[] {
     return [
       { ...rule(priority, id, name, match, 'astra', effort, CODEX_FIX), exclusive_group: 'hard' },
-      { ...rule(priority + 1, id + '-kimi', name, match, 'kimi', 'high', KIMI_FIX), exclusive_group: 'hard', enabled: false },
+      { ...rule(priority + 1, id + '-kimi', name, match, 'kimi', 'high', KIMI_FIX), exclusive_group: 'hard' },
     ];
   }
 
   function reviewPair(priority: number, name: string, match: string, notes = REVIEW): ResponsibilityRule[] {
     return [
       { ...rule(priority, 'code-review', name, match, 'sol', 'max', notes, 'read-only'), exclusive_group: 'review' },
-      { ...rule(priority + 1, 'code-review-m4', name, match, 'm4', 'max', notes, 'read-only'), exclusive_group: 'review', enabled: false },
+      { ...rule(priority + 1, 'code-review-m4', name, match, 'm4', 'max', notes, 'read-only'), exclusive_group: 'review' },
     ];
   }
 
@@ -136,7 +136,7 @@ function makePresetRules(preset: PresetId, pool?: AvailableModelPool): Responsib
           'main', '', '分发前为每条线写清允许修改的文件与局部验收命令；合流后统一执行跨模块验证'),
         ...hardPair(20, 'core-build', '核心逻辑与跨模块重构', '复杂核心逻辑、跨模块重构与疑难定位', 'high'),
         rule(30, 'impl-dsh', '常规功能并行实现', '契约明确的常规前后端功能、批量改造与脚本工具', 'flash', 'max', IMPL + '；完成后交审查规则复核'),
-        rule(35, 'longform-dsh', '大段新代码与模块 0→1', '单轮大段新代码、组件或模块从零搭建', 'm4', 'high', IMPL),
+        rule(35, 'longform-dsh', '大段新代码与模块 0→1', '单轮大段新代码、组件或模块 0→1、结合截图修复', 'm4', 'high', IMPL + '；完成后交审查规则复核'),
         ...reviewPair(40, '并行产出与核心改动审查', '所有并行产出与核心改动的异构审查',
           '只读审查：重点核对是否越出分配文件、需求遗漏、状态与并发问题及测试有效性；只报告 P0/P1 阻断问题；被审代码由 minimax-m4 编写时改派 kimi-k3.1-pro 审查'),
         rule(50, 'research-dsh', '大仓只读调研', '大仓只读扫库、依赖梳理与日志整理', 'flash', 'high', RESEARCH, 'read-only'),
@@ -146,7 +146,7 @@ function makePresetRules(preset: PresetId, pool?: AvailableModelPool): Responsib
         rule(10, 'main-lite', '决策、视觉定调与实机验收', '需求拆解、架构与接口契约拍板、核心视觉定调、一两行的顺手小改与最终实机验收',
           'main', '', '主控上下文集中在决策与验收，阅读与实现按矩阵分发给对应规则'),
         rule(20, 'impl-dsh', '常规功能实现', '常规前后端功能、批量改造与脚本工具', 'flash', 'max', IMPL),
-        rule(25, 'longform-dsh', '大段新代码与模块 0→1', '大段新代码、模块从零搭建', 'm4', 'high', IMPL),
+        rule(25, 'longform-dsh', '大段新代码与模块 0→1', '大段新代码、模块 0→1、结合截图修复', 'm4', 'high', IMPL),
         ...hardPair(30, 'hard-fix', '疑难攻坚与深层根因', '疑难根因与复杂核心逻辑，以及实现规则两轮未闭环的问题', 'max'),
         ...reviewPair(40, '关键改动终审与深度审计', '关键改动终审与全仓审计'),
         rule(50, 'research-dsh', '大仓只读调研', '大仓扫库、调用链与长日志', 'flash', 'high', RESEARCH, 'read-only'),
@@ -194,7 +194,6 @@ export function normalizeResponsibilityRule(raw: unknown, index = 0): Responsibi
   }
   const r = raw as Record<string, unknown>;
   const id = assertSafeId(String(r.id || `rule-${index + 1}`), 'responsibility rule id');
-  const group = String(r.exclusive_group ?? '').trim();
   const name = String(r.name || '').trim();
   if (!name) {
     throw new Error(`Rule "${id}" must have a non-empty name`);
@@ -208,6 +207,7 @@ export function normalizeResponsibilityRule(raw: unknown, index = 0): Responsibi
     throw new Error(`Rule "${id}" has invalid owner: ${ownerRaw}`);
   }
   const owner: ResponsibilityOwner = ownerRaw;
+  const group = owner === 'antigravity' ? '' : String(r.exclusive_group ?? '').trim();
 
   const backendRaw = String(r.backend ?? (owner === 'subagent' ? 'auto' : '')).trim().toLowerCase();
   if (!ALLOWED_BACKENDS.has(backendRaw)) {
@@ -259,17 +259,20 @@ export function normalizeResponsibilityRule(raw: unknown, index = 0): Responsibi
 export function hasEnabledRuleForPriority(
   rules: ResponsibilityRule[],
   priority: UsagePriority = 'matrix',
+  availability?: RuleEngineAvailability,
 ): boolean {
   if (priority === 'matrix') return true;
   if (priority === 'antigravity') return rules.some((r) => r.enabled && r.owner === 'antigravity');
-  if (priority === 'codex') return rules.some((r) => r.enabled && r.owner === 'subagent' && r.backend === 'codex');
-  if (priority === 'dsh') return rules.some((r) => r.enabled && r.owner === 'subagent' && r.backend === 'dsh');
+  if (priority === 'codex' || priority === 'dsh') {
+    return rules.some(r => r.enabled && r.owner === 'subagent' && r.backend === priority
+      && (!availability || isRuleEngineAvailable(r, availability)));
+  }
   return true;
 }
 
 const MAX_CUSTOM_TEMPLATES = 24;
 
-function normalizeTemplateRules(rawRules: unknown, strict: boolean): ResponsibilityRule[] {
+function normalizeTemplateRules(rawRules: unknown): ResponsibilityRule[] {
   if (!Array.isArray(rawRules)) {
     throw new Error('Template rules must be an array');
   }
@@ -282,18 +285,7 @@ function normalizeTemplateRules(rawRules: unknown, strict: boolean): Responsibil
     seenIds.add(rule.id);
     return rule;
   });
-  rules.sort((a, b) => a.priority - b.priority);
-  const activeGroups = new Set<string>();
-  for (const rule of rules) {
-    const group = rule.exclusive_group;
-    if (!group || !rule.enabled) continue;
-    if (activeGroups.has(group)) {
-      if (strict) throw new Error(`互斥组 "${group}" 只能启用一条规则`);
-      rule.enabled = false;
-    }
-    activeGroups.add(group);
-  }
-  return rules;
+  return rules.sort((a, b) => a.priority - b.priority);
 }
 
 function normalizeCustomTemplates(raw: unknown, strict = false): CustomResponsibilityTemplate[] {
@@ -327,7 +319,7 @@ function normalizeCustomTemplates(raw: unknown, strict = false): CustomResponsib
         : 'matrix';
       const fallbackRaw = String(t.fallback_owner || 'antigravity').trim().toLowerCase();
       const fallback_owner: ResponsibilityOwner = fallbackRaw === 'subagent' ? 'subagent' : 'antigravity';
-      const rules = normalizeTemplateRules(t.rules, strict);
+      const rules = normalizeTemplateRules(t.rules);
       seenIds.add(id);
       out.push({
         id,
@@ -361,7 +353,7 @@ export function validateResponsibilityConfig(
     : 'custom';
 
   const priorityRaw = String(c.usage_priority || 'matrix').trim().toLowerCase();
-  let usage_priority: UsagePriority = ALLOWED_USAGE_PRIORITIES.has(priorityRaw)
+  const usage_priority: UsagePriority = ALLOWED_USAGE_PRIORITIES.has(priorityRaw)
     ? (priorityRaw as UsagePriority)
     : 'matrix';
 
@@ -378,22 +370,15 @@ export function validateResponsibilityConfig(
   const fallbackRaw = String(c.fallback_owner || 'antigravity').trim().toLowerCase();
   const fallback_owner: ResponsibilityOwner = fallbackRaw === 'subagent' ? 'subagent' : 'antigravity';
 
-  const rules = normalizeTemplateRules(c.rules, Boolean(options.strict));
+  const rules = normalizeTemplateRules(c.rules);
   const custom_templates = normalizeCustomTemplates(c.custom_templates, Boolean(options.strict));
   const rawActiveId = typeof c.active_template_id === 'string' ? c.active_template_id.trim() : '';
   const active_template_id = rawActiveId && custom_templates.some((t) => t.id === rawActiveId)
     ? rawActiveId
     : '';
 
-  if (options.strict) {
-    if (!hasEnabledRuleForPriority(rules, 'antigravity')) {
-      throw new Error('主助手分组必须保留至少一条已启用场景，无法清空。');
-    }
-    if (usage_priority !== 'matrix' && !hasEnabledRuleForPriority(rules, usage_priority)) {
-      throw new Error('无法切换到该算力优先级：对应引擎分组必须至少有一条已启用场景。');
-    }
-  } else if (usage_priority !== 'matrix' && !hasEnabledRuleForPriority(rules, usage_priority)) {
-    usage_priority = 'matrix';
+  if (options.strict && !hasEnabledRuleForPriority(rules, 'antigravity')) {
+    throw new Error('主助手分组必须保留至少一条已启用场景，无法清空。');
   }
 
   return {
@@ -428,49 +413,69 @@ function isCodexRule(rule: ResponsibilityRule): boolean {
   return rule.owner === 'subagent' && rule.backend === 'codex';
 }
 
-export function resolveEffectiveRules(config: ResponsibilityConfig, opts: { codexAvailable: boolean }): {
+type RuleEngineAvailability = { codexAvailable: boolean; dshAvailable?: boolean };
+
+export function isPriorityEngineAvailable(priority: UsagePriority, availability: RuleEngineAvailability): boolean {
+  if (priority === 'codex') return availability.codexAvailable;
+  if (priority === 'dsh') return availability.dshAvailable !== false;
+  return true;
+}
+
+export function isRuleEngineAvailable(rule: ResponsibilityRule, opts: RuleEngineAvailability): boolean {
+  if (rule.owner === 'antigravity') return true;
+  if (rule.backend === 'codex') return opts.codexAvailable;
+  if (rule.backend === 'dsh') return opts.dshAvailable !== false;
+  if (rule.gateway_id === 'codex-native') return opts.codexAvailable;
+  return opts.codexAvailable || opts.dshAvailable !== false;
+}
+
+export function resolveEffectiveRules(config: ResponsibilityConfig, opts: RuleEngineAvailability): {
   rules: ResponsibilityRule[]; substituted: string[];
 } {
   const substituted: string[] = [];
-  if (opts.codexAvailable || config.auto_substitute === false) return { rules: config.rules, substituted };
-
-  const pending = new Set(config.rules.filter(r => r.enabled && isCodexRule(r)).map(r => r.exclusive_group));
-  const rules = config.rules.map(rule => isCodexRule(rule) ? { ...rule, enabled: false } : { ...rule });
+  const groups = new Map<string, 'waiting' | 'settled'>();
+  const rules = config.rules.map(rule => ({ ...rule, path_globs: [...rule.path_globs] }));
+  // Stable sort keeps the user's order for candidates with equal priority.
   for (const rule of [...rules].sort((a, b) => a.priority - b.priority)) {
-    if (!isCodexRule(rule) && rule.exclusive_group && pending.delete(rule.exclusive_group)) {
-      rule.enabled = true;
-      substituted.push(rule.id);
-    }
+    if (!rule.enabled) continue;
+    const group = rule.exclusive_group;
+    const state = group && groups.get(group);
+    rule.enabled = state !== 'settled' && isRuleEngineAvailable(rule, opts);
+    if (!group || state === 'settled') continue;
+    if (rule.enabled && state === 'waiting') substituted.push(rule.id);
+    groups.set(group, rule.enabled || config.auto_substitute === false ? 'settled' : 'waiting');
   }
   return { rules, substituted };
 }
 
-export function compileAgentsRoutingBlock(config: ResponsibilityConfig, opts?: { codexAvailable?: boolean; quotaGuard?: QuotaGuard | null } | string): string {
+export function compileAgentsRoutingBlock(config: ResponsibilityConfig, opts?: { codexAvailable?: boolean; dshAvailable?: boolean; quotaGuard?: QuotaGuard | null } | string): string {
   const options = typeof opts === 'object' ? opts : undefined;
-  const { rules, substituted } = options?.codexAvailable !== undefined
-    ? resolveEffectiveRules(config, { codexAvailable: options.codexAvailable })
-    : { rules: config.rules, substituted: [] };
+  const availability = { codexAvailable: options?.codexAvailable ?? true, dshAvailable: options?.dshAvailable ?? true };
+  const { rules, substituted } = resolveEffectiveRules(config, availability);
   const activeRules = rules
     .filter((r) => r.enabled)
     .sort((a, b) => a.priority - b.priority);
 
   const usagePriority: UsagePriority = config.usage_priority && ALLOWED_USAGE_PRIORITIES.has(config.usage_priority)
-    && (options?.codexAvailable === undefined || hasEnabledRuleForPriority(activeRules, config.usage_priority))
+    && isPriorityEngineAvailable(config.usage_priority, availability)
     ? config.usage_priority
     : 'matrix';
   const baselineCallout = '> **Execution Baseline**: Route by task nature (never rigid paths) · minimal edits (avoid unsolicited refactors or extra abstraction layers) · **risk-targeted tests only**: skip unit tests for pure UI/config/docs (close with typecheck, build, and live smoke); add 1 minimal Red->Green behavior test for non-obvious bugs or core/state/concurrency changes; avoid over-mocking, testing internals, or relaxing existing assertions; fail fast via `typecheck/lint -> affected tests -> build` with concise output (`--only-failures`); run narrow checks in inner loop, full fast suite once at handoff or shared-core changes, and avoid slow E2E/live paid API tests unless requested; parallel workers run only assigned local checks while the main assistant runs cross-module/full and live verification after merging; report unrelated pre-existing failures without out-of-scope edits · pause and report root cause plus options after 2 blocked/rework rounds.';
   const priorityCallout = usagePriority === 'antigravity'
-    ? '> **Temporary Usage Priority: Antigravity Main Assistant**. When neither the call nor matched rule specifies an engine, prefer handling routine development, edits, and debugging in the main assistant.'
+    ? '> **Usage Priority Override: Antigravity Main Assistant**. Prioritize handling tasks directly in the Antigravity main assistant without restricting by task type; honor explicit `backend`/gateway/model requests.'
     : usagePriority === 'codex' || usagePriority === 'dsh'
-      ? `> **Usage Priority Override: ${usagePriority === 'codex' ? 'Codex' : 'DSH'}**. Overrides routine \`antigravity\` rules (e.g. \`main-daily\`) for backend/core implementation, cross-module refactoring, bug root-cause investigation, read-only codebase audits, and diff review—dispatch these via \`delegate_start\` with \`backend="${usagePriority}"\` (using \`sandbox="read-only"\` for read-only investigation/planning). Explicit \`backend="${usagePriority === 'codex' ? 'dsh' : 'codex'}"\`/gateway/model calls and pure UI visual layout, live browser verification, or trivial one-line edits remain honored on their respective owners.`
+      ? `> **Usage Priority Override: ${usagePriority === 'codex' ? 'Codex' : 'DSH'}**. Prefer routing tasks via \`delegate_start\` with \`backend="${usagePriority}"\` (using \`sandbox="read-only"\` for read-only tasks) across routine \`antigravity\` rules as well, without hardcoding UI vs. backend task splits. Explicit \`backend="${usagePriority === 'codex' ? 'dsh' : 'codex'}"\`/gateway/model calls remain honored.`
       : '';
   const fallbackLabel = config.fallback_owner === 'subagent' ? 'concurrent engine subagent' : 'Antigravity main assistant';
-  const dispatchCallout = `> **Dispatch Contract**: Honor explicit \`backend\` and role assignments. Tasks matching an external-engine role MUST be dispatched via \`delegate_start\` (uppercase \`PROMPT\`, absolute \`cd\`, \`responsibility_id\`)—never silently edited locally in the main assistant; leave only pure UI/visual work, small straightforward tweaks, and unmatched tasks on ${fallbackLabel}. Write concise English \`PROMPT\`s using precise engineering terms (\`concurrency race\`, \`state consistency\`, \`resource lifecycle\`, \`error handling\`; append \`Reply in Chinese.\` for Chinese chats). Run each returned \`wait_command\` once in host background shell—once \`task_id\` is returned, wait for the exit notification and avoid polling (\`schedule\`, \`manage_task\`, duplicate waits, or heartbeats; use \`delegate_wait\` only with no shell and no active waiter). Read \`final_output_path\` or \`cli.mjs result <run_id>\` on demand for full output, reuse \`SESSION_ID\` for follow-ups, and use a relay subagent only if host constraints require it (returning solely \`run_id\`, \`SESSION_ID\`, \`final_output_path\`). On an upstream policy decline for a benign local task, clarify technical scope and narrow target files (at most 2 attempts); pause and report if still declined (read-only audits may fall back locally). On any non-retryable or blocking MCP/engine failure (such as \`stale_mcp\`, quota exhaustion, auth/config errors, or unavailable backend), STOP immediately and report the blocker to the user—NEVER silently fall back to local edits in the main assistant without explicit user approval.`;
+  const dispatchCallout = `> **Dispatch Contract**: Honor explicit \`backend\` and role assignments. Tasks matching an external-engine role MUST be dispatched via \`delegate_start\` (uppercase \`PROMPT\`, absolute \`cd\`, \`responsibility_id\`)—never silently edited locally in the main assistant; leave unmatched tasks on ${fallbackLabel}. Write concise English \`PROMPT\`s using precise engineering terms (\`concurrency race\`, \`state consistency\`, \`resource lifecycle\`, \`error handling\`; append \`Reply in Chinese.\` for Chinese chats). Run each returned \`wait_command\` once in host background shell—once \`task_id\` is returned, wait for the exit notification and avoid polling (\`schedule\`, \`manage_task\`, duplicate waits, or heartbeats; use \`delegate_wait\` only with no shell and no active waiter). Read \`final_output_path\` or \`cli.mjs result <run_id>\` on demand for full output, reuse \`SESSION_ID\` for follow-ups, and use a relay subagent only if host constraints require it (returning solely \`run_id\`, \`SESSION_ID\`, \`final_output_path\`). On an upstream policy decline for a benign local task, clarify technical scope and narrow target files (at most 2 attempts); pause and report if still declined (read-only audits may fall back locally). On any non-retryable or blocking MCP/engine failure (such as \`stale_mcp\`, quota exhaustion, auth/config errors, or unavailable backend), STOP immediately and report the blocker to the user—NEVER silently fall back to local edits in the main assistant without explicit user approval.`;
   const hasAnyGlobs = activeRules.some((r) => r.path_globs.length > 0);
   const guardResetText = options?.quotaGuard && new Date(options.quotaGuard.resets_at).toLocaleString();
   const lines = [
     baselineCallout,
-    ...(substituted.length ? ['', `> **Codex 暂不可用**（${guardResetText ? `预计 ${guardResetText} 重置` : '引擎已停用'}）。标记为 ↪ 的路由是用户预先授权的互斥组替补，按矩阵正常派发；未配置替补的 Codex 规则暂停派发并向用户报告。`] : []),
+    ...(!availability.codexAvailable && hasEnabledRuleForPriority(config.rules, 'codex')
+      ? ['', `> **Codex 暂不可用**（${guardResetText ? `预计 ${guardResetText} 重置` : '引擎已停用'}）。标记为 ↪ 的路由是用户预先授权的降级替补，按矩阵正常派发；未配置可用替补的 Codex 规则暂停派发并向用户报告。`] : []),
+    ...(!availability.dshAvailable && hasEnabledRuleForPriority(config.rules, 'dsh')
+      ? ['', '> **DSH 暂不可用**（引擎已停用）。标记为 ↪ 的路由是用户预先授权的降级替补，按矩阵正常派发；未配置可用替补的 DSH 规则暂停派发并向用户报告。'] : []),
     ...(priorityCallout ? ['', priorityCallout] : []),
     '',
     dispatchCallout,
@@ -550,18 +555,31 @@ export function isCodexAvailable(dataDir: string): boolean {
   return !readQuotaGuard(dataDir) && loadRuntimeConfig({ dataDir }).engine_enabled?.codex !== false;
 }
 
-export function compileQuotaPolicy(config: ResponsibilityConfig, guard: QuotaGuard): string {
-  return config.auto_substitute !== false && config.rules.some(r => r.exclusive_group && !isCodexRule(r))
-    ? compileAgentsRoutingBlock(config, { codexAvailable: false, quotaGuard: guard })
-    : quotaRoutingBlock(guard);
+export function isDshAvailable(dataDir: string): boolean {
+  return loadRuntimeConfig({ dataDir }).engine_enabled?.dsh !== false;
 }
 
-export function syncResponsibilitiesToPlugin(pluginRoot: string, config: ResponsibilityConfig, codexEnabled = true): boolean {
-  return replaceAgentsManagedBlock(pluginRoot, compileAgentsRoutingBlock(config, { codexAvailable: codexEnabled }));
+export function compileQuotaPolicy(config: ResponsibilityConfig, guard: QuotaGuard, dshAvailable = true): string {
+  const options = { codexAvailable: false, dshAvailable, quotaGuard: guard };
+  if ((config.usage_priority === 'dsh' && dshAvailable) || config.usage_priority === 'antigravity') {
+    return compileAgentsRoutingBlock(config, options);
+  }
+  if (!hasEnabledRuleForPriority(config.rules, 'codex')) return compileAgentsRoutingBlock(config, options);
+  if (config.auto_substitute === false) return quotaRoutingBlock(guard);
+
+  const { rules, substituted } = resolveEffectiveRules(config, options);
+  const hasActiveSubagent = rules.some(r => r.enabled && r.owner === 'subagent');
+  const hasGroupedAlternative = config.rules.some(r => r.enabled && r.exclusive_group && !isCodexRule(r));
+  return substituted.length || (hasActiveSubagent && hasGroupedAlternative)
+    ? compileAgentsRoutingBlock(config, options) : quotaRoutingBlock(guard);
+}
+
+export function syncResponsibilitiesToPlugin(pluginRoot: string, config: ResponsibilityConfig, codexEnabled = true, dshEnabled = true): boolean {
+  return replaceAgentsManagedBlock(pluginRoot, compileAgentsRoutingBlock(config, { codexAvailable: codexEnabled, dshAvailable: dshEnabled }));
 }
 
 export function applyQuotaRoutingPolicy(dataDir: string, pluginRoot: string, guard: QuotaGuard, config = loadResponsibilities(dataDir)): QuotaGuard {
-  const applied = replaceAgentsManagedBlock(pluginRoot, compileQuotaPolicy(config, guard));
+  const applied = replaceAgentsManagedBlock(pluginRoot, compileQuotaPolicy(config, guard, isDshAvailable(dataDir)));
   if (applied !== guard.policy_applied) {
     guard = { ...guard, policy_applied: applied };
     atomicWriteJson(quotaGuardPath(dataDir), guard);
@@ -573,8 +591,9 @@ export function syncStoredRoutingPolicy(dataDir: string, pluginRoot: string): bo
   return withFileLock(quotaGuardPath(dataDir), () => {
     const config = loadResponsibilities(dataDir);
     const guard = readQuotaGuard(dataDir);
-    return guard ? applyQuotaRoutingPolicy(dataDir, pluginRoot, guard, config).policy_applied
-      : syncResponsibilitiesToPlugin(pluginRoot, config, loadRuntimeConfig({ dataDir }).engine_enabled?.codex !== false);
+    if (guard) return applyQuotaRoutingPolicy(dataDir, pluginRoot, guard, config).policy_applied;
+    const { engine_enabled } = loadRuntimeConfig({ dataDir });
+    return syncResponsibilitiesToPlugin(pluginRoot, config, engine_enabled?.codex !== false, engine_enabled?.dsh !== false);
   });
 }
 
@@ -619,6 +638,14 @@ function updateResponsibilitiesAndSync(
   });
 }
 
+export function setAutoSubstitute(dataDir: string, pluginRoot: string, autoSubstitute: boolean): ResponsibilityConfig {
+  return updateResponsibilitiesAndSync(dataDir, pluginRoot, () => ({
+    ...loadResponsibilities(dataDir),
+    auto_substitute: Boolean(autoSubstitute),
+    updated_at: new Date().toISOString(),
+  }));
+}
+
 export function saveResponsibilities(
   dataDir: string,
   pluginRoot: string,
@@ -626,8 +653,9 @@ export function saveResponsibilities(
 ): ResponsibilityConfig {
   return updateResponsibilitiesAndSync(dataDir, pluginRoot, () => {
     let input = nextRaw;
+    let existing: ResponsibilityConfig | undefined;
     if (nextRaw && typeof nextRaw === 'object' && 'preserve_templates' in nextRaw && nextRaw.preserve_templates === true) {
-      const existing = loadResponsibilities(dataDir);
+      existing = loadResponsibilities(dataDir);
       const incoming = nextRaw as Record<string, unknown>;
       const activeId = typeof incoming.active_template_id === 'string' ? incoming.active_template_id.trim() : '';
       const deleted = activeId && !existing.custom_templates?.some(tpl => tpl.id === activeId);
@@ -640,7 +668,8 @@ export function saveResponsibilities(
     const validated = validateResponsibilityConfig(input, { strict: true });
     validated.updated_at = new Date().toISOString();
     const active = validated.custom_templates?.find(tpl => tpl.id === validated.active_template_id);
-    if (active) {
+    if (active && (!existing || validated.usage_priority !== existing.usage_priority
+      || validated.fallback_owner !== existing.fallback_owner || JSON.stringify(validated.rules) !== JSON.stringify(existing.rules))) {
       active.usage_priority = validated.usage_priority;
       active.fallback_owner = validated.fallback_owner;
       active.rules = validated.rules.map(r => ({ ...r, path_globs: [...r.path_globs] }));
@@ -665,7 +694,6 @@ export function applyResponsibilityPreset(
     }, pool);
     config.auto_substitute = existing.auto_substitute !== false;
     if (existing.custom_templates?.length) config.custom_templates = existing.custom_templates;
-    if (!hasEnabledRuleForPriority(config.rules, config.usage_priority)) config.usage_priority = 'matrix';
     return config;
   });
 }
@@ -685,7 +713,7 @@ export function collectStrictGuardPatterns(
   config = loadResponsibilities(dataDir),
 ): string[] {
   const out = new Set<string>();
-  const { rules } = resolveEffectiveRules(config, { codexAvailable: isCodexAvailable(dataDir) });
+  const { rules } = resolveEffectiveRules(config, { codexAvailable: isCodexAvailable(dataDir), dshAvailable: isDshAvailable(dataDir) });
   for (const rule of rules) {
     if (!rule.enabled || rule.owner !== 'subagent' || !rule.strict_guard) continue;
     for (const pattern of rule.path_globs) {

@@ -31,7 +31,7 @@ import {
 } from './paths.js';
 import { readQuotaGuard, syncPoolQuotaGuard, writeQuotaGuard } from './quota-guard.js';
 import { quotaGuardPath } from './quota-state.js';
-import { findResponsibilityRule, resolveEffectiveRules } from './responsibilities.js';
+import { findResponsibilityRule, isRuleEngineAvailable, resolveEffectiveRules } from './responsibilities.js';
 import { resolveEffectiveScope } from './scopes.js';
 import { buildBackendSpawnSpec, buildModernCliEnv, installOrUpgradeBackend, resolveBackendBinary, resolveModernNodeAndNpm } from './runtimes.js';
 import { drainAfterExit, killProcessTree } from './subprocess.js';
@@ -261,13 +261,20 @@ export function prepareRunSetup(
   const config = loadRuntimeConfig({ dataDir, env });
   const scope = resolveEffectiveScope({ dataDir, conversationId: req.conversation_id || env.ANTIGRAVITY_CONVERSATION_ID, cd: req.cd });
   const codexAvailable = config.engine_enabled?.codex !== false && !readQuotaGuard(dataDir);
-  const { rules } = resolveEffectiveRules(scope.responsibilities, { codexAvailable });
+  const dshAvailable = config.engine_enabled?.dsh !== false;
+  const availability = { codexAvailable, dshAvailable };
+  const { rules } = resolveEffectiveRules(scope.responsibilities, availability);
   const respConfig = { ...scope.responsibilities, rules };
-  const responsibility = req.responsibility_id
+  let responsibility = req.responsibility_id
     ? findResponsibilityRule(respConfig, req.responsibility_id)
     : undefined;
-  if (!responsibility && req.responsibility_id && findResponsibilityRule(scope.responsibilities, req.responsibility_id)) {
-    throw new Error(`Codex 暂不可用，职责 "${req.responsibility_id}" 已暂停派发。`);
+  if (!responsibility && req.responsibility_id) {
+    const rawRule = findResponsibilityRule(scope.responsibilities, req.responsibility_id);
+    if (rawRule && !isRuleEngineAvailable(rawRule, availability)) {
+      const engine = rawRule.backend === 'codex' ? 'Codex' : rawRule.backend === 'dsh' ? 'DSH' : '引擎';
+      throw new Error(`${engine} 暂不可用，职责 "${req.responsibility_id}" 已暂停派发。`);
+    }
+    responsibility = rawRule;
   }
 
   const availableBackends = new Set<BackendId>();

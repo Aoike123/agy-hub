@@ -400,12 +400,19 @@ function renderSessionItemHtml(
   ].filter(Boolean).join('\n');
 }
 
-const PRESET_LABEL_KEYS: Record<string, 'rolesPresetFlagship' | 'rolesPresetBalanced' | 'rolesPresetBudget' | 'rolesPresetMainDsh'> = {
+const PRESET_LABEL_KEYS: Record<string, 'rolesPresetFlagship' | 'rolesPresetBalanced' | 'rolesPresetBudget'> = {
   flagship: 'rolesPresetFlagship',
   balanced: 'rolesPresetBalanced',
   budget: 'rolesPresetBudget',
-  'main-dsh': 'rolesPresetMainDsh',
 };
+
+function canonicalBuiltinId(raw: string | undefined): string {
+  const s = String(raw || '').trim();
+  if (s === 'flagship' || s === 'main-dsh' || s === 'ultra-dsh' || s === 'conservative') return 'flagship';
+  if (s === 'balanced' || s === 'dual-engine') return 'balanced';
+  if (s === 'budget' || s === 'max-offload') return 'budget';
+  return s;
+}
 
 function getTemplateOptions(state: AppState, t: Translator): ScopeTemplateOption[] {
   if (Array.isArray(state.scopeTemplates) && state.scopeTemplates.length > 0) {
@@ -415,7 +422,6 @@ function getTemplateOptions(state: AppState, t: Translator): ScopeTemplateOption
     { id: 'flagship', name: t('rolesPresetFlagship'), kind: 'builtin' },
     { id: 'balanced', name: t('rolesPresetBalanced'), kind: 'builtin' },
     { id: 'budget', name: t('rolesPresetBudget'), kind: 'builtin' },
-    { id: 'main-dsh', name: t('rolesPresetMainDsh'), kind: 'builtin' },
   ];
   const customs: ScopeTemplateOption[] = (state.responsibilities?.custom_templates || []).map((tpl) => ({
     id: tpl.id,
@@ -428,7 +434,7 @@ function getTemplateOptions(state: AppState, t: Translator): ScopeTemplateOption
 }
 
 function resolveTemplateLabel(id: string | undefined, templates: ScopeTemplateOption[], t: Translator): string {
-  const target = String(id || '').trim();
+  const target = canonicalBuiltinId(id);
   if (!target) return '';
   const hit = templates.find((item) => item.id === target);
   if (hit) {
@@ -490,51 +496,17 @@ function resolveCanonicalWorkspaceKey(
   return firstWs ? normalizeWorkspacePath(firstWs) : '';
 }
 
-function hasEnabledRuleForScopePriority(rules: ResponsibilityRule[], priority: UsagePriority): boolean {
-  if (priority === 'matrix') return true;
-  if (priority === 'antigravity') return rules.some((r) => r.enabled && r.owner === 'antigravity');
-  if (priority === 'codex') return rules.some((r) => r.enabled && r.owner === 'subagent' && r.backend === 'codex');
-  if (priority === 'dsh') return rules.some((r) => r.enabled && r.owner === 'subagent' && r.backend === 'dsh');
-  return true;
-}
-
 function isKnownTemplateId(
   templateId: string,
   templates: ScopeTemplateOption[],
   state: AppState,
 ): boolean {
-  if (!templateId) return false;
-  if (templates.some((item) => item.id === templateId)) return true;
-  if (state.respBuiltinPresets?.[templateId as BuiltinPresetId]) return true;
-  if (state.responsibilities?.custom_templates?.some((tpl) => tpl.id === templateId)) return true;
+  const id = canonicalBuiltinId(templateId);
+  if (!id) return false;
+  if (templates.some((item) => item.id === id)) return true;
+  if (state.respBuiltinPresets?.[id as BuiltinPresetId]) return true;
+  if (state.responsibilities?.custom_templates?.some((tpl) => tpl.id === id)) return true;
   return false;
-}
-
-function resolveSupportedPrioritiesForTemplate(
-  templateId: string,
-  templates: ScopeTemplateOption[],
-  state: AppState,
-): UsagePriority[] {
-  const allPriorities: UsagePriority[] = ['matrix', 'antigravity', 'codex', 'dsh'];
-  if (templateId) {
-    const hit = templates.find((item) => item.id === templateId);
-    if (hit?.supported_priorities && hit.supported_priorities.length > 0) {
-      return hit.supported_priorities;
-    }
-    const builtinRules = state.respBuiltinPresets?.[templateId as BuiltinPresetId];
-    if (builtinRules) {
-      return allPriorities.filter((p) => hasEnabledRuleForScopePriority(builtinRules, p));
-    }
-    const custom = state.responsibilities?.custom_templates?.find((tpl) => tpl.id === templateId);
-    if (custom) {
-      return allPriorities.filter((p) => hasEnabledRuleForScopePriority(custom.rules, p));
-    }
-  }
-  const globalRules = state.responsibilities?.rules;
-  if (globalRules && globalRules.length > 0) {
-    return allPriorities.filter((p) => hasEnabledRuleForScopePriority(globalRules, p));
-  }
-  return allPriorities;
 }
 
 function formatPriorityLabel(priority: UsagePriority, t: Translator): string {
@@ -582,30 +554,24 @@ function renderScopeBindControl(opts: {
     ? resolveTemplateLabel(wsMatch!.binding.template_id, templates, t)
     : resolveGlobalTemplateLabel(state, templates, t);
 
-  const directTplId = direct?.template_id || '';
+  const directTplId = direct?.template_id ? canonicalBuiltinId(direct.template_id) : '';
   const isTplBound = Boolean(directTplId);
-  const validDirectTplId = directTplId && isKnownTemplateId(directTplId, templates, state) ? directTplId : '';
-  const effectiveRulesTemplateId = validDirectTplId || (hasValidWsTpl ? (wsMatch!.binding.template_id || '') : '');
   const directTplLabel = directTplId ? resolveTemplateLabel(directTplId, templates, t) : '';
   const tplPillLabel = directTplLabel || inheritedTplName;
   const tplTip = isTplBound
     ? t('scopeBoundTipTpl', directTplLabel)
     : t('scopeInheritTipTpl', parentTplSource, inheritedTplName);
 
-  const supportedPriorities = resolveSupportedPrioritiesForTemplate(effectiveRulesTemplateId, templates, state);
   const hasWsPri = scopeType === 'session' && Boolean(wsMatch?.binding.usage_priority);
-  const rawParentPriority: UsagePriority = hasWsPri
+  const parentPriority: UsagePriority = hasWsPri
     ? wsMatch!.binding.usage_priority!
     : (globalResp?.usage_priority || 'matrix');
   const parentPrioritySource = hasWsPri ? t('scopeWorkspaceLabel') : t('scopeGlobalLabel');
-  const parentPriority: UsagePriority = supportedPriorities.includes(rawParentPriority) ? rawParentPriority : 'matrix';
   const parentPriorityLabel = formatPriorityLabel(parentPriority, t);
 
   const rawDirectPriority = direct?.usage_priority;
   const isPriBound = Boolean(rawDirectPriority);
-  const effectivePriority: UsagePriority = rawDirectPriority
-    ? (supportedPriorities.includes(rawDirectPriority) ? rawDirectPriority : 'matrix')
-    : parentPriority;
+  const effectivePriority: UsagePriority = rawDirectPriority || parentPriority;
   const priPillLabel = formatPriorityLabel(effectivePriority, t);
   const priDot = isPriBound ? priorityDotClass(effectivePriority) : '';
   const priTip = isPriBound
@@ -653,13 +619,12 @@ function renderScopeBindControl(opts: {
         `  <div class="hub-menu-subgroup">${esc(t('scopePrioritySection'))}</div>`,
         `  <button type="button" class="hub-menu-item${!isPriBound ? ' is-selected' : ''}" data-action="scope-bind-priority" data-scope-type="${scopeType}" data-scope-key="${esc(scopeKey)}" data-scope-label="${esc(title)}" data-scope-workspace-key="${esc(workspaceKey || '')}" data-priority=""${isBusy ? ' disabled' : ''}>${esc(t('scopeRestoreInherit', parentPriorityLabel))}</button>`,
         ...priorityOptions.map((opt) => {
-          const supported = supportedPriorities.includes(opt.id);
           const selected = isPriBound && rawDirectPriority === opt.id;
           const dotCls = priorityDotClass(opt.id);
           return [
-            `<button type="button" class="hub-menu-item scope-pri-item${selected ? ' is-selected' : ''}${!supported ? ' is-disabled' : ''}" data-action="scope-bind-priority" data-scope-type="${scopeType}" data-scope-key="${esc(scopeKey)}" data-scope-label="${esc(title)}" data-scope-workspace-key="${esc(workspaceKey || '')}" data-priority="${opt.id}"${!supported ? ` title="${esc(t('usagePriorityNeedRule'))}" aria-disabled="true" disabled` : (isBusy ? ' disabled' : '')}>`,
+            `<button type="button" class="hub-menu-item scope-pri-item${selected ? ' is-selected' : ''}" data-action="scope-bind-priority" data-scope-type="${scopeType}" data-scope-key="${esc(scopeKey)}" data-scope-label="${esc(title)}" data-scope-workspace-key="${esc(workspaceKey || '')}" data-priority="${opt.id}"${isBusy ? ' disabled' : ''}>`,
             `  <span class="hub-menu-item-title scope-pri-title">${dotCls ? `<span class="conc-dot ${dotCls}" aria-hidden="true"></span>` : ''}<span>${esc(opt.label)}</span></span>`,
-            `  <span class="hub-menu-item-desc">${esc(!supported ? t('usagePriorityNeedRule') : opt.desc)}</span>`,
+            `  <span class="hub-menu-item-desc">${esc(opt.desc)}</span>`,
             '</button>',
           ].join('\n');
         }),

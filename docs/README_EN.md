@@ -71,7 +71,7 @@ curl -fsSL https://raw.githubusercontent.com/Aoike123/agy-hub/main/scripts/insta
 ## Quick Start in 3 Steps
 
 1. **Connect your engines**: Open **Agy Hub -> Engines** in the Antigravity sidebar to install Codex (sign in directly or import your existing host login) and/or add your third-party API providers under DSH.
-2. **Choose a scheme**: Open **Config**, pick one of the 4 built-in schemes (default: `Dual-Frontier`), and your routing rules compile automatically.
+2. **Choose a scheme**: Open **Config**, pick one of the 3 built-in schemes (default: `Focused Strike`), and your routing rules and priority-order fallback chains compile automatically.
 3. **Start building**: Ask normally or use `/plan`, `/swarm`, and `/teamwork` as usual—or dispatch standalone tasks directly from the bottom composer in the **Sessions** tab.
 
 ---
@@ -82,7 +82,7 @@ curl -fsSL https://raw.githubusercontent.com/Aoike123/agy-hub/main/scripts/insta
 | :--- | :--- |
 | **Sessions** | Send tasks straight to Codex or DSH bound to your current workspace; filter by current chat, project, or all runs; ask follow-up questions in context; inspect changed files and restore any file individually. |
 | **Engines** | Install, update, or remove Codex and DSH; sign in, switch accounts, or import host login for Codex; configure and test multiple DSH API providers concurrently. |
-| **Config** | Switch between 4 built-in schemes or save your own custom schemes; shift burn priority (`By Role`, `Antigravity`, `Codex`, `DSH`); tune idle timeout and optional directory edit guards. |
+| **Config** | Switch between 3 built-in schemes or save your own custom schemes; shift burn priority (`By Role`, `Antigravity`, `Codex`, `DSH`) and fallback order; tune idle timeout and directory edit guards. |
 | **Stats** | Monitor Codex 5-hour and weekly limits, cycle reset cards, activity heatmaps, and **Auto-wake on reset**; track dispatch latency, success rate, and usage across engines and providers. |
 
 ---
@@ -91,10 +91,11 @@ curl -fsSL https://raw.githubusercontent.com/Aoike123/agy-hub/main/scripts/insta
 
 | Scheme | Who Owns What | Best For |
 | :--- | :--- | :--- |
-| **Dual-Frontier** (Default) | Main assistant handles full-stack & UI; Codex handles hard bugs & cross-review | Balanced daily workflow with top-tier second opinions on tricky code. |
-| **Parallel Pipeline** | Main assistant coordinates contracts; Codex handles core; DSH runs parallel modules & scans | Multi-module builds where several streams run concurrently. |
-| **Quota Offload** | Main handles UI & decisions; DSH handles routine work & scans; Codex focuses on key reviews | Saving main & Codex weekly quota by offloading bulk coding/reading to DSH. |
-| **Main + DSH Assist** | Main owns core & UI; DSH handles cross-review, parallel scripts, & repo scans | Using Antigravity alongside DeepSeek/third-party APIs when Codex isn't enabled. |
+| **Focused Strike** (Default) | Main writes most code; Codex handles hard bugs & final reviews (with Kimi/M4 fallback); DSH handles repo scans | Daily development and continuous solo iteration with strong second opinions. |
+| **Parallel Pipeline** | Main defines contracts & merges; Codex handles core & reviews; DSH runs routine, longform & repo scans | Multi-module delivery where concurrent streams run in parallel. |
+| **Coordinator Lite** | Main handles decisions, visual direction & verification; engines handle coding, hard fixes & scans | Long sessions, large repos, or saving main assistant quota. |
+
+Hard-fix and review groups support priority-order auto-fallback: if an engine is disabled or Codex quota is exhausted, the next enabled candidate in the group automatically steps in.
 
 ---
 

@@ -171,12 +171,30 @@ test('engine usage priority overrides routine Antigravity rules symmetrically', 
     const block = compileAgentsRoutingBlock({ ...buildPresetConfig('balanced'), usage_priority: backend });
     const callout = block.split('\n').find(line => line.startsWith('> **Usage Priority Override: ' + label + '**.'));
     assert.ok(callout, backend);
-    assert.match(callout, /Overrides routine `antigravity` rules \(e\.g\. `main-daily`\)/);
-    assert.match(callout, /backend\/core implementation, cross-module refactoring, bug root-cause investigation, read-only codebase audits, and diff review/);
+    assert.match(callout, /across routine `antigravity` rules/);
     assert.ok(callout.includes('via `delegate_start` with `backend="' + backend + '"`'));
     assert.ok(callout.includes('`sandbox="read-only"`'));
-    assert.ok(callout.includes('Explicit `backend="' + other + '"`/gateway/model calls'));
-    assert.match(callout, /pure UI visual layout, live browser verification, or trivial one-line edits/);
+    assert.ok(callout.includes('Explicit `backend="' + other + '"`/gateway/model calls remain honored'));
+    assert.doesNotMatch(block, /backend\/core implementation|pure UI visual layout|leave only pure UI\/visual work/);
+    assert.match(block, /leave unmatched tasks on Antigravity main assistant/);
+  }
+});
+
+test('engine priority survives validation and preset changes without a matching rule', async t => {
+  const { applyResponsibilityPreset, buildPresetConfig, compileAgentsRoutingBlock, saveResponsibilities,
+    validateResponsibilityConfig } = await import('../dist/core/responsibilities.js');
+  const dir = fixture(t);
+  const base = buildPresetConfig();
+  for (const [priority, label] of [['dsh', 'DSH'], ['codex', 'Codex']]) {
+    const config = { ...base, usage_priority: priority, rules: base.rules.filter(r => r.backend !== priority) };
+    const validated = validateResponsibilityConfig(config, { strict: true });
+    assert.equal(validated.usage_priority, priority);
+    assert.equal(validateResponsibilityConfig(config).usage_priority, priority);
+    const override = 'Usage Priority Override: ' + label;
+    assert.ok(compileAgentsRoutingBlock(validated).includes(override));
+    assert.ok(!compileAgentsRoutingBlock(validated, { [priority + 'Available']: false }).includes(override));
+    saveResponsibilities(dir, dir, config);
+    assert.equal(applyResponsibilityPreset(dir, dir, 'balanced').usage_priority, priority);
   }
 });
 
@@ -197,19 +215,19 @@ test('migration retries when the legacy data arrives after a prior empty check',
 test('exclusive groups are validated in stored rules and custom templates by priority', async () => {
   const { buildPresetConfig, validateResponsibilityConfig } = await import('../dist/core/responsibilities.js');
   const config = buildPresetConfig();
-  const main = { ...config.rules[0], exclusive_group: ' ' };
+  const main = { ...config.rules[0], exclusive_group: 'hard' };
   const first = { ...config.rules[1], id: 'first', exclusive_group: 'hard', priority: 15 };
   const later = { ...first, id: 'later', priority: 30 };
   const rules = [main, later, first];
   const template = { id: 'custom-hard', name: 'Hard', rules };
   for (const input of [{ ...config, rules }, { ...config, rules: [main], custom_templates: [template] }]) {
-    assert.throws(() => validateResponsibilityConfig(input, { strict: true }), { message: '互斥组 "hard" 只能启用一条规则' });
     const normalized = validateResponsibilityConfig(input);
+    assert.deepEqual(validateResponsibilityConfig(input, { strict: true }), normalized);
     const result = normalized.custom_templates?.[0].rules ?? normalized.rules;
-    assert.deepEqual(result.map(r => [r.id, r.enabled]), [[main.id, true], ['first', true], ['later', false]]);
+    assert.deepEqual(result.map(r => [r.id, r.enabled]), [[main.id, true], ['first', true], ['later', true]]);
     assert.equal(Object.hasOwn(result[0], 'exclusive_group'), false);
   }
-  assert.throws(() => validateResponsibilityConfig({ ...config, rules: [{ ...main, exclusive_group: '../x' }] }), /exclusive_group/);
+  assert.throws(() => validateResponsibilityConfig({ ...config, rules: [main, { ...first, exclusive_group: '../x' }] }), /exclusive_group/);
   for (const value of [undefined, false, null, 0]) {
     assert.equal(validateResponsibilityConfig({ ...config, auto_substitute: value }).auto_substitute, value !== false);
   }
@@ -227,16 +245,65 @@ test('effective rules substitute the highest priority alternative and preserve s
   assert.deepEqual(effective.substituted, ['hard-fix-kimi']);
   assert.deepEqual(effective.rules.filter(r => r.enabled).map(r => r.id), ['main-daily', 'hard-fix-kimi', 'research-dsh']);
   assert.deepEqual(config.rules, original);
-  assert.deepEqual(resolveEffectiveRules({ ...config, auto_substitute: false }, off), { rules: original, substituted: [] });
-  assert.deepEqual(resolveEffectiveRules(config, { codexAvailable: true }), { rules: original, substituted: [] });
+  const paused = resolveEffectiveRules({ ...config, auto_substitute: false }, off);
+  assert.deepEqual(paused.substituted, []);
+  assert.deepEqual(paused.rules.filter(r => r.enabled).map(r => r.id), ['main-daily', 'research-dsh']);
+  const online = resolveEffectiveRules(config, { codexAvailable: true });
+  assert.deepEqual(online.substituted, []);
+  assert.deepEqual(online.rules.filter(r => r.enabled).map(r => r.id), ['main-daily', 'hard-fix', 'code-review', 'research-dsh']);
   const block = compileAgentsRoutingBlock(config, off);
   assert.match(block, /> \*\*Codex 暂不可用\*\*（引擎已停用）/);
   assert.match(block, /\| `hard-fix-kimi` .* ↪ 替补 \|/);
   assert.doesNotMatch(block, /Usage Priority Override|\| `hard-fix`|\| `code-review`/);
   const normal = compileAgentsRoutingBlock(config);
   assert.match(normal, /Usage Priority Override: Codex/);
+  assert.doesNotMatch(normal, /\| `hard-fix-kimi`|\| `later`/);
   assert.doesNotMatch(normal, /替补|Codex 暂不可用/);
   assert.equal(compileAgentsRoutingBlock(config, 'legacy-dir'), normal);
+});
+
+test('a DSH-first chain promotes available Codex in priority order and skips disabled candidates', async () => {
+  const { buildPresetConfig, resolveEffectiveRules, compileAgentsRoutingBlock } = await import('../dist/core/responsibilities.js');
+  const config = buildPresetConfig('flagship', { usage_priority: 'dsh' });
+  const [, codex, dsh] = config.rules;
+  config.rules = [codex, { ...codex, id: 'tied' }, { ...dsh, priority: 10 }, { ...codex, id: 'disabled', priority: 5, enabled: false }];
+  const off = { codexAvailable: true, dshAvailable: false };
+  const result = resolveEffectiveRules(config, off);
+  assert.deepEqual(result.rules.filter(r => r.enabled).map(r => r.id), [codex.id]);
+  assert.deepEqual(result.substituted, [codex.id]);
+  const block = compileAgentsRoutingBlock(config, off);
+  assert.match(block, /DSH 暂不可用/);
+  assert.doesNotMatch(block, /Usage Priority Override: DSH/);
+});
+
+test('a sole Codex rule still reports its pause when substitution is off', async () => {
+  const { buildPresetConfig, compileAgentsRoutingBlock } = await import('../dist/core/responsibilities.js');
+  const config = buildPresetConfig('flagship', { usage_priority: 'codex' });
+  config.auto_substitute = false;
+  config.rules = [{ ...config.rules[1], exclusive_group: undefined }];
+  const block = compileAgentsRoutingBlock(config, { codexAvailable: false });
+  assert.match(block, /Codex 暂不可用.*未配置可用替补的 Codex 规则暂停派发/);
+  assert.doesNotMatch(block, /Usage Priority Override: Codex|\| `hard-fix`/);
+});
+
+test('auto rules pinned to codex-native depend on Codex availability', async () => {
+  const { buildPresetConfig, isRuleEngineAvailable } = await import('../dist/core/responsibilities.js');
+  for (const backend of ['auto', '']) {
+    const rule = { ...buildPresetConfig().rules[1], backend, gateway_id: 'codex-native' };
+    assert.equal(isRuleEngineAvailable(rule, { codexAvailable: false, dshAvailable: true }), false);
+    assert.equal(isRuleEngineAvailable(rule, { codexAvailable: true, dshAvailable: false }), true);
+  }
+});
+
+test('Codex quota pause preserves available DSH and main priority without a fallback rule', async () => {
+  const { buildPresetConfig, compileQuotaPolicy } = await import('../dist/core/responsibilities.js');
+  const base = buildPresetConfig();
+  const config = { ...base, rules: base.rules.slice(0, 2), usage_priority: 'dsh', auto_substitute: false };
+  const guard = { resets_at: Date.now() + 60_000 };
+  assert.match(compileQuotaPolicy(config, guard, true), /Usage Priority Override: DSH/);
+  assert.doesNotMatch(compileQuotaPolicy(config, guard, false), /Usage Priority Override: DSH/);
+  assert.match(compileQuotaPolicy({ ...config, usage_priority: 'antigravity' }, guard, false),
+    /Usage Priority Override: Antigravity Main Assistant/);
 });
 
 test('quota pause stays in the routing rules across saves, presets and startup, then restores the latest rules', async (t) => {
@@ -261,7 +328,7 @@ test('quota pause stays in the routing rules across saves, presets and startup, 
   assert.equal(readFileSync(rules, 'utf8'), pausedText);
   const { quotaRoutingBlock } = await import('../dist/core/quota-state.js');
   const config = buildPresetConfig('flagship');
-  for (const inactive of [{ ...config, auto_substitute: false }, { ...config, rules: config.rules.filter(r => r.enabled) }]) {
+  for (const inactive of [{ ...config, auto_substitute: false }, { ...config, rules: config.rules.filter(r => !(r.exclusive_group && r.backend === 'dsh')) }]) {
     saveResponsibilities(dir, dir, inactive);
     if (inactive.auto_substitute === false) {
       assert.equal(applyResponsibilityPreset(dir, dir, 'budget').auto_substitute, false);
@@ -276,8 +343,11 @@ test('quota pause stays in the routing rules across saves, presets and startup, 
   assert.equal(syncStoredRoutingPolicy(dir, dir), true);
   assert.equal(readFileSync(rules, 'utf8'), balancedText);
   assert.equal(readQuotaGuard(dir).policy_applied, true);
+  writeFileSync(join(dir, 'config.json'), JSON.stringify({ engine_enabled: { dsh: false } }));
+  assert.equal(syncStoredRoutingPolicy(dir, dir), true);
+  assert.ok(readFileSync(rules, 'utf8').includes(quotaRoutingBlock(guard)));
   assert.equal(resumeQuotaGuard(dir, dir), true);
-  assert.ok(readFileSync(rules, 'utf8').includes(compileAgentsRoutingBlock(preset)));
+  assert.ok(readFileSync(rules, 'utf8').includes(compileAgentsRoutingBlock(preset, { dshAvailable: false })));
   writeFileSync(join(dir, 'config.json'), JSON.stringify({ engine_enabled: { codex: false } }));
   assert.equal(isCodexAvailable(dir), false);
   assert.equal(syncStoredRoutingPolicy(dir, dir), true);
@@ -334,6 +404,16 @@ test('custom responsibility templates persist across saves, edits, and preset sw
   assert.equal(loadResponsibilities(dir).custom_templates[0].rules.some((r) => r.id === 'extra-dsh'), true);
 });
 
+test('auto-substitute toggle preserves the latest stored rules and template edits', async t => {
+  const { applyResponsibilityPreset, loadResponsibilities, saveCustomTemplates, setAutoSubstitute } = await import('../dist/core/responsibilities.js');
+  const dir = fixture(t);
+  const latest = applyResponsibilityPreset(dir, dir, 'budget');
+  const edited = saveCustomTemplates(dir, [{ id: 'draft', name: 'Draft', rules: latest.rules.slice(0, 1) }]);
+  const saved = setAutoSubstitute(dir, dir, false);
+  assert.deepEqual(saved, { ...edited, auto_substitute: false, updated_at: saved.updated_at });
+  assert.deepEqual(loadResponsibilities(dir), saved);
+});
+
 test('global apply preserves template changes made after the client snapshot', async (t) => {
   const { buildPresetConfig, loadResponsibilities, saveCustomTemplates, saveResponsibilities } = await import('../dist/core/responsibilities.js');
   const dir = fixture(t);
@@ -341,7 +421,10 @@ test('global apply preserves template changes made after the client snapshot', a
   const active = { id: 'active', name: 'Original', rules: base.rules };
   const snapshot = saveResponsibilities(dir, dir, { ...base, custom_templates: [active], active_template_id: active.id });
   const added = { id: 'added', name: 'Added elsewhere', rules: base.rules };
-  const concurrent = saveCustomTemplates(dir, [{ ...active, name: 'Renamed elsewhere' }, added]);
+  const concurrent = saveCustomTemplates(dir, [{ ...active, name: 'Renamed elsewhere', rules: added.rules.slice(0, 1), updated_at: '2026-01-01' }, added]);
+  const toggled = saveResponsibilities(dir, dir, { ...snapshot, preserve_templates: true, auto_substitute: false });
+  assert.equal(toggled.auto_substitute, false);
+  assert.deepEqual(toggled.custom_templates, concurrent.custom_templates);
   const edit = { ...snapshot, preserve_templates: true, usage_priority: 'codex', fallback_owner: 'subagent', rules: buildPresetConfig('flagship').rules };
   const applied = saveResponsibilities(dir, dir, edit);
   assert.deepEqual(applied.custom_templates, [

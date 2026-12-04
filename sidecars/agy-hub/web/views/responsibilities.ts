@@ -1,6 +1,6 @@
 import { compareModelSlugs, esc } from '../api.js';
 import { fmtEffort, fmtSandbox, type Translator } from '../i18n.js';
-import { CHEV_DOWN_SVG, CROSS_SVG, GRIP_SVG } from '../icons.js';
+import { CHEV_DOWN_SVG, CROSS_SVG, GRIP_SVG, SWAP_SVG } from '../icons.js';
 import {
   SANDBOX_MODES,
   type AppState,
@@ -15,13 +15,12 @@ import {
 
 const PRESETS: Array<{
   id: BuiltinPresetId;
-  labelKey: 'rolesPresetFlagship' | 'rolesPresetBalanced' | 'rolesPresetBudget' | 'rolesPresetMainDsh';
-  descKey: 'rolesPresetFlagshipDesc' | 'rolesPresetBalancedDesc' | 'rolesPresetBudgetDesc' | 'rolesPresetMainDshDesc';
+  labelKey: 'rolesPresetFlagship' | 'rolesPresetBalanced' | 'rolesPresetBudget';
+  descKey: 'rolesPresetFlagshipDesc' | 'rolesPresetBalancedDesc' | 'rolesPresetBudgetDesc';
 }> = [
   { id: 'flagship', labelKey: 'rolesPresetFlagship', descKey: 'rolesPresetFlagshipDesc' },
   { id: 'balanced', labelKey: 'rolesPresetBalanced', descKey: 'rolesPresetBalancedDesc' },
   { id: 'budget', labelKey: 'rolesPresetBudget', descKey: 'rolesPresetBudgetDesc' },
-  { id: 'main-dsh', labelKey: 'rolesPresetMainDsh', descKey: 'rolesPresetMainDshDesc' },
 ];
 
 export function hasEnabledRuleInLane(rules: ResponsibilityRule[], priority: UsagePriority): boolean {
@@ -34,11 +33,183 @@ export function hasEnabledRuleInLane(rules: ResponsibilityRule[], priority: Usag
 
 function normalizeBuiltinPresetId(raw: string | undefined): BuiltinPresetId | null {
   if (!raw) return null;
-  if (raw === 'flagship' || raw === 'conservative') return 'flagship';
+  if (raw === 'flagship' || raw === 'conservative' || raw === 'main-dsh' || raw === 'ultra-dsh') return 'flagship';
   if (raw === 'balanced' || raw === 'dual-engine') return 'balanced';
   if (raw === 'budget' || raw === 'max-offload') return 'budget';
-  if (raw === 'main-dsh' || raw === 'ultra-dsh') return 'main-dsh';
   return null;
+}
+
+export interface RuleChainState {
+  state: 'active' | 'standby' | 'promoted' | 'paused' | 'disabled';
+  rank?: number;
+  groupSize?: number;
+  unavailableReason?: 'quota' | 'disabled';
+}
+
+export type FallbackPrimaryMode = 'codex' | 'substitute' | 'mixed' | 'none';
+
+function isCodexSubagentRule(rule: ResponsibilityRule): boolean {
+  return rule.owner === 'subagent' && rule.backend === 'codex';
+}
+
+export function resolveLiveEngineAvailability(
+  state: Pick<AppState, 'respCodexAvailable' | 'respDshAvailable' | 'respCodexUnavailableReason' | 'enginesOverview' | 'doctor'>,
+): {
+  codexAvailable: boolean;
+  dshAvailable: boolean;
+  codexReason: '' | 'quota' | 'disabled';
+} {
+  const guard = state.doctor?.quota_guard;
+  const quotaPaused = Boolean(guard?.paused && guard.resets_at > Date.now());
+  const codexEnabled = state.enginesOverview?.engine_enabled?.codex ?? state.doctor?.defaults?.engine_enabled?.codex;
+  const dshEnabled = state.enginesOverview?.engine_enabled?.dsh ?? state.doctor?.defaults?.engine_enabled?.dsh;
+  const codexAvailable = state.respCodexAvailable !== undefined
+    ? state.respCodexAvailable
+    : (codexEnabled !== false && !quotaPaused);
+  const dshAvailable = state.respDshAvailable !== undefined
+    ? state.respDshAvailable
+    : (dshEnabled !== false);
+  const codexReason: '' | 'quota' | 'disabled' = !codexAvailable
+    ? (state.respCodexUnavailableReason || (quotaPaused ? 'quota' : 'disabled'))
+    : '';
+  return { codexAvailable, dshAvailable, codexReason };
+}
+
+export function computeRuleChainStates(
+  rules: ResponsibilityRule[],
+  opts: { codexAvailable: boolean; dshAvailable: boolean; codexReason?: '' | 'quota' | 'disabled'; autoSubstitute: boolean },
+): Map<string, RuleChainState> {
+  const result = new Map<string, RuleChainState>();
+  const groupCounts = new Map<string, number>();
+  for (const r of rules) {
+    const g = r.exclusive_group?.trim();
+    if (g && r.enabled) groupCounts.set(g, (groupCounts.get(g) || 0) + 1);
+  }
+  const trackers = new Map<string, { rankCounter: number; status: 'init' | 'waiting' | 'settled' }>();
+  for (const rule of [...rules].sort((a, b) => a.priority - b.priority)) {
+    const group = rule.exclusive_group?.trim() || '';
+    const groupSize = group ? groupCounts.get(group) : undefined;
+    if (!rule.enabled) {
+      result.set(rule.id, { state: 'disabled', ...(groupSize ? { groupSize } : {}) });
+      continue;
+    }
+    let available = true;
+    let unavailableReason: 'quota' | 'disabled' | undefined;
+    if (rule.owner === 'subagent') {
+      if (rule.backend === 'codex') {
+        available = opts.codexAvailable;
+        if (!available) unavailableReason = opts.codexReason === 'quota' ? 'quota' : 'disabled';
+      } else if (rule.backend === 'dsh') {
+        available = opts.dshAvailable;
+        if (!available) unavailableReason = 'disabled';
+      } else {
+        available = opts.codexAvailable || opts.dshAvailable;
+        if (!available) unavailableReason = opts.codexReason === 'quota' && !opts.dshAvailable ? 'quota' : 'disabled';
+      }
+    }
+    if (!group) {
+      result.set(rule.id, available ? { state: 'active' } : { state: 'paused', unavailableReason });
+      continue;
+    }
+    let tracker = trackers.get(group);
+    if (!tracker) {
+      tracker = { rankCounter: 0, status: 'init' };
+      trackers.set(group, tracker);
+    }
+    const rank = ++tracker.rankCounter;
+    if (!available) {
+      result.set(rule.id, { state: 'paused', rank, groupSize, unavailableReason });
+      if (tracker.status === 'init') {
+        tracker.status = opts.autoSubstitute ? 'waiting' : 'settled';
+      }
+      continue;
+    }
+    if (tracker.status === 'init') {
+      tracker.status = 'settled';
+      result.set(rule.id, { state: 'active', rank, groupSize });
+    } else if (tracker.status === 'waiting') {
+      tracker.status = 'settled';
+      result.set(rule.id, { state: 'promoted', rank, groupSize });
+    } else {
+      result.set(rule.id, { state: 'standby', rank, groupSize });
+    }
+  }
+  return result;
+}
+
+function collectFallbackPairs(rules: ResponsibilityRule[]): Map<string, ResponsibilityRule[]> {
+  const byGroup = new Map<string, ResponsibilityRule[]>();
+  for (const r of [...rules].sort((a, b) => a.priority - b.priority)) {
+    const g = r.exclusive_group?.trim();
+    if (!g) continue;
+    const arr = byGroup.get(g) || [];
+    arr.push(r);
+    byGroup.set(g, arr);
+  }
+  const mixed = new Map<string, ResponsibilityRule[]>();
+  for (const [g, list] of byGroup.entries()) {
+    const enabled = list.filter((r) => r.enabled);
+    if (enabled.some(isCodexSubagentRule) && enabled.some((r) => !isCodexSubagentRule(r))) {
+      mixed.set(g, list);
+    }
+  }
+  return mixed;
+}
+
+export function detectFallbackPrimaryMode(rules: ResponsibilityRule[]): FallbackPrimaryMode {
+  const pairs = collectFallbackPairs(rules);
+  if (pairs.size === 0) return 'none';
+  let codexFirst = 0;
+  let subFirst = 0;
+  for (const list of pairs.values()) {
+    const first = list.find((r) => r.enabled);
+    if (!first) continue;
+    if (isCodexSubagentRule(first)) codexFirst += 1;
+    else subFirst += 1;
+  }
+  if (codexFirst > 0 && subFirst > 0) return 'mixed';
+  if (codexFirst > 0) return 'codex';
+  if (subFirst > 0) return 'substitute';
+  return 'none';
+}
+
+export function reorderFallbackPrimaryMode(rules: ResponsibilityRule[], mode: 'codex' | 'substitute'): ResponsibilityRule[] {
+  const cloned = rules.map((r) => ({ ...r, path_globs: [...r.path_globs] }));
+  const pairs = collectFallbackPairs(cloned);
+  if (pairs.size === 0) return cloned;
+  for (const list of pairs.values()) {
+    const slots = list.map((r) => r.priority).sort((a, b) => a - b);
+    const reordered = [
+      ...list.filter((r) => r.enabled && (mode === 'codex' ? isCodexSubagentRule(r) : !isCodexSubagentRule(r))),
+      ...list.filter((r) => r.enabled && (mode === 'codex' ? !isCodexSubagentRule(r) : isCodexSubagentRule(r))),
+      ...list.filter((r) => !r.enabled),
+    ];
+    reordered.forEach((r, idx) => {
+      r.priority = slots[idx];
+    });
+  }
+  return cloned.sort((a, b) => a.priority - b.priority);
+}
+
+export function promoteRuleInGroup(rules: ResponsibilityRule[], ruleId: string): ResponsibilityRule[] {
+  const cloned = rules.map((r) => ({ ...r, path_globs: [...r.path_globs] }));
+  const target = cloned.find((r) => r.id === ruleId);
+  const group = target?.exclusive_group?.trim();
+  if (!target || !group) return cloned;
+  const list = cloned
+    .filter((r) => (r.exclusive_group?.trim() || '') === group)
+    .sort((a, b) => a.priority - b.priority);
+  if (list.length <= 1) return cloned;
+  const slots = list.map((r) => r.priority).sort((a, b) => a - b);
+  const reordered = [
+    target,
+    ...list.filter((r) => r.id !== ruleId && r.enabled),
+    ...list.filter((r) => r.id !== ruleId && !r.enabled),
+  ];
+  reordered.forEach((r, idx) => {
+    r.priority = slots[idx];
+  });
+  return cloned.sort((a, b) => a.priority - b.priority);
 }
 
 export function resolveGlobalSchemeKey(cfg: ResponsibilityConfig): string {
@@ -97,10 +268,7 @@ export function resolveWorkbenchState(state: Pick<AppState, 'responsibilities' |
 
   const globalPriority: UsagePriority = cfg.usage_priority || 'matrix';
   const draftPriority = draftPriorityByKey[viewingKey];
-  const rawViewingPriority: UsagePriority = draftPriority ?? globalPriority;
-  const viewingPriority: UsagePriority = rawViewingPriority !== 'matrix' && !hasEnabledRuleInLane(viewingRules, rawViewingPriority)
-    ? 'matrix'
-    : rawViewingPriority;
+  const viewingPriority: UsagePriority = draftPriority ?? globalPriority;
   const isPriorityDirty = Boolean(draftPriority && viewingPriority !== globalPriority);
 
   const isViewingCustom = viewingKey.startsWith('tpl:');
@@ -267,6 +435,11 @@ function collectNestedTreeSlots(state: AppState, rules: ResponsibilityRule[]): {
 
 const EFFORT_ORDER = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
 const DSH_SUPPORTED_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+const FALLBACK_DSH_MODEL_EFFORTS: Record<string, readonly string[]> = {
+  'deepseek-v4.1-flash': ['low', 'medium', 'high', 'max'],
+  'minimax-m4': ['low', 'medium', 'high', 'xhigh', 'max'],
+  'kimi-k3.1-pro': ['low', 'medium', 'high', 'max'],
+};
 const CODEX_FALLBACK_EFFORTS = ['low', 'medium', 'high', 'xhigh'] as const;
 
 function sortOrderedEfforts(levels: Iterable<string>): string[] {
@@ -309,7 +482,7 @@ export function pickNearestEffort(current: string, supported: readonly string[])
 
 export function collectRuleEffortChoices(
   rule: ResponsibilityRule,
-  state: Pick<AppState, 'doctor'>,
+  state: Pick<AppState, 'doctor' | 'respDshModelEfforts'>,
 ): {
   supported: string[];
   choices: string[];
@@ -341,7 +514,10 @@ export function collectRuleEffortChoices(
       supported = [...CODEX_FALLBACK_EFFORTS];
     }
   } else if (rule.backend === 'dsh') {
-    supported = [...DSH_SUPPORTED_EFFORTS];
+    const modelKey = String(rule.model || '').trim().toLowerCase();
+    const dshMap = state.respDshModelEfforts || FALLBACK_DSH_MODEL_EFFORTS;
+    const knownLevels = modelKey && Object.hasOwn(dshMap, modelKey) ? dshMap[modelKey] : undefined;
+    supported = knownLevels?.length ? sortOrderedEfforts(knownLevels) : [...DSH_SUPPORTED_EFFORTS];
   } else {
     const codexUnion = new Set(collectCodexCatalogUnion(state as AppState));
     const inter = DSH_SUPPORTED_EFFORTS.filter((lv) => codexUnion.has(lv));
@@ -541,6 +717,10 @@ function renderRuleEditor(
         '    </div>',
       ].join('\n') : '',
       '  </div>',
+      '  <label class="lane-editor-field">',
+      `    <span class="lane-editor-lbl">${esc(t('rolesRuleExclusiveGroup'))}</span>`,
+      `    <input type="text" name="exclusive_group" class="ctrl-input" value="${esc(rule.exclusive_group || '')}" placeholder="${esc(t('rolesRuleExclusiveGroupPh'))}" data-testid="resp-rule-group">`,
+      '  </label>',
       '  <div class="lane-editor-field">',
       `    <span class="lane-editor-lbl">${esc(sandboxLbl)}</span>`,
       `    <input type="hidden" name="sandbox" value="${esc(rule.sandbox)}">`,
@@ -670,12 +850,22 @@ function getAgyRuleGuards(rule: ResponsibilityRule, guards: LaneGuardInfo): {
   };
 }
 
+function formatGroupLabel(group: string, t: Translator): string {
+  if (group === 'hard' || group === 'fb-hard') return t('respGroupHard');
+  if (group === 'review' || group === 'fb-review') return t('respGroupReview');
+  if (group === 'style') return t('respGroupStyle');
+  if (group === 'ui-review') return t('respGroupUiReview');
+  if (group === 'visual' || group === 'fb-visual') return t('respGroupVisual');
+  return group;
+}
+
 function renderLaneItem(
   rule: ResponsibilityRule,
   slots: { codexModels: TreeSlotOption[]; dshModels: TreeSlotOption[] },
   state: AppState,
   t: Translator,
   guards: LaneGuardInfo,
+  chainStates: Map<string, RuleChainState>,
 ): string {
   const { canDelete, canDisable, canDrag } = getAgyRuleGuards(rule, guards);
   const isEditing = state.respEditingRule && !state.respIsNewRule && state.respEditingRule.id === rule.id;
@@ -699,6 +889,30 @@ function renderLaneItem(
   }
   const metaText = metaParts.join(' · ');
 
+  const chain = chainStates.get(rule.id);
+  const group = rule.exclusive_group?.trim() || '';
+  const groupLabel = group ? formatGroupLabel(group, t) : '';
+  let chainBadgeHtml = '';
+  if (chain?.state === 'paused') {
+    const pauseLbl = chain.unavailableReason === 'quota' ? t('respStateQuotaPaused') : t('respStateEngineOff');
+    chainBadgeHtml = `<span class="lane-status-pill is-paused" data-testid="resp-paused-${esc(rule.id)}">${esc(groupLabel ? `${groupLabel} · ${pauseLbl}` : pauseLbl)}</span>`;
+  } else if (chain?.state === 'promoted') {
+    chainBadgeHtml = `<span class="lane-status-pill is-promoted" data-testid="resp-promoted-${esc(rule.id)}">${SWAP_SVG}<span>${esc(groupLabel ? `${groupLabel} · ${t('respRankPromoted')}` : t('respRankPromoted'))}</span></span>`;
+  } else if (group && chain && (chain.groupSize || 0) > 1) {
+    if (chain.state === 'active') {
+      chainBadgeHtml = `<span class="lane-mutex-pill is-primary">${SWAP_SVG}<span>${esc(`${groupLabel} · ${t('respRankPrimary')}`)}</span></span>`;
+    } else if (chain.state === 'standby') {
+      chainBadgeHtml = `<span class="lane-mutex-pill is-standby">${esc(`${groupLabel} · ${t('respRankStandby', chain.rank || 2)}`)}</span>`;
+    }
+  } else if (group && rule.enabled) {
+    chainBadgeHtml = `<span class="lane-mutex-pill">${SWAP_SVG}<span>${esc(groupLabel)}</span></span>`;
+  }
+
+  const canPromote = Boolean(group && rule.enabled && chain && chain.state === 'standby');
+  const promoteBtnHtml = canPromote
+    ? `<button type="button" class="btn-xs lane-promote-btn" data-action="resp-promote-rule" data-rule-id="${esc(rule.id)}" data-testid="resp-promote-${esc(rule.id)}"${state.respSaving ? ' disabled' : ''}>${esc(t('respPromoteBtn'))}</button>`
+    : '';
+
   const toggleEl = `<input type="checkbox" class="hub-rule-toggle" data-action="resp-toggle-rule" data-rule-id="${esc(rule.id)}" ${rule.enabled ? 'checked' : ''}${state.respSaving || !canDisable ? ' disabled' : ''} aria-label="${esc(t('rolesRuleEnabled'))}">`;
   const wrappedToggle = !canDisable
     ? `<span class="hub-tip-wrap is-tip-l" data-tip="${esc(t('laneAgyKeepOne'))}">${toggleEl}</span>`
@@ -707,14 +921,23 @@ function renderLaneItem(
     ? `<div class="lane-item-acts"><button type="button" class="row-del-btn lane-del-btn" data-action="resp-delete-rule" data-rule-id="${esc(rule.id)}" aria-label="${esc(t('rolesDeleteRule'))}" title="${esc(t('rolesDeleteRule'))}"${state.respSaving ? ' disabled' : ''}>${CROSS_SVG}</button></div>`
     : '';
 
+  const itemCls = [
+    'lane-item',
+    !rule.enabled ? 'is-disabled' : '',
+    chain?.state === 'paused' ? 'is-unavailable' : '',
+    chain?.state === 'standby' ? 'is-standby' : '',
+  ].filter(Boolean).join(' ');
+
   return [
-    `<div class="lane-item${rule.enabled ? '' : ' is-disabled'}" draggable="${canDrag && !state.respSaving ? 'true' : 'false'}" data-drag-rule-id="${esc(rule.id)}" data-testid="resp-rule-${esc(rule.id)}">`,
+    `<div class="${itemCls}" draggable="${canDrag && !state.respSaving ? 'true' : 'false'}" data-drag-rule-id="${esc(rule.id)}" data-testid="resp-rule-${esc(rule.id)}">`,
     `  <span class="lane-grip" aria-hidden="true">${GRIP_SVG}</span>`,
     `  ${wrappedToggle}`,
     `  <button type="button" class="lane-item-btn" data-action="resp-edit-rule" data-rule-id="${esc(rule.id)}"${state.respSaving ? ' disabled' : ''}>`,
     `    <span class="ellipsis lane-item-name">${esc(rule.name)}</span>`,
+    chainBadgeHtml,
     metaText ? `    <span class="lane-item-meta ellipsis">${esc(metaText)}</span>` : '',
     '  </button>',
+    promoteBtnHtml ? `  ${promoteBtnHtml}` : '',
     delHtml ? `  ${delHtml}` : '',
     '</div>',
   ].filter(Boolean).join('\n');
@@ -758,18 +981,59 @@ export function renderRolesPane(state: AppState, t: Translator): string {
   const autoRules = rules.filter((r) => r.owner === 'subagent' && r.backend !== 'codex' && r.backend !== 'dsh');
 
   const enabledAgyCount = agyRules.filter((r) => r.enabled).length;
-  const enabledCodexCount = codexRules.filter((r) => r.enabled).length;
-  const enabledDshCount = dshRules.filter((r) => r.enabled).length;
   const laneGuards: LaneGuardInfo = { agyTotal: agyRules.length, enabledAgyCount };
+
+  const liveAvail = resolveLiveEngineAvailability(state);
+  const autoSubstitute = cfg.auto_substitute !== false;
+  const chainStates = computeRuleChainStates(rules, { ...liveAvail, autoSubstitute });
+  const fallbackMode = detectFallbackPrimaryMode(rules);
+  const liveStatusTags: string[] = [];
+  if (!liveAvail.codexAvailable) {
+    liveStatusTags.push(liveAvail.codexReason === 'quota' ? t('respLiveCodexQuota') : t('respLiveCodexOff'));
+  }
+  if (!liveAvail.dshAvailable) {
+    liveStatusTags.push(t('respLiveDshOff'));
+  }
+  const fallbackDescText = fallbackMode === 'substitute'
+    ? t('respFallbackDescSub')
+    : fallbackMode === 'mixed'
+      ? t('respFallbackDescMixed')
+      : t('respFallbackDescCodex');
+
+  const fallbackBoxHtml = [
+    '<div class="resp-engine-box" data-testid="resp-fallback-box">',
+    fallbackMode !== 'none' ? [
+      '  <div class="usage-priority-head">',
+      `    <span class="usage-priority-lbl">${esc(t('respFallbackOrderLbl'))}</span>`,
+      liveStatusTags.length ? `    <span class="lane-status-pill is-paused">${esc(liveStatusTags.join(' · '))}</span>` : '',
+      '  </div>',
+      '  <div class="seg seg-2" role="group">',
+      `    <button type="button" class="seg-btn" data-action="resp-fallback-order" data-mode="codex" data-testid="fallback-order-codex" aria-selected="${fallbackMode === 'codex'}"${state.respSaving ? ' disabled' : ''}>${esc(t('respFallbackCodex'))}</button>`,
+      `    <button type="button" class="seg-btn" data-action="resp-fallback-order" data-mode="substitute" data-testid="fallback-order-substitute" aria-selected="${fallbackMode === 'substitute'}"${state.respSaving ? ' disabled' : ''}>${esc(t('respFallbackSub'))}</button>`,
+      '  </div>',
+      `  <p class="usage-priority-desc">${esc(fallbackDescText)}</p>`,
+    ].filter(Boolean).join('\n') : (
+      liveStatusTags.length
+        ? `  <div class="usage-priority-head"><span class="lane-status-pill is-paused">${esc(liveStatusTags.join(' · '))}</span></div>`
+        : ''
+    ),
+    `  <div class="resp-auto-sub-row${fallbackMode !== 'none' || liveStatusTags.length ? ' has-sep' : ''}">`,
+    `    <span class="resp-auto-sub-lbl">${esc(t('respAutoSubLbl'))}</span>`,
+    `    <button type="button" class="wake-toggle" role="switch" aria-checked="${autoSubstitute}" data-action="resp-auto-substitute" data-testid="resp-auto-substitute-toggle"${state.respSaving ? ' disabled' : ''}>`,
+    '      <span class="switch-track" aria-hidden="true"></span>',
+    '    </button>',
+    '  </div>',
+    '</div>',
+  ].filter(Boolean).join('\n');
 
   const usagePriority: UsagePriority = wb.viewingPriority;
   const resetCreditCount = state.quota?.reset_credits?.available_count ?? 0;
   const hasCodexReset = resetCreditCount > 0;
-  const priorityOpts: Array<{ id: UsagePriority; label: string; desc: string; disabled: boolean }> = [
-    { id: 'matrix', label: t('usagePriorityMatrix'), desc: t('usagePriorityDescMatrix'), disabled: false },
-    { id: 'antigravity', label: t('usagePriorityAgy'), desc: t('usagePriorityDescAgy'), disabled: enabledAgyCount === 0 },
-    { id: 'codex', label: t('usagePriorityCodex'), desc: t('usagePriorityDescCodex'), disabled: enabledCodexCount === 0 },
-    { id: 'dsh', label: t('usagePriorityDsh'), desc: t('usagePriorityDescDsh'), disabled: enabledDshCount === 0 },
+  const priorityOpts: Array<{ id: UsagePriority; label: string; desc: string }> = [
+    { id: 'matrix', label: t('usagePriorityMatrix'), desc: t('usagePriorityDescMatrix') },
+    { id: 'antigravity', label: t('usagePriorityAgy'), desc: t('usagePriorityDescAgy') },
+    { id: 'codex', label: t('usagePriorityCodex'), desc: t('usagePriorityDescCodex') },
+    { id: 'dsh', label: t('usagePriorityDsh'), desc: t('usagePriorityDescDsh') },
   ];
   const activePriorityDesc = priorityOpts.find((o) => o.id === usagePriority)?.desc || '';
 
@@ -780,12 +1044,9 @@ export function renderRolesPane(state: AppState, t: Translator): string {
     hasCodexReset ? `    <span class="pill-mini is-ok">${esc(t('usagePriorityResetHint'))} ×${resetCreditCount}</span>` : '',
     '  </div>',
     '  <div class="seg seg-4" role="group">',
-    ...priorityOpts.map((opt) => {
-      const btn = `<button type="button" class="seg-btn" data-action="resp-usage-priority" data-priority="${opt.id}" data-testid="usage-priority-${opt.id}" aria-selected="${usagePriority === opt.id}"${opt.disabled ? ' aria-disabled="true"' : ''}${state.respSaving || opt.disabled ? ' disabled' : ''}>${esc(opt.label)}</button>`;
-      return opt.disabled
-        ? `<span class="hub-tip-wrap is-seg-cell${opt.id === 'dsh' ? ' is-tip-r' : ''}" data-tip="${esc(t('usagePriorityNeedRule'))}">${btn}</span>`
-        : btn;
-    }),
+    ...priorityOpts.map((opt) => (
+      `<button type="button" class="seg-btn" data-action="resp-usage-priority" data-priority="${opt.id}" data-testid="usage-priority-${opt.id}" aria-selected="${usagePriority === opt.id}"${state.respSaving ? ' disabled' : ''}>${esc(opt.label)}</button>`
+    )),
     '  </div>',
     `  <p class="usage-priority-desc">${esc(activePriorityDesc)}</p>`,
     '</div>',
@@ -897,7 +1158,7 @@ export function renderRolesPane(state: AppState, t: Translator): string {
     return [
       adding ? renderQuickForm(targetStr, t) : '',
       list.length > 0
-        ? `<div class="lane-items">${list.map((r) => renderLaneItem(r, slots, state, t, laneGuards)).join('\n')}</div>`
+        ? `<div class="lane-items">${list.map((r) => renderLaneItem(r, slots, state, t, laneGuards, chainStates)).join('\n')}</div>`
         : (!adding ? `<div class="lane-empty">${esc(emptyHint)}</div>` : ''),
     ].filter(Boolean).join('\n');
   };
@@ -909,6 +1170,7 @@ export function renderRolesPane(state: AppState, t: Translator): string {
     '  </div>',
     schemeSwitcherHtml,
     applyBarHtml,
+    fallbackBoxHtml,
     priorityBarHtml,
     '  <div class="lane-board" data-testid="resp-rules-list">',
     // 1. Main Assistant

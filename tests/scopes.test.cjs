@@ -85,6 +85,27 @@ test('legacy presets resolve through the scoped model pool and dispatch the disc
   const setup = prepareRunSetup({ cd: dataDir, responsibility_id: 'hard-fix-kimi' }, { dataDir, pluginRoot: dataDir });
   assert.deepEqual([setup.backend, setup.gateway.id, setup.effectiveModel, setup.effectiveEffort], ['dsh', 'gw', 'kimi-k3.1-pro', 'high']);
   assert.throws(() => prepareRunSetup({ cd: dataDir, responsibility_id: 'hard-fix' }, { dataDir, pluginRoot: dataDir }), /hard-fix.*暂停派发/);
+  const standby = () => prepareRunSetup({ cd: dataDir, responsibility_id: 'hard-fix-kimi' }, { dataDir, pluginRoot: dataDir });
+  writeFileSync(join(dataDir, 'config.json'), JSON.stringify({ engine_enabled: { dsh: false } }));
+  assert.throws(standby, /DSH 暂不可用，职责 "hard-fix-kimi" 已暂停派发/);
+  writeFileSync(join(dataDir, 'config.json'), '{}');
+  assert.equal(standby().effectiveModel, 'kimi-k3.1-pro');
+});
+
+test('scoped DSH priority can use an available standby and resets when DSH is disabled', async t => {
+  const { buildPresetConfig, saveResponsibilities } = await import('../dist/core/responsibilities.js');
+  const { resolveEffectiveScope, compileScopedInjectionMessage } = await import('../dist/core/scopes.js');
+  const dataDir = fixture(t);
+  const config = buildPresetConfig('flagship', { usage_priority: 'dsh' });
+  saveResponsibilities(dataDir, dataDir, { ...config, rules: config.rules.filter(r => r.id !== 'research-dsh') });
+  const resolve = () => resolveEffectiveScope({ dataDir });
+  assert.equal(resolve().usage_priority, 'dsh');
+  const online = compileScopedInjectionMessage(resolve(), dataDir).text;
+  assert.match(online, /Usage Priority Override: DSH/);
+  assert.doesNotMatch(online, /\| `hard-fix-kimi`/);
+  writeFileSync(join(dataDir, 'config.json'), JSON.stringify({ engine_enabled: { dsh: false } }));
+  assert.equal(resolve().usage_priority, 'matrix');
+  assert.match(compileScopedInjectionMessage(resolve(), dataDir).text, /DSH 暂不可用/);
 });
 
 test('PreInvocation injects changed overrides once and restores global routing once', async t => {
@@ -118,9 +139,9 @@ test('PreInvocation injects changed overrides once and restores global routing o
   assert.deepEqual(evaluate(), {});
 });
 
-test('scope priority inherits independently and requires an enabled rule in the resolved template', async t => {
+test('scope priority inherits independently of template rules and follows engine availability', async t => {
   const { buildPresetConfig } = await import('../dist/core/responsibilities.js');
-  const { saveScopeBinding, resolveEffectiveScope, loadScopesStore } = await import('../dist/core/scopes.js');
+  const { saveScopeBinding, resolveEffectiveScope } = await import('../dist/core/scopes.js');
   const dataDir = fixture(t);
   const global = buildPresetConfig('flagship', { usage_priority: 'codex' });
   writeFileSync(join(dataDir, 'responsibilities.json'), JSON.stringify({ ...global, custom_templates: [
@@ -135,18 +156,21 @@ test('scope priority inherits independently and requires an enabled rule in the 
     return [s.template_source, s.template_id, s.usage_priority_source, s.usage_priority, s.source];
   }
   saveScopeBinding(dataDir, { ...workspace, template_id: 'no-dsh' });
-  const before = loadScopesStore(dataDir);
-  const guard = /无法切换到该算力优先级：对应引擎分组必须至少有一条已启用场景。/;
-  assert.throws(() => saveScopeBinding(dataDir, { ...workspace, usage_priority: 'dsh' }), guard);
-  assert.deepEqual(loadScopesStore(dataDir), before);
+  saveScopeBinding(dataDir, { ...workspace, usage_priority: 'dsh' });
+  assert.deepEqual(state(), ['workspace', 'no-dsh', 'workspace', 'dsh', 'workspace']);
   saveScopeBinding(dataDir, { ...workspace, key: '/project/src', template_id: 'team' });
   assert.deepEqual(state(), ['workspace', 'team', 'global', 'codex', 'workspace']);
   saveScopeBinding(dataDir, { ...session, usage_priority: ' DSH ' });
   assert.deepEqual(state(), ['workspace', 'team', 'session', 'dsh', 'session']);
   const switched = saveScopeBinding(dataDir, { ...session, template_id: 'no-dsh' });
-  assert.equal(switched.sessions.chat.usage_priority, undefined);
+  assert.equal(switched.sessions.chat.usage_priority, 'dsh');
+  assert.deepEqual(state(), ['session', 'no-dsh', 'session', 'dsh', 'session']);
   saveScopeBinding(dataDir, { ...workspace, key: '/project/src', usage_priority: 'dsh' });
+  saveScopeBinding(dataDir, { ...session, usage_priority: null });
+  assert.deepEqual(state(), ['session', 'no-dsh', 'workspace', 'dsh', 'session']);
+  writeFileSync(join(dataDir, 'config.json'), JSON.stringify({ engine_enabled: { dsh: false } }));
   assert.deepEqual(state(), ['session', 'no-dsh', 'workspace', 'matrix', 'session']);
+  writeFileSync(join(dataDir, 'config.json'), JSON.stringify({ engine_enabled: { dsh: true } }));
   saveScopeBinding(dataDir, { ...session, template_id: null });
   assert.deepEqual(state(), ['workspace', 'team', 'workspace', 'dsh', 'workspace']);
 });

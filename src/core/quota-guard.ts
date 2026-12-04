@@ -57,7 +57,8 @@ export function resumeQuotaGuard(dataDir: string, pluginRoot: string): boolean {
 
 function restoreResponsibilities(dataDir: string, pluginRoot: string): boolean {
   const resp = loadResponsibilities(dataDir);
-  syncResponsibilitiesToPlugin(pluginRoot, resp, loadRuntimeConfig({ dataDir }).engine_enabled?.codex !== false);
+  const { engine_enabled } = loadRuntimeConfig({ dataDir });
+  syncResponsibilitiesToPlugin(pluginRoot, resp, engine_enabled?.codex !== false, engine_enabled?.dsh !== false);
   try {
     unlinkSync(quotaGuardPath(dataDir));
     return true;

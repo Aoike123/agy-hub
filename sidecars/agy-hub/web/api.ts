@@ -330,6 +330,10 @@ export interface ResponsibilitiesApiResponse {
   config: ResponsibilityConfig;
   compiled_preview: string;
   builtin_presets?: Partial<Record<BuiltinPresetId, ResponsibilityRule[]>>;
+  dsh_model_efforts?: Record<string, readonly string[]>;
+  codex_available?: boolean;
+  dsh_available?: boolean;
+  codex_unavailable_reason?: '' | 'quota' | 'disabled';
 }
 
 export function fetchResponsibilities(): Promise<ResponsibilitiesApiResponse> {
@@ -348,6 +352,10 @@ export function saveResponsibilitiesApi(
 
 export function saveCustomTemplatesApi(custom_templates: CustomResponsibilityTemplate[]): Promise<ResponsibilitiesApiResponse> {
   return postJson<ResponsibilitiesApiResponse>('/api/responsibilities/templates/save', { custom_templates });
+}
+
+export function setAutoSubstituteApi(auto_substitute: boolean): Promise<ResponsibilitiesApiResponse> {
+  return postJson<ResponsibilitiesApiResponse>('/api/responsibilities/auto-substitute', { auto_substitute });
 }
 
 export function applyResponsibilityPresetApi(preset: Exclude<ResponsibilityPreset, 'custom'>): Promise<ResponsibilitiesApiResponse> {

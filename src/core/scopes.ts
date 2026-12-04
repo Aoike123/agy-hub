@@ -5,12 +5,12 @@ import { collectAvailableModelPool } from './model-pool.js';
 import { getScopesFilePath, resolveDataDir } from './paths.js';
 import { readQuotaGuard } from './quota-state.js';
 import {
-  ALLOWED_USAGE_PRIORITIES, buildBuiltinPresetsMap, buildPresetConfig, compileAgentsRoutingBlock,
-  canonicalPresetId, compileQuotaPolicy, hasEnabledRuleForPriority, isCodexAvailable, loadResponsibilities,
-  resolveEffectiveRules, type AvailableModelPool,
+  ALLOWED_USAGE_PRIORITIES, buildPresetConfig, compileAgentsRoutingBlock,
+  canonicalPresetId, compileQuotaPolicy, isCodexAvailable, isDshAvailable,
+  isPriorityEngineAvailable, loadResponsibilities, type AvailableModelPool,
 } from './responsibilities.js';
 import type {
-  ResolvedScope, ResponsibilityConfig, ResponsibilityRule, ScopeBinding, ScopesStore, ScopeTemplateOption, ScopeType, UsagePriority,
+  ResolvedScope, ResponsibilityConfig, ScopeBinding, ScopesStore, ScopeTemplateOption, ScopeType, UsagePriority,
 } from './types.js';
 
 // Keep storage keys compatible with the sidecar workspace filter.
@@ -130,16 +130,6 @@ export function saveScopeBinding(dataDir: string, input: BindingUpdate): ScopesS
       else if (ALLOWED_USAGE_PRIORITIES.has(priority)) binding.usage_priority = priority as UsagePriority;
       else throw new Error('Invalid usage_priority');
     }
-    if (binding.usage_priority && binding.usage_priority !== 'matrix' &&
-        (input.usage_priority !== undefined || input.template_id !== undefined)) {
-      const isSession = input.scope_type === 'session';
-      const workspace = isSession ? store.workspaces[matchWorkspaceKey(store, [input.workspace_key ?? key])] : binding;
-      const { responsibilities } = resolveScopeTemplate(dataDir, loadResponsibilities(dataDir), isSession ? binding : undefined, workspace, input.pool);
-      if (!hasEnabledRuleForPriority(responsibilities.rules, binding.usage_priority)) {
-        if (input.usage_priority !== undefined) throw new Error('无法切换到该算力优先级：对应引擎分组必须至少有一条已启用场景。');
-        delete binding.usage_priority;
-      }
-    }
     if (binding.template_id || binding.usage_priority || binding.codex_account_id) store[map] = { ...entries, [key]: binding };
     else delete entries[key];
     store.updated_at = updated_at;
@@ -159,14 +149,12 @@ const builtins = [
 ] as const;
 
 export function listAvailableScopeTemplates(dataDir: string, pool?: AvailableModelPool): ScopeTemplateOption[] {
-  const custom = loadResponsibilities(dataDir).custom_templates ?? [];
-  const presets = buildBuiltinPresetsMap(pool);
-  const supported = (rules: ResponsibilityRule[]) =>
-    (['matrix', 'antigravity', 'codex', 'dsh'] as UsagePriority[]).filter(p => hasEnabledRuleForPriority(rules, p));
+  const custom = loadResponsibilities(dataDir, pool).custom_templates ?? [];
+  const priorities = [...ALLOWED_USAGE_PRIORITIES] as UsagePriority[];
   return [
-    ...builtins.map(template => ({ ...template, kind: 'builtin' as const, supported_priorities: supported(presets[template.id]) })),
-    ...custom.map(({ id, name, description, usage_priority, rules }) => ({
-      id, name, description, usage_priority, kind: 'custom' as const, supported_priorities: supported(rules),
+    ...builtins.map(template => ({ ...template, kind: 'builtin' as const, supported_priorities: [...priorities] })),
+    ...custom.map(({ id, name, description, usage_priority }) => ({
+      id, name, description, usage_priority, kind: 'custom' as const, supported_priorities: [...priorities],
     })),
   ];
 }
@@ -213,9 +201,11 @@ export function resolveEffectiveScope(opts: {
   const { templateSource, templateId, responsibilities, missing } = resolveScopeTemplate(opts.dataDir, globalResp, session, workspace, pool);
   const prioritySource = session?.usage_priority ? 'session' : workspace?.usage_priority ? 'workspace' : 'global';
   const rawPriority = session?.usage_priority || workspace?.usage_priority || globalResp.usage_priority || 'matrix';
-  const effectivePriority = rawPriority !== 'matrix' && !hasEnabledRuleForPriority(
-    resolveEffectiveRules(responsibilities, { codexAvailable: isCodexAvailable(opts.dataDir) }).rules, rawPriority,
-  ) ? 'matrix' : rawPriority;
+  let effectivePriority = rawPriority;
+  if (rawPriority === 'codex' || rawPriority === 'dsh') {
+    const availability = { codexAvailable: isCodexAvailable(opts.dataDir), dshAvailable: isDshAvailable(opts.dataDir) };
+    if (!isPriorityEngineAvailable(rawPriority, availability)) effectivePriority = 'matrix';
+  }
   const accountSource = session?.codex_account_id ? 'session' : workspace?.codex_account_id ? 'workspace' : 'global';
   const sources = [templateSource, prioritySource, accountSource];
   const source = sources.includes('session') ? 'session' : sources.includes('workspace') ? 'workspace' : 'global';
@@ -238,8 +228,9 @@ export function compileScopedInjectionMessage(resolved: ResolvedScope, dataDir: 
   if (resolved.usage_priority_source !== 'global') {
     lines.push(`The effective usage priority is \`${resolved.usage_priority}\` for the current ${resolved.usage_priority_source}.`);
   }
-  lines.push(guard ? compileQuotaPolicy(resolved.responsibilities, guard)
-    : compileAgentsRoutingBlock(resolved.responsibilities, { codexAvailable: isCodexAvailable(dataDir) }));
+  const dshAvailable = isDshAvailable(dataDir);
+  lines.push(guard ? compileQuotaPolicy(resolved.responsibilities, guard, dshAvailable)
+    : compileAgentsRoutingBlock(resolved.responsibilities, { codexAvailable: isCodexAvailable(dataDir), dshAvailable }));
   if (resolved.codex_account_id) {
     const id = resolved.codex_account_id;
     const account = loadCodexAccountsStore(dataDir).accounts.find(a => a.id === id);

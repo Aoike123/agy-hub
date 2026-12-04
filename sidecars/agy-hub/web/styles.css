@@ -5075,6 +5075,29 @@ select, option {
   color: var(--fg);
   background: var(--raise-strong);
 }
+.resp-engine-box {
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--raise);
+}
+.resp-auto-sub-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.resp-auto-sub-row.has-sep {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid color-mix(in srgb, var(--line) 65%, transparent);
+}
+.resp-auto-sub-lbl {
+  font-size: var(--fs-micro);
+  line-height: 1.35;
+  color: var(--fg);
+}
 .usage-priority-box {
   margin-bottom: 10px;
   padding: 8px 10px;
@@ -5238,6 +5261,62 @@ select, option {
 }
 .lane-item.is-disabled {
   opacity: 0.45;
+}
+.lane-item.is-unavailable {
+  opacity: 0.48;
+}
+.lane-item.is-unavailable .lane-item-name {
+  color: var(--dim);
+}
+.lane-item.is-standby .lane-item-name {
+  color: color-mix(in srgb, var(--fg) 82%, var(--dim));
+}
+.lane-mutex-pill,
+.lane-status-pill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: var(--fs-micro);
+  line-height: 1.35;
+  white-space: nowrap;
+}
+.lane-mutex-pill {
+  border: 1px solid var(--line);
+  background: var(--raise);
+  color: var(--dim);
+}
+.lane-mutex-pill.is-primary {
+  border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--accent);
+}
+.lane-status-pill.is-paused {
+  border: 1px solid color-mix(in srgb, var(--warn) 36%, transparent);
+  background: color-mix(in srgb, var(--warn) 12%, transparent);
+  color: var(--warn);
+}
+.lane-status-pill.is-promoted {
+  border: 1px solid color-mix(in srgb, var(--ok) 36%, transparent);
+  background: color-mix(in srgb, var(--ok) 14%, transparent);
+  color: var(--ok);
+}
+.lane-promote-btn {
+  flex: none;
+  height: 20px;
+  padding: 0 7px;
+  font-size: var(--fs-micro);
+  line-height: 1;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity .14s var(--ease);
+}
+.lane-item:hover .lane-promote-btn,
+.lane-item:focus-within .lane-promote-btn {
+  opacity: 1;
+  pointer-events: auto;
 }
 .lane-grip {
   display: inline-flex;

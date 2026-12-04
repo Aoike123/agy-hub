@@ -1099,11 +1099,12 @@ test('dual scope capsules enforce template rule guard and roles workbench separa
       workspaceKey: 'd:/code/plugin/agy-hub',
     },
   }, t);
-  assert.match(priPopoverHtml, /class="scope-bind-btn is-tpl is-inherited"[^>]*>\s*<span class="ellipsis">双旗舰异构<\/span>/);
+  assert.match(priPopoverHtml, /class="scope-bind-btn is-tpl is-inherited"[^>]*>\s*<span class="ellipsis">精兵攻坚<\/span>/);
   assert.match(priPopoverHtml, /class="scope-bind-btn is-pri is-inherited"[^>]*>\s*<span class="ellipsis">按分工<\/span>/);
   assert.match(priPopoverHtml, /data-testid="scope-priority-popover"/);
   assert.match(priPopoverHtml, /data-action="scope-bind-priority"[^>]*data-priority="codex"[^>]*>\s*<span class="hub-menu-item-title/s);
-  assert.match(priPopoverHtml, /data-action="scope-bind-priority"[^>]*data-priority="dsh"[^>]*aria-disabled="true" disabled/);
+  assert.match(priPopoverHtml, /data-action="scope-bind-priority"[^>]*data-priority="dsh"[^>]*>\s*<span class="hub-menu-item-title/s);
+  assert.doesNotMatch(priPopoverHtml, /请先在对应分组添加并启用至少一条场景/);
 
   // Bound priority renders solid .is-bound with engine dot
   const boundPriHtml = renderSessionTree({
@@ -1174,13 +1175,14 @@ test('dual scope capsules enforce template rule guard and roles workbench separa
   assert.match(rolesHtml, /data-testid="resp-preset-flagship"[^>]*aria-selected="false"[^>]*><span class="scheme-global-dot"/);
   assert.match(rolesHtml, /data-testid="resp-template-tpl-custom"[^>]*aria-selected="true"[^>]*><span>FrontBuild 专用<\/span><span class="scheme-dirty-dot"/);
   assert.match(rolesHtml, /data-testid="resp-apply-bar"/);
-  assert.match(rolesHtml, /当前全局：双旗舰异构 · 按分工/);
+  assert.match(rolesHtml, /当前全局：精兵攻坚 · 按分工/);
   assert.match(rolesHtml, /data-testid="resp-dirty-badge"/);
   assert.match(rolesHtml, /data-testid="resp-revert-draft-btn"/);
   assert.match(rolesHtml, /data-testid="resp-save-scheme-btn"/);
   assert.match(rolesHtml, /data-testid="resp-apply-global-btn"[^>]*>应用到全局<\/button>/);
   assert.match(rolesHtml, /data-testid="usage-priority-dsh" aria-selected="true"/);
-  assert.match(rolesHtml, /data-testid="usage-priority-codex" aria-selected="false" aria-disabled="true" disabled/);
+  assert.match(rolesHtml, /data-testid="usage-priority-codex" aria-selected="false">/);
+  assert.doesNotMatch(rolesHtml, /data-testid="usage-priority-codex"[^>]*disabled/);
 
   // 3. P1 regressions:
   // (a) Global custom template edited on disk -> apply button remains enabled even without local draft
@@ -1224,10 +1226,10 @@ test('dual scope capsules enforce template rule guard and roles workbench separa
       custom_templates: [{ id: 'tpl-b', name: 'Scheme B', rules: [agyRule, codexRule] }],
       updated_at: '',
     },
-    respBuiltinPresets: { flagship: [agyRule, codexRule], 'main-dsh': [agyRule, dshRule] },
+    respBuiltinPresets: { flagship: [agyRule, codexRule], budget: [agyRule, dshRule] },
     respViewingKey: 'tpl:tpl-b',
     respDraftRulesByKey: {},
-    respDraftPriorityByKey: { 'preset:main-dsh': 'matrix' },
+    respDraftPriorityByKey: { 'preset:budget': 'matrix' },
   });
   assert.equal(wbB.viewingPriority, 'codex');
 
@@ -1274,4 +1276,172 @@ test('dual scope capsules enforce template rule guard and roles workbench separa
   // Session falls back to workspace ('balanced') so both codex and dsh are enabled
   assert.match(deletedSessionTplHtml, /data-action="scope-bind-priority"[^>]*data-priority="codex"[^>]*>\s*<span class="hub-menu-item-title/s);
   assert.match(deletedSessionTplHtml, /data-action="scope-bind-priority"[^>]*data-priority="dsh"[^>]*>\s*<span class="hub-menu-item-title/s);
+});
+
+test('fallback chain helpers, DSH effort filtering, and legacy main-dsh rendering work cleanly', async () => {
+  const {
+    collectRuleEffortChoices,
+    computeRuleChainStates,
+    detectFallbackPrimaryMode,
+    promoteRuleInGroup,
+    renderRolesPane,
+    reorderFallbackPrimaryMode,
+  } = await import('../sidecars/agy-hub/dist/web/views/responsibilities.js');
+  const { renderSessionTree } = await import('../sidecars/agy-hub/dist/web/views/run-tree.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+  const t = createTranslator('zh');
+
+  const agyRule = {
+    id: 'main-daily', name: '主控日常', enabled: true, priority: 10,
+    match_description: '日常', path_globs: [], owner: 'antigravity',
+    backend: '', gateway_id: '', model: '', sandbox: 'workspace-write',
+    reasoning_effort: '', strict_guard: false, notes: '',
+  };
+  const hardCodex = {
+    id: 'hard-fix', exclusive_group: 'hard', name: '疑难攻坚', enabled: true, priority: 20,
+    match_description: '攻坚', path_globs: [], owner: 'subagent',
+    backend: 'codex', gateway_id: '', model: 'gpt-6.2-astra', sandbox: 'workspace-write',
+    reasoning_effort: 'max', strict_guard: false, notes: '',
+  };
+  const hardKimi = {
+    id: 'hard-fix-kimi', exclusive_group: 'hard', name: '疑难攻坚', enabled: true, priority: 21,
+    match_description: '攻坚', path_globs: [], owner: 'subagent',
+    backend: 'dsh', gateway_id: 'gw', model: 'kimi-k3.1-pro', sandbox: 'workspace-write',
+    reasoning_effort: 'high', strict_guard: false, notes: '',
+  };
+  const researchDsh = {
+    id: 'research-dsh', name: '大仓调研', enabled: true, priority: 40,
+    match_description: '扫库', path_globs: [], owner: 'subagent',
+    backend: 'dsh', gateway_id: 'gw', model: 'deepseek-v4.1-flash', sandbox: 'read-only',
+    reasoning_effort: 'high', strict_guard: false, notes: '',
+  };
+  const rules = [agyRule, hardCodex, hardKimi, researchDsh];
+
+  // 1. Primary order detection & non-destructive reordering (enabled remains true on both)
+  assert.equal(detectFallbackPrimaryMode(rules), 'codex');
+  const subFirst = reorderFallbackPrimaryMode(rules, 'substitute');
+  assert.equal(detectFallbackPrimaryMode(subFirst), 'substitute');
+  assert.equal(subFirst.find((r) => r.id === 'hard-fix-kimi').priority, 20);
+  assert.equal(subFirst.find((r) => r.id === 'hard-fix').priority, 21);
+  assert.equal(subFirst.every((r) => r.enabled), true);
+
+  const promotedBack = promoteRuleInGroup(subFirst, 'hard-fix');
+  assert.equal(detectFallbackPrimaryMode(promotedBack), 'codex');
+
+  // 2. Chain states under normal, Codex quota-paused, DSH-disabled, and autoSubstitute=false
+  const normalStates = computeRuleChainStates(rules, { codexAvailable: true, dshAvailable: true, autoSubstitute: true });
+  assert.equal(normalStates.get('hard-fix').state, 'active');
+  assert.equal(normalStates.get('hard-fix-kimi').state, 'standby');
+  assert.equal(normalStates.get('hard-fix-kimi').rank, 2);
+
+  const codexPausedStates = computeRuleChainStates(rules, {
+    codexAvailable: false, dshAvailable: true, codexReason: 'quota', autoSubstitute: true,
+  });
+  assert.equal(codexPausedStates.get('hard-fix').state, 'paused');
+  assert.equal(codexPausedStates.get('hard-fix').unavailableReason, 'quota');
+  assert.equal(codexPausedStates.get('hard-fix-kimi').state, 'promoted');
+
+  const dshOffOnSubFirst = computeRuleChainStates(subFirst, {
+    codexAvailable: true, dshAvailable: false, autoSubstitute: true,
+  });
+  assert.equal(dshOffOnSubFirst.get('hard-fix-kimi').state, 'paused');
+  assert.equal(dshOffOnSubFirst.get('hard-fix').state, 'promoted');
+  assert.equal(dshOffOnSubFirst.get('research-dsh').state, 'paused');
+
+  const noAutoSubStates = computeRuleChainStates(rules, {
+    codexAvailable: false, dshAvailable: true, codexReason: 'disabled', autoSubstitute: false,
+  });
+  assert.equal(noAutoSubStates.get('hard-fix').state, 'paused');
+  assert.equal(noAutoSubStates.get('hard-fix-kimi').state, 'standby');
+
+  // 3. DSH effort filtering per model
+  const dshState = {
+    doctor: null,
+    respDshModelEfforts: {
+      'deepseek-v4.1-flash': ['low', 'medium', 'high', 'max'],
+      'kimi-k3.1-pro': ['low', 'medium', 'high', 'max'],
+      'minimax-m4': ['low', 'medium', 'high', 'xhigh', 'max'],
+    },
+  };
+  assert.deepEqual(collectRuleEffortChoices(researchDsh, dshState).supported, ['low', 'medium', 'high', 'max']);
+  assert.deepEqual(collectRuleEffortChoices(hardKimi, dshState).supported, ['low', 'medium', 'high', 'max']);
+  assert.deepEqual(collectRuleEffortChoices({ ...researchDsh, model: 'minimax-m4' }, dshState).supported, ['low', 'medium', 'high', 'xhigh', 'max']);
+
+  // 4. renderRolesPane: 3 preset pills (no main-dsh), fallback controls, paused/promoted states & promote btn
+  const baseRolesState = {
+    lang: 'zh',
+    doctor: { ok: true, mode: 'windows', defaults: { model: 'gpt-6.2-astra' }, models_catalog: [], issues: [] },
+    gateways: [],
+    enginesOverview: { engine_models: [] },
+    openHubMenu: '',
+    respSaving: false,
+    respIsNewRule: false,
+    respQuickAddLane: null,
+    respQuickAddTarget: '',
+    respTemplateCreating: false,
+    respTemplateRenamingId: '',
+    respEditingRule: null,
+    respMigration: null,
+    respBuiltinPresets: { flagship: rules, balanced: rules, budget: rules },
+    respDshModelEfforts: dshState.respDshModelEfforts,
+    respCodexAvailable: true,
+    respDshAvailable: true,
+    respCodexUnavailableReason: '',
+    responsibilities: {
+      schema_version: 1,
+      preset: 'flagship',
+      auto_substitute: true,
+      usage_priority: 'matrix',
+      default_delegation_model: 'flash_lite',
+      default_wait_mode: 'native_wait',
+      fallback_owner: 'antigravity',
+      rules,
+      updated_at: '',
+    },
+  };
+  const normalRolesHtml = renderRolesPane(baseRolesState, t);
+  assert.match(normalRolesHtml, /data-testid="resp-preset-flagship"/);
+  assert.match(normalRolesHtml, /data-testid="resp-preset-balanced"/);
+  assert.match(normalRolesHtml, /data-testid="resp-preset-budget"/);
+  assert.doesNotMatch(normalRolesHtml, /data-testid="resp-preset-main-dsh"/);
+  assert.match(normalRolesHtml, /data-testid="fallback-order-codex" aria-selected="true"/);
+  assert.match(normalRolesHtml, /aria-checked="true"[^>]*data-testid="resp-auto-substitute-toggle"/);
+  assert.match(normalRolesHtml, /data-testid="resp-promote-hard-fix-kimi"/);
+
+  const pausedRolesHtml = renderRolesPane({
+    ...baseRolesState,
+    respCodexAvailable: false,
+    respCodexUnavailableReason: 'quota',
+  }, t);
+  assert.match(pausedRolesHtml, /class="lane-item is-unavailable"[^>]*data-testid="resp-rule-hard-fix"/);
+  assert.match(pausedRolesHtml, /data-testid="resp-paused-hard-fix"[^>]*>[^<]*额度用尽/);
+  assert.match(pausedRolesHtml, /data-testid="resp-promoted-hard-fix-kimi"/);
+
+  // 5. Legacy main-dsh binding in scopes displays as 精兵攻坚 (not 模板已删除)
+  const legacyScopeHtml = renderSessionTree({
+    lang: 'zh',
+    sessions: [],
+    gateways: [],
+    scopeFilter: 'conversation',
+    sourceFilter: '',
+    onlyErrors: false,
+    searchQuery: '',
+    conversationId: 'conv-legacy',
+    conversations: { 'conv-legacy': { conversation_id: 'conv-legacy', title: 'Legacy', parent_conversation_id: '', root_conversation_id: 'conv-legacy', project_name: 'agy-hub', is_subagent: false } },
+    workspaceUris: ['d:\\Code\\Plugin\\agy-hub'],
+    collapsedConvGroups: new Set(),
+    collapsedProjectGroups: new Set(),
+    responsibilities: baseRolesState.responsibilities,
+    scopeTemplates: [
+      { id: 'flagship', name: 'Focused Strike', kind: 'builtin', supported_priorities: ['matrix', 'antigravity', 'codex', 'dsh'] },
+    ],
+    scopes: {
+      schema_version: 1,
+      workspaces: {},
+      sessions: { 'conv-legacy': { template_id: 'main-dsh', updated_at: '' } },
+      updated_at: '',
+    },
+  }, t);
+  assert.match(legacyScopeHtml, /class="scope-bind-btn is-tpl is-bound"[^>]*>\s*<span class="ellipsis">精兵攻坚<\/span>/);
+  assert.doesNotMatch(legacyScopeHtml, /模板已删除/);
 });

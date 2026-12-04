@@ -171,6 +171,40 @@ test('sidecar manages scope bindings, account imports, pool settings and per-acc
   assert.deepEqual((await post('codex/accounts/delete', { id: 'second' })).accounts.map(a => a.id), ['first']);
 });
 
+test('engine toggles sync the managed matrix and both responsibility previews reflect availability', async t => {
+  const { dir, get, post } = await scopeSidecar(t);
+  const { KNOWN_DSH_MODEL_EFFORTS } = await import('../dist/core/model-efforts.js');
+  const agents = join(dir, 'rules', 'AGENTS.md');
+  mkdirSync(dirname(agents), { recursive: true });
+  writeFileSync(agents, '<!-- agy-hub:responsibilities:start -->\n\n<!-- agy-hub:responsibilities:end -->');
+  for (const [codex, dsh, reason] of [[false, true, 'disabled'], [true, false, ''], [true, true, 'quota']]) {
+    if (reason === 'quota') writeFileSync(join(dir, 'quota-guard.json'), JSON.stringify({ paused: true, resets_at: Date.now() + 60_000 }));
+    await post('engines/model-params', { engine_enabled: { codex, dsh } });
+    for (const path of ['responsibilities', 'responsibilities/preview']) {
+      const result = await get(path);
+      assert.deepEqual(result.dsh_model_efforts, KNOWN_DSH_MODEL_EFFORTS);
+      assert.equal(result.codex_available, reason === '');
+      assert.equal(result.dsh_available, dsh);
+      assert.equal(result.codex_unavailable_reason, reason);
+      assert.ok(readFileSync(agents, 'utf8').includes(result.compiled_preview));
+      assert.match(result.compiled_preview, dsh ? /Codex 暂不可用/ : /DSH 暂不可用/);
+    }
+  }
+});
+
+test('auto-substitute endpoint updates only the flag and requires a boolean', async t => {
+  const { get, post, routes } = await scopeSidecar(t);
+  const snapshot = (await get('responsibilities')).config;
+  const latest = (await post('responsibilities/preset', { preset: 'balanced' })).config;
+  const path = 'responsibilities/auto-substitute';
+  const saved = await post(path, { ...snapshot, auto_substitute: false });
+  assert.equal(saved.config.auto_substitute, false);
+  assert.deepEqual(saved.config.rules, latest.rules);
+  const invalid = await routes.get('POST /api/' + path)({}, { body: { auto_substitute: 'true' } });
+  assert.equal(invalid.status, 400);
+  assert.deepEqual((await get('responsibilities')).config, saved.config);
+});
+
 test('responsibility API exposes preset rules and saves templates independently of global routing', async t => {
   const { dir, get, post, routes } = await scopeSidecar(t);
   const initial = await get('responsibilities');
@@ -197,14 +231,16 @@ test('responsibility API exposes preset rules and saves templates independently 
   }
   const { templates } = await get('scopes');
   assert.deepEqual(templates.find(t => t.id === 'flagship').supported_priorities, ['matrix', 'antigravity', 'codex', 'dsh']);
-  assert.deepEqual(templates.find(t => t.id === 'team').supported_priorities, ['matrix', 'antigravity']);
+  assert.deepEqual(templates.find(t => t.id === 'team').supported_priorities, ['matrix', 'antigravity', 'codex', 'dsh']);
   const workspace = { scope_type: 'workspace', key: '/project', template_id: 'team' };
   const bound = await post('scopes/bind', { ...workspace, usage_priority: 'antigravity' });
   assert.deepEqual(bound.templates, templates);
   assert.equal(bound.scopes.workspaces['/project'].usage_priority, 'antigravity');
   const bind = routes.get('POST /api/scopes/bind');
-  for (const fields of [{ usage_priority: 0 }, { workspace_key: null }, { usage_priority: 'unknown' },
-    { usage_priority: 'codex', workspace_key: '/project/src' }]) {
+  const scoped = await bind({ scope_type: 'session', key: 'chat', usage_priority: 'codex', workspace_key: '/project/src' });
+  assert.equal(scoped.status, 200);
+  assert.equal(scoped.body.scopes.sessions.chat.usage_priority, 'codex');
+  for (const fields of [{ usage_priority: 0 }, { workspace_key: null }, { usage_priority: 'unknown' }]) {
     assert.equal((await bind({ scope_type: 'session', key: 'chat', ...fields })).status, 400);
   }
   await post('config', { engine_enabled: { codex: false } });

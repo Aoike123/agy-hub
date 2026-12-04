@@ -7,9 +7,10 @@ export type GatewayAuthType = 'native' | 'secret' | 'env';
 export type DelegationModel = 'flash_lite' | 'flash' | 'inherit';
 export type WaitMode = 'native_wait' | 'mcp_wait';
 export type UsagePriority = 'matrix' | 'antigravity' | 'codex' | 'dsh';
-export type BuiltinPresetId = 'flagship' | 'balanced' | 'budget' | 'main-dsh';
+export type BuiltinPresetId = 'flagship' | 'balanced' | 'budget';
 export type ResponsibilityPreset =
   | BuiltinPresetId
+  | 'main-dsh'
   | 'ultra-dsh'
   | 'conservative'
   | 'max-offload'
@@ -347,6 +348,7 @@ export interface MaskedGatewayProfile {
 
 export interface ResponsibilityRule {
   id: string;
+  exclusive_group?: string;
   name: string;
   enabled: boolean;
   priority: number;
@@ -389,6 +391,7 @@ export interface CustomResponsibilityTemplate {
 
 export interface ResponsibilityConfig {
   schema_version: number;
+  auto_substitute?: boolean;
   preset: ResponsibilityPreset;
   active_template_id?: string;
   custom_templates?: CustomResponsibilityTemplate[];
@@ -976,6 +979,10 @@ export interface AppState {
   dismissedUpdateVersion: string;
   responsibilities: ResponsibilityConfig | null;
   respBuiltinPresets: Partial<Record<BuiltinPresetId, ResponsibilityRule[]>>;
+  respDshModelEfforts?: Record<string, readonly string[]>;
+  respCodexAvailable?: boolean;
+  respDshAvailable?: boolean;
+  respCodexUnavailableReason?: '' | 'quota' | 'disabled';
   respViewingKey: string;
   respDraftRulesByKey: Record<string, ResponsibilityRule[]>;
   respDraftPriorityByKey: Record<string, UsagePriority>;

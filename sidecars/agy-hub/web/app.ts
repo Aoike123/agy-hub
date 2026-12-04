@@ -38,6 +38,7 @@ import {
   saveResponsibilitiesApi,
   sendDirectRunApi,
   sendFollowupApi,
+  setAutoSubstituteApi,
   setCodexAutoWakeApi,
   startCodexLoginApi,
   testGatewayApi,
@@ -127,6 +128,8 @@ import {
   decodeRouteTarget,
   hasEnabledRuleInLane,
   planCrossEngineTransfer,
+  promoteRuleInGroup,
+  reorderFallbackPrimaryMode,
   resolveGlobalSchemeKey,
   resolveWorkbenchState,
 } from './views/responsibilities.js';
@@ -341,6 +344,10 @@ async function boot(): Promise<void> {
     dismissedUpdateVersion: readPrefStorage('agyHub.dismissedUpdate', 'agyCodex.dismissedUpdate', ''),
     responsibilities: null,
     respBuiltinPresets: {},
+    respDshModelEfforts: undefined,
+    respCodexAvailable: undefined,
+    respDshAvailable: undefined,
+    respCodexUnavailableReason: undefined,
     respViewingKey: '',
     respDraftRulesByKey: {},
     respDraftPriorityByKey: {},
@@ -778,7 +785,10 @@ async function boot(): Promise<void> {
     renderQuotaBanner();
     try {
       await resumeQuotaGuardApi();
-      await loadDoctor(true);
+      await Promise.all([
+        loadDoctor(true),
+        ...(state.responsibilities ? [loadResponsibilities()] : []),
+      ]);
     } finally {
       state.quotaResuming = false;
       render();
@@ -1374,6 +1384,10 @@ async function boot(): Promise<void> {
       if (res?.ok && res.config) {
         state.responsibilities = res.config;
         state.respBuiltinPresets = res.builtin_presets || state.respBuiltinPresets;
+        if (res.dsh_model_efforts) state.respDshModelEfforts = res.dsh_model_efforts;
+        if (res.codex_available !== undefined) state.respCodexAvailable = res.codex_available;
+        if (res.dsh_available !== undefined) state.respDshAvailable = res.dsh_available;
+        if (res.codex_unavailable_reason !== undefined) state.respCodexUnavailableReason = res.codex_unavailable_reason;
         state.respPreview = res.compiled_preview || '';
         if (state.respViewingKey.startsWith('tpl:')
           && !(res.config.custom_templates || []).some((tpl) => tpl.id === state.respViewingKey.slice(4))) {
@@ -1883,25 +1897,21 @@ async function boot(): Promise<void> {
     const nameInp = form.querySelector('input[name="name"]') as HTMLInputElement | null;
     const descInp = form.querySelector('textarea[name="match_description"], input[name="match_description"]') as HTMLTextAreaElement | HTMLInputElement | null;
     const notesInp = form.querySelector('input[name="notes"]') as HTMLInputElement | null;
+    const groupInp = form.querySelector('input[name="exclusive_group"]') as HTMLInputElement | null;
     if (nameInp) state.respEditingRule.name = nameInp.value;
     if (descInp) state.respEditingRule.match_description = descInp.value;
     if (notesInp) state.respEditingRule.notes = notesInp.value;
+    if (groupInp) {
+      const g = groupInp.value.trim();
+      if (g) state.respEditingRule.exclusive_group = g;
+      else delete state.respEditingRule.exclusive_group;
+    }
   }
 
   let respSaveSeq = 0;
 
   function hasEnabledInLane(rules: ResponsibilityRule[], priority: UsagePriority): boolean {
     return hasEnabledRuleInLane(rules, priority);
-  }
-
-  function resolveGuardedPriority(
-    nextRules: ResponsibilityRule[],
-    currentPriority: UsagePriority = 'matrix',
-  ): { usage_priority: UsagePriority; customNote?: string } {
-    if (currentPriority !== 'matrix' && !hasEnabledInLane(nextRules, currentPriority)) {
-      return { usage_priority: 'matrix', customNote: t('usagePriorityAutoReset') };
-    }
-    return { usage_priority: currentPriority };
   }
 
   function showAgyKeepOneError(): void {
@@ -1926,20 +1936,12 @@ async function boot(): Promise<void> {
       ...state.respDraftRulesByKey,
       [wb.viewingKey]: cloned,
     };
-    const { usage_priority, customNote: priNote } = resolveGuardedPriority(cloned, wb.viewingPriority);
-    if (usage_priority !== wb.viewingPriority) {
-      const nextPriMap = { ...state.respDraftPriorityByKey };
-      if (usage_priority === wb.globalPriority) delete nextPriMap[wb.viewingKey];
-      else nextPriMap[wb.viewingKey] = usage_priority;
-      state.respDraftPriorityByKey = nextPriMap;
-    }
     state.respEditingRule = null;
     state.respIsNewRule = false;
     state.respMigration = null;
     state.openHubMenu = '';
-    const note = customNote || priNote;
-    if (note) {
-      showRespToast(note, false);
+    if (customNote) {
+      showRespToast(customNote, false);
     } else {
       showRespToast('', false, 0);
     }
@@ -1996,6 +1998,10 @@ async function boot(): Promise<void> {
       if (seq === respSaveSeq) {
         state.responsibilities = res.config;
         state.respBuiltinPresets = res.builtin_presets || state.respBuiltinPresets;
+        if (res.dsh_model_efforts) state.respDshModelEfforts = res.dsh_model_efforts;
+        if (res.codex_available !== undefined) state.respCodexAvailable = res.codex_available;
+        if (res.dsh_available !== undefined) state.respDshAvailable = res.dsh_available;
+        if (res.codex_unavailable_reason !== undefined) state.respCodexUnavailableReason = res.codex_unavailable_reason;
         state.respPreview = res.compiled_preview || '';
         if (options.nextViewingKey !== undefined) {
           state.respViewingKey = options.nextViewingKey;
@@ -2043,6 +2049,10 @@ async function boot(): Promise<void> {
       if (seq === respSaveSeq) {
         state.responsibilities = res.config;
         state.respBuiltinPresets = res.builtin_presets || state.respBuiltinPresets;
+        if (res.dsh_model_efforts) state.respDshModelEfforts = res.dsh_model_efforts;
+        if (res.codex_available !== undefined) state.respCodexAvailable = res.codex_available;
+        if (res.dsh_available !== undefined) state.respDshAvailable = res.dsh_available;
+        if (res.codex_unavailable_reason !== undefined) state.respCodexUnavailableReason = res.codex_unavailable_reason;
         state.respPreview = res.compiled_preview || '';
         options.onSuccess?.();
         showRespToast(options.customNote || t('rolesSavedNote'), false);
@@ -3175,7 +3185,6 @@ async function boot(): Promise<void> {
       const bindPriBtn = target.closest('[data-action="scope-bind-priority"]') as HTMLElement | null;
       if (bindPriBtn) {
         if (bindPriBtn.hasAttribute('disabled') || bindPriBtn.getAttribute('aria-disabled') === 'true') {
-          showRespToast(t('usagePriorityNeedRule'), true);
           return;
         }
         const scopeType = (bindPriBtn.dataset.scopeType === 'workspace' ? 'workspace' : 'session') as ScopeType;
@@ -3756,14 +3765,67 @@ async function boot(): Promise<void> {
         return;
       }
 
+      const fallbackOrderBtn = target.closest('[data-action="resp-fallback-order"]') as HTMLElement | null;
+      if (fallbackOrderBtn && fallbackOrderBtn.dataset.mode && state.responsibilities && !state.respSaving) {
+        const mode = fallbackOrderBtn.dataset.mode === 'substitute' ? 'substitute' : 'codex';
+        const wb = resolveWorkbenchState(state);
+        updateDraftRules(reorderFallbackPrimaryMode(wb.viewingRules, mode));
+        return;
+      }
+
+      if (target.closest('[data-action="resp-auto-substitute"]') && state.responsibilities && !state.respSaving) {
+        const prevCfg = state.responsibilities;
+        const nextAuto = !(prevCfg.auto_substitute !== false);
+        const seq = ++respSaveSeq;
+        state.respSaving = true;
+        state.responsibilities = { ...prevCfg, auto_substitute: nextAuto };
+        showRespToast('', false, 0);
+        render(true);
+        void setAutoSubstituteApi(nextAuto)
+          .then((res) => {
+            if (!res?.ok) throw new Error('Save failed');
+            if (seq === respSaveSeq) {
+              state.responsibilities = res.config;
+              state.respBuiltinPresets = res.builtin_presets || state.respBuiltinPresets;
+              if (res.dsh_model_efforts) state.respDshModelEfforts = res.dsh_model_efforts;
+              if (res.codex_available !== undefined) state.respCodexAvailable = res.codex_available;
+              if (res.dsh_available !== undefined) state.respDshAvailable = res.dsh_available;
+              if (res.codex_unavailable_reason !== undefined) state.respCodexUnavailableReason = res.codex_unavailable_reason;
+              state.respPreview = res.compiled_preview || '';
+              showRespToast(t('rolesSavedNote'), false);
+              void loadScopes().then(() => render());
+            }
+          })
+          .catch((err) => {
+            if (seq === respSaveSeq) {
+              state.responsibilities = prevCfg;
+              showRespToast(err instanceof Error ? err.message : String(err), true);
+            }
+          })
+          .finally(() => {
+            if (seq === respSaveSeq) {
+              state.respSaving = false;
+              render(true);
+            }
+          });
+        return;
+      }
+
+      const promoteRuleBtn = target.closest('[data-action="resp-promote-rule"]') as HTMLElement | null;
+      if (promoteRuleBtn && promoteRuleBtn.dataset.ruleId && state.responsibilities && !state.respSaving) {
+        const rid = promoteRuleBtn.dataset.ruleId;
+        const wb = resolveWorkbenchState(state);
+        const found = wb.viewingRules.find((r) => r.id === rid);
+        if (found) {
+          updateDraftRules(promoteRuleInGroup(wb.viewingRules, rid), t('respPromotedToast', found.name));
+        }
+        return;
+      }
+
       const usagePriBtn = target.closest('[data-action="resp-usage-priority"]') as HTMLElement | null;
       if (usagePriBtn && usagePriBtn.dataset.priority && state.responsibilities && !state.respSaving) {
         const wb = resolveWorkbenchState(state);
         const nextPriority = usagePriBtn.dataset.priority as UsagePriority;
-        if (!hasEnabledInLane(wb.viewingRules, nextPriority)) {
-          showRespToast(t('usagePriorityNeedRule'), true);
-          return;
-        }
         const nextPriMap = { ...state.respDraftPriorityByKey };
         if (nextPriority === wb.globalPriority) delete nextPriMap[wb.viewingKey];
         else nextPriMap[wb.viewingKey] = nextPriority;
@@ -3815,7 +3877,7 @@ async function boot(): Promise<void> {
           showAgyKeepOneError();
           return;
         }
-        const { usage_priority, customNote } = resolveGuardedPriority(rulesCopy, wb.viewingPriority);
+        const usage_priority = wb.viewingPriority;
         const now = new Date().toISOString();
         let nextPreset: ResponsibilityPreset = 'custom';
         let nextActiveTplId = '';
@@ -3848,7 +3910,7 @@ async function boot(): Promise<void> {
         };
         void saveResponsibilitiesObject(nextCfg, {
           preserveTemplates: true,
-          customNote: customNote || t('respAppliedGlobalToast'),
+          customNote: t('respAppliedGlobalToast'),
           onSuccess: () => {
             const curDraft = state.respDraftRulesByKey[appliedKey];
             if (!curDraft || areRulesEqual(curDraft, rulesCopy)) {
@@ -4089,7 +4151,11 @@ async function boot(): Promise<void> {
         void saveEngineSettingsApi({ engine_enabled: nextMap })
           .then(async (res) => {
             if (!res?.ok) throw new Error(res?.message || 'Update failed');
-            await Promise.all([loadEnginesOverview(), loadDoctor(true)]);
+            await Promise.all([
+              loadEnginesOverview(),
+              loadDoctor(true),
+              ...(state.responsibilities ? [loadResponsibilities()] : []),
+            ]);
           })
           .catch((err) => {
             state.enginesNote = err instanceof Error ? err.message : String(err);
@@ -4856,6 +4922,23 @@ async function boot(): Promise<void> {
             : (fd.has('sandbox')
                 ? (String(fd.get('sandbox') || 'workspace-write') as SandboxMode)
                 : state.respEditingRule.sandbox);
+        const groupRaw = fd.has('exclusive_group')
+          ? String(fd.get('exclusive_group') || '').trim()
+          : String(state.respEditingRule.exclusive_group || '').trim();
+        const safeGroup = state.respEditingRule.owner === 'antigravity' || routed?.owner === 'antigravity' ? '' : groupRaw;
+        if (
+          safeGroup
+          && (
+            safeGroup === '.'
+            || safeGroup === '..'
+            || safeGroup.includes('..')
+            || !/^[A-Za-z0-9._-]{1,128}$/.test(safeGroup)
+            || /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$/i.test(safeGroup)
+          )
+        ) {
+          showRespToast(t('rolesRuleExclusiveGroupInvalid'), true);
+          return;
+        }
         const updatedRule: ResponsibilityRule = {
           ...state.respEditingRule,
           name: nameVal,
@@ -4869,10 +4952,13 @@ async function boot(): Promise<void> {
           strict_guard: false,
           notes: String(fd.get('notes') || '').trim(),
         };
+        if (safeGroup) updatedRule.exclusive_group = safeGroup;
+        else delete updatedRule.exclusive_group;
         let adjustedEffortNote: string | undefined;
         if (updatedRule.owner === 'antigravity') {
           updatedRule.reasoning_effort = '';
           updatedRule.sandbox = 'workspace-write';
+          delete updatedRule.exclusive_group;
         } else {
           const effortInfo = collectRuleEffortChoices(updatedRule, state);
           if (effortInfo.currentUnsupported) {
