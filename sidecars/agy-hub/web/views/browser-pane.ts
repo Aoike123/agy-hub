@@ -29,10 +29,15 @@ function renderLiveCursorHtml(session: BrowserTabSnapshot, t: Translator): strin
   const leftPct = Math.max(2, Math.min(96, (cur.x / Math.max(1, w)) * 100));
   const topPct = Math.max(2, Math.min(94, (cur.y / Math.max(1, h)) * 100));
   const label = cur.thinking ? t('browserThinkingCursor') : (cur.label || cur.action);
+  const pillHtml = label
+    ? cur.thinking
+      ? `<span class="browser-cursor-pill is-thinking"><span class="browser-thinking-dots" aria-hidden="true"><span></span><span></span><span></span></span><span class="browser-cursor-text shimmer-text">${esc(label)}</span></span>`
+      : `<span class="browser-cursor-pill"><span class="browser-cursor-text">${esc(label)}</span></span>`
+    : '';
   return [
     `<div class="browser-live-cursor" data-testid="browser-live-cursor" style="left:${leftPct.toFixed(1)}%;top:${topPct.toFixed(1)}%;" aria-hidden="true">`,
-    '  <svg class="browser-cursor-arrow" width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M2.5 1.8l10.2 5.4-4.5 1.3-2 4.3-3.7-11z"/></svg>',
-    label ? `  <span class="browser-cursor-pill${cur.thinking ? ' is-thinking' : ''}">${esc(label)}</span>` : '',
+    '  <svg class="browser-cursor-arrow" width="18" height="18" viewBox="0 0 18 18"><path d="M3 2l11.2 5.9-4.8 1.4-2.2 4.7L3 2z" fill="var(--accent)" stroke="#ffffff" stroke-width="1.35" stroke-linejoin="round"/></svg>',
+    pillHtml ? `  ${pillHtml}` : '',
     '</div>',
   ].filter(Boolean).join('');
 }
@@ -89,11 +94,13 @@ export function renderLiveBrowserViewportHtml(options: {
     : '';
 
   const controlFoot = isAgent
-    ? `<button type="button" class="browser-stop-btn" data-action="browser-takeover-stop" data-browser-session-id="${esc(sid)}" data-browser-card-key="${esc(cardKey)}" data-testid="browser-stop-btn">${esc(t('browserStopTakeover'))}</button>`
+    ? `<button type="button" class="browser-stop-btn" data-action="browser-takeover-stop" data-browser-session-id="${esc(sid)}" data-browser-card-key="${esc(cardKey)}" data-testid="browser-stop-btn"><span class="browser-stop-ico" aria-hidden="true"></span><span>${esc(t('browserStopTakeover'))}</span></button>`
     : '';
 
+  const frameW = frame?.width || 1280;
+  const frameH = frame?.height || 800;
   const stageHtml = [
-    `<div class="browser-live-stage${showControls ? ' is-interactive' : ''}" data-browser-canvas="${esc(sid)}" data-frame-w="${frame?.width || 1280}" data-frame-h="${frame?.height || 800}"${showControls ? ' tabindex="0"' : ''}>`,
+    `<div class="browser-live-stage${showControls ? ' is-interactive' : ''}" data-browser-canvas="${esc(sid)}" data-frame-w="${frameW}" data-frame-h="${frameH}" style="aspect-ratio:${frameW} / ${frameH};"${showControls ? ' tabindex="0"' : ''}>`,
     frameSrc
       ? `  <img class="browser-live-frame" src="${esc(frameSrc)}" alt="${esc(session.title || session.url || 'Browser live view')}" draggable="false">`
       : `  <div class="browser-vp-skel">${esc(t('browserLiveWaiting'))}</div>`,

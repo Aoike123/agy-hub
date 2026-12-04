@@ -1043,7 +1043,7 @@ function renderBrowserCardHtml(
   const footerHtml = hasVisualViewport
     ? [
         `<details class="browser-card-drawer" ${detailsAttrs(drawerKey, state, false)}>`,
-        `  <summary class="browser-drawer-sum">${CHEV_SVG}<span>${esc(t('browserStepsDrawer', group.length))}${vpCollapsed ? ` · ${esc(t('browserViewportHiddenNote'))}` : ''}</span>${durStr ? `<span class="dim num">${esc(durStr)}</span>` : ''}</summary>`,
+        `  <summary class="browser-drawer-sum"><span class="browser-drawer-l">${CHEV_SVG}<span>${esc(t('browserStepsDrawer', group.length))}${vpCollapsed ? ` · ${esc(t('browserViewportHiddenNote'))}` : ''}</span></span>${durStr ? `<span class="dim num">${esc(durStr)}</span>` : ''}</summary>`,
         `  <div class="browser-drawer-steps">${stepRowsHtml}</div>`,
         '</details>',
       ].join('\n')
