@@ -2,12 +2,14 @@ import { esc, renderMarkdownHtml } from './markdown.js';
 import type {
   BackendId,
   BackendSelection,
+  BuiltinPresetId,
   CancelRunResponse,
   CodexAccountsPayload,
   CodexAccountStrategy,
   CodexQuota,
   ConfigApiResponse,
   ConfigPatch,
+  CustomResponsibilityTemplate,
   DoctorReport,
   DshSessionMode,
   EnginesOverviewPayload,
@@ -17,6 +19,7 @@ import type {
   MaskedGatewayProfile,
   ResponsibilityConfig,
   ResponsibilityPreset,
+  ResponsibilityRule,
   RunDetailResponse,
   RunDiffResponse,
   RunFilesResponse,
@@ -30,6 +33,7 @@ import type {
   UpdateInstallResponse,
   UpdateProgressResponse,
   UpdateStatusResponse,
+  UsagePriority,
 } from './types.js';
 
 export { esc };
@@ -325,14 +329,25 @@ export interface ResponsibilitiesApiResponse {
   ok: boolean;
   config: ResponsibilityConfig;
   compiled_preview: string;
+  builtin_presets?: Partial<Record<BuiltinPresetId, ResponsibilityRule[]>>;
 }
 
 export function fetchResponsibilities(): Promise<ResponsibilitiesApiResponse> {
   return getJson<ResponsibilitiesApiResponse>('/api/responsibilities');
 }
 
-export function saveResponsibilitiesApi(config: ResponsibilityConfig): Promise<ResponsibilitiesApiResponse> {
-  return postJson<ResponsibilitiesApiResponse>('/api/responsibilities/save', { config });
+export function saveResponsibilitiesApi(
+  config: ResponsibilityConfig,
+  options: { preserve_templates?: boolean } = {},
+): Promise<ResponsibilitiesApiResponse> {
+  return postJson<ResponsibilitiesApiResponse>('/api/responsibilities/save', {
+    config,
+    ...(options.preserve_templates ? { preserve_templates: true } : {}),
+  });
+}
+
+export function saveCustomTemplatesApi(custom_templates: CustomResponsibilityTemplate[]): Promise<ResponsibilitiesApiResponse> {
+  return postJson<ResponsibilitiesApiResponse>('/api/responsibilities/templates/save', { custom_templates });
 }
 
 export function applyResponsibilityPresetApi(preset: Exclude<ResponsibilityPreset, 'custom'>): Promise<ResponsibilitiesApiResponse> {
@@ -434,7 +449,9 @@ export function bindScopeApi(payload: {
   scope_type: ScopeType;
   key: string;
   template_id?: string | null;
+  usage_priority?: UsagePriority | null;
   codex_account_id?: string | null;
+  workspace_key?: string;
   label?: string;
 }): Promise<ScopesPayload> {
   return postJson<ScopesPayload>('/api/scopes/bind', payload);

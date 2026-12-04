@@ -1,5 +1,4 @@
 import {
-  applyResponsibilityPresetApi,
   bindScopeApi,
   cancelCodexLoginApi,
   cancelRunApi,
@@ -33,6 +32,7 @@ import {
   installUpdateApi,
   probeGatewayApi,
   resumeQuotaGuardApi,
+  saveCustomTemplatesApi,
   saveEngineSettingsApi,
   saveGatewayApi,
   saveResponsibilitiesApi,
@@ -66,6 +66,7 @@ import {
   type AppState,
   type BackendId,
   type BackendSelection,
+  type BuiltinPresetId,
   type CodexAccountStrategy,
   type ConfigPatch,
   type CustomResponsibilityTemplate,
@@ -120,10 +121,14 @@ import {
 import { getFilteredSessions, renderSessionTree } from './views/run-tree.js';
 import {
   applyTargetToRule,
+  areRulesEqual,
   collectReadyModelSlots,
   collectRuleEffortChoices,
   decodeRouteTarget,
+  hasEnabledRuleInLane,
   planCrossEngineTransfer,
+  resolveGlobalSchemeKey,
+  resolveWorkbenchState,
 } from './views/responsibilities.js';
 import {
   computeSinceIso,
@@ -335,6 +340,10 @@ async function boot(): Promise<void> {
     updateProgress: null,
     dismissedUpdateVersion: readPrefStorage('agyHub.dismissedUpdate', 'agyCodex.dismissedUpdate', ''),
     responsibilities: null,
+    respBuiltinPresets: {},
+    respViewingKey: '',
+    respDraftRulesByKey: {},
+    respDraftPriorityByKey: {},
     respPreview: '',
     respPreviewOpen: false,
     respSaving: false,
@@ -1364,7 +1373,14 @@ async function boot(): Promise<void> {
       const res = await fetchResponsibilities();
       if (res?.ok && res.config) {
         state.responsibilities = res.config;
+        state.respBuiltinPresets = res.builtin_presets || state.respBuiltinPresets;
         state.respPreview = res.compiled_preview || '';
+        if (state.respViewingKey.startsWith('tpl:')
+          && !(res.config.custom_templates || []).some((tpl) => tpl.id === state.respViewingKey.slice(4))) {
+          state.respViewingKey = '';
+        } else if (state.respViewingKey === 'custom:unsaved' && resolveGlobalSchemeKey(res.config) !== 'custom:unsaved') {
+          state.respViewingKey = '';
+        }
       }
     } catch {
       // Ignore transient error
@@ -1875,11 +1891,7 @@ async function boot(): Promise<void> {
   let respSaveSeq = 0;
 
   function hasEnabledInLane(rules: ResponsibilityRule[], priority: UsagePriority): boolean {
-    if (priority === 'matrix') return true;
-    if (priority === 'antigravity') return rules.some((r) => r.enabled && r.owner === 'antigravity');
-    if (priority === 'codex') return rules.some((r) => r.enabled && r.owner === 'subagent' && r.backend === 'codex');
-    if (priority === 'dsh') return rules.some((r) => r.enabled && r.owner === 'subagent' && r.backend === 'dsh');
-    return true;
+    return hasEnabledRuleInLane(rules, priority);
   }
 
   function resolveGuardedPriority(
@@ -1906,13 +1918,42 @@ async function boot(): Promise<void> {
     }
   }
 
+  function updateDraftRules(nextRules: ResponsibilityRule[], customNote?: string): void {
+    if (!state.responsibilities || state.respSaving) return;
+    const wb = resolveWorkbenchState(state);
+    const cloned = nextRules.map((r) => ({ ...r, path_globs: [...r.path_globs] }));
+    state.respDraftRulesByKey = {
+      ...state.respDraftRulesByKey,
+      [wb.viewingKey]: cloned,
+    };
+    const { usage_priority, customNote: priNote } = resolveGuardedPriority(cloned, wb.viewingPriority);
+    if (usage_priority !== wb.viewingPriority) {
+      const nextPriMap = { ...state.respDraftPriorityByKey };
+      if (usage_priority === wb.globalPriority) delete nextPriMap[wb.viewingKey];
+      else nextPriMap[wb.viewingKey] = usage_priority;
+      state.respDraftPriorityByKey = nextPriMap;
+    }
+    state.respEditingRule = null;
+    state.respIsNewRule = false;
+    state.respMigration = null;
+    state.openHubMenu = '';
+    const note = customNote || priNote;
+    if (note) {
+      showRespToast(note, false);
+    } else {
+      showRespToast('', false, 0);
+    }
+    render(true);
+  }
+
   function handleRuleRouteTransfer(rid: string, targetStr: string): void {
-    if (!state.responsibilities) return;
-    const original = state.responsibilities.rules.find((r) => r.id === rid);
+    if (!state.responsibilities || state.respSaving) return;
+    const wb = resolveWorkbenchState(state);
+    const original = wb.viewingRules.find((r) => r.id === rid);
     if (!original) return;
     state.openHubMenu = '';
     const { nextRule, migration } = planCrossEngineTransfer(original, targetStr, state);
-    const previewRules = state.responsibilities.rules.map((r) => (r.id === rid ? nextRule : r));
+    const previewRules = wb.viewingRules.map((r) => (r.id === rid ? nextRule : r));
     if (!hasEnabledInLane(previewRules, 'antigravity')) {
       showAgyKeepOneError();
       return;
@@ -1928,55 +1969,68 @@ async function boot(): Promise<void> {
       requestAnimationFrame(() => getElById('resp-rule-form')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }));
       return;
     }
-    const { usage_priority, customNote } = resolveGuardedPriority(previewRules, state.responsibilities.usage_priority);
-    void saveResponsibilitiesObject(buildMutatedResponsibilities(state.responsibilities, { usage_priority, rules: previewRules }), { customNote });
+    updateDraftRules(previewRules);
   }
 
-  function buildMutatedResponsibilities(
-    base: ResponsibilityConfig,
-    patch: Partial<ResponsibilityConfig>,
-  ): ResponsibilityConfig {
-    const nextRules = patch.rules ?? base.rules;
-    const nextPriority = patch.usage_priority ?? base.usage_priority;
-    const nextFallback = patch.fallback_owner ?? base.fallback_owner;
-    const activeId = base.active_template_id;
-    const templates = base.custom_templates || [];
-    const activeIdx = activeId ? templates.findIndex((tpl) => tpl.id === activeId) : -1;
-    if (activeIdx >= 0) {
-      const now = new Date().toISOString();
-      const updatedTemplates = templates.map((tpl, idx) => (
-        idx === activeIdx
-          ? {
-              ...tpl,
-              usage_priority: nextPriority,
-              fallback_owner: nextFallback,
-              rules: nextRules.map((r) => ({ ...r, path_globs: [...r.path_globs] })),
-              updated_at: now,
-            }
-          : tpl
-      ));
-      return {
-        ...base,
-        ...patch,
-        preset: 'custom',
-        active_template_id: activeId,
-        custom_templates: updatedTemplates,
-      };
+  async function saveTemplatesOnly(
+    nextTemplates: CustomResponsibilityTemplate[],
+    options: {
+      nextViewingKey?: string;
+      customNote?: string;
+      clearDraftKey?: string;
+      submittedRules?: ResponsibilityRule[];
+    } = {},
+  ): Promise<void> {
+    if (!state.responsibilities) return;
+    const prevCfg = state.responsibilities;
+    const seq = ++respSaveSeq;
+    state.respSaving = true;
+    state.respEditingRule = null;
+    state.respIsNewRule = false;
+    state.respMigration = null;
+    showRespToast('', false, 0);
+    render(true);
+    try {
+      const res = await saveCustomTemplatesApi(nextTemplates);
+      if (!res?.ok) throw new Error('Save failed');
+      if (seq === respSaveSeq) {
+        state.responsibilities = res.config;
+        state.respBuiltinPresets = res.builtin_presets || state.respBuiltinPresets;
+        state.respPreview = res.compiled_preview || '';
+        if (options.nextViewingKey !== undefined) {
+          state.respViewingKey = options.nextViewingKey;
+        }
+        if (options.clearDraftKey) {
+          const curDraft = state.respDraftRulesByKey[options.clearDraftKey];
+          if (!options.submittedRules || (curDraft && areRulesEqual(curDraft, options.submittedRules))) {
+            const nextDrafts = { ...state.respDraftRulesByKey };
+            delete nextDrafts[options.clearDraftKey];
+            state.respDraftRulesByKey = nextDrafts;
+          }
+        }
+        showRespToast(options.customNote || t('respSchemeSavedOnlyToast'), false);
+        void loadScopes().then(() => render());
+      }
+    } catch (err) {
+      if (seq === respSaveSeq) {
+        state.responsibilities = prevCfg;
+        showRespToast(err instanceof Error ? err.message : String(err), true);
+      }
+    } finally {
+      if (seq === respSaveSeq) {
+        state.respSaving = false;
+        render(true);
+      }
     }
-    return {
-      ...base,
-      ...patch,
-      preset: 'custom',
-      active_template_id: '',
-    };
   }
 
   async function saveResponsibilitiesObject(
     nextCfg: NonNullable<AppState['responsibilities']>,
-    options: { customNote?: string } = {},
+    options: { customNote?: string; preserveTemplates?: boolean; onSuccess?: () => void } = {},
   ): Promise<void> {
     const prevCfg = state.responsibilities;
     const seq = ++respSaveSeq;
+    state.respSaving = true;
     state.responsibilities = nextCfg;
     state.respEditingRule = null;
     state.respIsNewRule = false;
@@ -1984,11 +2038,13 @@ async function boot(): Promise<void> {
     showRespToast('', false, 0);
     render(true);
     try {
-      const res = await saveResponsibilitiesApi(nextCfg);
+      const res = await saveResponsibilitiesApi(nextCfg, { preserve_templates: options.preserveTemplates });
       if (!res?.ok) throw new Error('Save failed');
       if (seq === respSaveSeq) {
         state.responsibilities = res.config;
+        state.respBuiltinPresets = res.builtin_presets || state.respBuiltinPresets;
         state.respPreview = res.compiled_preview || '';
+        options.onSuccess?.();
         showRespToast(options.customNote || t('rolesSavedNote'), false);
         void loadScopes().then(() => render());
       }
@@ -3068,15 +3124,16 @@ async function boot(): Promise<void> {
 
       const openScopeBtn = target.closest('[data-action="open-scope-popover"]') as HTMLElement | null;
       if (openScopeBtn) {
+        const kind = (openScopeBtn.dataset.scopeKind === 'priority' ? 'priority' : 'template') as 'template' | 'priority';
         const scopeType = (openScopeBtn.dataset.scopeType === 'workspace' ? 'workspace' : 'session') as ScopeType;
         const key = openScopeBtn.dataset.scopeKey || '';
         const title = openScopeBtn.dataset.scopeTitle || '';
         const anchorId = openScopeBtn.dataset.scopeAnchor || '';
         const workspaceKey = openScopeBtn.dataset.scopeWorkspaceKey || '';
-        if (state.scopePopover?.anchorId === anchorId) {
+        if (state.scopePopover?.anchorId === anchorId && state.scopePopover?.kind === kind) {
           state.scopePopover = null;
         } else if (key && anchorId) {
-          state.scopePopover = { scopeType, key, title, anchorId, workspaceKey };
+          state.scopePopover = { kind, scopeType, key, title, anchorId, workspaceKey };
         }
         render(true);
         return;
@@ -3087,6 +3144,7 @@ async function boot(): Promise<void> {
         const scopeType = (bindTplBtn.dataset.scopeType === 'workspace' ? 'workspace' : 'session') as ScopeType;
         const key = bindTplBtn.dataset.scopeKey || '';
         const label = bindTplBtn.dataset.scopeLabel || '';
+        const workspaceKey = bindTplBtn.dataset.scopeWorkspaceKey || '';
         const templateId = bindTplBtn.dataset.templateId ?? '';
         if (key) {
           state.scopeSavingKey = `${scopeType}:${key}`;
@@ -3096,13 +3154,52 @@ async function boot(): Promise<void> {
             scope_type: scopeType,
             key,
             template_id: templateId || null,
+            ...(workspaceKey ? { workspace_key: workspaceKey } : {}),
             ...(label ? { label } : {}),
           })
             .then((res) => {
               if (res?.ok && res.scopes) state.scopes = res.scopes;
+              if (res?.ok && Array.isArray(res.templates)) state.scopeTemplates = res.templates;
             })
-            .catch(() => {
-              // ignore transient error
+            .catch((err) => {
+              showRespToast(err instanceof Error ? err.message : String(err), true);
+            })
+            .finally(() => {
+              state.scopeSavingKey = '';
+              render(true);
+            });
+        }
+        return;
+      }
+
+      const bindPriBtn = target.closest('[data-action="scope-bind-priority"]') as HTMLElement | null;
+      if (bindPriBtn) {
+        if (bindPriBtn.hasAttribute('disabled') || bindPriBtn.getAttribute('aria-disabled') === 'true') {
+          showRespToast(t('usagePriorityNeedRule'), true);
+          return;
+        }
+        const scopeType = (bindPriBtn.dataset.scopeType === 'workspace' ? 'workspace' : 'session') as ScopeType;
+        const key = bindPriBtn.dataset.scopeKey || '';
+        const label = bindPriBtn.dataset.scopeLabel || '';
+        const workspaceKey = bindPriBtn.dataset.scopeWorkspaceKey || '';
+        const priority = (bindPriBtn.dataset.priority ?? '') as UsagePriority | '';
+        if (key) {
+          state.scopeSavingKey = `${scopeType}:${key}`;
+          state.scopePopover = null;
+          render(true);
+          void bindScopeApi({
+            scope_type: scopeType,
+            key,
+            usage_priority: priority || null,
+            ...(workspaceKey ? { workspace_key: workspaceKey } : {}),
+            ...(label ? { label } : {}),
+          })
+            .then((res) => {
+              if (res?.ok && res.scopes) state.scopes = res.scopes;
+              if (res?.ok && Array.isArray(res.templates)) state.scopeTemplates = res.templates;
+            })
+            .catch((err) => {
+              showRespToast(err instanceof Error ? err.message : String(err), true);
             })
             .finally(() => {
               state.scopeSavingKey = '';
@@ -3660,16 +3757,113 @@ async function boot(): Promise<void> {
       }
 
       const usagePriBtn = target.closest('[data-action="resp-usage-priority"]') as HTMLElement | null;
-      if (usagePriBtn && usagePriBtn.dataset.priority && state.responsibilities) {
+      if (usagePriBtn && usagePriBtn.dataset.priority && state.responsibilities && !state.respSaving) {
+        const wb = resolveWorkbenchState(state);
         const nextPriority = usagePriBtn.dataset.priority as UsagePriority;
-        if (!hasEnabledInLane(state.responsibilities.rules, nextPriority)) {
+        if (!hasEnabledInLane(wb.viewingRules, nextPriority)) {
           showRespToast(t('usagePriorityNeedRule'), true);
           return;
         }
-        const nextCfg = state.responsibilities.active_template_id
-          ? buildMutatedResponsibilities(state.responsibilities, { usage_priority: nextPriority })
-          : { ...state.responsibilities, usage_priority: nextPriority };
-        void saveResponsibilitiesObject(nextCfg);
+        const nextPriMap = { ...state.respDraftPriorityByKey };
+        if (nextPriority === wb.globalPriority) delete nextPriMap[wb.viewingKey];
+        else nextPriMap[wb.viewingKey] = nextPriority;
+        state.respDraftPriorityByKey = nextPriMap;
+        render(true);
+        return;
+      }
+
+      if (target.closest('[data-action="resp-revert-draft"]') && state.responsibilities && !state.respSaving) {
+        const wb = resolveWorkbenchState(state);
+        const nextDrafts = { ...state.respDraftRulesByKey };
+        delete nextDrafts[wb.viewingKey];
+        state.respDraftRulesByKey = nextDrafts;
+        const nextPriMap = { ...state.respDraftPriorityByKey };
+        delete nextPriMap[wb.viewingKey];
+        state.respDraftPriorityByKey = nextPriMap;
+        state.respEditingRule = null;
+        state.respIsNewRule = false;
+        state.respMigration = null;
+        state.openHubMenu = '';
+        showRespToast(t('respDraftRevertedToast'), false);
+        render(true);
+        return;
+      }
+
+      if (target.closest('[data-action="resp-save-scheme"]') && state.responsibilities && !state.respSaving) {
+        const wb = resolveWorkbenchState(state);
+        if (!wb.isViewingCustom || !wb.activeCustom) return;
+        const now = new Date().toISOString();
+        const rulesCopy = wb.viewingRules.map((r) => ({ ...r, path_globs: [...r.path_globs] }));
+        const nextTemplates = (state.responsibilities.custom_templates || []).map((tpl) => (
+          tpl.id === wb.activeCustom!.id
+            ? { ...tpl, rules: rulesCopy, updated_at: now }
+            : tpl
+        ));
+        void saveTemplatesOnly(nextTemplates, {
+          nextViewingKey: wb.viewingKey,
+          clearDraftKey: wb.viewingKey,
+          submittedRules: rulesCopy,
+          customNote: t('respSchemeSavedOnlyToast'),
+        });
+        return;
+      }
+
+      if (target.closest('[data-action="resp-apply-global"]') && state.responsibilities && !state.respSaving) {
+        const wb = resolveWorkbenchState(state);
+        const rulesCopy = wb.viewingRules.map((r) => ({ ...r, path_globs: [...r.path_globs] }));
+        if (!hasEnabledInLane(rulesCopy, 'antigravity')) {
+          showAgyKeepOneError();
+          return;
+        }
+        const { usage_priority, customNote } = resolveGuardedPriority(rulesCopy, wb.viewingPriority);
+        const now = new Date().toISOString();
+        let nextPreset: ResponsibilityPreset = 'custom';
+        let nextActiveTplId = '';
+        let nextFallbackOwner: ResponsibilityOwner = state.responsibilities.fallback_owner || 'antigravity';
+        let nextTemplates = state.responsibilities.custom_templates || [];
+        if (wb.isViewingCustom && wb.activeCustom) {
+          nextPreset = 'custom';
+          nextActiveTplId = wb.activeCustom.id;
+          nextFallbackOwner = wb.activeCustom.fallback_owner || 'antigravity';
+          nextTemplates = nextTemplates.map((tpl) => (
+            tpl.id === wb.activeCustom!.id
+              ? { ...tpl, usage_priority, fallback_owner: nextFallbackOwner, rules: rulesCopy, updated_at: now }
+              : tpl
+          ));
+        } else if (wb.isViewingBuiltin && wb.activeBuiltin && !wb.isRulesDirty) {
+          nextPreset = wb.activeBuiltin.id;
+          nextActiveTplId = '';
+          nextFallbackOwner = wb.activeBuiltin.id === 'budget' ? 'subagent' : 'antigravity';
+        }
+        const appliedKey = wb.viewingKey;
+        const submittedPriority = state.respDraftPriorityByKey[appliedKey];
+        const nextCfg: ResponsibilityConfig = {
+          ...state.responsibilities,
+          preset: nextPreset,
+          active_template_id: nextActiveTplId,
+          custom_templates: nextTemplates,
+          usage_priority,
+          fallback_owner: nextFallbackOwner,
+          rules: rulesCopy,
+        };
+        void saveResponsibilitiesObject(nextCfg, {
+          preserveTemplates: true,
+          customNote: customNote || t('respAppliedGlobalToast'),
+          onSuccess: () => {
+            const curDraft = state.respDraftRulesByKey[appliedKey];
+            if (!curDraft || areRulesEqual(curDraft, rulesCopy)) {
+              const nextDrafts = { ...state.respDraftRulesByKey };
+              delete nextDrafts[appliedKey];
+              state.respDraftRulesByKey = nextDrafts;
+            }
+            if (state.respDraftPriorityByKey[appliedKey] === submittedPriority) {
+              const nextPriMap = { ...state.respDraftPriorityByKey };
+              delete nextPriMap[appliedKey];
+              state.respDraftPriorityByKey = nextPriMap;
+            }
+            state.respViewingKey = '';
+          },
+        });
         return;
       }
 
@@ -3710,72 +3904,67 @@ async function boot(): Promise<void> {
       }
 
       const selectTplBtn = target.closest('[data-action="resp-select-template"]') as HTMLElement | null;
-      if (selectTplBtn && selectTplBtn.dataset.templateId && state.responsibilities) {
+      if (selectTplBtn && selectTplBtn.dataset.templateId && state.responsibilities && !state.respSaving) {
         const tid = selectTplBtn.dataset.templateId;
         const tpl = (state.responsibilities.custom_templates || []).find((item) => item.id === tid);
         if (!tpl) return;
+        state.respViewingKey = `tpl:${tpl.id}`;
         state.respTemplateCreating = false;
         state.respTemplateRenamingId = '';
+        state.respQuickAddTarget = '';
+        state.respQuickAddLane = null;
+        state.respEditingRule = null;
+        state.respIsNewRule = false;
+        state.respMigration = null;
         state.openHubMenu = '';
-        const clonedRules = tpl.rules.map((r) => ({ ...r, path_globs: [...r.path_globs] }));
-        const { usage_priority, customNote } = resolveGuardedPriority(
-          clonedRules,
-          tpl.usage_priority || state.responsibilities.usage_priority,
-        );
-        void saveResponsibilitiesObject({
-          ...state.responsibilities,
-          preset: 'custom',
-          active_template_id: tpl.id,
-          usage_priority,
-          fallback_owner: tpl.fallback_owner || state.responsibilities.fallback_owner,
-          rules: clonedRules,
-        }, { customNote });
+        render(true);
+        return;
+      }
+
+      if (target.closest('[data-action="resp-select-unsaved"]') && state.responsibilities && !state.respSaving) {
+        state.respViewingKey = 'custom:unsaved';
+        state.respTemplateCreating = false;
+        state.respTemplateRenamingId = '';
+        state.respQuickAddTarget = '';
+        state.respQuickAddLane = null;
+        state.respEditingRule = null;
+        state.respIsNewRule = false;
+        state.respMigration = null;
+        state.openHubMenu = '';
+        render(true);
         return;
       }
 
       const delTplBtn = target.closest('[data-action="resp-delete-template"]') as HTMLElement | null;
-      if (delTplBtn && delTplBtn.dataset.templateId && state.responsibilities) {
+      if (delTplBtn && delTplBtn.dataset.templateId && state.responsibilities && !state.respSaving) {
         const tid = delTplBtn.dataset.templateId;
         const nextTemplates = (state.responsibilities.custom_templates || []).filter((item) => item.id !== tid);
-        const wasActive = state.responsibilities.active_template_id === tid;
         if (state.respTemplateRenamingId === tid) state.respTemplateRenamingId = '';
-        void saveResponsibilitiesObject({
-          ...state.responsibilities,
-          preset: wasActive ? 'custom' : state.responsibilities.preset,
-          active_template_id: wasActive ? '' : state.responsibilities.active_template_id,
-          custom_templates: nextTemplates,
-        }, { customNote: t('schemeDeletedToast') });
+        const deletedKey = `tpl:${tid}`;
+        const nextPriMap = { ...state.respDraftPriorityByKey };
+        delete nextPriMap[deletedKey];
+        state.respDraftPriorityByKey = nextPriMap;
+        void saveTemplatesOnly(nextTemplates, {
+          ...(state.respViewingKey === deletedKey ? { nextViewingKey: '' } : {}),
+          clearDraftKey: deletedKey,
+          customNote: t('schemeDeletedToast'),
+        });
         return;
       }
 
       const presetBtn = target.closest('[data-action="resp-preset"]') as HTMLElement | null;
-      if (presetBtn && presetBtn.dataset.preset) {
-        const preset = presetBtn.dataset.preset as Exclude<ResponsibilityPreset, 'custom'>;
-        const seq = ++respSaveSeq;
+      if (presetBtn && presetBtn.dataset.preset && state.responsibilities && !state.respSaving) {
+        const preset = presetBtn.dataset.preset as BuiltinPresetId;
+        state.respViewingKey = `preset:${preset}`;
         state.openHubMenu = '';
         state.respTemplateCreating = false;
         state.respTemplateRenamingId = '';
-        showRespToast('', false, 0);
-        void applyResponsibilityPresetApi(preset)
-          .then((res) => {
-            if (seq === respSaveSeq && res?.ok && res.config) {
-              state.responsibilities = res.config;
-              state.respPreview = res.compiled_preview || '';
-              state.respEditingRule = null;
-              state.respMigration = null;
-              showRespToast(t('rolesSavedNote'), false);
-            }
-          })
-          .catch((err) => {
-            if (seq === respSaveSeq) {
-              showRespToast(err instanceof Error ? err.message : String(err), true);
-            }
-          })
-          .finally(() => {
-            if (seq === respSaveSeq) {
-              render(true);
-            }
-          });
+        state.respQuickAddTarget = '';
+        state.respQuickAddLane = null;
+        state.respEditingRule = null;
+        state.respIsNewRule = false;
+        state.respMigration = null;
+        render(true);
         return;
       }
 
@@ -3805,7 +3994,7 @@ async function boot(): Promise<void> {
       }
 
       if (target.closest('[data-action="resp-add-rule"]') || target.closest('[data-action="resp-new-rule"]')) {
-        const rules = state.responsibilities?.rules || [];
+        const rules = state.responsibilities ? resolveWorkbenchState(state).viewingRules : [];
         const maxPri = rules.reduce((m, r) => Math.max(m, r.priority || 0), 0);
         state.respIsNewRule = true;
         state.respMigration = null;
@@ -3832,7 +4021,7 @@ async function boot(): Promise<void> {
 
       const editRuleBtn = target.closest('[data-action="resp-edit-rule"]') as HTMLElement | null;
       if (editRuleBtn && editRuleBtn.dataset.ruleId && state.responsibilities) {
-        const found = state.responsibilities.rules.find((r) => r.id === editRuleBtn.dataset.ruleId);
+        const found = resolveWorkbenchState(state).viewingRules.find((r) => r.id === editRuleBtn.dataset.ruleId);
         if (found) {
           state.respIsNewRule = false;
           state.respMigration = null;
@@ -3861,14 +4050,13 @@ async function boot(): Promise<void> {
       const delRuleBtn = target.closest('[data-action="resp-delete-rule"]') as HTMLElement | null;
       if (delRuleBtn && delRuleBtn.dataset.ruleId && state.responsibilities) {
         const rid = delRuleBtn.dataset.ruleId;
-        const nextRules = state.responsibilities.rules.filter((r) => r.id !== rid);
+        const wb = resolveWorkbenchState(state);
+        const nextRules = wb.viewingRules.filter((r) => r.id !== rid);
         if (!hasEnabledInLane(nextRules, 'antigravity')) {
           showAgyKeepOneError();
           return;
         }
-        const { usage_priority, customNote } = resolveGuardedPriority(nextRules, state.responsibilities.usage_priority);
-        const nextCfg = buildMutatedResponsibilities(state.responsibilities, { usage_priority, rules: nextRules });
-        void saveResponsibilitiesObject(nextCfg, { customNote });
+        updateDraftRules(nextRules);
         return;
       }
 
@@ -3876,7 +4064,7 @@ async function boot(): Promise<void> {
       if (moveRuleBtn && moveRuleBtn.dataset.ruleId && moveRuleBtn.dataset.dir && state.responsibilities) {
         const rid = moveRuleBtn.dataset.ruleId;
         const dir = moveRuleBtn.dataset.dir;
-        const sorted = [...state.responsibilities.rules].sort((a, b) => a.priority - b.priority);
+        const sorted = [...resolveWorkbenchState(state).viewingRules].sort((a, b) => a.priority - b.priority);
         const idx = sorted.findIndex((r) => r.id === rid);
         const swapIdx = dir === 'up' ? idx - 1 : idx + 1;
         if (idx >= 0 && swapIdx >= 0 && swapIdx < sorted.length) {
@@ -3884,7 +4072,7 @@ async function boot(): Promise<void> {
           sorted[idx] = sorted[swapIdx];
           sorted[swapIdx] = tmp;
           const reindexed = sorted.map((r, i) => ({ ...r, priority: (i + 1) * 10 }));
-          void saveResponsibilitiesObject(buildMutatedResponsibilities(state.responsibilities, { rules: reindexed }));
+          updateDraftRules(reindexed);
         }
         return;
       }
@@ -4458,32 +4646,17 @@ async function boot(): Promise<void> {
         return;
       }
 
-      if (target.matches?.('[data-action="resp-preset-select"]') && state.responsibilities) {
+      if (target.matches?.('[data-action="resp-preset-select"]') && state.responsibilities && !state.respSaving) {
         const sel = target as HTMLSelectElement;
-        const preset = sel.value as Exclude<ResponsibilityPreset, 'custom'> | '';
+        const preset = sel.value as BuiltinPresetId | '';
         if (!preset) return;
         sel.value = '';
-        state.respSaving = true;
+        state.respViewingKey = `preset:${preset}`;
         state.respQuickAddLane = null;
-        showRespToast(t('saving'), false, 0);
+        state.respQuickAddTarget = '';
+        state.respEditingRule = null;
+        state.respMigration = null;
         render(true);
-        void applyResponsibilityPresetApi(preset)
-          .then((res) => {
-            if (res?.ok && res.config) {
-              state.responsibilities = res.config;
-              state.respPreview = res.compiled_preview || '';
-              state.respEditingRule = null;
-              state.respMigration = null;
-              showRespToast(t('rolesSavedNote'), false);
-            }
-          })
-          .catch((err) => {
-            showRespToast(err instanceof Error ? err.message : String(err), true);
-          })
-          .finally(() => {
-            state.respSaving = false;
-            render(true);
-          });
         return;
       }
 
@@ -4508,9 +4681,13 @@ async function boot(): Promise<void> {
       }
 
       if (target.matches?.('.hub-rule-toggle') && state.responsibilities) {
+        if (state.respSaving) {
+          (target as HTMLInputElement).checked = !(target as HTMLInputElement).checked;
+          return;
+        }
         const rid = target.getAttribute('data-rule-id') || '';
         const checked = (target as HTMLInputElement).checked;
-        const nextRules = state.responsibilities.rules.map((r) => (
+        const nextRules = resolveWorkbenchState(state).viewingRules.map((r) => (
           r.id === rid ? { ...r, enabled: checked } : r
         ));
         if (!hasEnabledInLane(nextRules, 'antigravity')) {
@@ -4518,8 +4695,7 @@ async function boot(): Promise<void> {
           showAgyKeepOneError();
           return;
         }
-        const { usage_priority, customNote } = resolveGuardedPriority(nextRules, state.responsibilities.usage_priority);
-        void saveResponsibilitiesObject(buildMutatedResponsibilities(state.responsibilities, { usage_priority, rules: nextRules }), { customNote });
+        updateDraftRules(nextRules);
         return;
       }
 
@@ -4601,33 +4777,39 @@ async function boot(): Promise<void> {
             tpl.id === tid ? { ...tpl, name, updated_at: now } : tpl
           ));
           state.respTemplateRenamingId = '';
-          void saveResponsibilitiesObject({
-            ...state.responsibilities,
-            custom_templates: nextTemplates,
-          }, { customNote: t('saved') });
+          void saveTemplatesOnly(nextTemplates, { customNote: t('saved') });
           return;
         }
         if (templates.some((tpl) => tpl.name.toLowerCase() === name.toLowerCase())) {
           showRespToast(t('schemeDuplicateName'), true);
           return;
         }
+        const wb = resolveWorkbenchState(state);
         const now = new Date().toISOString();
+        const newRules = wb.viewingRules.map((r) => ({ ...r, path_globs: [...r.path_globs] }));
         const newTemplate: CustomResponsibilityTemplate = {
           id: `tpl-${Date.now()}`,
           name,
-          usage_priority: state.responsibilities.usage_priority || 'matrix',
-          fallback_owner: state.responsibilities.fallback_owner,
-          rules: state.responsibilities.rules.map((r) => ({ ...r, path_globs: [...r.path_globs] })),
+          usage_priority: wb.viewingPriority,
+          fallback_owner: wb.isViewingBuiltin && wb.activeBuiltin
+            ? (wb.activeBuiltin.id === 'budget' ? 'subagent' : 'antigravity')
+            : (wb.activeCustom?.fallback_owner || state.responsibilities.fallback_owner || 'antigravity'),
+          rules: newRules,
           created_at: now,
           updated_at: now,
         };
         state.respTemplateCreating = false;
-        void saveResponsibilitiesObject({
-          ...state.responsibilities,
-          preset: 'custom',
-          active_template_id: newTemplate.id,
-          custom_templates: [...templates, newTemplate],
-        }, { customNote: t('schemeSavedToast') });
+        if (wb.viewingPriority !== wb.globalPriority) {
+          state.respDraftPriorityByKey = {
+            ...state.respDraftPriorityByKey,
+            [`tpl:${newTemplate.id}`]: wb.viewingPriority,
+          };
+        }
+        void saveTemplatesOnly([...templates, newTemplate], {
+          nextViewingKey: `tpl:${newTemplate.id}`,
+          ...(wb.isViewingBuiltin ? { clearDraftKey: wb.viewingKey, submittedRules: wb.viewingRules } : {}),
+          customNote: t('schemeSavedToast'),
+        });
         return;
       }
       if (form.id === 'lane-quick-form' && state.responsibilities) {
@@ -4636,7 +4818,7 @@ async function boot(): Promise<void> {
         const inp = form.querySelector('#lane-quick-input') as HTMLInputElement | null;
         const label = (inp?.value || '').trim();
         if (!label) return;
-        const rules = state.responsibilities.rules || [];
+        const rules = resolveWorkbenchState(state).viewingRules;
         const maxPri = rules.reduce((m, r) => Math.max(m, r.priority || 0), 0);
         const baseRule: ResponsibilityRule = applyTargetToRule({
           id: `rule-${Date.now()}`,
@@ -4656,7 +4838,7 @@ async function boot(): Promise<void> {
         }, targetStr);
         state.respQuickAddTarget = '';
         state.respQuickAddLane = null;
-        void saveResponsibilitiesObject(buildMutatedResponsibilities(state.responsibilities, { rules: [...rules, baseRule] }));
+        updateDraftRules([...rules, baseRule]);
         return;
       }
       if (form.id === 'resp-rule-form' && state.responsibilities && state.respEditingRule) {
@@ -4699,19 +4881,16 @@ async function boot(): Promise<void> {
           }
         }
         state.openHubMenu = '';
-        const existingIdx = state.responsibilities.rules.findIndex((r) => r.id === updatedRule.id);
+        const baseRules = resolveWorkbenchState(state).viewingRules;
+        const existingIdx = baseRules.findIndex((r) => r.id === updatedRule.id);
         const nextRules = existingIdx >= 0
-          ? state.responsibilities.rules.map((r, i) => (i === existingIdx ? updatedRule : r))
-          : [...state.responsibilities.rules, updatedRule];
+          ? baseRules.map((r, i) => (i === existingIdx ? updatedRule : r))
+          : [...baseRules, updatedRule];
         if (!hasEnabledInLane(nextRules, 'antigravity')) {
           showAgyKeepOneError();
           return;
         }
-        const { usage_priority, customNote } = resolveGuardedPriority(nextRules, state.responsibilities.usage_priority);
-        void saveResponsibilitiesObject(
-          buildMutatedResponsibilities(state.responsibilities, { usage_priority, rules: nextRules }),
-          { customNote: customNote || adjustedEffortNote },
-        );
+        updateDraftRules(nextRules, adjustedEffortNote);
         return;
       }
       if (form.id === 'dsh-provider-form' && state.dshProviderDraft) {

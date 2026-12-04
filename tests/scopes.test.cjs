@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
-const { mkdtempSync, rmSync, writeFileSync, readFileSync } = require('node:fs');
+const { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const test = require('node:test');
@@ -75,6 +75,79 @@ test('PreInvocation injects changed overrides once and restores global routing o
   clearScopeBinding(dataDir, workspace);
   assert.equal(message(evaluate()), '[Agy Hub Scope Restored] Scoped override cleared; follow global rules/AGENTS.md Responsibility Matrix.');
   assert.deepEqual(evaluate(), {});
+});
+
+test('scope priority inherits independently and requires an enabled rule in the resolved template', async t => {
+  const { buildPresetConfig } = await import('../dist/core/responsibilities.js');
+  const { saveScopeBinding, resolveEffectiveScope, loadScopesStore } = await import('../dist/core/scopes.js');
+  const dataDir = fixture(t);
+  const global = buildPresetConfig('flagship', { usage_priority: 'codex' });
+  writeFileSync(join(dataDir, 'responsibilities.json'), JSON.stringify({ ...global, custom_templates: [
+    { id: 'team', name: 'Team', usage_priority: 'antigravity', rules: buildPresetConfig('balanced').rules },
+  ] }));
+  const workspace = { scope_type: 'workspace', key: '/project' };
+  const session = { scope_type: 'session', key: 'chat', workspace_key: '/project/src/sub' };
+  function state() {
+    const s = resolveEffectiveScope({ dataDir, cd: session.workspace_key, conversationId: session.key });
+    assert.equal(s.responsibilities.usage_priority, s.usage_priority);
+    return [s.template_source, s.template_id, s.usage_priority_source, s.usage_priority, s.source];
+  }
+  saveScopeBinding(dataDir, { ...workspace, template_id: 'flagship' });
+  const before = loadScopesStore(dataDir);
+  const guard = /无法切换到该算力优先级：对应引擎分组必须至少有一条已启用场景。/;
+  assert.throws(() => saveScopeBinding(dataDir, { ...workspace, usage_priority: 'dsh' }), guard);
+  assert.deepEqual(loadScopesStore(dataDir), before);
+  saveScopeBinding(dataDir, { ...workspace, key: '/project/src', template_id: 'team' });
+  assert.deepEqual(state(), ['workspace', 'team', 'global', 'codex', 'workspace']);
+  saveScopeBinding(dataDir, { ...session, usage_priority: ' DSH ' });
+  assert.deepEqual(state(), ['workspace', 'team', 'session', 'dsh', 'session']);
+  const switched = saveScopeBinding(dataDir, { ...session, template_id: 'flagship' });
+  assert.equal(switched.sessions.chat.usage_priority, undefined);
+  saveScopeBinding(dataDir, { ...workspace, key: '/project/src', usage_priority: 'dsh' });
+  assert.deepEqual(state(), ['session', 'flagship', 'workspace', 'matrix', 'session']);
+  saveScopeBinding(dataDir, { ...session, template_id: null });
+  assert.deepEqual(state(), ['workspace', 'team', 'workspace', 'dsh', 'workspace']);
+});
+
+test('priority-only override injects once and clearing restores once', async t => {
+  const { evaluateScopeContextPayload } = await import('../dist/hooks/scope-context.js');
+  const { saveScopeBinding, clearScopeBinding } = await import('../dist/core/scopes.js');
+  const dataDir = fixture(t);
+  const scope = { scope_type: 'workspace', key: '/project' };
+  const evaluate = () => evaluateScopeContextPayload({ conversationId: 'chat', cwd: scope.key }, { dataDir });
+  saveScopeBinding(dataDir, { ...scope, usage_priority: 'codex' });
+  assert.match(evaluate().injectSteps[0].systemMessage.systemMessage, /usage priority.*codex.*current workspace/i);
+  assert.deepEqual(evaluate(), {});
+  assert.deepEqual(clearScopeBinding(dataDir, scope).workspaces, {});
+  assert.match(evaluate().injectSteps[0].systemMessage.systemMessage, /Scope Restored/);
+  assert.deepEqual(evaluate(), {});
+});
+
+test('template-only saves preserve global routing when editing and deleting the active template', async t => {
+  const { buildPresetConfig, loadResponsibilities, saveResponsibilities, saveCustomTemplates } = await import('../dist/core/responsibilities.js');
+  const dir = fixture(t);
+  const config = buildPresetConfig('flagship', { usage_priority: 'codex' });
+  const template = { id: 'team', name: 'Team', rules: config.rules };
+  assert.equal(saveCustomTemplates(dir, [template]).preset, 'flagship');
+  saveResponsibilities(dir, dir, { ...config, active_template_id: 'team', custom_templates: [template] });
+  const agents = join(dir, 'rules', 'AGENTS.md');
+  mkdirSync(join(dir, 'rules'), { recursive: true });
+  const policy = '<!-- agy-hub:responsibilities:start -->\npreserve exactly\n<!-- agy-hub:responsibilities:end -->';
+  writeFileSync(agents, policy);
+  const before = loadResponsibilities(dir);
+  const edited = saveCustomTemplates(dir, [{ ...template, rules: [] }]);
+  assert.deepEqual(edited.custom_templates[0].rules, []);
+  assert.deepEqual(edited, { ...before, custom_templates: edited.custom_templates, updated_at: edited.updated_at });
+  assert.throws(() => saveCustomTemplates(dir, {}), /array/i);
+  assert.deepEqual(loadResponsibilities(dir), edited);
+  const cleared = saveCustomTemplates(dir, []);
+  assert.equal(cleared.preset, 'custom');
+  assert.equal(cleared.active_template_id, undefined);
+  assert.equal(cleared.custom_templates, undefined);
+  assert.equal(cleared.usage_priority, 'codex');
+  assert.deepEqual(cleared.rules, before.rules);
+  assert.deepEqual(loadResponsibilities(dir), cleared);
+  assert.equal(readFileSync(agents, 'utf8'), policy);
 });
 
 test('PreToolUse fills only missing conversation IDs and preserves nested delegate arguments', async () => {

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
 import {
   ALLOWED_BACKENDS,
   ALLOWED_DELEGATION_MODELS,
@@ -24,7 +24,8 @@ import type {
   WaitMode,
 } from './types.js';
 
-const ALLOWED_USAGE_PRIORITIES = new Set<string>(['matrix', 'antigravity', 'codex', 'dsh']);
+export const ALLOWED_USAGE_PRIORITIES = new Set<string>(['matrix', 'antigravity', 'codex', 'dsh']);
+export const BUILTIN_PRESET_IDS = ['flagship', 'balanced', 'budget', 'main-dsh'] as const;
 
 export const RESPONSIBILITIES_START_MARKER = '<!-- agy-hub:responsibilities:start -->';
 export const RESPONSIBILITIES_END_MARKER = '<!-- agy-hub:responsibilities:end -->';
@@ -336,6 +337,10 @@ function makePresetRules(
       notes: '仅返回结构化结论，保护主控上下文',
     },
   ];
+}
+
+export function buildBuiltinPresetsMap(pool?: AvailableModelPool): Record<typeof BUILTIN_PRESET_IDS[number], ResponsibilityRule[]> {
+  return Object.fromEntries(BUILTIN_PRESET_IDS.map(id => [id, makePresetRules(id, pool)])) as Record<typeof BUILTIN_PRESET_IDS[number], ResponsibilityRule[]>;
 }
 
 export function buildPresetConfig(
@@ -704,30 +709,76 @@ export function syncStoredRoutingPolicy(dataDir: string, pluginRoot: string): bo
   });
 }
 
+export function saveCustomTemplates(dataDir: string, nextTemplatesRaw: unknown): ResponsibilityConfig {
+  const path = getResponsibilitiesFilePath(dataDir);
+  return withFileLock(path, () => {
+    const current = loadResponsibilities(dataDir);
+    if (!Array.isArray(nextTemplatesRaw)) throw new Error('Custom templates must be an array');
+    const templates = normalizeCustomTemplates(nextTemplatesRaw, true);
+    if (templates.length) current.custom_templates = templates;
+    else delete current.custom_templates;
+    if (current.active_template_id && !templates.some(t => t.id === current.active_template_id)) {
+      delete current.active_template_id;
+      current.preset = 'custom';
+    }
+    current.updated_at = new Date().toISOString();
+    atomicWriteJson(path, current);
+    return current;
+  });
+}
+
+function updateResponsibilitiesAndSync(
+  dataDir: string,
+  pluginRoot: string,
+  buildConfig: () => ResponsibilityConfig,
+): ResponsibilityConfig {
+  const path = getResponsibilitiesFilePath(dataDir);
+  return withFileLock(path, () => {
+    const config = buildConfig();
+    const previous = existsSync(path) ? readFileSync(path, 'utf8') : null;
+    atomicWriteJson(path, config);
+    let cause: unknown;
+    try {
+      const synced = syncStoredRoutingPolicy(dataDir, pluginRoot);
+      if (synced || !existsSync(getRulesAgentsPath(pluginRoot))) return config;
+    } catch (err) {
+      cause = err;
+    }
+    if (previous === null) rmSync(path, { force: true });
+    else atomicWriteText(path, previous);
+    throw new Error('Failed to sync rules/AGENTS.md: managed responsibilities markers missing or invalid.', { cause });
+  });
+}
+
 export function saveResponsibilities(
   dataDir: string,
   pluginRoot: string,
   nextRaw: unknown,
 ): ResponsibilityConfig {
-  const validated = validateResponsibilityConfig(nextRaw, { strict: true });
-  const now = new Date().toISOString();
-  validated.updated_at = now;
-  if (validated.active_template_id && validated.custom_templates) {
-    validated.custom_templates = validated.custom_templates.map((tpl) => (
-      tpl.id === validated.active_template_id
-        ? {
-            ...tpl,
-            usage_priority: validated.usage_priority,
-            fallback_owner: validated.fallback_owner,
-            rules: validated.rules.map((r) => ({ ...r, path_globs: [...r.path_globs] })),
-            updated_at: now,
-          }
-        : tpl
-    ));
-  }
-  atomicWriteJson(getResponsibilitiesFilePath(dataDir), validated);
-  syncStoredRoutingPolicy(dataDir, pluginRoot);
-  return validated;
+  return updateResponsibilitiesAndSync(dataDir, pluginRoot, () => {
+    let input = nextRaw;
+    if (nextRaw && typeof nextRaw === 'object' && 'preserve_templates' in nextRaw && nextRaw.preserve_templates === true) {
+      const existing = loadResponsibilities(dataDir);
+      const incoming = nextRaw as Record<string, unknown>;
+      const activeId = typeof incoming.active_template_id === 'string' ? incoming.active_template_id.trim() : '';
+      const deleted = activeId && !existing.custom_templates?.some(tpl => tpl.id === activeId);
+      input = {
+        ...incoming,
+        custom_templates: existing.custom_templates,
+        ...(deleted ? { active_template_id: undefined, preset: 'custom' } : {}),
+      };
+    }
+    const validated = validateResponsibilityConfig(input, { strict: true });
+    validated.updated_at = new Date().toISOString();
+    const active = validated.custom_templates?.find(tpl => tpl.id === validated.active_template_id);
+    if (active) {
+      active.usage_priority = validated.usage_priority;
+      active.fallback_owner = validated.fallback_owner;
+      active.rules = validated.rules.map(r => ({ ...r, path_globs: [...r.path_globs] }));
+      active.updated_at = validated.updated_at;
+    }
+    return validated;
+  });
 }
 
 export function applyResponsibilityPreset(
@@ -736,21 +787,17 @@ export function applyResponsibilityPreset(
   preset: Exclude<ResponsibilityPreset, 'custom'>,
   pool?: AvailableModelPool,
 ): ResponsibilityConfig {
-  const existing = loadResponsibilities(dataDir);
-  const next = buildPresetConfig(preset, {
-    usage_priority: existing.usage_priority || 'matrix',
-    default_delegation_model: existing.default_delegation_model,
-    default_wait_mode: existing.default_wait_mode,
-  }, pool);
-  if (existing.custom_templates && existing.custom_templates.length > 0) {
-    next.custom_templates = existing.custom_templates;
-  }
-  if (next.usage_priority !== 'matrix' && !hasEnabledRuleForPriority(next.rules, next.usage_priority)) {
-    next.usage_priority = 'matrix';
-  }
-  atomicWriteJson(getResponsibilitiesFilePath(dataDir), next);
-  syncStoredRoutingPolicy(dataDir, pluginRoot);
-  return next;
+  return updateResponsibilitiesAndSync(dataDir, pluginRoot, () => {
+    const existing = loadResponsibilities(dataDir);
+    const config = buildPresetConfig(preset, {
+      usage_priority: existing.usage_priority || 'matrix',
+      default_delegation_model: existing.default_delegation_model,
+      default_wait_mode: existing.default_wait_mode,
+    }, pool);
+    if (existing.custom_templates?.length) config.custom_templates = existing.custom_templates;
+    if (!hasEnabledRuleForPriority(config.rules, config.usage_priority)) config.usage_priority = 'matrix';
+    return config;
+  });
 }
 
 export function findResponsibilityRule(

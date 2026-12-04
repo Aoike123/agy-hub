@@ -111,7 +111,7 @@ async function scopeSidecar(t, explicitHome = false) {
     AGY_HUB_PLUGIN_ROOT: dir, AGY_HUB_DATA_DIR: dir, CODEX_HOME: explicitHome ? join(dir, 'external') : '',
     AGY_HUB_CODEX_BIN: '', CODEX_BIN: '',
   });
-  const { startSidecarApp } = await import('../sidecars/agy-hub/dist/main.js');
+  const { startSidecarApp } = await import('../sidecars/agy-hub/dist/main.js?fixture=' + encodeURIComponent(dir));
   const routes = new Map();
   class SidecarApp {
     api(path, handler, method) { routes.set(method + ' ' + path, handler); }
@@ -169,6 +169,44 @@ test('sidecar manages scope bindings, account imports, pool settings and per-acc
   assert.equal((await get('quota')).account_id, 'second');
   assert.equal((await get('quota', { accountId: 'first' })).account_id, 'first');
   assert.deepEqual((await post('codex/accounts/delete', { id: 'second' })).accounts.map(a => a.id), ['first']);
+});
+
+test('responsibility API exposes preset rules and saves templates independently of global routing', async t => {
+  const { dir, get, post, routes } = await scopeSidecar(t);
+  const initial = await get('responsibilities');
+  assert.deepEqual(Object.keys(initial.builtin_presets), ['flagship', 'balanced', 'budget', 'main-dsh']);
+  const applied = await post('responsibilities/preset', { preset: 'balanced' });
+  assert.deepEqual(applied.builtin_presets.balanced, applied.config.rules);
+  const saved = await post('responsibilities/save', { config: { ...applied.config, usage_priority: 'dsh' } });
+  assert.deepEqual(saved.builtin_presets, applied.builtin_presets);
+  const agents = join(dir, 'rules', 'AGENTS.md');
+  mkdirSync(dirname(agents), { recursive: true });
+  const policy = '<!-- agy-hub:responsibilities:start -->\nretain routing policy\n<!-- agy-hub:responsibilities:end -->';
+  writeFileSync(agents, policy);
+  const rules = initial.builtin_presets.flagship.map(r => ({ ...r, enabled: r.backend !== 'codex' }));
+  const template = { id: 'team', name: 'Team', rules };
+  for (const body of [{ custom_templates: [template] }, [{ ...template, name: 'Renamed' }]]) {
+    const result = await post('responsibilities/templates/save', body);
+    assert.deepEqual(result.config.custom_templates[0].rules, rules);
+    assert.equal(result.config.custom_templates[0].name, (body.custom_templates ?? body)[0].name);
+    assert.deepEqual(result.config, { ...saved.config, custom_templates: result.config.custom_templates, updated_at: result.config.updated_at });
+    assert.deepEqual(result.builtin_presets, saved.builtin_presets);
+    assert.equal(result.compiled_preview, saved.compiled_preview);
+    assert.deepEqual((await get('responsibilities')).config, result.config);
+    assert.equal(readFileSync(agents, 'utf8'), policy);
+  }
+  const { templates } = await get('scopes');
+  assert.deepEqual(templates.find(t => t.id === 'flagship').supported_priorities, ['matrix', 'antigravity', 'codex']);
+  assert.deepEqual(templates.find(t => t.id === 'team').supported_priorities, ['matrix', 'antigravity']);
+  const workspace = { scope_type: 'workspace', key: '/project', template_id: 'team' };
+  const bound = await post('scopes/bind', { ...workspace, usage_priority: 'antigravity' });
+  assert.deepEqual(bound.templates, templates);
+  assert.equal(bound.scopes.workspaces['/project'].usage_priority, 'antigravity');
+  const bind = routes.get('POST /api/scopes/bind');
+  for (const fields of [{ usage_priority: 0 }, { workspace_key: null }, { usage_priority: 'unknown' },
+    { usage_priority: 'codex', workspace_key: '/project/src' }]) {
+    assert.equal((await bind({ scope_type: 'session', key: 'chat', ...fields })).status, 400);
+  }
 });
 
 test('both login routes isolate staging homes and clean up on success, error and cancellation', async t => {

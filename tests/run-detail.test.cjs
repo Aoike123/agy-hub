@@ -1037,3 +1037,241 @@ test('engines progress omits raw fetch counts and renders completion state witho
   assert.match(doneHtml, /class="eng-prog-fill is-done"/);
   assert.doesNotMatch(doneHtml, /data-testid="rt-upgrade-codex"/);
 });
+
+test('dual scope capsules enforce template rule guard and roles workbench separates draft from global', async () => {
+  const { renderSessionTree } = await import('../sidecars/agy-hub/dist/web/views/run-tree.js');
+  const { renderRolesPane } = await import('../sidecars/agy-hub/dist/web/views/responsibilities.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+  const t = createTranslator('zh');
+
+  const agyRule = {
+    id: 'main-daily', name: '主控日常', enabled: true, priority: 10,
+    match_description: '日常开发', path_globs: [], owner: 'antigravity',
+    backend: '', gateway_id: '', model: '', sandbox: 'workspace-write', reasoning_effort: '', strict_guard: false, notes: '',
+  };
+  const codexRule = {
+    id: 'complex-codex', name: 'Codex攻坚', enabled: true, priority: 20,
+    match_description: '疑难逻辑', path_globs: [], owner: 'subagent',
+    backend: 'codex', gateway_id: '', model: 'gpt-6.2-astra', sandbox: 'workspace-write', reasoning_effort: 'high', strict_guard: false, notes: '',
+  };
+  const dshRule = {
+    id: 'parallel-dsh', name: 'DSH并行', enabled: true, priority: 25,
+    match_description: '脚本实现', path_globs: [], owner: 'subagent',
+    backend: 'dsh', gateway_id: 'gw1', model: 'deepseek-v4.1-flash', sandbox: 'workspace-write', reasoning_effort: 'high', strict_guard: false, notes: '',
+  };
+
+  // 1. Dual capsules: session inherits workspace template ('flagship', no DSH) & global priority ('matrix'),
+  //    while priority popover disables DSH because effective template has no DSH rule.
+  const priPopoverHtml = renderSessionTree({
+    lang: 'zh',
+    sessions: [],
+    gateways: [],
+    scopeFilter: 'conversation',
+    sourceFilter: '',
+    onlyErrors: false,
+    searchQuery: '',
+    conversationId: 'conv-1',
+    conversations: { 'conv-1': { conversation_id: 'conv-1', title: '内部数据问题梳理', parent_conversation_id: '', root_conversation_id: 'conv-1', project_name: 'agy-hub', is_subagent: false } },
+    workspaceUris: ['d:\\Code\\Plugin\\agy-hub'],
+    collapsedConvGroups: new Set(),
+    collapsedProjectGroups: new Set(),
+    responsibilities: {
+      schema_version: 1, preset: 'balanced', usage_priority: 'matrix',
+      default_delegation_model: 'flash_lite', default_wait_mode: 'native_wait', fallback_owner: 'antigravity',
+      rules: [agyRule, codexRule, dshRule], updated_at: '',
+    },
+    scopeTemplates: [
+      { id: 'flagship', name: 'Flagship', kind: 'builtin', supported_priorities: ['matrix', 'antigravity', 'codex'] },
+      { id: 'balanced', name: 'Balanced', kind: 'builtin', supported_priorities: ['matrix', 'antigravity', 'codex', 'dsh'] },
+    ],
+    scopes: {
+      schema_version: 1,
+      workspaces: { 'd:/code/plugin/agy-hub': { template_id: 'flagship', updated_at: '' } },
+      sessions: {},
+      updated_at: '',
+    },
+    scopePopover: {
+      kind: 'priority',
+      scopeType: 'session',
+      key: 'conv-1',
+      title: '内部数据问题梳理',
+      anchorId: 'active-conv-conv-1:pri',
+      workspaceKey: 'd:/code/plugin/agy-hub',
+    },
+  }, t);
+  assert.match(priPopoverHtml, /class="scope-bind-btn is-tpl is-inherited"[^>]*>\s*<span class="ellipsis">双旗舰异构<\/span>/);
+  assert.match(priPopoverHtml, /class="scope-bind-btn is-pri is-inherited"[^>]*>\s*<span class="ellipsis">按分工<\/span>/);
+  assert.match(priPopoverHtml, /data-testid="scope-priority-popover"/);
+  assert.match(priPopoverHtml, /data-action="scope-bind-priority"[^>]*data-priority="codex"[^>]*>\s*<span class="hub-menu-item-title/s);
+  assert.match(priPopoverHtml, /data-action="scope-bind-priority"[^>]*data-priority="dsh"[^>]*aria-disabled="true" disabled/);
+
+  // Bound priority renders solid .is-bound with engine dot
+  const boundPriHtml = renderSessionTree({
+    lang: 'zh',
+    sessions: [],
+    gateways: [],
+    scopeFilter: 'conversation',
+    sourceFilter: '',
+    onlyErrors: false,
+    searchQuery: '',
+    conversationId: 'conv-1',
+    conversations: { 'conv-1': { conversation_id: 'conv-1', title: '内部数据问题梳理', parent_conversation_id: '', root_conversation_id: 'conv-1', project_name: 'agy-hub', is_subagent: false } },
+    workspaceUris: ['d:\\Code\\Plugin\\agy-hub'],
+    collapsedConvGroups: new Set(),
+    collapsedProjectGroups: new Set(),
+    responsibilities: {
+      schema_version: 1, preset: 'flagship', usage_priority: 'matrix',
+      default_delegation_model: 'flash_lite', default_wait_mode: 'native_wait', fallback_owner: 'antigravity',
+      rules: [agyRule, codexRule], updated_at: '',
+    },
+    scopes: {
+      schema_version: 1,
+      workspaces: {},
+      sessions: { 'conv-1': { usage_priority: 'codex', updated_at: '' } },
+      updated_at: '',
+    },
+  }, t);
+  assert.match(boundPriHtml, /class="scope-bind-btn is-pri is-bound"[^>]*>\s*<span class="conc-dot is-codex"/);
+
+  // 2. Pure-config workbench: global is flagship+matrix, viewing custom tpl-custom with draft rule edits
+  const rolesHtml = renderRolesPane({
+    lang: 'zh',
+    doctor: { ok: true, mode: 'windows', defaults: { model: 'gpt-6.2-astra' }, models_catalog: [], issues: [] },
+    gateways: [],
+    enginesOverview: { engine_models: [] },
+    openHubMenu: '',
+    respSaving: false,
+    respIsNewRule: false,
+    respQuickAddLane: null,
+    respQuickAddTarget: '',
+    respTemplateCreating: false,
+    respTemplateRenamingId: '',
+    respEditingRule: null,
+    respMigration: null,
+    respBuiltinPresets: {
+      flagship: [agyRule, codexRule],
+      balanced: [agyRule, codexRule, dshRule],
+    },
+    respViewingKey: 'tpl:tpl-custom',
+    respDraftRulesByKey: {
+      'tpl:tpl-custom': [agyRule, { ...dshRule, name: '新DSH脚本' }],
+    },
+    respDraftPriorityByKey: {
+      'tpl:tpl-custom': 'dsh',
+    },
+    responsibilities: {
+      schema_version: 1,
+      preset: 'flagship',
+      usage_priority: 'matrix',
+      default_delegation_model: 'flash_lite',
+      default_wait_mode: 'native_wait',
+      fallback_owner: 'antigravity',
+      rules: [agyRule, codexRule],
+      custom_templates: [{ id: 'tpl-custom', name: 'FrontBuild 专用', rules: [agyRule, dshRule] }],
+      updated_at: '',
+    },
+  }, t);
+  assert.match(rolesHtml, /data-testid="resp-preset-flagship"[^>]*aria-selected="false"[^>]*><span class="scheme-global-dot"/);
+  assert.match(rolesHtml, /data-testid="resp-template-tpl-custom"[^>]*aria-selected="true"[^>]*><span>FrontBuild 专用<\/span><span class="scheme-dirty-dot"/);
+  assert.match(rolesHtml, /data-testid="resp-apply-bar"/);
+  assert.match(rolesHtml, /当前全局：双旗舰异构 · 按分工/);
+  assert.match(rolesHtml, /data-testid="resp-dirty-badge"/);
+  assert.match(rolesHtml, /data-testid="resp-revert-draft-btn"/);
+  assert.match(rolesHtml, /data-testid="resp-save-scheme-btn"/);
+  assert.match(rolesHtml, /data-testid="resp-apply-global-btn"[^>]*>应用到全局<\/button>/);
+  assert.match(rolesHtml, /data-testid="usage-priority-dsh" aria-selected="true"/);
+  assert.match(rolesHtml, /data-testid="usage-priority-codex" aria-selected="false" aria-disabled="true" disabled/);
+
+  // 3. P1 regressions:
+  // (a) Global custom template edited on disk -> apply button remains enabled even without local draft
+  const editedGlobalTplHtml = renderRolesPane({
+    lang: 'zh',
+    doctor: { ok: true, mode: 'windows', defaults: { model: 'gpt-6.2-astra' }, models_catalog: [], issues: [] },
+    gateways: [],
+    enginesOverview: { engine_models: [] },
+    openHubMenu: '',
+    respSaving: false,
+    respIsNewRule: false,
+    respQuickAddLane: null,
+    respQuickAddTarget: '',
+    respTemplateCreating: false,
+    respTemplateRenamingId: '',
+    respEditingRule: null,
+    respMigration: null,
+    responsibilities: {
+      schema_version: 1,
+      preset: 'custom',
+      active_template_id: 'tpl-custom',
+      usage_priority: 'matrix',
+      default_delegation_model: 'flash_lite',
+      default_wait_mode: 'native_wait',
+      fallback_owner: 'antigravity',
+      rules: [agyRule, dshRule],
+      custom_templates: [{ id: 'tpl-custom', name: 'FrontBuild 专用', rules: [agyRule, { ...dshRule, name: '新DSH脚本' }] }],
+      updated_at: '',
+    },
+  }, t);
+  assert.match(editedGlobalTplHtml, /data-testid="resp-apply-global-btn"[^>]*>应用到全局<\/button>/);
+  assert.doesNotMatch(editedGlobalTplHtml, /data-testid="resp-apply-global-btn"[^>]*disabled/);
+
+  // (b) Global priority downgrade in scheme A does not leak into scheme B
+  const { resolveWorkbenchState } = await import('../sidecars/agy-hub/dist/web/views/responsibilities.js');
+  const wbB = resolveWorkbenchState({
+    responsibilities: {
+      schema_version: 1, preset: 'flagship', usage_priority: 'codex',
+      default_delegation_model: 'flash_lite', default_wait_mode: 'native_wait', fallback_owner: 'antigravity',
+      rules: [agyRule, codexRule],
+      custom_templates: [{ id: 'tpl-b', name: 'Scheme B', rules: [agyRule, codexRule] }],
+      updated_at: '',
+    },
+    respBuiltinPresets: { flagship: [agyRule, codexRule], 'main-dsh': [agyRule, dshRule] },
+    respViewingKey: 'tpl:tpl-b',
+    respDraftRulesByKey: {},
+    respDraftPriorityByKey: { 'preset:main-dsh': 'matrix' },
+  });
+  assert.equal(wbB.viewingPriority, 'codex');
+
+  // (c) Sidebar global inheritance uses live global snapshot rules, and deleted session template falls back to workspace
+  const deletedSessionTplHtml = renderSessionTree({
+    lang: 'zh',
+    sessions: [],
+    gateways: [],
+    scopeFilter: 'conversation',
+    sourceFilter: '',
+    onlyErrors: false,
+    searchQuery: '',
+    conversationId: 'conv-1',
+    conversations: { 'conv-1': { conversation_id: 'conv-1', title: '内部数据问题梳理', parent_conversation_id: '', root_conversation_id: 'conv-1', project_name: 'agy-hub', is_subagent: false } },
+    workspaceUris: ['d:\\Code\\Plugin\\agy-hub'],
+    collapsedConvGroups: new Set(),
+    collapsedProjectGroups: new Set(),
+    responsibilities: {
+      schema_version: 1, preset: 'custom', active_template_id: 'tpl-global', usage_priority: 'matrix',
+      default_delegation_model: 'flash_lite', default_wait_mode: 'native_wait', fallback_owner: 'antigravity',
+      rules: [agyRule, codexRule],
+      custom_templates: [{ id: 'tpl-global', name: 'GlobalCustom', rules: [agyRule, dshRule] }],
+      updated_at: '',
+    },
+    scopeTemplates: [
+      { id: 'balanced', name: 'Balanced', kind: 'builtin', supported_priorities: ['matrix', 'antigravity', 'codex', 'dsh'] },
+      { id: 'tpl-global', name: 'GlobalCustom', kind: 'custom', supported_priorities: ['matrix', 'antigravity', 'dsh'] },
+    ],
+    scopes: {
+      schema_version: 1,
+      workspaces: { 'd:/code/plugin/agy-hub': { template_id: 'balanced', updated_at: '' } },
+      sessions: { 'conv-1': { template_id: 'deleted-tpl', updated_at: '' } },
+      updated_at: '',
+    },
+    scopePopover: {
+      kind: 'priority',
+      scopeType: 'session',
+      key: 'conv-1',
+      title: '内部数据问题梳理',
+      anchorId: 'active-conv-conv-1:pri',
+      workspaceKey: 'd:/code/plugin/agy-hub',
+    },
+  }, t);
+  // Session falls back to workspace ('balanced') so both codex and dsh are enabled
+  assert.match(deletedSessionTplHtml, /data-action="scope-bind-priority"[^>]*data-priority="codex"[^>]*>\s*<span class="hub-menu-item-title/s);
+  assert.match(deletedSessionTplHtml, /data-action="scope-bind-priority"[^>]*data-priority="dsh"[^>]*>\s*<span class="hub-menu-item-title/s);
+});

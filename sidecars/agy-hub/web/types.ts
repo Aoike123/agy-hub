@@ -7,11 +7,9 @@ export type GatewayAuthType = 'native' | 'secret' | 'env';
 export type DelegationModel = 'flash_lite' | 'flash' | 'inherit';
 export type WaitMode = 'native_wait' | 'mcp_wait';
 export type UsagePriority = 'matrix' | 'antigravity' | 'codex' | 'dsh';
+export type BuiltinPresetId = 'flagship' | 'balanced' | 'budget' | 'main-dsh';
 export type ResponsibilityPreset =
-  | 'flagship'
-  | 'balanced'
-  | 'budget'
-  | 'main-dsh'
+  | BuiltinPresetId
   | 'ultra-dsh'
   | 'conservative'
   | 'max-offload'
@@ -212,6 +210,7 @@ export type ScopeType = 'workspace' | 'session';
 
 export interface ScopeBinding {
   template_id?: string;
+  usage_priority?: UsagePriority;
   codex_account_id?: string;
   label?: string;
   updated_at: string;
@@ -230,6 +229,7 @@ export interface ScopeTemplateOption {
   kind: 'builtin' | 'custom';
   description?: string;
   usage_priority?: UsagePriority;
+  supported_priorities?: UsagePriority[];
 }
 
 export interface ScopesPayload {
@@ -241,6 +241,7 @@ export interface ScopesPayload {
 }
 
 export interface ScopePopoverState {
+  kind: 'template' | 'priority';
   scopeType: ScopeType;
   key: string;
   title: string;
@@ -974,6 +975,10 @@ export interface AppState {
   updateProgress: UpdateProgressResponse | null;
   dismissedUpdateVersion: string;
   responsibilities: ResponsibilityConfig | null;
+  respBuiltinPresets: Partial<Record<BuiltinPresetId, ResponsibilityRule[]>>;
+  respViewingKey: string;
+  respDraftRulesByKey: Record<string, ResponsibilityRule[]>;
+  respDraftPriorityByKey: Record<string, UsagePriority>;
   respPreview: string;
   respPreviewOpen: boolean;
   respSaving: boolean;

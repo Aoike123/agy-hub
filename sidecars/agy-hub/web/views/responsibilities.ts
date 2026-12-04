@@ -4,6 +4,7 @@ import { CROSS_SVG, GRIP_SVG } from '../icons.js';
 import {
   SANDBOX_MODES,
   type AppState,
+  type BuiltinPresetId,
   type ResponsibilityConfig,
   type ResponsibilityRule,
   type RuleMigrationIssue,
@@ -13,7 +14,7 @@ import {
 } from '../types.js';
 
 const PRESETS: Array<{
-  id: 'flagship' | 'balanced' | 'budget' | 'main-dsh';
+  id: BuiltinPresetId;
   labelKey: 'rolesPresetFlagship' | 'rolesPresetBalanced' | 'rolesPresetBudget' | 'rolesPresetMainDsh';
   descKey: 'rolesPresetFlagshipDesc' | 'rolesPresetBalancedDesc' | 'rolesPresetBudgetDesc' | 'rolesPresetMainDshDesc';
 }> = [
@@ -22,6 +23,112 @@ const PRESETS: Array<{
   { id: 'budget', labelKey: 'rolesPresetBudget', descKey: 'rolesPresetBudgetDesc' },
   { id: 'main-dsh', labelKey: 'rolesPresetMainDsh', descKey: 'rolesPresetMainDshDesc' },
 ];
+
+export function hasEnabledRuleInLane(rules: ResponsibilityRule[], priority: UsagePriority): boolean {
+  if (priority === 'matrix') return true;
+  if (priority === 'antigravity') return rules.some((r) => r.enabled && r.owner === 'antigravity');
+  if (priority === 'codex') return rules.some((r) => r.enabled && r.owner === 'subagent' && r.backend === 'codex');
+  if (priority === 'dsh') return rules.some((r) => r.enabled && r.owner === 'subagent' && r.backend === 'dsh');
+  return true;
+}
+
+function normalizeBuiltinPresetId(raw: string | undefined): BuiltinPresetId | null {
+  if (!raw) return null;
+  if (raw === 'flagship' || raw === 'conservative') return 'flagship';
+  if (raw === 'balanced' || raw === 'dual-engine') return 'balanced';
+  if (raw === 'budget' || raw === 'max-offload') return 'budget';
+  if (raw === 'main-dsh' || raw === 'ultra-dsh') return 'main-dsh';
+  return null;
+}
+
+export function resolveGlobalSchemeKey(cfg: ResponsibilityConfig): string {
+  if (cfg.active_template_id && (cfg.custom_templates || []).some((tpl) => tpl.id === cfg.active_template_id)) {
+    return `tpl:${cfg.active_template_id}`;
+  }
+  const builtin = normalizeBuiltinPresetId(cfg.preset);
+  if (builtin) return `preset:${builtin}`;
+  return 'custom:unsaved';
+}
+
+export function getSavedRulesForSchemeKey(key: string, state: Pick<AppState, 'responsibilities' | 'respBuiltinPresets'>): ResponsibilityRule[] {
+  const cfg = state.responsibilities;
+  if (!cfg) return [];
+  if (key.startsWith('preset:')) {
+    const pid = key.slice(7) as BuiltinPresetId;
+    const fromMap = state.respBuiltinPresets?.[pid];
+    if (fromMap && fromMap.length > 0) return fromMap;
+    if (normalizeBuiltinPresetId(cfg.preset) === pid && !cfg.active_template_id) {
+      return cfg.rules;
+    }
+    return [];
+  }
+  if (key.startsWith('tpl:')) {
+    const tid = key.slice(4);
+    const tpl = (cfg.custom_templates || []).find((item) => item.id === tid);
+    if (tpl) return tpl.rules;
+  }
+  return cfg.rules;
+}
+
+export function areRulesEqual(a: ResponsibilityRule[], b: ResponsibilityRule[]): boolean {
+  return a === b || JSON.stringify(a) === JSON.stringify(b);
+}
+
+export function resolveWorkbenchState(state: Pick<AppState, 'responsibilities' | 'respBuiltinPresets' | 'respViewingKey' | 'respDraftRulesByKey' | 'respDraftPriorityByKey'>) {
+  const cfg = state.responsibilities!;
+  const globalKey = resolveGlobalSchemeKey(cfg);
+  const customTemplates = cfg.custom_templates || [];
+
+  let viewingKey = state.respViewingKey || globalKey;
+  if (viewingKey.startsWith('tpl:') && !customTemplates.some((tpl) => tpl.id === viewingKey.slice(4))) {
+    viewingKey = globalKey;
+  } else if (viewingKey === 'custom:unsaved' && globalKey !== 'custom:unsaved') {
+    viewingKey = globalKey;
+  } else if (viewingKey.startsWith('preset:') && !PRESETS.some((p) => p.id === viewingKey.slice(7))) {
+    viewingKey = globalKey;
+  }
+
+  const draftRulesByKey = state.respDraftRulesByKey || {};
+  const draftPriorityByKey = state.respDraftPriorityByKey || {};
+  const savedRules = getSavedRulesForSchemeKey(viewingKey, state);
+  const draftRules = draftRulesByKey[viewingKey];
+  const isRulesDirty = Boolean(draftRules && !areRulesEqual(draftRules, savedRules));
+  const viewingRules = isRulesDirty && draftRules ? draftRules : savedRules;
+
+  const globalPriority: UsagePriority = cfg.usage_priority || 'matrix';
+  const draftPriority = draftPriorityByKey[viewingKey];
+  const rawViewingPriority: UsagePriority = draftPriority ?? globalPriority;
+  const viewingPriority: UsagePriority = rawViewingPriority !== 'matrix' && !hasEnabledRuleInLane(viewingRules, rawViewingPriority)
+    ? 'matrix'
+    : rawViewingPriority;
+  const isPriorityDirty = Boolean(draftPriority && viewingPriority !== globalPriority);
+
+  const isViewingCustom = viewingKey.startsWith('tpl:');
+  const isViewingBuiltin = viewingKey.startsWith('preset:');
+  const isViewingGlobalCustom = isViewingCustom && viewingKey === globalKey;
+  const isRulesDifferentFromGlobal = !areRulesEqual(viewingRules, cfg.rules);
+  const isDifferentFromGlobal = viewingKey !== globalKey || viewingPriority !== globalPriority || isRulesDirty || isRulesDifferentFromGlobal;
+  const activeCustom = isViewingCustom ? customTemplates.find((tpl) => tpl.id === viewingKey.slice(4)) || null : null;
+  const activeBuiltin = isViewingBuiltin ? PRESETS.find((p) => p.id === viewingKey.slice(7)) || null : null;
+
+  return {
+    globalKey,
+    viewingKey,
+    savedRules,
+    viewingRules,
+    globalPriority,
+    viewingPriority,
+    isRulesDirty,
+    isPriorityDirty,
+    isRulesDifferentFromGlobal,
+    isDifferentFromGlobal,
+    isViewingCustom,
+    isViewingBuiltin,
+    isViewingGlobalCustom,
+    activeCustom,
+    activeBuiltin,
+  };
+}
 
 export function ruleToLane(rule: ResponsibilityRule): SwimlaneId {
   if (rule.owner === 'antigravity') return 'antigravity';
@@ -592,7 +699,7 @@ function renderLaneItem(
   }
   const metaText = metaParts.join(' · ');
 
-  const toggleEl = `<input type="checkbox" class="hub-rule-toggle" data-action="resp-toggle-rule" data-rule-id="${esc(rule.id)}" ${rule.enabled ? 'checked' : ''}${!canDisable ? ' disabled' : ''} aria-label="${esc(t('rolesRuleEnabled'))}">`;
+  const toggleEl = `<input type="checkbox" class="hub-rule-toggle" data-action="resp-toggle-rule" data-rule-id="${esc(rule.id)}" ${rule.enabled ? 'checked' : ''}${state.respSaving || !canDisable ? ' disabled' : ''} aria-label="${esc(t('rolesRuleEnabled'))}">`;
   const wrappedToggle = !canDisable
     ? `<span class="hub-tip-wrap is-tip-l" data-tip="${esc(t('laneAgyKeepOne'))}">${toggleEl}</span>`
     : toggleEl;
@@ -602,10 +709,10 @@ function renderLaneItem(
     : delEl;
 
   return [
-    `<div class="lane-item${rule.enabled ? '' : ' is-disabled'}" draggable="${canDrag ? 'true' : 'false'}" data-drag-rule-id="${esc(rule.id)}" data-testid="resp-rule-${esc(rule.id)}">`,
+    `<div class="lane-item${rule.enabled ? '' : ' is-disabled'}" draggable="${canDrag && !state.respSaving ? 'true' : 'false'}" data-drag-rule-id="${esc(rule.id)}" data-testid="resp-rule-${esc(rule.id)}">`,
     `  <span class="lane-grip" aria-hidden="true">${GRIP_SVG}</span>`,
     `  ${wrappedToggle}`,
-    `  <button type="button" class="lane-item-btn" data-action="resp-edit-rule" data-rule-id="${esc(rule.id)}">`,
+    `  <button type="button" class="lane-item-btn" data-action="resp-edit-rule" data-rule-id="${esc(rule.id)}"${state.respSaving ? ' disabled' : ''}>`,
     `    <span class="ellipsis lane-item-name">${esc(rule.name)}</span>`,
     metaText ? `    <span class="lane-item-meta ellipsis">${esc(metaText)}</span>` : '',
     '  </button>',
@@ -616,15 +723,35 @@ function renderLaneItem(
   ].filter(Boolean).join('\n');
 }
 
+function formatPriorityShort(priority: UsagePriority, t: Translator): string {
+  if (priority === 'antigravity') return t('usagePriorityAgy');
+  if (priority === 'codex') return t('usagePriorityCodex');
+  if (priority === 'dsh') return t('usagePriorityDsh');
+  return t('usagePriorityMatrix');
+}
+
+function resolveSchemeLabelByKey(key: string, cfg: ResponsibilityConfig, t: Translator): string {
+  if (key.startsWith('preset:')) {
+    const p = PRESETS.find((item) => item.id === key.slice(7));
+    if (p) return t(p.labelKey);
+  }
+  if (key.startsWith('tpl:')) {
+    const tpl = (cfg.custom_templates || []).find((item) => item.id === key.slice(4));
+    if (tpl) return tpl.name;
+  }
+  return t('schemeUnsavedPill');
+}
+
 export function renderRolesPane(state: AppState, t: Translator): string {
   const cfg: ResponsibilityConfig | null = state.responsibilities;
   if (!cfg) {
     return `<section class="settings-sec" data-testid="roles-pane"><p class="meta">${esc(t('doctorLoading'))}</p></section>`;
   }
 
+  const wb = resolveWorkbenchState(state);
   const baseRules = state.respEditingRule && !state.respIsNewRule
-    ? cfg.rules.map((r) => (r.id === state.respEditingRule!.id ? state.respEditingRule! : r))
-    : cfg.rules;
+    ? wb.viewingRules.map((r) => (r.id === state.respEditingRule!.id ? state.respEditingRule! : r))
+    : wb.viewingRules;
   const rules = [...baseRules].sort((a, b) => a.priority - b.priority);
   const slots = collectNestedTreeSlots(state, rules);
 
@@ -638,7 +765,7 @@ export function renderRolesPane(state: AppState, t: Translator): string {
   const enabledDshCount = dshRules.filter((r) => r.enabled).length;
   const laneGuards: LaneGuardInfo = { agyTotal: agyRules.length, enabledAgyCount };
 
-  const usagePriority: UsagePriority = cfg.usage_priority || 'matrix';
+  const usagePriority: UsagePriority = wb.viewingPriority;
   const resetCreditCount = state.quota?.reset_credits?.available_count ?? 0;
   const hasCodexReset = resetCreditCount > 0;
   const priorityOpts: Array<{ id: UsagePriority; label: string; desc: string; disabled: boolean }> = [
@@ -668,39 +795,51 @@ export function renderRolesPane(state: AppState, t: Translator): string {
   ].filter(Boolean).join('\n');
 
   const customTemplates = cfg.custom_templates || [];
-  const activeCustom = cfg.active_template_id
-    ? customTemplates.find((tpl) => tpl.id === cfg.active_template_id) || null
-    : null;
-  const activeBuiltin = !activeCustom ? PRESETS.find((p) => p.id === cfg.preset) || null : null;
-  const isUnsavedCustom = !activeCustom && !activeBuiltin;
+  const activeCustom = wb.activeCustom;
+  const activeBuiltin = wb.activeBuiltin;
+  const showUnsavedCustomPill = wb.globalKey === 'custom:unsaved' || wb.viewingKey === 'custom:unsaved';
   const renamingTpl = state.respTemplateRenamingId
     ? customTemplates.find((tpl) => tpl.id === state.respTemplateRenamingId) || null
     : null;
   const showNameForm = Boolean(state.respTemplateCreating || renamingTpl);
 
+  const isKeyDirty = (key: string) => {
+    const draft = (state.respDraftRulesByKey || {})[key];
+    return Boolean(draft && !areRulesEqual(draft, getSavedRulesForSchemeKey(key, state)));
+  };
+
   const schemeSwitcherHtml = [
     '<div class="scheme-switcher" data-testid="resp-scheme-bar">',
     '  <div class="scheme-pills" role="tablist">',
     ...PRESETS.map((p) => {
+      const key = `preset:${p.id}`;
       const selected = Boolean(activeBuiltin && activeBuiltin.id === p.id);
-      return `<button type="button" class="scheme-pill" role="tab" data-action="resp-preset" data-preset="${p.id}" data-testid="resp-preset-${p.id}" aria-selected="${selected}" title="${esc(t(p.descKey))}"${state.respSaving ? ' disabled' : ''}>${esc(t(p.labelKey))}</button>`;
+      const isGlobal = wb.globalKey === key;
+      const isDirty = isKeyDirty(key);
+      return `<button type="button" class="scheme-pill${isGlobal ? ' is-global-active' : ''}" role="tab" data-action="resp-preset" data-preset="${p.id}" data-testid="resp-preset-${p.id}" aria-selected="${selected}" title="${esc(t(p.descKey))}"${state.respSaving ? ' disabled' : ''}>${isGlobal ? `<span class="scheme-global-dot" title="${esc(t('respGlobalBadge'))}" aria-hidden="true"></span>` : ''}<span>${esc(t(p.labelKey))}</span>${isDirty ? `<span class="scheme-dirty-dot" title="${esc(t('respDraftDirtyBadge'))}" aria-hidden="true"></span>` : ''}</button>`;
     }),
     ...customTemplates.map((tpl) => {
+      const key = `tpl:${tpl.id}`;
       const selected = Boolean(activeCustom && activeCustom.id === tpl.id);
+      const isGlobal = wb.globalKey === key;
+      const isDirty = isKeyDirty(key);
       return [
         `<span class="scheme-pill-wrap${selected ? ' is-selected' : ''}">`,
-        `  <button type="button" class="scheme-pill is-custom" role="tab" data-action="resp-select-template" data-template-id="${esc(tpl.id)}" data-testid="resp-template-${esc(tpl.id)}" aria-selected="${selected}"${state.respSaving ? ' disabled' : ''}>${esc(tpl.name)}</button>`,
+        `  <button type="button" class="scheme-pill is-custom${isGlobal ? ' is-global-active' : ''}" role="tab" data-action="resp-select-template" data-template-id="${esc(tpl.id)}" data-testid="resp-template-${esc(tpl.id)}" aria-selected="${selected}"${state.respSaving ? ' disabled' : ''}>${isGlobal ? `<span class="scheme-global-dot" title="${esc(t('respGlobalBadge'))}" aria-hidden="true"></span>` : ''}<span>${esc(tpl.name)}</span>${isDirty ? `<span class="scheme-dirty-dot" title="${esc(t('respDraftDirtyBadge'))}" aria-hidden="true"></span>` : ''}</button>`,
         `  <button type="button" class="scheme-pill-del" data-action="resp-delete-template" data-template-id="${esc(tpl.id)}" data-testid="resp-delete-template-${esc(tpl.id)}" aria-label="${esc(t('schemeDeleteAria'))}" title="${esc(t('schemeDeleteAria'))}"${state.respSaving ? ' disabled' : ''}>${CROSS_SVG}</button>`,
         '</span>',
       ].join('');
     }),
-    isUnsavedCustom
-      ? `<span class="scheme-pill is-unsaved" aria-selected="true">${esc(t('schemeUnsavedPill'))}</span><button type="button" class="quiet-btn scheme-save-inline" data-action="resp-new-template" data-testid="resp-save-current-btn"${state.respSaving ? ' disabled' : ''}>${esc(t('schemeSaveCurrentBtn'))}</button>`
+    showUnsavedCustomPill
+      ? `<button type="button" class="scheme-pill is-unsaved${wb.globalKey === 'custom:unsaved' ? ' is-global-active' : ''}" role="tab" data-action="resp-select-unsaved" data-testid="resp-unsaved-pill" aria-selected="${wb.viewingKey === 'custom:unsaved'}"${state.respSaving ? ' disabled' : ''}>${wb.globalKey === 'custom:unsaved' ? `<span class="scheme-global-dot" title="${esc(t('respGlobalBadge'))}" aria-hidden="true"></span>` : ''}<span>${esc(t('schemeUnsavedPill'))}</span>${isKeyDirty('custom:unsaved') ? `<span class="scheme-dirty-dot" title="${esc(t('respDraftDirtyBadge'))}" aria-hidden="true"></span>` : ''}</button>`
+      : '',
+    !activeCustom && !wb.isRulesDirty
+      ? `<button type="button" class="quiet-btn scheme-save-inline" data-action="resp-new-template" data-testid="resp-save-current-btn"${state.respSaving ? ' disabled' : ''}>${esc(t('schemeSaveCurrentBtn'))}</button>`
       : '',
     '  </div>',
     '  <div class="scheme-desc-row">',
     activeCustom
-      ? `<p class="scheme-desc">${esc(t('schemeCustomDesc', activeCustom.rules.length))}</p><button type="button" class="quiet-btn scheme-rename-btn" data-action="resp-rename-template" data-template-id="${esc(activeCustom.id)}" data-testid="resp-rename-template-btn"${state.respSaving ? ' disabled' : ''}>${esc(t('schemeRenameBtn'))}</button>`
+      ? `<p class="scheme-desc">${esc(t('schemeCustomDesc', rules.length))}</p><button type="button" class="quiet-btn scheme-rename-btn" data-action="resp-rename-template" data-template-id="${esc(activeCustom.id)}" data-testid="resp-rename-template-btn"${state.respSaving ? ' disabled' : ''}>${esc(t('schemeRenameBtn'))}</button>`
       : activeBuiltin
         ? `<p class="scheme-desc">${esc(t(activeBuiltin.descKey))}</p>`
         : `<p class="scheme-desc">${esc(t('schemeUnsavedDesc'))}</p>`,
@@ -714,6 +853,47 @@ export function renderRolesPane(state: AppState, t: Translator): string {
           '</form>',
         ].join('\n')
       : '',
+    '</div>',
+  ].filter(Boolean).join('\n');
+
+  const globalSummaryText = t(
+    'respGlobalSummary',
+    resolveSchemeLabelByKey(wb.globalKey, cfg, t),
+    formatPriorityShort(wb.globalPriority, t),
+  );
+  const statusBadgeHtml = wb.isRulesDirty
+    ? `<span class="resp-status-badge is-dirty" data-testid="resp-dirty-badge">${esc(t('respDraftDirtyBadge'))}</span>`
+    : wb.isDifferentFromGlobal
+      ? `<span class="resp-status-badge is-pending" data-testid="resp-pending-badge">${esc(t('respPendingGlobalBadge'))}</span>`
+      : '';
+  const showRevertBtn = wb.isRulesDirty || wb.isPriorityDirty;
+  const showSaveSchemeBtn = wb.isRulesDirty && wb.isViewingCustom;
+  const showSaveAsBtn = wb.isRulesDirty && !wb.isViewingCustom;
+
+  const applyBarStateCls = wb.isRulesDirty
+    ? 'is-dirty'
+    : wb.isDifferentFromGlobal
+      ? 'is-pending'
+      : 'is-synced';
+  const applyBarHtml = [
+    `<div class="resp-apply-bar ${applyBarStateCls}" data-testid="resp-apply-bar">`,
+    '  <div class="resp-apply-meta">',
+    '    <span class="scheme-global-dot" aria-hidden="true"></span>',
+    `    <span class="resp-apply-summary ellipsis">${esc(globalSummaryText)}</span>`,
+    statusBadgeHtml,
+    '  </div>',
+    '  <div class="resp-apply-acts">',
+    showRevertBtn
+      ? `    <button type="button" class="resp-act-btn is-ghost" data-action="resp-revert-draft" data-testid="resp-revert-draft-btn"${state.respSaving ? ' disabled' : ''}>${esc(t('respRevertDraftBtn'))}</button>`
+      : '',
+    showSaveSchemeBtn
+      ? `    <button type="button" class="resp-act-btn is-secondary" data-action="resp-save-scheme" data-testid="resp-save-scheme-btn"${state.respSaving ? ' disabled' : ''}>${esc(t('respSaveSchemeBtn'))}</button>`
+      : '',
+    showSaveAsBtn
+      ? `    <button type="button" class="resp-act-btn is-secondary" data-action="resp-new-template" data-testid="resp-save-as-scheme-btn"${state.respSaving ? ' disabled' : ''}>${esc(t('schemeSaveCurrentBtn'))}</button>`
+      : '',
+    `    <button type="button" class="resp-act-btn${wb.isDifferentFromGlobal ? ' is-primary' : ' is-synced'}" data-action="resp-apply-global" data-testid="resp-apply-global-btn"${state.respSaving || !wb.isDifferentFromGlobal ? ' disabled' : ''}>${esc(wb.isDifferentFromGlobal ? t('respApplyGlobalBtn') : t('respAppliedGlobalBtn'))}</button>`,
+    '  </div>',
     '</div>',
   ].filter(Boolean).join('\n');
 
@@ -731,9 +911,10 @@ export function renderRolesPane(state: AppState, t: Translator): string {
     '<section class="pane-sec" data-testid="roles-pane">',
     '  <div class="sec-head-row">',
     `    <h2>${esc(t('laneRoleTitle'))}</h2>`,
-    `    <button type="button" class="btn-xs" data-action="resp-new-template" data-testid="resp-new-template-btn" aria-expanded="${Boolean(state.respTemplateCreating)}"${state.respSaving ? ' disabled' : ''}>${esc(t('schemeAddBtn'))}</button>`,
+    `    <button type="button" class="resp-act-btn is-secondary resp-new-btn" data-action="resp-new-template" data-testid="resp-new-template-btn" aria-expanded="${Boolean(state.respTemplateCreating)}"${state.respSaving ? ' disabled' : ''}>${esc(t('schemeAddBtn'))}</button>`,
     '  </div>',
     schemeSwitcherHtml,
+    applyBarHtml,
     priorityBarHtml,
     '  <div class="lane-board" data-testid="resp-rules-list">',
     // 1. Main Assistant

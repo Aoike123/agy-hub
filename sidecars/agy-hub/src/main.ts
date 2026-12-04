@@ -91,10 +91,13 @@ import { readQuotaGuard, resumeQuotaGuard, syncPoolQuotaGuard, syncQuotaGuard, t
 import { clearScopeBinding, listAvailableScopeTemplates, loadScopesStore, saveScopeBinding } from '../../../dist/core/scopes.js';
 import {
   applyResponsibilityPreset,
+  buildBuiltinPresetsMap,
   compileAgentsRoutingBlock,
   loadResponsibilities,
+  saveCustomTemplates,
   saveResponsibilities,
   syncStoredRoutingPolicy,
+  type AvailableModelPool,
 } from '../../../dist/core/responsibilities.js';
 import { checkAllRuntimesStatus } from '../../../dist/core/runtime-updater.js';
 import {
@@ -111,9 +114,11 @@ import {
   type CodexLoginStatus,
   type ConfigPatch,
   type HistoryRecord,
+  type ResponsibilityConfig,
   type ResponsibilityPreset,
   type RuntimeInstallProgress,
   type RuntimeProgressMap,
+  type UsagePriority,
 } from '../../../dist/core/types.js';
 import {
   cancelRun,
@@ -319,6 +324,16 @@ function mergePayload(data: Record<string, unknown>, ctx?: { body?: unknown }): 
   return data || {};
 }
 
+function collectAvailableModelPool(dataDir: string): AvailableModelPool {
+  const catalog = readCodexModelsCatalog(getCodexModelsCachePath(process.env, dataDir));
+  const gateways = listMaskedGateways(dataDir).gateways || [];
+  return {
+    codexModels: catalog.map(m => m.slug),
+    dshGateways: gateways.filter(g => g.enabled && g.protocol !== 'native-oauth')
+      .map(g => ({ id: g.id, default_model: g.default_model, models: g.models || [] })),
+  };
+}
+
 export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof import('sidecar_sdk')) {
   const { Response, SidecarApp } = sdk ?? await import('sidecar_sdk');
   const app = new SidecarApp();
@@ -422,33 +437,43 @@ export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof im
   // --- Responsibilities API ---
   app.api('/api/scopes', () => {
     const dir = resolveDataDir();
-    return jsonResponse({ ok: true, scopes: loadScopesStore(dir), templates: listAvailableScopeTemplates(dir) });
+    return jsonResponse({ ok: true, scopes: loadScopesStore(dir), templates: listAvailableScopeTemplates(dir, collectAvailableModelPool(dir)) });
   }, 'GET');
 
   for (const action of ['bind', 'clear']) {
     app.api('/api/scopes/' + action, (data, ctx) => {
       try {
-        const { scope_type, key, template_id, codex_account_id, label } = mergePayload(data, ctx);
+        const { scope_type, key, template_id, codex_account_id, usage_priority, workspace_key, label } = mergePayload(data, ctx);
         if ((scope_type !== 'workspace' && scope_type !== 'session') || typeof key !== 'string' || !key.trim()) {
           throw new Error('Expected a workspace or session scope and a non-empty key.');
         }
         const dir = resolveDataDir();
         if (action === 'clear') return jsonResponse({ ok: true, scopes: clearScopeBinding(dir, { scope_type, key }) });
         if ((template_id != null && typeof template_id !== 'string') ||
+            (usage_priority != null && typeof usage_priority !== 'string') ||
+            (workspace_key !== undefined && typeof workspace_key !== 'string') ||
             (codex_account_id != null && typeof codex_account_id !== 'string') ||
             (label !== undefined && typeof label !== 'string')) throw new Error('Invalid scope binding fields.');
-        const scopes = saveScopeBinding(dir, { scope_type, key, template_id, codex_account_id, label });
-        return jsonResponse({ ok: true, scopes });
+        const pool = collectAvailableModelPool(dir);
+        const scopes = saveScopeBinding(dir, {
+          scope_type, key, template_id, codex_account_id, label, workspace_key, pool,
+          usage_priority: usage_priority as UsagePriority | '' | null | undefined,
+        });
+        return jsonResponse({ ok: true, scopes, templates: listAvailableScopeTemplates(dir, pool) });
       } catch (err) {
         return jsonResponse({ ok: false, error: 'invalid_scope', message: (err as Error).message }, 400);
       }
     }, 'POST');
   }
 
+  function responsibilityResponse(config: ResponsibilityConfig, pool: AvailableModelPool) {
+    return jsonResponse({ ok: true, config, compiled_preview: compileAgentsRoutingBlock(config), builtin_presets: buildBuiltinPresetsMap(pool) });
+  }
+
   app.api('/api/responsibilities', async () => {
     const dataDir = resolveDataDir();
     const config = loadResponsibilities(dataDir);
-    return jsonResponse({ ok: true, config, compiled_preview: compileAgentsRoutingBlock(config) });
+    return responsibilityResponse(config, collectAvailableModelPool(dataDir));
   }, 'GET');
 
   app.api('/api/responsibilities/preview', async () => {
@@ -457,13 +482,29 @@ export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof im
     return jsonResponse({ ok: true, compiled_preview: compileAgentsRoutingBlock(config) });
   }, 'GET');
 
+  app.api('/api/responsibilities/templates/save', async (data, ctx) => {
+    try {
+      const payload = mergePayload(data, ctx);
+      const templates = Array.isArray(ctx?.body) ? ctx.body : payload.custom_templates ?? payload;
+      const dataDir = resolveDataDir();
+      const saved = saveCustomTemplates(dataDir, templates);
+      patchCachedDoctor(dataDir, PLUGIN_ROOT, { responsibilities: saved });
+      return responsibilityResponse(saved, collectAvailableModelPool(dataDir));
+    } catch (err) {
+      return jsonResponse({ ok: false, error: 'invalid_responsibilities', message: (err as Error).message }, 400);
+    }
+  }, 'POST');
+
   app.api('/api/responsibilities/save', async (data, ctx) => {
     try {
       const payload = mergePayload(data, ctx);
       const dataDir = resolveDataDir();
-      const saved = saveResponsibilities(dataDir, PLUGIN_ROOT, payload.config ?? payload);
+      const config = payload.config ?? payload;
+      const saved = saveResponsibilities(dataDir, PLUGIN_ROOT, config && typeof config === 'object'
+        ? { ...config, preserve_templates: payload.preserve_templates === true }
+        : config);
       patchCachedDoctor(dataDir, PLUGIN_ROOT, { responsibilities: saved });
-      return jsonResponse({ ok: true, config: saved, compiled_preview: compileAgentsRoutingBlock(saved) });
+      return responsibilityResponse(saved, collectAvailableModelPool(dataDir));
     } catch (err) {
       return jsonResponse({ ok: false, error: 'invalid_responsibilities', message: (err as Error).message }, 400);
     }
@@ -477,20 +518,10 @@ export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof im
         return jsonResponse({ ok: false, error: 'invalid_preset', message: `Unsupported preset: ${preset}` }, 400);
       }
       const dataDir = resolveDataDir();
-      const codexCatalog = readCodexModelsCatalog(getCodexModelsCachePath(process.env, dataDir));
-      const gwList = listMaskedGateways(dataDir).gateways || [];
-      const saved = applyResponsibilityPreset(dataDir, PLUGIN_ROOT, preset, {
-        codexModels: codexCatalog.map((m) => m.slug),
-        dshGateways: gwList
-          .filter((g) => g.enabled && g.protocol !== 'native-oauth')
-          .map((g) => ({
-            id: g.id,
-            default_model: g.default_model,
-            models: g.models || [],
-          })),
-      });
+      const pool = collectAvailableModelPool(dataDir);
+      const saved = applyResponsibilityPreset(dataDir, PLUGIN_ROOT, preset, pool);
       patchCachedDoctor(dataDir, PLUGIN_ROOT, { responsibilities: saved });
-      return jsonResponse({ ok: true, config: saved, compiled_preview: compileAgentsRoutingBlock(saved) });
+      return responsibilityResponse(saved, pool);
     } catch (err) {
       return jsonResponse({ ok: false, error: 'failed', message: (err as Error).message }, 400);
     }

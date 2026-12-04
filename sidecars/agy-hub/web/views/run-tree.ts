@@ -9,7 +9,6 @@ import {
 } from '../i18n.js';
 import {
   CHECK_SVG,
-  CHEV_DOWN_SVG,
   CHEV_SVG,
   CROSS_SVG,
   FOLDER_SVG,
@@ -24,12 +23,15 @@ import {
 } from '../scope.js';
 import type {
   AppState,
+  BuiltinPresetId,
   Lang,
+  ResponsibilityRule,
   RunStatus,
   ScopeBinding,
   ScopeTemplateOption,
   ScopeType,
   SessionTreeNode,
+  UsagePriority,
 } from '../types.js';
 
 const UNLINKED_GROUP_KEY = '__unlinked__';
@@ -488,6 +490,67 @@ function resolveCanonicalWorkspaceKey(
   return firstWs ? normalizeWorkspacePath(firstWs) : '';
 }
 
+function hasEnabledRuleForScopePriority(rules: ResponsibilityRule[], priority: UsagePriority): boolean {
+  if (priority === 'matrix') return true;
+  if (priority === 'antigravity') return rules.some((r) => r.enabled && r.owner === 'antigravity');
+  if (priority === 'codex') return rules.some((r) => r.enabled && r.owner === 'subagent' && r.backend === 'codex');
+  if (priority === 'dsh') return rules.some((r) => r.enabled && r.owner === 'subagent' && r.backend === 'dsh');
+  return true;
+}
+
+function isKnownTemplateId(
+  templateId: string,
+  templates: ScopeTemplateOption[],
+  state: AppState,
+): boolean {
+  if (!templateId) return false;
+  if (templates.some((item) => item.id === templateId)) return true;
+  if (state.respBuiltinPresets?.[templateId as BuiltinPresetId]) return true;
+  if (state.responsibilities?.custom_templates?.some((tpl) => tpl.id === templateId)) return true;
+  return false;
+}
+
+function resolveSupportedPrioritiesForTemplate(
+  templateId: string,
+  templates: ScopeTemplateOption[],
+  state: AppState,
+): UsagePriority[] {
+  const allPriorities: UsagePriority[] = ['matrix', 'antigravity', 'codex', 'dsh'];
+  if (templateId) {
+    const hit = templates.find((item) => item.id === templateId);
+    if (hit?.supported_priorities && hit.supported_priorities.length > 0) {
+      return hit.supported_priorities;
+    }
+    const builtinRules = state.respBuiltinPresets?.[templateId as BuiltinPresetId];
+    if (builtinRules) {
+      return allPriorities.filter((p) => hasEnabledRuleForScopePriority(builtinRules, p));
+    }
+    const custom = state.responsibilities?.custom_templates?.find((tpl) => tpl.id === templateId);
+    if (custom) {
+      return allPriorities.filter((p) => hasEnabledRuleForScopePriority(custom.rules, p));
+    }
+  }
+  const globalRules = state.responsibilities?.rules;
+  if (globalRules && globalRules.length > 0) {
+    return allPriorities.filter((p) => hasEnabledRuleForScopePriority(globalRules, p));
+  }
+  return allPriorities;
+}
+
+function formatPriorityLabel(priority: UsagePriority, t: Translator): string {
+  if (priority === 'antigravity') return t('usagePriorityAgy');
+  if (priority === 'codex') return t('usagePriorityCodex');
+  if (priority === 'dsh') return t('usagePriorityDsh');
+  return t('usagePriorityMatrix');
+}
+
+function priorityDotClass(priority: UsagePriority): string {
+  if (priority === 'antigravity') return 'is-agy';
+  if (priority === 'codex') return 'is-codex';
+  if (priority === 'dsh') return 'is-dsh';
+  return '';
+}
+
 function renderScopeBindControl(opts: {
   scopeType: ScopeType;
   scopeKey: string;
@@ -510,40 +573,115 @@ function renderScopeBindControl(opts: {
     ? findMatchingWorkspaceBinding(workspaceKey, scopes?.workspaces)
     : null;
 
-  const inheritedTplName = scopeType === 'session' && wsMatch?.binding.template_id
-    ? resolveTemplateLabel(wsMatch.binding.template_id, templates, t)
+  const globalResp = state.responsibilities;
+  const hasValidWsTpl = scopeType === 'session'
+    && Boolean(wsMatch?.binding.template_id)
+    && isKnownTemplateId(wsMatch!.binding.template_id!, templates, state);
+  const parentTplSource = hasValidWsTpl ? t('scopeWorkspaceLabel') : t('scopeGlobalLabel');
+  const inheritedTplName = hasValidWsTpl
+    ? resolveTemplateLabel(wsMatch!.binding.template_id, templates, t)
     : resolveGlobalTemplateLabel(state, templates, t);
 
   const directTplId = direct?.template_id || '';
-  const isOverridden = Boolean(directTplId);
+  const isTplBound = Boolean(directTplId);
+  const validDirectTplId = directTplId && isKnownTemplateId(directTplId, templates, state) ? directTplId : '';
+  const effectiveRulesTemplateId = validDirectTplId || (hasValidWsTpl ? (wsMatch!.binding.template_id || '') : '');
   const directTplLabel = directTplId ? resolveTemplateLabel(directTplId, templates, t) : '';
-  const pillLabel = directTplLabel || t('scopeInheritLabel');
+  const tplPillLabel = directTplLabel || inheritedTplName;
+  const tplTip = isTplBound
+    ? t('scopeBoundTipTpl', directTplLabel)
+    : t('scopeInheritTipTpl', parentTplSource, inheritedTplName);
 
-  const isOpen = state.scopePopover?.anchorId === anchorId;
+  const supportedPriorities = resolveSupportedPrioritiesForTemplate(effectiveRulesTemplateId, templates, state);
+  const hasWsPri = scopeType === 'session' && Boolean(wsMatch?.binding.usage_priority);
+  const rawParentPriority: UsagePriority = hasWsPri
+    ? wsMatch!.binding.usage_priority!
+    : (globalResp?.usage_priority || 'matrix');
+  const parentPrioritySource = hasWsPri ? t('scopeWorkspaceLabel') : t('scopeGlobalLabel');
+  const parentPriority: UsagePriority = supportedPriorities.includes(rawParentPriority) ? rawParentPriority : 'matrix';
+  const parentPriorityLabel = formatPriorityLabel(parentPriority, t);
+
+  const rawDirectPriority = direct?.usage_priority;
+  const isPriBound = Boolean(rawDirectPriority);
+  const effectivePriority: UsagePriority = rawDirectPriority
+    ? (supportedPriorities.includes(rawDirectPriority) ? rawDirectPriority : 'matrix')
+    : parentPriority;
+  const priPillLabel = formatPriorityLabel(effectivePriority, t);
+  const priDot = isPriBound ? priorityDotClass(effectivePriority) : '';
+  const priTip = isPriBound
+    ? t('scopeBoundTipPriority', priPillLabel)
+    : t('scopeInheritTipPriority', parentPrioritySource, priPillLabel);
+
+  const tplAnchorId = `${anchorId}:tpl`;
+  const priAnchorId = `${anchorId}:pri`;
+  const isTplOpen = state.scopePopover?.anchorId === tplAnchorId
+    || (state.scopePopover?.anchorId === anchorId && (state.scopePopover?.kind ?? 'template') === 'template');
+  const isPriOpen = state.scopePopover?.anchorId === priAnchorId && state.scopePopover?.kind === 'priority';
   const isBusy = state.scopeSavingKey === `${scopeType}:${scopeKey}`;
   const scopeRoleLbl = scopeType === 'workspace' ? t('scopeWorkspaceLabel') : t('scopeSessionLabel');
 
-  const popoverHtml = isOpen
+  const tplPopoverHtml = isTplOpen
     ? [
-        `<div class="hub-popover-menu is-right scope-popover" data-testid="scope-popover">`,
+        '<div class="hub-popover-menu is-right scope-popover" data-testid="scope-popover">',
         `  <div class="scope-popover-head"><span class="scope-popover-kind">${esc(scopeRoleLbl)}</span><span class="ellipsis">${esc(title)}</span></div>`,
         `  <div class="hub-menu-subgroup">${esc(t('scopeTplSection'))}</div>`,
-        `  <button type="button" class="hub-menu-item${!directTplId ? ' is-selected' : ''}" data-action="scope-bind-template" data-scope-type="${scopeType}" data-scope-key="${esc(scopeKey)}" data-scope-label="${esc(title)}" data-template-id=""${isBusy ? ' disabled' : ''}>${esc(t('scopeRestoreInherit', inheritedTplName))}</button>`,
+        `  <button type="button" class="hub-menu-item${!directTplId ? ' is-selected' : ''}" data-action="scope-bind-template" data-scope-type="${scopeType}" data-scope-key="${esc(scopeKey)}" data-scope-label="${esc(title)}" data-scope-workspace-key="${esc(workspaceKey || '')}" data-template-id=""${isBusy ? ' disabled' : ''}>${esc(t('scopeRestoreInherit', inheritedTplName))}</button>`,
         ...templates.map((tpl) => {
           const tplLabel = resolveTemplateLabel(tpl.id, templates, t);
-          return `<button type="button" class="hub-menu-item${directTplId === tpl.id ? ' is-selected' : ''}" data-action="scope-bind-template" data-scope-type="${scopeType}" data-scope-key="${esc(scopeKey)}" data-scope-label="${esc(title)}" data-template-id="${esc(tpl.id)}"${isBusy ? ' disabled' : ''}>${esc(tplLabel)}</button>`;
+          return `<button type="button" class="hub-menu-item${directTplId === tpl.id ? ' is-selected' : ''}" data-action="scope-bind-template" data-scope-type="${scopeType}" data-scope-key="${esc(scopeKey)}" data-scope-label="${esc(title)}" data-scope-workspace-key="${esc(workspaceKey || '')}" data-template-id="${esc(tpl.id)}"${isBusy ? ' disabled' : ''}>${esc(tplLabel)}</button>`;
         }),
         '</div>',
       ].join('\n')
     : '';
 
+  const resetCreditCount = state.quota?.reset_credits?.available_count ?? 0;
+  const priorityOptions: Array<{ id: UsagePriority; label: string; desc: string }> = [
+    { id: 'matrix', label: t('usagePriorityMatrix'), desc: t('usagePriorityDescMatrix') },
+    { id: 'antigravity', label: t('usagePriorityAgy'), desc: t('usagePriorityDescAgy') },
+    { id: 'codex', label: t('usagePriorityCodex'), desc: t('usagePriorityDescCodex') },
+    { id: 'dsh', label: t('usagePriorityDsh'), desc: t('usagePriorityDescDsh') },
+  ];
+
+  const priPopoverHtml = isPriOpen
+    ? [
+        '<div class="hub-popover-menu is-right scope-popover scope-pri-popover" data-testid="scope-priority-popover">',
+        '  <div class="scope-popover-head">',
+        `    <span class="scope-popover-kind">${esc(scopeRoleLbl)}</span>`,
+        `    <span class="ellipsis">${esc(title)}</span>`,
+        resetCreditCount > 0 ? `    <span class="pill-mini is-ok">${esc(t('usagePriorityResetHint'))} ×${resetCreditCount}</span>` : '',
+        '  </div>',
+        `  <div class="hub-menu-subgroup">${esc(t('scopePrioritySection'))}</div>`,
+        `  <button type="button" class="hub-menu-item${!isPriBound ? ' is-selected' : ''}" data-action="scope-bind-priority" data-scope-type="${scopeType}" data-scope-key="${esc(scopeKey)}" data-scope-label="${esc(title)}" data-scope-workspace-key="${esc(workspaceKey || '')}" data-priority=""${isBusy ? ' disabled' : ''}>${esc(t('scopeRestoreInherit', parentPriorityLabel))}</button>`,
+        ...priorityOptions.map((opt) => {
+          const supported = supportedPriorities.includes(opt.id);
+          const selected = isPriBound && rawDirectPriority === opt.id;
+          const dotCls = priorityDotClass(opt.id);
+          return [
+            `<button type="button" class="hub-menu-item scope-pri-item${selected ? ' is-selected' : ''}${!supported ? ' is-disabled' : ''}" data-action="scope-bind-priority" data-scope-type="${scopeType}" data-scope-key="${esc(scopeKey)}" data-scope-label="${esc(title)}" data-scope-workspace-key="${esc(workspaceKey || '')}" data-priority="${opt.id}"${!supported ? ` title="${esc(t('usagePriorityNeedRule'))}" aria-disabled="true" disabled` : (isBusy ? ' disabled' : '')}>`,
+            `  <span class="hub-menu-item-title scope-pri-title">${dotCls ? `<span class="conc-dot ${dotCls}" aria-hidden="true"></span>` : ''}<span>${esc(opt.label)}</span></span>`,
+            `  <span class="hub-menu-item-desc">${esc(!supported ? t('usagePriorityNeedRule') : opt.desc)}</span>`,
+            '</button>',
+          ].join('\n');
+        }),
+        '</div>',
+      ].filter(Boolean).join('\n')
+    : '';
+
   return [
-    '<div class="hub-popover-wrap scope-bind-wrap">',
-    `  <button type="button" class="scope-bind-btn${isOverridden ? ' is-bound' : ' is-inherited'}" data-action="open-scope-popover" data-scope-type="${scopeType}" data-scope-key="${esc(scopeKey)}" data-scope-title="${esc(title)}" data-scope-anchor="${esc(anchorId)}" data-scope-workspace-key="${esc(workspaceKey || '')}" data-testid="scope-bind-${esc(anchorId)}" aria-expanded="${isOpen}" title="${esc(t('scopeBindBtnAria'))}">`,
-    `    <span class="ellipsis">${esc(pillLabel)}</span>`,
-    `    ${CHEV_DOWN_SVG}`,
-    '  </button>',
-    popoverHtml,
+    '<div class="scope-bind-group">',
+    '  <div class="hub-popover-wrap scope-bind-wrap">',
+    `    <button type="button" class="scope-bind-btn is-tpl${isTplBound ? ' is-bound' : ' is-inherited'}" data-action="open-scope-popover" data-scope-kind="template" data-scope-type="${scopeType}" data-scope-key="${esc(scopeKey)}" data-scope-title="${esc(title)}" data-scope-anchor="${esc(tplAnchorId)}" data-scope-workspace-key="${esc(workspaceKey || '')}" data-testid="scope-bind-${esc(anchorId)}" aria-label="${esc(t('scopeTplAria'))}: ${esc(tplPillLabel)}" aria-expanded="${isTplOpen}" title="${esc(tplTip)}">`,
+    `      <span class="ellipsis">${esc(tplPillLabel)}</span>`,
+    '    </button>',
+    tplPopoverHtml,
+    '  </div>',
+    '  <div class="hub-popover-wrap scope-bind-wrap">',
+    `    <button type="button" class="scope-bind-btn is-pri${isPriBound ? ' is-bound' : ' is-inherited'}" data-action="open-scope-popover" data-scope-kind="priority" data-scope-type="${scopeType}" data-scope-key="${esc(scopeKey)}" data-scope-title="${esc(title)}" data-scope-anchor="${esc(priAnchorId)}" data-scope-workspace-key="${esc(workspaceKey || '')}" data-testid="scope-priority-${esc(anchorId)}" aria-label="${esc(t('scopePriorityAria'))}: ${esc(priPillLabel)}" aria-expanded="${isPriOpen}" title="${esc(priTip)}">`,
+    priDot ? `      <span class="conc-dot ${priDot}" aria-hidden="true"></span>` : '',
+    `      <span class="ellipsis">${esc(priPillLabel)}</span>`,
+    '    </button>',
+    priPopoverHtml,
+    '  </div>',
     '</div>',
   ].filter(Boolean).join('\n');
 }

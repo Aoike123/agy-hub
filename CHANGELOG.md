@@ -4,6 +4,12 @@
 
 ---
 
+## [v1.2.4] - 2026-12-04
+
+- **会话/项目行双胶囊作用域控制（分工方案 + 优先引擎正交继承）**：在 `scopes.ts` 与 `run-tree.ts` 将分工方案（`template_id`）与优先引擎（`usage_priority`）拆分为两条正交三层继承链（`本对话 → 本项目 → 全局`），去掉胶囊下拉小箭头并统一 `--sans` / `12px` / `500` 字体样式（虚线浅灰表示继承、实线高亮+引擎色点表示覆盖）；严格保留 `hasEnabledRuleForPriority` 分组规则守卫，切换方案或读取生效上下文时自动校验与安全回退不兼容的优先级，仅覆盖优先引擎也触发单次 Hook 注入与恢复。
+- **「分工配置」升级为纯配置工作台与显式应用**：在 `responsibilities.ts` 与 `app.ts` 拆分正在查看/编辑的本地草稿与当前全局生效路由（切方案、增删改/开关/拖拽规则及切换算力优先级均不再立即改写全局与 `AGENTS.md`）；新增 `POST /api/responsibilities/templates/save` 独立保存自定义方案，以方案胶囊绿点/黄点与统一胶囊风格状态动作条展示「当前全局状态」，并提供「还原」「保存方案 / 存为方案」与显式「应用到全局」。
+- **并发快照合并与同步失败回滚保护**：在核心 `saveResponsibilities` 与 `applyResponsibilityPreset` 的同一文件锁内支持 `preserve_templates` 合并，防止跨窗口/并发操作覆盖模板改动或复活已删除方案；若 `rules/AGENTS.md` 同步失败或受管标记无效则自动回滚 `responsibilities.json` 并报错，确保配置与规则文件严格一致。
+
 ## [v1.2.3] - 2026-12-04
 
 - **修复更新进度条回退并移除原始计数后缀**：在 `runtimes.ts` 与 `updater.ts` 维护单调递增 `maxPct`（多源回退重装与无 `Content-Length` 流式下载不再回跳百分比），在前端 `applyRuntimeProgressPayload` 与 `pollUpdateProgressOnce` 增加 `updated_at` 防乱序与 `Math.max` 单调保护；移除 `正在下载安装…` 旁令人困惑的 `(2)` / `(8)` 原始请求次数。

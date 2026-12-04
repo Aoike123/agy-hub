@@ -131,6 +131,7 @@ export type ScopeType = 'workspace' | 'session';
 
 export interface ScopeBinding {
   template_id?: string;
+  usage_priority?: UsagePriority;
   codex_account_id?: string;
   label?: string;
   updated_at: string;
@@ -149,6 +150,7 @@ export interface ScopeTemplateOption {
   kind: 'builtin' | 'custom';
   description?: string;
   usage_priority?: UsagePriority;
+  supported_priorities?: UsagePriority[];
 }
 
 export interface ResolvedScope {
@@ -156,6 +158,8 @@ export interface ResolvedScope {
   template_source: ScopeType | 'global';
   template_id: string;
   template_name: string;
+  usage_priority_source: ScopeType | 'global';
+  usage_priority: UsagePriority;
   codex_account_source: ScopeType | 'global';
   codex_account_id: string;
   matched_workspace_key: string;

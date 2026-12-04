@@ -271,6 +271,52 @@ test('custom responsibility templates persist across saves, edits, and preset sw
   assert.equal(loadResponsibilities(dir).custom_templates[0].rules.some((r) => r.id === 'extra-dsh'), true);
 });
 
+test('global apply preserves template changes made after the client snapshot', async (t) => {
+  const { buildPresetConfig, loadResponsibilities, saveCustomTemplates, saveResponsibilities } = await import('../dist/core/responsibilities.js');
+  const dir = fixture(t);
+  const base = buildPresetConfig('balanced');
+  const active = { id: 'active', name: 'Original', rules: base.rules };
+  const snapshot = saveResponsibilities(dir, dir, { ...base, custom_templates: [active], active_template_id: active.id });
+  const added = { id: 'added', name: 'Added elsewhere', rules: base.rules };
+  const concurrent = saveCustomTemplates(dir, [{ ...active, name: 'Renamed elsewhere' }, added]);
+  const edit = { ...snapshot, preserve_templates: true, usage_priority: 'codex', fallback_owner: 'subagent', rules: buildPresetConfig('flagship').rules };
+  const applied = saveResponsibilities(dir, dir, edit);
+  assert.deepEqual(applied.custom_templates, [
+    { ...concurrent.custom_templates[0], usage_priority: edit.usage_priority, fallback_owner: edit.fallback_owner, rules: edit.rules, updated_at: applied.updated_at },
+    concurrent.custom_templates[1],
+  ]);
+
+  saveCustomTemplates(dir, [added]);
+  saveResponsibilities(dir, dir, edit);
+  const saved = loadResponsibilities(dir);
+  assert.deepEqual(saved.custom_templates, [concurrent.custom_templates[1]]);
+  assert.equal(saved.active_template_id, undefined);
+  assert.equal(saved.preset, 'custom');
+});
+
+test('global save and preset roll back when the managed routing markers are missing', async (t) => {
+  const { applyResponsibilityPreset, buildPresetConfig, saveResponsibilities } = await import('../dist/core/responsibilities.js');
+  const dir = fixture(t);
+  const path = join(dir, 'responsibilities.json');
+  const agents = join(dir, 'rules', 'AGENTS.md');
+  mkdirSync(join(dir, 'rules'));
+  const unmanaged = '# User rules\n';
+  writeFileSync(agents, unmanaged);
+  const previous = JSON.stringify(buildPresetConfig('flagship')) + '\r\n';
+  const error = { message: 'Failed to sync rules/AGENTS.md: managed responsibilities markers missing or invalid.' };
+  for (const original of [null, previous]) {
+    if (original !== null) writeFileSync(path, original);
+    for (const apply of [
+      () => saveResponsibilities(dir, dir, buildPresetConfig('budget')),
+      () => applyResponsibilityPreset(dir, dir, 'balanced'),
+    ]) {
+      assert.throws(apply, error);
+      assert.equal(existsSync(path) ? readFileSync(path, 'utf8') : null, original);
+      assert.equal(readFileSync(agents, 'utf8'), unmanaged);
+    }
+  }
+});
+
 const minute = 60_000;
 const week = 10080 * minute;
 
