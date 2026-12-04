@@ -509,4 +509,6 @@ test('compileAgentsRoutingBlock avoids duplicate name: name cells and preserves 
   assert.ok(compiled.includes('| `same-desc` | 非视觉逻辑实现 (局部检查) |'));
   assert.ok(!compiled.includes('非视觉逻辑实现: 非视觉逻辑实现'));
   assert.ok(compiled.includes('| `distinct-desc` | 非视觉逻辑: 所有非界面视觉的功能代码与数据处理 |'));
+  assert.match(compiled, /MUST be dispatched via `delegate_start`/);
+  assert.match(compiled, /STOP immediately and report the blocker to the user—NEVER silently fall back to local edits/);
 });

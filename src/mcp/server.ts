@@ -201,7 +201,7 @@ export function createAgyHubMcpServer(options?: {
         return {
           success: false, status: 'error', error_code: 'stale_mcp', retryable: false,
           error: `Running MCP v${bootVersion} differs from installed v${diskVersion}.`,
-          recovery_hint: 'Wait for active runs to finish, then reload the Agy Hub MCP connection before starting new tasks.',
+          recovery_hint: 'Wait for active runs to finish, then reload the Agy Hub MCP connection before starting new tasks. Stop and report this blocker to the user; do not fall back to local edits without explicit user approval.',
         };
       }
       const result = background ? await startRunBackground(parsed.request) : await executeRun(parsed.request, { signal });

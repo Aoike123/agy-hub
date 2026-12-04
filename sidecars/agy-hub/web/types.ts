@@ -565,6 +565,9 @@ export interface DshProviderDraft {
   name: string;
   protocol: GatewayProtocol;
   base_url: string;
+  auth_type?: GatewayAuthType;
+  secret_ref?: string;
+  extra_headers?: Record<string, string>;
   api_key: string;
   secret_masked?: string;
   has_secret?: boolean;

@@ -1547,11 +1547,14 @@ async function boot(): Promise<void> {
     draft.probe_error = '';
     render(true);
     try {
+      const trimmedKey = draft.api_key.trim();
       const res = await probeGatewayApi({
         id: draft.isNew ? undefined : draft.id,
         protocol: draft.protocol,
         base_url: baseUrl,
-        api_key: draft.api_key.trim() || undefined,
+        ...(!draft.isNew && draft.auth_type ? { auth_type: trimmedKey ? 'secret' : draft.auth_type } : {}),
+        ...(!draft.isNew && !trimmedKey && draft.secret_ref ? { secret_ref: draft.secret_ref } : {}),
+        ...(trimmedKey ? { api_key: trimmedKey } : {}),
       });
       if (state.dshProviderDraft !== draft) return;
       draft.probe_ok = Boolean(res?.ok);
@@ -3982,6 +3985,9 @@ async function boot(): Promise<void> {
           name: tpl.default_name,
           protocol: tpl.protocol,
           base_url: tpl.base_url,
+          auth_type: 'secret',
+          secret_ref: '',
+          extra_headers: {},
           api_key: '',
           discovered_models: [],
           selected_models: [],
@@ -4019,8 +4025,13 @@ async function boot(): Promise<void> {
             id: gw.id,
             template,
             name: gw.name,
-            protocol: gw.protocol === 'anthropic-messages' ? 'anthropic-messages' : 'openai-completions',
+            protocol: gw.protocol === 'anthropic-messages' || gw.protocol === 'openai-responses'
+              ? gw.protocol
+              : 'openai-completions',
             base_url: gw.base_url,
+            auth_type: gw.auth_type,
+            secret_ref: gw.secret_ref,
+            extra_headers: gw.extra_headers ? { ...gw.extra_headers } : {},
             api_key: '',
             secret_masked: gw.secret_masked,
             has_secret: gw.has_secret,
@@ -4529,18 +4540,30 @@ async function boot(): Promise<void> {
         const models = draft.selected_models.length > 0
           ? draft.selected_models
           : (pendingManual ? [pendingManual] : (draft.discovered_models.length > 0 ? [draft.discovered_models[0]] : []));
+        const trimmedKey = draft.api_key.trim();
+        const authType = trimmedKey
+          ? ('secret' as const)
+          : (!draft.isNew && draft.auth_type ? draft.auth_type : ('secret' as const));
+        const secretRef = draft.isNew
+          ? `gw:${id}`
+          : (trimmedKey
+              ? (draft.auth_type === 'secret' && draft.secret_ref ? draft.secret_ref : `gw:${id}`)
+              : (draft.secret_ref || `gw:${id}`));
         const payload = {
           id,
           name,
           protocol: draft.protocol,
           base_url: baseUrl,
-          auth_type: 'secret' as const,
-          secret_ref: id,
+          auth_type: authType,
+          secret_ref: secretRef,
           default_model: models[0] || '',
           models,
+          ...(draft.extra_headers && Object.keys(draft.extra_headers).length > 0
+            ? { extra_headers: draft.extra_headers }
+            : {}),
           preferred_backend: 'dsh' as const,
-          enabled: true,
-          ...(draft.api_key.trim() ? { api_key: draft.api_key.trim() } : {}),
+          enabled: draft.isNew ? true : draft.enabled,
+          ...(trimmedKey ? { api_key: trimmedKey } : {}),
         };
         state.gatewayNote = t('dshSavingBtn');
         state.gatewayNoteErr = false;

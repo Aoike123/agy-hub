@@ -374,3 +374,91 @@ test('sidecar API and Engines pane manage and render dsh_session_mode', async (t
   assert.equal(captured[0].dsh_session_mode, 'standard');
   assert.equal(captured[1].dsh_session_mode, undefined);
 });
+
+test('sidecar /api/gateways/probe migrates legacy secret_ref and edit-save without api_key retains gw:id secret', async (t) => {
+  const http = require('node:http');
+  const dir = tempDir(t);
+  setEnv(t, {
+    AGY_HUB_NO_SERVER: '1', AGY_HUB_DISABLE_UPSTREAM_CHECK: '1', AGY_HUB_NO_LIVE_QUOTA: '1',
+    AGY_HUB_PLUGIN_ROOT: dir, AGY_HUB_DATA_DIR: dir, DSH_HOME: join(dir, 'dsh'),
+  });
+  let receivedAuth = '';
+  const server = http.createServer((req, res) => {
+    receivedAuth = String(req.headers.authorization || '');
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ data: [{ id: 'deepseek-v4.1-flash' }] }));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const addr = server.address();
+  const baseUrl = `http://127.0.0.1:${addr.port}/v1`;
+
+  // Seed legacy unmigrated store (secret_ref === id) directly on disk
+  writeFileSync(join(dir, 'gateways.json'), JSON.stringify({
+    schema_version: 1,
+    default_gateway_id: 'workbuddy-abcd',
+    gateways: [
+      {
+        id: 'workbuddy-abcd',
+        name: 'Workbuddy',
+        protocol: 'openai-completions',
+        base_url: baseUrl,
+        auth_type: 'secret',
+        secret_ref: 'workbuddy-abcd',
+        default_model: 'deepseek-v4.1-flash',
+        models: ['deepseek-v4.1-flash'],
+        preferred_backend: 'dsh',
+        enabled: true,
+      },
+    ],
+  }, null, 2));
+  writeFileSync(join(dir, 'secrets.json'), JSON.stringify({
+    'workbuddy-abcd': 'wbk_testSecretPgxg',
+  }, null, 2));
+
+  const { startSidecarApp } = await import('../sidecars/agy-hub/dist/main.js');
+  const routes = new Map();
+  let app;
+  class SidecarApp {
+    constructor() { app = this; }
+    api(path, handler) { routes.set(path, handler); }
+    page() {}
+    async run() {}
+    async close() {}
+  }
+  class Response {
+    constructor(body, { status }) { this.body = JSON.parse(body); this.status = status; }
+  }
+  await startSidecarApp(undefined, { SidecarApp, Response });
+  t.after(() => app.close());
+
+  async function post(endpoint, body) {
+    const response = await routes.get('/api/gateways/' + endpoint)({}, { body });
+    assert.equal(response.status, 200, JSON.stringify(response.body));
+    return response.body;
+  }
+
+  const probed = await post('probe', {
+    id: 'workbuddy-abcd',
+    protocol: 'openai-completions',
+    base_url: baseUrl,
+  });
+  assert.equal(probed.ok, true);
+  assert.deepEqual(probed.models, ['deepseek-v4.1-flash']);
+  assert.equal(receivedAuth, 'Bearer wbk_testSecretPgxg');
+
+  const migratedSecrets = JSON.parse(readFileSync(join(dir, 'secrets.json'), 'utf8'));
+  assert.equal(migratedSecrets['gw:workbuddy-abcd'], 'wbk_testSecretPgxg');
+  assert.equal(Object.hasOwn(migratedSecrets, 'workbuddy-abcd'), false);
+
+  const edited = await post('save', {
+    id: 'workbuddy-abcd',
+    name: 'Workbuddy Updated',
+    protocol: 'openai-completions',
+    base_url: baseUrl,
+    models: ['deepseek-v4.1-flash'],
+  });
+  assert.equal(edited.saved.has_secret, true);
+  assert.equal(edited.saved.secret_masked, 'wbk_****Pgxg');
+  assert.equal(edited.saved.secret_ref, 'gw:workbuddy-abcd');
+});

@@ -90,7 +90,9 @@ test('MCP rejects incomplete tasks before recording them and refuses new work on
   fs.writeFileSync(manifest, '{"version":"1.0.1"}');
   const valid = { PROMPT: 'read sample.txt', cd: root };
   for (const name of ['delegate', 'delegate_start']) {
-    assert.equal((await call(name, valid)).structuredContent.error_code, 'stale_mcp');
+    const staleRes = await call(name, valid);
+    assert.equal(staleRes.structuredContent.error_code, 'stale_mcp');
+    assert.match(staleRes.structuredContent.recovery_hint, /do not fall back to local edits/i);
   }
   assert.equal(fs.existsSync(path.join(dataDir, 'history.jsonl')), false);
 });
@@ -361,4 +363,165 @@ test('dshAdapter prepares compact, standard, and ptc patches and formats new too
   }), state);
   assert.equal(subCall.events[0].title, 'Subagent');
   assert.equal(subCall.events[0].command, 'subagent standard');
+});
+
+test('probeGatewayEndpoint migrates legacy secret_ref === id to gw:id and write operations remain lock-safe', async t => {
+  const { saveGatewayProfile, deleteGatewayProfile, setDefaultGateway, probeGatewayEndpoint, resolveGatewaySecret } =
+    await import('../dist/core/gateways.js');
+  const dir = tempDir(t);
+
+  // Seed legacy unmigrated store (secret_ref === id) directly on disk
+  fs.writeFileSync(path.join(dir, 'gateways.json'), JSON.stringify({
+    schema_version: 1,
+    default_gateway_id: 'legacy-prov',
+    gateways: [
+      {
+        id: 'legacy-prov',
+        name: 'Legacy Prov',
+        protocol: 'openai-completions',
+        base_url: 'https://example.invalid/v1',
+        auth_type: 'secret',
+        secret_ref: 'legacy-prov',
+        default_model: 'model-a',
+        models: ['model-a'],
+        extra_headers: { 'x-tenant': 'stored' },
+        preferred_backend: 'dsh',
+        enabled: true,
+      },
+      {
+        id: 'shared-ref-prov',
+        name: 'Shared Ref Prov',
+        protocol: 'openai-completions',
+        base_url: 'https://example.invalid/v1',
+        auth_type: 'secret',
+        secret_ref: 'shared-pool',
+        default_model: 'model-b',
+        models: ['model-b'],
+        extra_headers: {},
+        preferred_backend: 'dsh',
+        enabled: true,
+      },
+      {
+        id: 'env-prov',
+        name: 'Env Prov',
+        protocol: 'anthropic-messages',
+        base_url: 'https://example.invalid',
+        auth_type: 'env',
+        secret_ref: 'AGY_TEST_ENV_KEY',
+        default_model: 'claude-test',
+        models: ['claude-test'],
+        extra_headers: {},
+        preferred_backend: 'dsh',
+        enabled: true,
+      },
+    ],
+  }, null, 2));
+  fs.writeFileSync(path.join(dir, 'secrets.json'), JSON.stringify({
+    'legacy-prov': 'sk-legacy-1234',
+    'shared-pool': 'sk-shared-5678',
+  }, null, 2));
+
+  const seenCalls = [];
+  const fetchFn = async (url, init) => {
+    seenCalls.push({ url, headers: init?.headers || {} });
+    return new Response(JSON.stringify({ data: [{ id: 'model-a' }] }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+
+  const legacyProbe = await probeGatewayEndpoint(dir, {
+    id: 'legacy-prov',
+    protocol: 'openai-completions',
+    base_url: 'https://example.invalid/v1',
+  }, { fetchFn });
+  assert.equal(legacyProbe.ok, true);
+  assert.deepEqual(legacyProbe.models, ['model-a']);
+  assert.equal(seenCalls[0].headers.Authorization, 'Bearer sk-legacy-1234');
+  assert.equal(seenCalls[0].headers['x-tenant'], 'stored');
+
+  // Verify on-disk migration to gw:<id> and cleanup of old key
+  const migratedStore = JSON.parse(fs.readFileSync(path.join(dir, 'gateways.json'), 'utf8'));
+  const migratedGw = migratedStore.gateways.find(g => g.id === 'legacy-prov');
+  assert.equal(migratedGw.secret_ref, 'gw:legacy-prov');
+  const migratedSecrets = JSON.parse(fs.readFileSync(path.join(dir, 'secrets.json'), 'utf8'));
+  assert.equal(migratedSecrets['gw:legacy-prov'], 'sk-legacy-1234');
+  assert.equal(Object.hasOwn(migratedSecrets, 'legacy-prov'), false);
+  assert.equal(migratedSecrets['shared-pool'], 'sk-shared-5678');
+
+  const envProbe = await probeGatewayEndpoint(dir, {
+    id: 'env-prov',
+    protocol: 'anthropic-messages',
+    base_url: 'https://example.invalid',
+  }, { fetchFn, env: { AGY_TEST_ENV_KEY: 'sk-env-9999' } });
+  assert.equal(envProbe.ok, true);
+  assert.equal(seenCalls[1].headers['x-api-key'], 'sk-env-9999');
+
+  const overrideProbe = await probeGatewayEndpoint(dir, {
+    id: 'env-prov',
+    protocol: 'anthropic-messages',
+    base_url: 'https://example.invalid',
+    api_key: 'sk-override-0000',
+  }, { fetchFn, env: { AGY_TEST_ENV_KEY: 'sk-env-9999' } });
+  assert.equal(overrideProbe.ok, true);
+  assert.equal(seenCalls[2].headers['x-api-key'], 'sk-override-0000');
+
+  const explicitMissingRefProbe = await probeGatewayEndpoint(dir, {
+    id: 'legacy-prov',
+    protocol: 'openai-completions',
+    base_url: 'https://example.invalid/v1',
+    secret_ref: 'nonexistent-ref',
+  }, { fetchFn });
+  assert.equal(explicitMissingRefProbe.ok, false);
+  assert.equal(explicitMissingRefProbe.error, 'API key is required before testing connectivity.');
+
+  // Editing without api_key or secret_ref preserves gw:<id> and custom shared refs
+  const editedStandard = saveGatewayProfile(dir, {
+    id: 'legacy-prov',
+    name: 'Legacy Prov Renamed',
+    protocol: 'openai-completions',
+    base_url: 'https://example.invalid/v1',
+  });
+  assert.equal(editedStandard.gateway.secret_ref, 'gw:legacy-prov');
+  assert.equal(editedStandard.gateway.has_secret, true);
+  assert.equal(resolveGatewaySecret(dir, editedStandard.gateway), 'sk-legacy-1234');
+
+  const editedShared = saveGatewayProfile(dir, {
+    id: 'shared-ref-prov',
+    name: 'Shared Ref Prov Renamed',
+    protocol: 'openai-completions',
+    base_url: 'https://example.invalid/v1',
+  });
+  assert.equal(editedShared.gateway.secret_ref, 'shared-pool');
+  assert.equal(resolveGatewaySecret(dir, editedShared.gateway), 'sk-shared-5678');
+
+  // Verify write operations work without lock deadlock on a fresh unmigrated legacy store
+  const lockDir = tempDir(t);
+  fs.writeFileSync(path.join(lockDir, 'gateways.json'), JSON.stringify({
+    schema_version: 1,
+    default_gateway_id: 'legacy-a',
+    gateways: [
+      { id: 'legacy-a', name: 'A', protocol: 'openai-completions', base_url: 'https://a.invalid/v1', auth_type: 'secret', secret_ref: 'legacy-a', enabled: true },
+      { id: 'legacy-b', name: 'B', protocol: 'openai-completions', base_url: 'https://b.invalid/v1', auth_type: 'secret', secret_ref: 'legacy-b', enabled: true },
+    ],
+  }));
+  fs.writeFileSync(path.join(lockDir, 'secrets.json'), JSON.stringify({
+    'legacy-a': 'sk-a',
+    'legacy-b': 'sk-b',
+  }));
+  const savedA = saveGatewayProfile(lockDir, {
+    id: 'legacy-a',
+    name: 'A Updated',
+    protocol: 'openai-completions',
+    base_url: 'https://a.invalid/v1',
+  });
+  assert.equal(savedA.gateway.secret_ref, 'gw:legacy-a');
+  assert.equal(resolveGatewaySecret(lockDir, savedA.gateway), 'sk-a');
+  const defaultRes = setDefaultGateway(lockDir, 'legacy-b');
+  assert.equal(defaultRes.default_gateway_id, 'legacy-b');
+  const afterDelete = deleteGatewayProfile(lockDir, 'legacy-a');
+  assert.equal(afterDelete.gateways.some(g => g.id === 'legacy-a'), false);
+  const lockSecrets = JSON.parse(fs.readFileSync(path.join(lockDir, 'secrets.json'), 'utf8'));
+  assert.equal(lockSecrets['gw:legacy-b'], 'sk-b');
+  assert.equal(Object.hasOwn(lockSecrets, 'legacy-b'), false);
 });

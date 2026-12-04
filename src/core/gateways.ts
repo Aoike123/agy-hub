@@ -164,7 +164,7 @@ function normalizeGatewayProfile(raw: unknown): GatewayProfile {
   };
 }
 
-export function loadGatewaysStore(dataDir: string): GatewaysStore {
+function readGatewaysStoreUnlocked(dataDir: string): GatewaysStore {
   const path = getGatewaysFilePath(dataDir);
   const raw = readJsonSafe<Record<string, unknown>>(path);
   if (!raw || !Array.isArray(raw.gateways) || raw.gateways.length === 0) {
@@ -195,6 +195,65 @@ export function loadGatewaysStore(dataDir: string): GatewaysStore {
     gateways,
     updated_at: typeof raw.updated_at === 'string' ? raw.updated_at : '',
   };
+}
+
+function needsSecretRefMigration(store: GatewaysStore): boolean {
+  return store.gateways.some((g) => g.auth_type === 'secret' && g.secret_ref === g.id);
+}
+
+// Must only be called while holding the gateways.json file lock.
+function migrateGatewaySecretRefsUnlocked(dataDir: string): GatewaysStore {
+  const store = readGatewaysStoreUnlocked(dataDir);
+  if (!needsSecretRefMigration(store)) {
+    return store;
+  }
+
+  const secrets = readSecretsMap(dataDir);
+  let secretsAdded = false;
+  const migratedOldRefs: string[] = [];
+
+  for (const g of store.gateways) {
+    if (g.auth_type !== 'secret' || g.secret_ref !== g.id) continue;
+    const oldRef = g.secret_ref;
+    const newRef = `gw:${g.id}`;
+    if (!secrets[newRef] && secrets[oldRef]) {
+      secrets[newRef] = secrets[oldRef];
+      secretsAdded = true;
+    }
+    g.secret_ref = newRef;
+    migratedOldRefs.push(oldRef);
+  }
+
+  // Write new secret keys before gateways.json so a crash never leaves a dangling ref.
+  if (secretsAdded) {
+    writeSecretsMap(dataDir, secrets);
+  }
+  store.updated_at = new Date().toISOString();
+  atomicWriteJson(getGatewaysFilePath(dataDir), store);
+
+  let secretsDeleted = false;
+  for (const oldRef of migratedOldRefs) {
+    const stillReferenced = store.gateways.some(
+      (g) => g.auth_type === 'secret' && g.secret_ref === oldRef,
+    );
+    if (!stillReferenced && Object.hasOwn(secrets, oldRef)) {
+      delete secrets[oldRef];
+      secretsDeleted = true;
+    }
+  }
+  if (secretsDeleted) {
+    writeSecretsMap(dataDir, secrets);
+  }
+
+  return store;
+}
+
+export function loadGatewaysStore(dataDir: string): GatewaysStore {
+  const store = readGatewaysStoreUnlocked(dataDir);
+  if (!needsSecretRefMigration(store)) {
+    return store;
+  }
+  return withFileLock(getGatewaysFilePath(dataDir), () => migrateGatewaySecretRefsUnlocked(dataDir));
 }
 
 export function maskGateway(
@@ -248,12 +307,21 @@ export function saveGatewayProfile(
 }
 
 function saveProfile(dataDir: string, input: Record<string, unknown>) {
-  const store = loadGatewaysStore(dataDir);
+  const store = migrateGatewaySecretRefsUnlocked(dataDir);
   const normalized = normalizeGatewayProfile(input);
+  if (normalized.auth_type === 'secret' && normalized.secret_ref === normalized.id) {
+    normalized.secret_ref = `gw:${normalized.id}`;
+  }
   const now = new Date().toISOString();
+  const secrets = readSecretsMap(dataDir);
   const idx = store.gateways.findIndex((g) => g.id === normalized.id);
   if (idx >= 0) {
-    normalized.created_at = store.gateways[idx].created_at || now;
+    const existing = store.gateways[idx];
+    const hasExplicitSecretRef = typeof input.secret_ref === 'string' && input.secret_ref.trim().length > 0;
+    if (!hasExplicitSecretRef && normalized.auth_type === existing.auth_type && existing.secret_ref) {
+      normalized.secret_ref = existing.secret_ref;
+    }
+    normalized.created_at = existing.created_at || now;
     normalized.updated_at = now;
     store.gateways[idx] = normalized;
   } else {
@@ -262,7 +330,6 @@ function saveProfile(dataDir: string, input: Record<string, unknown>) {
     store.gateways.push(normalized);
   }
 
-  const secrets = readSecretsMap(dataDir);
   if (typeof input.api_key === 'string' && input.api_key.trim()) {
     const ref = normalized.secret_ref || `gw:${normalized.id}`;
     normalized.secret_ref = ref;
@@ -275,7 +342,7 @@ function saveProfile(dataDir: string, input: Record<string, unknown>) {
   }
   store.updated_at = now;
   atomicWriteJson(getGatewaysFilePath(dataDir), store);
-  try { syncDshNativeProviders(dataDir); } catch { /* non-fatal */ }
+  try { syncDshNativeProvidersWithStore(dataDir, store); } catch { /* non-fatal */ }
   return { store, gateway: maskGateway(normalized, secrets) };
 }
 
@@ -288,7 +355,7 @@ function deleteProfile(dataDir: string, gatewayId: string): GatewaysStore {
   if (id === BUILTIN_CODEX_GATEWAY_ID) {
     throw new Error('Cannot delete built-in codex-native gateway');
   }
-  const store = loadGatewaysStore(dataDir);
+  const store = migrateGatewaySecretRefsUnlocked(dataDir);
   const removed = store.gateways.find((g) => g.id === id);
   if (!removed) {
     throw new Error(`Gateway not found: ${id}`);
@@ -308,7 +375,7 @@ function deleteProfile(dataDir: string, gatewayId: string): GatewaysStore {
       writeSecretsMap(dataDir, secrets);
     }
   }
-  try { syncDshNativeProviders(dataDir); } catch { /* non-fatal */ }
+  try { syncDshNativeProvidersWithStore(dataDir, store); } catch { /* non-fatal */ }
   return store;
 }
 
@@ -316,7 +383,14 @@ export function syncDshNativeProviders(
   dataDir: string,
   env: NodeJS.ProcessEnv = process.env,
 ): { dshHome: string; providersCount: number } {
-  const store = loadGatewaysStore(dataDir);
+  return syncDshNativeProvidersWithStore(dataDir, loadGatewaysStore(dataDir), env);
+}
+
+function syncDshNativeProvidersWithStore(
+  dataDir: string,
+  store: GatewaysStore,
+  env: NodeJS.ProcessEnv = process.env,
+): { dshHome: string; providersCount: number } {
   const secrets = readSecretsMap(dataDir);
   const dshHome = resolveDshHome(env, dataDir);
   mkdirSync(dshHome, { recursive: true });
@@ -393,7 +467,7 @@ export function setDefaultGateway(dataDir: string, gatewayId: string): GatewaysS
   const id = assertSafeId(gatewayId, 'gateway id');
   const path = getGatewaysFilePath(dataDir);
   return withFileLock(path, () => {
-    const store = loadGatewaysStore(dataDir);
+    const store = migrateGatewaySecretRefsUnlocked(dataDir);
     if (!store.gateways.some((g) => g.id === id && g.enabled)) {
       throw new Error(`Gateway not found or disabled: ${id}`);
     }
@@ -612,16 +686,20 @@ export async function probeGatewayEndpoint(
     };
   }
 
-  const authType = (input.auth_type || 'secret') as GatewayAuthType;
+  const storedGateway = input.id
+    ? loadGatewaysStore(dataDir).gateways.find((g) => g.id === input.id)
+    : undefined;
+  const authType = (input.auth_type || storedGateway?.auth_type || 'secret') as GatewayAuthType;
   let secret = String(input.api_key || '').trim();
-  if (!secret && authType === 'env' && input.secret_ref) {
-    secret = String((options.env || process.env)[input.secret_ref] || '').trim();
+  const explicitSecretRef = String(input.secret_ref || '').trim();
+  const effectiveSecretRef = explicitSecretRef
+    || storedGateway?.secret_ref
+    || (authType === 'secret' && input.id ? `gw:${input.id}` : '');
+  if (!secret && authType === 'env' && effectiveSecretRef) {
+    secret = String((options.env || process.env)[effectiveSecretRef] || '').trim();
   }
-  if (!secret && authType === 'secret') {
-    const ref = String(input.secret_ref || (input.id ? `gw:${input.id}` : '')).trim();
-    if (ref) {
-      secret = String(readSecretsMap(dataDir)[ref] || '').trim();
-    }
+  if (!secret && authType === 'secret' && effectiveSecretRef) {
+    secret = String(readSecretsMap(dataDir)[effectiveSecretRef] || '').trim();
   }
 
   if (!secret) {
@@ -639,6 +717,7 @@ export async function probeGatewayEndpoint(
   const modelsUrl = base.endsWith('/v1') ? `${base}/models` : `${base}/v1/models`;
   const headers: Record<string, string> = {
     Accept: 'application/json',
+    ...(storedGateway?.extra_headers || {}),
     ...(input.extra_headers || {}),
   };
   if (protocol === 'anthropic-messages') {
