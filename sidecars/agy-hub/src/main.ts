@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import { Server, type RequestListener } from 'node:http';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { extname, join, posix, resolve } from 'node:path';
@@ -57,6 +58,7 @@ import {
 } from '../../../dist/core/config.js';
 import { compareModelSlugs, invalidateDoctorCache, patchCachedDoctor, readCodexModelsCatalog, runDoctor } from '../../../dist/core/doctor.js';
 import { approvalDirForRun, assertApprovalId, listPendingApprovals, writeApprovalDecision } from '../../../dist/core/approvals.js';
+import type { BrowserSessionController } from '../../../dist/core/browser-types.js';
 import { describeToolSurface } from '../../../dist/core/dsh-capabilities.js';
 import { collectAvailableModelPool, dshImageModels } from '../../../dist/core/model-pool.js';
 import {
@@ -143,6 +145,7 @@ import {
   type DirectLauncher,
 } from './actions.js';
 import { resolveAntigravityConversations, resolveAntigravityDir } from './antigravity.js';
+import { browserRoutes, handleBrowserRoute } from './browser-routes.js';
 import {
   checkForUpdate,
   compareSemver,
@@ -341,9 +344,32 @@ function isChoice<T extends string>(choices: readonly T[], value: unknown): valu
   return choices.some(choice => choice === value);
 }
 
-export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof import('sidecar_sdk')) {
+export async function startSidecarApp(
+  launcher?: DirectLauncher,
+  sdk?: typeof import('sidecar_sdk'),
+  { browserController = null }: { browserController?: BrowserSessionController | null } = {},
+) {
   const { Response, SidecarApp } = sdk ?? await import('sidecar_sdk');
   const app = new SidecarApp();
+  const shutdown = new AbortController();
+  const browserContext = {
+    controller: browserController,
+    shutdown: shutdown.signal,
+    async onTakeoverStop(runId: string) {
+      const result = await cancelRun(resolveDataDir(), runId);
+      if (!result.ok && result.error !== 'not_running') throw new Error(result.message || result.error);
+    },
+  };
+  for (const [path, method] of Object.entries(browserRoutes)) {
+    app.api(path, async (data, ctx) => {
+      const url = new URL(path, 'http://localhost');
+      for (const key of ['session_id', 'run_id']) {
+        if (typeof data[key] === 'string') url.searchParams.set(key, data[key]);
+      }
+      const result = await handleBrowserRoute({ method, body: mergePayload(data, ctx) }, null, url, browserContext);
+      if (result) return new Response(result.body, result);
+    }, method);
+  }
 
   const jsonResponse = (payload: unknown, status = 200) =>
     new Response(JSON.stringify(payload), {
@@ -1721,17 +1747,37 @@ export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof im
   const runtimeTimer = setInterval(() => { void reconcileRuntimes(); }, 6 * 60 * 60_000).unref();
 
   const close = app.close.bind(app);
+  let closingBrowser: Promise<void> | undefined;
+  function closeBrowser() {
+    shutdown.abort();
+    return closingBrowser ??= browserController?.closeAll() ?? Promise.resolve();
+  }
   app.close = async () => {
     codexLoginHandle?.cancel();
     clearInterval(timer);
     clearTimeout(runtimeBootTimer);
     clearInterval(runtimeTimer);
-    await close();
+    try { await closeBrowser(); }
+    finally { await close(); }
   };
   try {
     const server = await app.run();
+    if (browserController && server instanceof Server) {
+      // SDK Responses are buffered. Route only the streaming GET around the SDK
+      // handler so that every POST still passes through its token validation.
+      const sdkRequest = server.listeners('request')[0] as RequestListener;
+      server.removeListener('request', sdkRequest);
+      server.prependListener('request', (req, res) => {
+        if (req.method === 'GET' && req.url?.split('?', 1)[0] === '/api/browser/stream') {
+          void handleBrowserRoute(req, res, new URL(req.url, 'http://localhost'), browserContext);
+        } else {
+          sdkRequest.call(server, req, res);
+        }
+      });
+    }
     if (server instanceof EventEmitter) {
       server.once('close', () => {
+        void closeBrowser().catch(err => console.error('Could not close browser sessions:', err));
         clearInterval(timer);
         clearTimeout(runtimeBootTimer);
         clearInterval(runtimeTimer);
@@ -1741,6 +1787,7 @@ export async function startSidecarApp(launcher?: DirectLauncher, sdk?: typeof im
     clearInterval(timer);
     clearTimeout(runtimeBootTimer);
     clearInterval(runtimeTimer);
+    await closeBrowser();
     throw err;
   }
 }

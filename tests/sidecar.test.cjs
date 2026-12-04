@@ -147,7 +147,7 @@ test('SDK-only conversations resolve nested ancestors and retain their root titl
   }
 });
 
-async function scopeSidecar(t, explicitHome = false, launcher) {
+async function scopeSidecar(t, explicitHome = false, launcher, { browserController, server } = {}) {
   const dir = tempDir(t);
   setEnv(t, {
     AGY_HUB_NO_SERVER: '1', AGY_HUB_DISABLE_UPSTREAM_CHECK: '1', AGY_HUB_NO_LIVE_QUOTA: '1',
@@ -159,13 +159,15 @@ async function scopeSidecar(t, explicitHome = false, launcher) {
   class SidecarApp {
     api(path, handler, method) { routes.set(method + ' ' + path, handler); }
     page() {}
-    async run() { t.after(() => this.close()); }
-    async close() {}
+    async run() { t.after(() => this.close()); return server; }
+    async close() {
+      if (server?.listening) await new Promise(resolve => server.close(resolve));
+    }
   }
   class Response {
     constructor(body, { status }) { this.body = JSON.parse(body); this.status = status; }
   }
-  await startSidecarApp(launcher, { SidecarApp, Response });
+  await startSidecarApp(launcher, { SidecarApp, Response }, { browserController });
   async function request(method, path, payload = {}) {
     const route = routes.get(method + ' /api/' + path);
     assert.ok(route, path);
@@ -180,6 +182,121 @@ async function scopeSidecar(t, explicitHome = false, launcher) {
   const post = (path, body) => request('POST', path, body);
   return { dir, routes, get, post };
 }
+
+test('browser routes report unavailable without a controller', async t => {
+  const { routes } = await scopeSidecar(t);
+  for (const [method, path] of [
+    ['GET', 'sessions'], ['GET', 'stream'], ['POST', 'input'], ['POST', 'navigate'],
+    ['POST', 'takeover'], ['POST', 'screenshot'],
+  ]) {
+    const response = await routes.get(method + ' /api/browser/' + path)({});
+    assert.equal(response.status, 503);
+    assert.deepEqual(response.body, { ok: false, error: 'browser_unavailable' });
+  }
+});
+
+test('browser routes delegate controls and cancel the session owner only on successful stop', async t => {
+  const session = { session_id: 'tab-1', run_id: 'run-1', mode: 'agent' };
+  const other = { session_id: 'tab-2', run_id: 'run-2', mode: 'agent' };
+  const screenshot = { ok: true, path: 'shot.png', name: 'shot.png', mime: 'image/png', bytes: 91 };
+  const blocked = { ok: false, decision: { allowed: false, action: 'payment_blocked' }, error: 'blocked' };
+  const browserController = {
+    listSessions: () => [session, other],
+    getSession: id => [session, other].find(s => s.session_id === id),
+    dispatchInput: t.mock.fn(async () => ({ ok: true })),
+    navigate: t.mock.fn(async (_, payload) => payload.action === 'goto' ? blocked : { ok: true, session }),
+    captureScreenshot: t.mock.fn(async () => screenshot),
+    takeOver: t.mock.fn(async id => id === other.session_id ? { ok: false, error: 'busy' } : { ok: true, session }),
+    resumeAgent: t.mock.fn(async () => ({ ok: true, session })),
+    closeAll: async () => {},
+  };
+  const { dir, get, post, routes } = await scopeSidecar(t, false, undefined, { browserController });
+  const tab = { session_id: 'tab-1' };
+  assert.deepEqual((await get('browser/sessions')).sessions, [session, other]);
+  assert.deepEqual((await get('browser/sessions', { run_id: 'run-2' })).sessions, [other]);
+  const input = { type: 'mouseDown', x: 12, y: 34, button: 'left' };
+  assert.deepEqual(await post('browser/input', { ...tab, ...input }), { ok: true });
+  assert.deepEqual(browserController.dispatchInput.mock.calls[0].arguments, [tab.session_id, input]);
+  assert.deepEqual(await post('browser/navigate', { ...tab, action: 'reload' }), { ok: true, session });
+  assert.deepEqual(browserController.navigate.mock.calls[0].arguments, [tab.session_id, { action: 'reload' }]);
+  const navigation = await routes.get('POST /api/browser/navigate')({ ...tab, action: 'goto', url: 'https://example.test' });
+  assert.equal(navigation.status, 400);
+  assert.deepEqual(navigation.body, blocked);
+  assert.deepEqual(await post('browser/screenshot', tab), screenshot);
+  assert.deepEqual(browserController.captureScreenshot.mock.calls[0].arguments, [tab.session_id]);
+
+  mkdirSync(join(dir, 'pending'), { recursive: true });
+  for (const { run_id } of [session, other]) {
+    writeFileSync(join(dir, 'pending', run_id + '.json'), JSON.stringify({ status: 'running' }));
+  }
+  const cancelled = runId => existsSync(join(dir, 'active', runId + '.cancel'));
+  await post('browser/takeover', { ...tab, action: 'resume' });
+  assert.deepEqual(browserController.resumeAgent.mock.calls[0].arguments, [tab.session_id]);
+  assert.equal(cancelled(session.run_id), false);
+  const takeover = routes.get('POST /api/browser/takeover');
+  assert.equal((await takeover({ session_id: other.session_id, action: 'stop' })).status, 400);
+  assert.equal((await takeover({ ...tab, action: 'invalid' })).status, 400);
+  await post('browser/takeover', { ...tab, run_id: other.run_id, action: 'stop' });
+  assert.deepEqual(browserController.takeOver.mock.calls.map(c => c.arguments), [[other.session_id], [tab.session_id]]);
+  assert.equal(cancelled(session.run_id), true);
+  assert.equal(cancelled(other.run_id), false);
+  assert.equal((await routes.get('POST /api/browser/input')({ ...tab, type: 'bad' })).status, 400);
+  assert.equal((await routes.get('POST /api/browser/screenshot')({})).status, 400);
+  assert.equal((await routes.get('POST /api/browser/screenshot')({ session_id: 'absent' })).status, 404);
+});
+
+test('browser SSE sends the snapshot and live events, then unsubscribes on disconnect', async t => {
+  const { createServer, IncomingMessage, ServerResponse } = require('node:http');
+  const { EventEmitter, once } = require('node:events');
+  const { PassThrough } = require('node:stream');
+  const { setImmediate } = require('node:timers/promises');
+  const events = new EventEmitter();
+  const state = { session_id: 'tab', mode: 'agent' };
+  const frame = { data_base64: 'YWJj', mime: 'image/jpeg', width: 4, height: 2, ts: 'now' };
+  const browserController = {
+    getSession: id => id === 'tab' ? { ...state, latest_frame: frame } : undefined,
+    subscribe(id, listener) {
+      events.on(id, listener);
+      return () => { events.off(id, listener); events.emit('unsubscribed'); };
+    },
+    closeAll: t.mock.fn(async () => {}),
+  };
+  const server = createServer((_, res) => { res.writeHead(401); res.end(); });
+  await scopeSidecar(t, false, undefined, { browserController, server });
+  function request(method, path) {
+    const socket = new PassThrough();
+    const req = new IncomingMessage(socket);
+    req.method = method;
+    req.url = '/api/browser/' + path;
+    // HTTP/1.0 lets us inspect the SSE bytes without HTTP chunk framing.
+    req.httpVersionMajor = 1;
+    req.httpVersionMinor = 0;
+    const res = new ServerResponse(req);
+    res.assignSocket(socket);
+    server.emit('request', req, res);
+    return res;
+  }
+  assert.equal(request('POST', 'takeover').statusCode, 401);
+  assert.equal(request('GET', 'stream').statusCode, 400);
+  assert.equal(request('GET', 'stream?session_id=missing').statusCode, 404);
+  const stream = request('GET', 'stream?session_id=tab');
+  await setImmediate();
+  const [headers, snapshot] = stream.socket.read(stream.socket.readableLength).toString().split('\r\n\r\n');
+  assert.equal(stream.statusCode, 200);
+  assert.match(headers, /content-type: text\/event-stream/i);
+  const event = (type, data) => 'event: ' + type + '\ndata: ' + JSON.stringify(data) + '\n\n';
+  assert.equal(snapshot, event('state', state) + event('frame', frame));
+  const cursor = { x: 3, y: 2, label: 'A\nB' };
+  events.emit('tab', { type: 'cursor', data: cursor });
+  await setImmediate();
+  assert.equal(stream.socket.read().toString(), event('cursor', cursor));
+  const unsubscribed = once(events, 'unsubscribed', { signal: AbortSignal.timeout(5000) });
+  stream.socket.destroy();
+  await unsubscribed;
+  assert.equal(events.listenerCount('tab'), 0);
+  server.emit('close');
+  assert.equal(browserController.closeAll.mock.callCount(), 1);
+});
 
 test('media upload, scoped reads and image-only direct, followup and retry requests', async t => {
   const { pathToFileURL } = require('node:url');
