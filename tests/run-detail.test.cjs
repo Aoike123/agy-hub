@@ -1278,6 +1278,49 @@ test('dual scope capsules enforce template rule guard and roles workbench separa
   assert.match(deletedSessionTplHtml, /data-action="scope-bind-priority"[^>]*data-priority="dsh"[^>]*>\s*<span class="hub-menu-item-title/s);
 });
 
+test('responsibility rule equality ignores property insertion order and detects each field change', async () => {
+  const { areRulesEqual } = await import('../sidecars/agy-hub/dist/web/views/responsibilities.js');
+  const rule = {
+    id: 'review', name: 'Review', enabled: true, priority: 10, match_description: 'Review changes',
+    path_globs: ['src/**', 'tests/**'], owner: 'subagent', backend: 'codex', gateway_id: '', model: 'astra',
+    sandbox: 'read-only', reasoning_effort: 'high', strict_guard: false, notes: '',
+  };
+  const reordered = Object.fromEntries(Object.entries(structuredClone(rule)).reverse());
+  assert.equal(areRulesEqual([rule], [reordered]), true);
+  assert.equal(areRulesEqual([rule], [{ ...rule, exclusive_group: '', strict_guard: undefined }]), true);
+  assert.equal(areRulesEqual([rule], []), false);
+  assert.equal(areRulesEqual([rule], [{ ...rule, path_globs: [...rule.path_globs, 'docs/**'] }]), false);
+
+  const changes = {
+    id: 'fix', name: 'Fix', enabled: false, exclusive_group: 'review', priority: 20,
+    match_description: 'Fix issues', path_globs: ['tests/**', 'src/**'], owner: 'antigravity',
+    backend: 'dsh', gateway_id: 'gw', model: 'kimi', sandbox: 'workspace-write',
+    reasoning_effort: 'low', strict_guard: true, browser: false, approval_policy: 'ask', notes: 'Updated',
+  };
+  for (const [field, value] of Object.entries(changes)) {
+    assert.equal(areRulesEqual([rule], [{ ...rule, [field]: value }]), false, field);
+  }
+});
+
+test('an applied flagship preset has no pending badge and disables apply to global', async () => {
+  const { buildBuiltinPresetsMap, buildPresetConfig, validateResponsibilityConfig } = await import('../dist/core/responsibilities.js');
+  const { resolveWorkbenchState, renderRolesPane } = await import('../sidecars/agy-hub/dist/web/views/responsibilities.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+  const state = {
+    lang: 'zh',
+    gateways: [],
+    respSaving: false,
+    responsibilities: validateResponsibilityConfig(buildPresetConfig('flagship')),
+    respBuiltinPresets: buildBuiltinPresetsMap(),
+  };
+  const wb = resolveWorkbenchState(state);
+  assert.equal(wb.isDifferentFromGlobal, false);
+  assert.equal(wb.isRulesDirty, false);
+  const html = renderRolesPane(state, createTranslator('zh'));
+  assert.doesNotMatch(html, /data-testid="resp-pending-badge"/);
+  assert.match(html, /<button\b[^>]*data-testid="resp-apply-global-btn"[^>]*\sdisabled\b/);
+});
+
 test('fallback chain helpers, DSH effort filtering, and legacy main-dsh rendering work cleanly', async () => {
   const {
     collectRuleEffortChoices,
@@ -1509,7 +1552,7 @@ test('fallback chain helpers, DSH effort filtering, and legacy main-dsh renderin
   assert.match(dshAllInHtml, /data-testid="resp-rank-hard-fix"[^>]*>1</);
   assert.match(dshAllInHtml, /class="[^"]*\bis-standby\b[^"]*"[^>]*data-testid="resp-rule-hard-fix"/);
   assert.match(dshAllInHtml, /class="[^"]*\bis-lit\b[^"]*"[^>]*data-testid="resp-rule-hard-fix-kimi"/);
-  assert.match(dshAllInHtml, /data-testid="resp-priority-hard-fix-kimi"[^>]*>⚡ 全力 DSH</);
+  assert.match(dshAllInHtml, /data-testid="resp-priority-hard-fix-kimi"[^>]*>⚡ DSH</);
 
   const codexAllInHtml = renderRolesPane({
     ...baseRolesState,

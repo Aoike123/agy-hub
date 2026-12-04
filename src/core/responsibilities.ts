@@ -163,7 +163,9 @@ function makePresetRules(preset: PresetId, pool?: AvailableModelPool): Responsib
 }
 
 export function buildBuiltinPresetsMap(pool?: AvailableModelPool): Record<typeof BUILTIN_PRESET_IDS[number], ResponsibilityRule[]> {
-  return Object.fromEntries(BUILTIN_PRESET_IDS.map(id => [id, makePresetRules(id, pool)])) as Record<typeof BUILTIN_PRESET_IDS[number], ResponsibilityRule[]>;
+  return Object.fromEntries(BUILTIN_PRESET_IDS.map(id => [
+    id, makePresetRules(id, pool).map(normalizeResponsibilityRule),
+  ])) as Record<typeof BUILTIN_PRESET_IDS[number], ResponsibilityRule[]>;
 }
 
 export function buildPresetConfig(

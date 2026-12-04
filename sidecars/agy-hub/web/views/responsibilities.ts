@@ -578,7 +578,29 @@ export function getSavedRulesForSchemeKey(key: string, state: Pick<AppState, 're
 }
 
 export function areRulesEqual(a: ResponsibilityRule[], b: ResponsibilityRule[]): boolean {
-  return a === b || JSON.stringify(a) === JSON.stringify(b);
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  return a.every((rule, i) => {
+    const other = b[i];
+    return rule.id === other.id
+      && rule.name === other.name
+      && rule.enabled === other.enabled
+      && (rule.exclusive_group || '') === (other.exclusive_group || '')
+      && rule.priority === other.priority
+      && rule.match_description === other.match_description
+      && rule.path_globs.length === other.path_globs.length
+      && rule.path_globs.every((glob, j) => glob === other.path_globs[j])
+      && rule.owner === other.owner
+      && rule.backend === other.backend
+      && rule.gateway_id === other.gateway_id
+      && rule.model === other.model
+      && rule.sandbox === other.sandbox
+      && rule.reasoning_effort === other.reasoning_effort
+      && Boolean(rule.strict_guard) === Boolean(other.strict_guard)
+      && rule.browser === other.browser
+      && rule.approval_policy === other.approval_policy
+      && rule.notes === other.notes;
+  });
 }
 
 export function resolveWorkbenchState(state: Pick<AppState, 'responsibilities' | 'respBuiltinPresets' | 'respViewingKey' | 'respDraftRulesByKey' | 'respDraftPriorityByKey'>) {
