@@ -1,0 +1,491 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
+import { evaluateBrowserNavigation, isBlockedBrowserDownload, isSameLoopbackPort, sanitizeBrowserLogText } from './browser-guardrails.js';
+import type {
+  BrowserCursorState, BrowserGuardrailDecision, BrowserInputPayload, BrowserNavigatePayload,
+  BrowserSessionController, BrowserSessionMode, BrowserStreamEventType, BrowserTabSnapshot,
+} from './browser-types.js';
+import { saveUploadedImage } from './media.js';
+
+type Options = { dataDir: string; browserPath?: string; cdpEndpoint?: string; env?: NodeJS.ProcessEnv };
+type Actor = 'agent' | 'human';
+type Listener = Parameters<BrowserSessionController['subscribe']>[1];
+type Frame = { id: string; parentId?: string; url: string };
+type CdpEvents = {
+  'Target.detachedFromTarget': { sessionId: string };
+  'Target.targetInfoChanged': { targetInfo: { targetId: string; title: string } };
+  'Browser.downloadWillBegin': { frameId: string; guid: string; suggestedFilename: string; url: string };
+  'Page.frameNavigated': { frame: Frame };
+  'Page.frameAttached': { frameId: string; parentFrameId: string };
+  'Page.navigatedWithinDocument': { frameId: string; url: string };
+  'Page.frameDetached': { frameId: string };
+  'Page.frameStartedLoading': { frameId: string };
+  'Page.frameStoppedLoading': { frameId: string };
+  'Page.screencastFrame': { data: string; metadata: { deviceWidth: number; deviceHeight: number }; sessionId: number };
+  'Fetch.requestPaused': {
+    requestId: string; frameId: string; resourceType: string; request: { url: string; headers?: Record<string, string> };
+    responseHeaders?: { name: string; value: string }[];
+  };
+};
+type CdpEvent = { [K in keyof CdpEvents]: { method: K; sessionId?: string; params: CdpEvents[K] } }[keyof CdpEvents];
+const timeoutMs = 10_000;
+
+function message(error: unknown): string {
+  return sanitizeBrowserLogText(error instanceof Error ? error.message : String(error));
+}
+
+// Flattened CDP sessions share a socket and command ID space. The outer sessionId
+// routes events to a tab. Page.screencastFrame's inner sessionId identifies a frame ACK.
+class Connection {
+  private nextId = 0;
+  private pending = new Map<number, (result?: unknown, error?: Error) => void>();
+  readonly ready: Promise<void>;
+  readonly closed: Promise<void>;
+  readonly socket: WebSocket;
+
+  constructor(endpoint: string, event: (event: CdpEvent) => void) {
+    const socket = this.socket = new WebSocket(endpoint);
+    this.ready = new Promise((ok, fail) => {
+      const timeout = setTimeout(() => socket.close(), timeoutMs);
+      socket.addEventListener('open', () => { clearTimeout(timeout); ok(); }, { once: true });
+      socket.addEventListener('close', () => { clearTimeout(timeout); fail(new Error('CDP connection closed.')); }, { once: true });
+      socket.addEventListener('error', () => { clearTimeout(timeout); fail(new Error('CDP connection failed.')); });
+    });
+    this.closed = new Promise(done => socket.addEventListener('close', () => {
+      for (const finish of this.pending.values()) finish(undefined, new Error('CDP connection closed.'));
+      done();
+    }, { once: true }));
+    socket.addEventListener('message', ({ data }) => {
+      const packet = JSON.parse(String(data));
+      if (packet.id !== undefined) {
+        this.pending.get(packet.id)?.(packet.result, packet.error && new Error(message(packet.error.message)));
+      } else if (packet.method) event(packet);
+    });
+  }
+
+  send<T = void>(method: string, params: object = {}, sessionId?: string): Promise<T> {
+    return new Promise((ok, fail) => {
+      if (this.socket.readyState !== WebSocket.OPEN) throw new Error('CDP connection is unavailable.');
+      const id = ++this.nextId;
+      const timer = setTimeout(() => finish(undefined, new Error(method + ' timed out.')), timeoutMs);
+      const finish = (result?: unknown, error?: Error) => {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        if (error) fail(error);
+        else ok(result as T);
+      };
+      this.pending.set(id, finish);
+      try { this.socket.send(JSON.stringify({ id, method, params, sessionId })); }
+      catch (error) { finish(undefined, new Error(message(error))); }
+    });
+  }
+}
+
+function chromePath(env: NodeJS.ProcessEnv): string {
+  if (env.CHROME_PATH) return env.CHROME_PATH;
+  if (process.platform === 'win32') {
+    for (const base of [env.ProgramFiles, env['ProgramFiles(x86)'], env.LOCALAPPDATA]) {
+      if (!base) continue;
+      const path = join(base, 'Google', 'Chrome', 'Application', 'chrome.exe');
+      if (existsSync(path)) return path;
+    }
+    return 'chrome.exe';
+  }
+  if (process.platform === 'darwin') return '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+  return ['/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'].find(existsSync) ?? 'google-chrome';
+}
+
+interface Tab {
+  state: BrowserTabSnapshot;
+  cdpId: string;
+  connection: Connection;
+  mainFrame: string;
+  frameUrls: Map<string, string>;
+  canGrantLoopback: boolean;
+  navigationRevision: number;
+  controlRevision: number;
+  allowedOrigin?: string;
+  listeners: Set<Listener>;
+}
+
+export class BrowserSessionManager implements BrowserSessionController {
+  private readonly tabs = new Map<string, Tab>();
+  private readonly attached = new Map<string, Tab>();
+  private readonly creating = new Map<string, Promise<BrowserTabSnapshot>>();
+  private starting?: Promise<Connection>;
+  private connection?: Connection;
+  private process?: ChildProcess;
+  private processClosed?: Promise<void>;
+  private browserUrl?: string;
+  private closing?: Promise<void>;
+
+  constructor(private readonly options: Options) {}
+
+  private launch(): Promise<string> {
+    const env = this.options.env ?? process.env;
+    const child = this.process = spawn(this.options.browserPath ?? chromePath(env), [
+      '--headless=new', '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1',
+      '--user-data-dir=' + resolve(this.options.dataDir, 'browser-profile'),
+      '--no-first-run', '--no-default-browser-check', 'about:blank',
+    ], { env, stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+    this.processClosed = new Promise(done => child.once('close', () => done()));
+    return new Promise((ok, fail) => {
+      const timer = setTimeout(() => fail(new Error('Chrome startup timed out.')), timeoutMs);
+      const lines = createInterface({ input: child.stderr! });
+      lines.on('line', line => {
+        const found = /^DevTools listening on (wss?:\/\/\S+)\s*$/.exec(line.trim());
+        if (found) { clearTimeout(timer); ok(found[1]); }
+      });
+      child.once('error', error => { clearTimeout(timer); fail(error); });
+      child.once('close', () => { clearTimeout(timer); fail(new Error('Chrome exited during startup.')); });
+    });
+  }
+
+  private connect(): Promise<Connection> {
+    if (this.closing) return Promise.reject(new Error('Browser is closing.'));
+    return this.starting ??= this.open().catch(async error => {
+      this.connection?.socket.close();
+      await this.stopProcess();
+      this.connection = undefined;
+      this.starting = undefined;
+      throw error;
+    });
+  }
+
+  private async open(): Promise<Connection> {
+    const endpoint = this.options.cdpEndpoint ?? await this.launch();
+    const url = new URL(endpoint);
+    const connection = this.connection = new Connection(endpoint, event => this.onEvent(event));
+    await connection.ready;
+    await connection.send('Target.setDiscoverTargets', { discover: true });
+    await connection.send('Browser.setDownloadBehavior', { behavior: 'default', eventsEnabled: true });
+    this.browserUrl = (url.protocol === 'wss:' ? 'https://' : 'http://') + url.host;
+    void connection.closed.then(() => {
+      if (this.connection === connection && !this.closing) void this.closeAll();
+    });
+    return connection;
+  }
+
+  async getBrowserUrl(): Promise<string | null> {
+    try { await this.connect(); return this.browserUrl ?? null; } catch { return null; }
+  }
+
+  listSessions() { return Array.from(this.tabs.values(), tab => structuredClone(tab.state)); }
+  getSession(id: string) {
+    const tab = this.tabs.get(id);
+    return tab && structuredClone(tab.state);
+  }
+
+  async ensureTab(options: { runId?: string; url?: string }): Promise<BrowserTabSnapshot> {
+    if (this.closing) throw new Error('Browser is closing.');
+    const key = options.runId ?? randomUUID();
+    const pending = this.creating.get(key);
+    if (pending) return structuredClone(await pending);
+    const existing = options.runId && [...this.tabs.values()].find(tab => tab.state.run_id === options.runId);
+    if (existing) return structuredClone(existing.state);
+    const work = this.createTab(options).finally(() => this.creating.delete(key));
+    this.creating.set(key, work);
+    return work;
+  }
+
+  private async createTab({ runId, url }: { runId?: string; url?: string }) {
+    const connection = await this.connect();
+    const { targetId } = await connection.send<{ targetId: string }>('Target.createTarget', { url: 'about:blank', background: true });
+    let tab: Tab | undefined;
+    try {
+      const { sessionId } = await connection.send<{ sessionId: string }>('Target.attachToTarget', { targetId, flatten: true });
+      tab = {
+        cdpId: sessionId, connection, mainFrame: targetId, frameUrls: new Map(), listeners: new Set(),
+        canGrantLoopback: true, navigationRevision: 0, controlRevision: 0,
+        state: { session_id: randomUUID(), target_id: targetId, run_id: runId, url: 'about:blank', title: '',
+          mode: 'agent', updated_at: new Date().toISOString() },
+      };
+      this.attached.set(sessionId, tab);
+      await connection.send('Page.enable', {}, sessionId);
+      await connection.send('Network.enable', {}, sessionId);
+      await connection.send('Network.setBypassServiceWorker', { bypass: true }, sessionId);
+      await connection.send('Fetch.enable', { patterns: [
+        { urlPattern: '*', requestStage: 'Request' }, { urlPattern: '*', requestStage: 'Response' },
+      ] }, sessionId);
+      await connection.send('Page.startScreencast', { format: 'jpeg', quality: 75 }, sessionId);
+      if (!this.attached.has(sessionId)) throw new Error('Browser target closed during setup.');
+      this.tabs.set(tab.state.session_id, tab);
+      if (url && url !== 'about:blank') {
+        const result = await this.navigate(tab.state.session_id, { action: 'goto', url });
+        if (!result.ok && result.decision?.action !== 'sign_in_handoff') throw new Error(result.error);
+      }
+      return structuredClone(tab.state);
+    } catch (error) {
+      await connection.send('Target.closeTarget', { targetId }).catch(() => {});
+      if (tab) this.forget(tab);
+      throw error;
+    }
+  }
+
+  subscribe(id: string, listener: Listener) {
+    const tab = this.tabs.get(id);
+    if (!tab) throw new Error('Unknown browser session.');
+    tab.listeners.add(listener);
+    return () => { tab.listeners.delete(listener); };
+  }
+
+  private emit(tab: Tab, type: BrowserStreamEventType, data: unknown = tab.state) {
+    tab.state.updated_at = new Date().toISOString();
+    for (const listener of tab.listeners) {
+      try { listener({ type, data: structuredClone(data) }); } catch { /* Other subscribers still receive the event. */ }
+    }
+  }
+
+  private forget(tab: Tab) {
+    this.attached.delete(tab.cdpId);
+    if (!this.tabs.delete(tab.state.session_id)) return;
+    delete tab.state.latest_frame;
+    this.emit(tab, 'closed');
+    tab.listeners.clear();
+  }
+
+  private setMode(id: string, mode: BrowserSessionMode, reason?: string) {
+    const tab = this.tabs.get(id);
+    if (!tab) return { ok: false, error: 'Unknown browser session.' };
+    ++tab.controlRevision;
+    tab.state.mode = mode;
+    if (reason) tab.state.handoff_reason = sanitizeBrowserLogText(reason);
+    else delete tab.state.handoff_reason;
+    this.emit(tab, mode === 'paused_handoff' ? 'handoff' : 'state');
+    return { ok: true, session: structuredClone(tab.state) };
+  }
+
+  async takeOver(id: string) { return this.setMode(id, 'human_takeover'); }
+  async resumeAgent(id: string) {
+    const tab = this.tabs.get(id);
+    if (tab) {
+      const decision = evaluateBrowserNavigation(tab.state.url);
+      if (decision.action === 'sign_in_handoff') {
+        return { ...this.setMode(id, 'paused_handoff', decision.reason), ok: false, error: decision.reason };
+      }
+    }
+    return this.setMode(id, 'agent');
+  }
+  async pauseForHandoff(id: string, reason: string) { return this.setMode(id, 'paused_handoff', reason); }
+
+  private controlError(tab: Tab | undefined, actor: Actor) {
+    if (!tab || !this.tabs.has(tab.state.session_id) || this.closing) return 'Browser session is unavailable.';
+    if (actor === 'human' && tab.state.mode !== 'human_takeover') return 'Take over the tab before sending human input.';
+    if (actor !== 'human' && (actor !== 'agent' || tab.state.mode !== 'agent')) return 'Agent control is paused: ' + tab.state.mode;
+  }
+
+  updateCursor(id: string, cursor: Omit<BrowserCursorState, 'ts'> & { ts?: string }) {
+    const tab = this.tabs.get(id);
+    const error = this.controlError(tab, 'agent');
+    if (!tab || error) return { ok: false, error };
+    tab.state.cursor = { ...cursor, label: sanitizeBrowserLogText(cursor.label), ts: cursor.ts ?? new Date().toISOString() };
+    this.emit(tab, 'cursor', tab.state.cursor);
+    return { ok: true };
+  }
+
+  async dispatchInput(id: string, payload: BrowserInputPayload, actor: Actor = 'agent') {
+    const tab = this.tabs.get(id);
+    const error = this.controlError(tab, actor);
+    if (!tab || error) return { ok: false, error };
+    const { type, x = 0, y = 0, button, clickCount, deltaX, deltaY, key, code, text, modifiers } = payload;
+    const mouseTypes = { mouseMove: 'mouseMoved', mouseDown: 'mousePressed', mouseUp: 'mouseReleased', mouseWheel: 'mouseWheel' } as const;
+    try {
+      if (type === 'char' || type === 'keyUp' || type === 'keyDown') {
+        await tab.connection.send('Input.dispatchKeyEvent', { type, key, code, text, modifiers }, tab.cdpId);
+      } else {
+        const click = type === 'mouseDown' || type === 'mouseUp';
+        await tab.connection.send('Input.dispatchMouseEvent', { type: mouseTypes[type], x, y, modifiers,
+          button: button ?? (click ? 'left' : 'none'), clickCount: clickCount ?? (click ? 1 : 0),
+          deltaX: deltaX ?? 0, deltaY: deltaY ?? 0 }, tab.cdpId);
+      }
+      return { ok: true };
+    } catch (error) { return { ok: false, error: message(error) }; }
+  }
+
+  private check(tab: Tab, url: string, allowedOrigin?: string): BrowserGuardrailDecision {
+    const decision = evaluateBrowserNavigation(url, { allowedOrigin });
+    if (decision.action === 'sign_in_handoff') {
+      if (tab.state.mode === 'human_takeover') return { allowed: true, action: 'allow' };
+      this.setMode(tab.state.session_id, 'paused_handoff', decision.reason);
+    }
+    return decision;
+  }
+
+  async navigate(id: string, payload: BrowserNavigatePayload, actor: Actor = 'agent') {
+    const tab = this.tabs.get(id);
+    const error = this.controlError(tab, actor);
+    if (!tab || error) return { ok: false, error };
+    const send = tab.connection.send.bind(tab.connection);
+    try {
+      let url = payload.action === 'goto' ? payload.url ?? '' : tab.state.url;
+      let entryId: number | undefined;
+      if (payload.action === 'back' || payload.action === 'forward') {
+        const controlRevision = tab.controlRevision;
+        const history = await send<{ currentIndex: number; entries: { id: number; url: string }[] }>('Page.getNavigationHistory', {}, tab.cdpId);
+        const entry = history.entries[history.currentIndex + (payload.action === 'back' ? -1 : 1)];
+        if (!entry) return { ok: false, error: 'No browser history entry in that direction.' };
+        url = entry.url;
+        entryId = entry.id;
+        const changed = this.controlError(tab, actor);
+        if (changed) return { ok: false, error: changed };
+        if (controlRevision !== tab.controlRevision) return { ok: false, error: 'Browser control changed during navigation.' };
+      }
+      // Only an explicit first address can grant a local port. Redirects never create a grant.
+      const origin = tab.canGrantLoopback && payload.action === 'goto' ? url : tab.allowedOrigin;
+      const decision: BrowserGuardrailDecision = url === 'about:blank' && payload.action !== 'goto'
+        ? { allowed: true, action: 'allow' } : this.check(tab, url, origin);
+      if (!decision.allowed) return { ok: false, decision, error: decision.reason, session: structuredClone(tab.state) };
+      tab.allowedOrigin = origin && isSameLoopbackPort(url, origin) ? origin : undefined;
+      tab.canGrantLoopback = false;
+      const revision = ++tab.navigationRevision;
+      if (entryId !== undefined) await send('Page.navigateToHistoryEntry', { entryId }, tab.cdpId);
+      else if (payload.action === 'reload') await send('Page.reload', {}, tab.cdpId);
+      else {
+        const result = await send<{ errorText?: string }>('Page.navigate', { url }, tab.cdpId);
+        if (result.errorText) return { ok: false, error: message(result.errorText) };
+      }
+      if (revision === tab.navigationRevision) {
+        tab.state.url = url;
+        this.emit(tab, 'state');
+      }
+      return { ok: true, decision, session: structuredClone(tab.state) };
+    } catch (error) { return { ok: false, error: message(error) }; }
+  }
+
+  async captureScreenshot(id: string) {
+    const tab = this.tabs.get(id);
+    if (!tab || this.closing) return { ok: false, error: 'Browser session is unavailable.' };
+    try {
+      const { data } = await tab.connection.send<{ data: string }>('Page.captureScreenshot', { format: 'png' }, tab.cdpId);
+      return saveUploadedImage(this.options.dataDir, { base64: data, name: 'screenshot.png' });
+    } catch (error) { return { ok: false, error: message(error) }; }
+  }
+
+  private handleRequest(tab: Tab, request: CdpEvents['Fetch.requestPaused']) {
+    const { requestId, frameId, resourceType, responseHeaders } = request;
+    const url = request.request.url;
+    const frameUrl = tab.frameUrls.get(frameId);
+    const localOrigin = tab.allowedOrigin ?? '';
+    const frameIsLocal = isSameLoopbackPort(frameUrl ?? '', localOrigin)
+      || (frameId === tab.mainFrame && (!frameUrl || frameUrl === 'about:blank'));
+    const externalInitiator = Object.entries(request.request.headers ?? {}).some(([key, value]) =>
+      /^(origin|referer)$/i.test(key) && !isSameLoopbackPort(value, localOrigin));
+    const origin = frameIsLocal && !externalInitiator ? tab.allowedOrigin : undefined;
+    const decision = this.check(tab, url, origin);
+    const disposition = responseHeaders?.find(header => header.name.toLowerCase() === 'content-disposition')?.value ?? '';
+    const filenames = [...disposition.matchAll(/(?:^|;)\s*filename\*?\s*=\s*(?:"([^"]*)"|([^;]*))/gi)];
+    const contentType = responseHeaders?.find(header => header.name.toLowerCase() === 'content-type')?.value;
+    const isDownload = /^attachment\b/i.test(disposition) || /^application\/octet-stream\b/i.test(contentType ?? '');
+    const blockedDownload = filenames.some(match => isBlockedBrowserDownload(match[1] ?? match[2]))
+      || (isDownload && isBlockedBrowserDownload(url));
+    if (resourceType === 'Document' && decision.allowed && !responseHeaders) {
+      tab.frameUrls.set(frameId, url);
+      if (frameId === tab.mainFrame) {
+        tab.canGrantLoopback = false;
+        if (!isSameLoopbackPort(url, tab.allowedOrigin ?? '')) tab.allowedOrigin = undefined;
+      }
+    }
+    return decision.allowed && !blockedDownload
+      ? tab.connection.send('Fetch.continueRequest', { requestId }, tab.cdpId)
+      : tab.connection.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }, tab.cdpId);
+  }
+
+  private onEvent(event: CdpEvent) {
+    if (event.method === 'Browser.downloadWillBegin') {
+      const { frameId, guid, suggestedFilename, url } = event.params;
+      const tab = [...this.tabs.values()].find(tab => tab.mainFrame === frameId || tab.frameUrls.has(frameId));
+      if (tab && (isBlockedBrowserDownload(suggestedFilename) || isBlockedBrowserDownload(url))) {
+        void tab.connection.send('Browser.cancelDownload', { guid }).catch(() => {});
+      }
+      return;
+    }
+    if (event.method === 'Target.targetInfoChanged') {
+      const info = event.params.targetInfo;
+      const tab = [...this.tabs.values()].find(tab => tab.state.target_id === info.targetId);
+      if (tab && tab.state.title !== info.title) { tab.state.title = sanitizeBrowserLogText(info.title); this.emit(tab, 'state'); }
+      return;
+    }
+    if (event.method === 'Target.detachedFromTarget') {
+      const detached = this.attached.get(event.params.sessionId);
+      if (detached) this.forget(detached);
+      return;
+    }
+    const tab = event.sessionId && this.attached.get(event.sessionId);
+    if (!tab) return;
+    switch (event.method) {
+      case 'Fetch.requestPaused':
+        void this.handleRequest(tab, event.params).catch(() => {
+          void tab.connection.send('Target.closeTarget', { targetId: tab.state.target_id }).catch(() => {});
+        });
+        break;
+      case 'Page.frameNavigated': {
+        const { id, parentId, url } = event.params.frame;
+        if (!parentId || url !== 'about:blank') tab.frameUrls.set(id, url);
+        if (!parentId) {
+          ++tab.navigationRevision;
+          if (url !== 'about:blank') tab.canGrantLoopback = false;
+          tab.mainFrame = id;
+          tab.state.url = url;
+          if (!isSameLoopbackPort(url, tab.allowedOrigin ?? '')) tab.allowedOrigin = undefined;
+          this.emit(tab, 'state');
+        }
+        break;
+      }
+      case 'Page.frameAttached':
+        tab.frameUrls.set(event.params.frameId, tab.frameUrls.get(event.params.parentFrameId) ?? '');
+        break;
+      case 'Page.frameDetached': tab.frameUrls.delete(event.params.frameId); break;
+      case 'Page.navigatedWithinDocument':
+        tab.frameUrls.set(event.params.frameId, event.params.url);
+        if (event.params.frameId === tab.mainFrame) { tab.state.url = event.params.url; this.emit(tab, 'state'); }
+        break;
+      case 'Page.frameStartedLoading':
+      case 'Page.frameStoppedLoading':
+        if (event.params.frameId === tab.mainFrame) {
+          tab.state.loading = event.method === 'Page.frameStartedLoading';
+          this.emit(tab, 'state');
+        }
+        break;
+      case 'Page.screencastFrame': {
+        const { data, metadata, sessionId } = event.params;
+        void tab.connection.send('Page.screencastFrameAck', { sessionId }, tab.cdpId).catch(() => {});
+        tab.state.latest_frame = { data_base64: data, mime: 'image/jpeg', width: metadata.deviceWidth,
+          height: metadata.deviceHeight, ts: new Date().toISOString() };
+        this.emit(tab, 'frame', tab.state.latest_frame);
+        break;
+      }
+    }
+  }
+
+  private async stopProcess() {
+    const child = this.process;
+    if (!child) return;
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    const timer = setTimeout(() => child.kill('SIGKILL'), 1500);
+    try { await this.processClosed; } finally { clearTimeout(timer); this.process = undefined; }
+  }
+
+  closeAll(): Promise<void> {
+    return this.closing ??= this.shutdown().finally(() => { this.closing = undefined; });
+  }
+
+  private async shutdown() {
+    await Promise.allSettled([this.starting, ...this.creating.values()]);
+    const connection = this.connection;
+    await Promise.all([...this.tabs.values()].map(async tab => {
+      await tab.connection.send('Target.closeTarget', { targetId: tab.state.target_id }).catch(() => {});
+      this.forget(tab);
+    }));
+    if (connection) {
+      if (this.process) await connection.send('Browser.close').catch(() => {});
+      connection.socket.close();
+      await connection.closed;
+    }
+    await this.stopProcess();
+    this.connection = this.starting = undefined;
+    this.browserUrl = undefined;
+  }
+}
