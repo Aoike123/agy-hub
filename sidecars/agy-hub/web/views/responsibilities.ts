@@ -1067,9 +1067,6 @@ function formatChainBadgeHtml(
   if (chain.state === 'promoted') {
     return `<span class="lane-status-pill is-promoted" data-testid="resp-promoted-${esc(rule.id)}">${SWAP_SVG}<span>${esc(t('respRankPromoted'))}</span></span>`;
   }
-  if (chain.state === 'standby') {
-    return `<span class="lane-mutex-pill is-standby">${esc(t('respStandbyShort'))}</span>`;
-  }
   return '';
 }
 
@@ -1114,13 +1111,15 @@ function renderRoleUnitGroupSubRow(
   const isFirst = opts.groupIndex === 0;
   const isLast = opts.groupIndex >= Math.max(0, opts.groupLen - 1);
   const engLabel = backendShortLabel(rule.backend, t);
+  const isLit = rule.enabled && (chain?.state === 'active' || chain?.state === 'priority' || chain?.state === 'promoted');
   const rankCell = rule.enabled
-    ? `<span class="role-rank-num${rankNum === 1 ? ' is-first' : ''}" data-testid="resp-rank-${esc(rule.id)}">${rankNum}</span>`
+    ? `<span class="role-rank-num${isLit ? ' is-active' : ''}" data-testid="resp-rank-${esc(rule.id)}">${rankNum}</span>`
     : '<span class="role-rank-num is-off">-</span>';
 
   const rowCls = [
     'role-sub-row',
     !rule.enabled ? 'is-disabled' : '',
+    isLit ? 'is-lit' : '',
     chain?.state === 'paused' ? 'is-unavailable' : '',
     chain?.state === 'standby' ? 'is-standby' : '',
     chain?.state === 'priority' ? 'is-priority-hit' : '',
@@ -1194,7 +1193,7 @@ function renderSingleRoleUnit(
   });
   const isReadOnly = rule.owner === 'subagent' && rule.sandbox === 'read-only';
   const makeGroupBtn = rule.owner === 'subagent'
-    ? `<button type="button" class="quiet-btn fb-backup-btn" data-action="resp-make-group" data-rule-id="${esc(rule.id)}" data-testid="resp-make-group-${esc(rule.id)}"${state.respSaving ? ' disabled' : ''}>${esc(t('respMakeGroupBtn'))}</button>`
+    ? `<button type="button" class="quiet-btn role-add-sub-btn" data-action="resp-make-group" data-rule-id="${esc(rule.id)}" data-testid="resp-make-group-${esc(rule.id)}" aria-label="${esc(t('respMakeGroupBtn'))}" title="${esc(t('respMakeGroupBtn'))}"${state.respSaving ? ' disabled' : ''}>+</button>`
     : '';
   const delBtn = canDelete
     ? `<button type="button" class="row-del-btn lane-del-btn" data-action="resp-delete-rule" data-rule-id="${esc(rule.id)}" aria-label="${esc(t('rolesDeleteRule'))}" title="${esc(t('rolesDeleteRule'))}"${state.respSaving ? ' disabled' : ''}>${CROSS_SVG}</button>`
@@ -1464,7 +1463,7 @@ export function renderRolesPane(state: AppState, t: Translator): string {
       '  <div class="role-unit-head">',
       `    <span class="lane-grip" aria-hidden="true">${GRIP_SVG}</span>`,
       `    <span class="role-name-wrap"><span class="lane-item-name ellipsis">${esc(title)}</span>${allReadOnly ? `<span class="role-ro-tag">${esc(t('respReadOnlyTag'))}</span>` : ''}</span>`,
-      `    <button type="button" class="quiet-btn lane-add-btn" data-action="resp-add-backup" data-group-id="${esc(g)}" data-testid="resp-add-backup-${esc(g)}"${state.respSaving ? ' disabled' : ''}>${esc(t('respMakeGroupBtn'))}</button>`,
+      `    <div class="role-hover-acts"><button type="button" class="quiet-btn role-add-sub-btn" data-action="resp-add-backup" data-group-id="${esc(g)}" data-testid="resp-add-backup-${esc(g)}" aria-label="${esc(t('respMakeGroupBtn'))}" title="${esc(t('respMakeGroupBtn'))}"${state.respSaving ? ' disabled' : ''}>+</button></div>`,
       `    ${groupSwitchHtml}`,
       '  </div>',
       (list.length > 0 || addingInGroup) ? '  <div class="role-sub-list">' : '',

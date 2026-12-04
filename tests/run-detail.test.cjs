@@ -1412,6 +1412,10 @@ test('fallback chain helpers, DSH effort filtering, and legacy main-dsh renderin
   assert.match(normalRolesHtml, /data-testid="resp-rules-list"/);
   const rulesListSection = normalRolesHtml.slice(normalRolesHtml.indexOf('data-testid="resp-rules-list"'));
   assert.doesNotMatch(rulesListSection, /<input type="checkbox"/);
+  assert.doesNotMatch(rulesListSection, />待命</);
+  assert.doesNotMatch(rulesListSection, />\+\s*备选</);
+  assert.match(rulesListSection, /class="[^"]*\bis-lit\b[^"]*"[^>]*data-testid="resp-rule-hard-fix"/);
+  assert.match(rulesListSection, /class="[^"]*\bis-standby\b[^"]*"[^>]*data-testid="resp-rule-hard-fix-kimi"/);
   assert.match(rulesListSection, /role="switch"[^>]*data-action="resp-toggle-group" data-group-id="hard"/);
   assert.match(rulesListSection, /class="role-switch is-sub" role="switch"[^>]*data-action="resp-toggle-rule" data-rule-id="hard-fix"/);
   assert.match(normalRolesHtml, /data-testid="resp-group-hard"/);
@@ -1450,6 +1454,8 @@ test('fallback chain helpers, DSH effort filtering, and legacy main-dsh renderin
     responsibilities: { ...baseRolesState.responsibilities, usage_priority: 'dsh' },
   }, t);
   assert.match(dshAllInHtml, /data-testid="resp-rank-hard-fix"[^>]*>1</);
+  assert.match(dshAllInHtml, /class="[^"]*\bis-standby\b[^"]*"[^>]*data-testid="resp-rule-hard-fix"/);
+  assert.match(dshAllInHtml, /class="[^"]*\bis-lit\b[^"]*"[^>]*data-testid="resp-rule-hard-fix-kimi"/);
   assert.match(dshAllInHtml, /data-testid="resp-priority-hard-fix-kimi"[^>]*>⚡ 全力 DSH</);
 
   const codexAllInHtml = renderRolesPane({
