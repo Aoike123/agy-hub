@@ -4,6 +4,13 @@
 
 ---
 
+## [v1.4.0] - 2026-12-04
+
+- **跨引擎统一控制面与能力矩阵**：净化共享 UI（发送栏、配置、规则编辑）与宿主 MCP 16 项通用调用入参（移除单引擎参数同时完整保留 `delegate_doctor` 与引擎/统计观测域），建立并维护 [ENGINE_CAPABILITY_MATRIX.md](docs/ENGINE_CAPABILITY_MATRIX.md)。
+- **Codex / DSH 双引擎浏览器与子代理能力拉齐**：抽离共享 `chrome-devtools-mcp` 启动模块（可写沙箱默认自动接入、只读禁用并支持 `AGY_HUB_BROWSER_URL` 接入托管 Chrome），补齐 Codex `-c mcp_servers.chrome.*` 注入、`mcp_tool_call`（含无图动作格式化与 base64 截图临时落盘入流）、`web_search` 与 `collab_tool_call` 子代理事件归一化及 DSH `agent_title` 透传。
+- **内联子代理任务卡片与全宽迷你浏览器卡片**：移除旧版底部 `tool-timeline` 与 `subagent-tree`，落地双引擎共用的时间线内联折叠子代理卡片与全宽 `16:10` 迷你浏览器卡片；不永久囤积历史截图，修复 `/api/media/image` `404`（`not_found`）回落至温和的「图片已清理」占位（零裂图、零裁剪）。
+- **档位 2 托管无头内置浏览器、CDP 直播与一键接管交接**：新增 `BrowserSessionManager`（托管 `--headless=new --window-size=1280,800` Chrome、独立持久 `browser-profile`、并发前景窗 `Page.startScreencast` 推流与退出零残留回收）、`/api/browser/*` 与 SSE 实时画面流、白描边动态代理光标与磨砂脉冲三点「思考中…」胶囊、极简磨砂「停止并接管」按钮、人工键鼠/工具栏控制（透传 `'human'` 身份）、OAuth 登录交接以及 SSRF/支付/危险下载/凭据脱敏常驻安全护栏。
+
 ## [v1.3.0] - 2026-12-04
 
 - **会话内图片展示、输入与灯箱全链路**：支持在 Direct 与 Follow-up 输入框粘贴、拖拽、选择上传图片（单条最多 8 张、单张上限 10 MB，追问队列持久化自动剥离 base64 并按 8 图分批出队）；支持在思考与执行块内外（`.tool-image-strip` 与折叠态 `.worked-media-strip`）展示读图/生图双层缩略图；Markdown 渲染支持远程 `https://`、`data:image/*` 与受工作区/媒体目录/历史引用约束的安全本地代理读图（前置阻断 Windows UNC 与远端 `file://` 并防止历史 symlink 越界），并提供全局灯箱预览（左右切换、`Esc` 关闭、一键复制路径）；补齐 Codex `resume --image` 转发、DSH 附件与 `read_image` 解析，以及网关 `/models` 动态识图能力缓存（`image_models`）与非识图模型提示。
