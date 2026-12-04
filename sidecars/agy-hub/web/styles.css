@@ -6267,9 +6267,9 @@ select, option {
   height: 24px;
   padding: 0 9px;
   border-radius: 999px;
-  border: 1px solid var(--line);
-  background: transparent;
-  color: var(--dim);
+  border: 1px solid color-mix(in srgb, var(--fg) 22%, transparent);
+  background: var(--raise);
+  color: color-mix(in srgb, var(--fg) 78%, var(--dim));
   font-family: var(--sans);
   font-size: var(--fs-sub);
   font-weight: 500;
@@ -6285,18 +6285,26 @@ select, option {
 }
 .scope-bind-btn.is-inherited {
   border-style: dashed;
-  border-color: color-mix(in srgb, var(--line) 85%, transparent);
-  color: var(--dim);
+  border-color: color-mix(in srgb, var(--fg) 26%, transparent);
+  background: var(--raise);
+  color: color-mix(in srgb, var(--fg) 78%, var(--dim));
 }
 .scope-bind-btn:hover {
-  background: var(--raise);
+  border-style: solid;
+  border-color: color-mix(in srgb, var(--fg) 38%, transparent);
+  background: var(--raise-strong);
   color: var(--fg);
 }
 .scope-bind-btn.is-bound {
   border-style: solid;
-  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
-  background: color-mix(in srgb, var(--accent) 12%, transparent);
-  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 68%, var(--line));
+  background: color-mix(in srgb, var(--accent) 18%, var(--raise));
+  color: color-mix(in srgb, var(--accent) 28%, var(--fg));
+}
+.scope-bind-btn.is-bound:hover {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 26%, var(--raise));
+  color: var(--fg);
 }
 .scope-bind-btn .conc-dot {
   flex: none;
