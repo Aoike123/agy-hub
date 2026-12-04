@@ -4418,7 +4418,7 @@ async function boot(): Promise<void> {
         return;
       }
 
-      const toggleGroupBtn = target.closest('[data-action="resp-toggle-group"]') as HTMLInputElement | null;
+      const toggleGroupBtn = target.closest('[data-action="resp-toggle-group"]') as HTMLElement | null;
       if (toggleGroupBtn && toggleGroupBtn.dataset.groupId && state.responsibilities && !state.respSaving) {
         const gId = toggleGroupBtn.dataset.groupId;
         const wb = resolveWorkbenchState(state);
@@ -4433,6 +4433,25 @@ async function boot(): Promise<void> {
             ? { ...r, enabled: nextEnabled }
             : r
         )));
+        return;
+      }
+
+      const toggleRuleBtn = target.closest('[data-action="resp-toggle-rule"]') as HTMLElement | null;
+      if (toggleRuleBtn && toggleRuleBtn.dataset.ruleId && state.responsibilities && !state.respSaving) {
+        const rid = toggleRuleBtn.dataset.ruleId;
+        const viewing = resolveWorkbenchState(state).viewingRules;
+        const curRule = viewing.find((r) => r.id === rid);
+        if (!curRule) return;
+        const nextEnabled = !curRule.enabled;
+        const nextRules = viewing.map((r) => (r.id === rid ? { ...r, enabled: nextEnabled } : r));
+        if (!hasEnabledInLane(nextRules, 'antigravity')) {
+          showAgyKeepOneError();
+          return;
+        }
+        if (state.respEditingRule && state.respEditingRule.id === rid) {
+          state.respEditingRule = { ...state.respEditingRule, enabled: nextEnabled };
+        }
+        updateDraftRules(nextRules);
         return;
       }
 
@@ -5496,25 +5515,6 @@ async function boot(): Promise<void> {
         } else if (field === 'fallback_owner') {
           void saveResponsibilitiesObject({ ...state.responsibilities, fallback_owner: val as ResponsibilityOwner });
         }
-        return;
-      }
-
-      if (target.matches?.('.hub-rule-toggle') && state.responsibilities) {
-        if (state.respSaving) {
-          (target as HTMLInputElement).checked = !(target as HTMLInputElement).checked;
-          return;
-        }
-        const rid = target.getAttribute('data-rule-id') || '';
-        const checked = (target as HTMLInputElement).checked;
-        const nextRules = resolveWorkbenchState(state).viewingRules.map((r) => (
-          r.id === rid ? { ...r, enabled: checked } : r
-        ));
-        if (!hasEnabledInLane(nextRules, 'antigravity')) {
-          (target as HTMLInputElement).checked = true;
-          showAgyKeepOneError();
-          return;
-        }
-        updateDraftRules(nextRules);
         return;
       }
 

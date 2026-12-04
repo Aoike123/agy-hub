@@ -5274,7 +5274,7 @@ select, option {
 }
 .role-sub-row {
   display: grid;
-  grid-template-columns: 14px 16px 14px minmax(0, 1fr) auto;
+  grid-template-columns: 14px 16px minmax(0, 1fr) auto;
   align-items: center;
   column-gap: 8px;
   min-height: 30px;
@@ -5345,7 +5345,7 @@ select, option {
   display: inline-flex;
   align-items: center;
   justify-content: flex-end;
-  gap: 6px;
+  gap: 8px;
   flex: none;
 }
 .role-hover-acts {
@@ -5360,7 +5360,55 @@ select, option {
   pointer-events: none;
 }
 .role-sub-trail .role-hover-acts {
-  margin-left: -6px;
+  margin-left: -8px;
+}
+.role-switch {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex: none;
+  min-width: 24px;
+  border: 0;
+  padding: 3px 0;
+  background: transparent;
+  cursor: pointer;
+}
+.role-switch:focus-visible .switch-track {
+  outline: 2px solid color-mix(in srgb, var(--accent) 65%, transparent);
+  outline-offset: 2px;
+}
+.role-switch[aria-checked="true"] .switch-track {
+  background: var(--accent);
+}
+.role-switch[aria-checked="true"] .switch-track::after {
+  transform: translateX(10px);
+  background: #fff;
+  opacity: 1;
+}
+.role-switch.is-sub .switch-track {
+  width: 22px;
+  height: 12px;
+}
+.role-switch.is-sub .switch-track::after {
+  top: 2px;
+  left: 2px;
+  width: 8px;
+  height: 8px;
+}
+.role-switch.is-sub[aria-checked="true"] .switch-track {
+  background: color-mix(in srgb, var(--accent) 62%, var(--surface));
+}
+.role-switch.is-sub[aria-checked="true"]:hover:not(:disabled) .switch-track {
+  background: var(--accent);
+}
+.role-switch.is-sub[aria-checked="true"] .switch-track::after {
+  transform: translateX(10px);
+  background: #fff;
+  opacity: 0.96;
+}
+.role-switch:disabled {
+  opacity: 0.36;
+  cursor: not-allowed;
 }
 .role-unit-head:hover .role-hover-acts,
 .role-unit-head:focus-within .role-hover-acts,
@@ -5689,10 +5737,6 @@ select, option {
 .sec-head-row:has(.hub-popover-menu) {
   position: relative;
   z-index: 60;
-}
-.hub-rule-toggle:disabled {
-  opacity: 0.35;
-  cursor: not-allowed;
 }
 .lane-quick-form {
   display: flex;
@@ -6141,6 +6185,7 @@ select, option {
   visibility: visible;
 }
 .usage-priority-box:has(.hub-tip-wrap[data-tip]:hover),
+.role-unit:has(.hub-tip-wrap[data-tip]:hover),
 .lane-item:has(.hub-tip-wrap[data-tip]:hover),
 .lane-editor:has(.hub-tip-wrap[data-tip]:hover) {
   position: relative;

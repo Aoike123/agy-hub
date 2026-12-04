@@ -1073,6 +1073,23 @@ function formatChainBadgeHtml(
   return '';
 }
 
+function renderRoleSwitchHtml(opts: {
+  action: 'resp-toggle-rule' | 'resp-toggle-group';
+  checked: boolean;
+  disabled: boolean;
+  ariaLabel: string;
+  ruleId?: string;
+  groupId?: string;
+  isSub?: boolean;
+}): string {
+  const idAttr = opts.ruleId
+    ? `data-rule-id="${esc(opts.ruleId)}"`
+    : opts.groupId
+      ? `data-group-id="${esc(opts.groupId)}"`
+      : '';
+  return `<button type="button" class="role-switch${opts.isSub ? ' is-sub' : ''}" role="switch" aria-checked="${opts.checked}" data-action="${opts.action}" ${idAttr}${opts.disabled ? ' disabled' : ''} aria-label="${esc(opts.ariaLabel)}"><span class="switch-track" aria-hidden="true"></span></button>`;
+}
+
 function renderRoleUnitGroupSubRow(
   rule: ResponsibilityRule,
   slots: { codexModels: TreeSlotOption[]; dshModels: TreeSlotOption[] },
@@ -1117,11 +1134,19 @@ function renderRoleUnitGroupSubRow(
     : '';
   const delBtn = `<button type="button" class="row-del-btn lane-del-btn" data-action="resp-delete-rule" data-rule-id="${esc(rule.id)}" aria-label="${esc(t('rolesDeleteRule'))}" title="${esc(t('rolesDeleteRule'))}"${state.respSaving ? ' disabled' : ''}>${CROSS_SVG}</button>`;
 
+  const switchHtml = renderRoleSwitchHtml({
+    action: 'resp-toggle-rule',
+    checked: rule.enabled,
+    disabled: state.respSaving,
+    ariaLabel: t('rolesRuleEnabled'),
+    ruleId: rule.id,
+    isSub: true,
+  });
+
   return [
     `<div class="${rowCls}" draggable="${!state.respSaving ? 'true' : 'false'}" data-drag-rule-id="${esc(rule.id)}" data-drag-group="${esc(opts.groupId)}" data-testid="resp-rule-${esc(rule.id)}">`,
     `  <span class="lane-grip is-sub" aria-hidden="true">${GRIP_SVG}</span>`,
     `  ${rankCell}`,
-    `  <input type="checkbox" class="hub-rule-toggle" data-action="resp-toggle-rule" data-rule-id="${esc(rule.id)}" ${rule.enabled ? 'checked' : ''}${state.respSaving ? ' disabled' : ''} aria-label="${esc(t('rolesRuleEnabled'))}">`,
     `  <button type="button" class="role-sub-btn" data-action="resp-edit-rule" data-rule-id="${esc(rule.id)}"${state.respSaving ? ' disabled' : ''}>`,
     `    <span class="role-eng-cell"><span class="conc-dot ${routeDotClass(rule)}" aria-hidden="true"></span><span class="ellipsis">${esc(engLabel)}</span></span>`,
     `    <span class="role-model-cell ellipsis">${esc(modelText)}</span>`,
@@ -1129,6 +1154,7 @@ function renderRoleUnitGroupSubRow(
     '  <div class="role-sub-trail">',
     chainBadgeHtml ? `    ${chainBadgeHtml}` : '',
     `    <div class="role-hover-acts">${moveBtns}${delBtn}</div>`,
+    `    ${switchHtml}`,
     '  </div>',
     '</div>',
   ].filter(Boolean).join('\n');
@@ -1151,9 +1177,15 @@ function renderSingleRoleUnit(
 
   const chain = chainStates.get(rule.id);
   const chainBadgeHtml = formatChainBadgeHtml(rule, chain, t);
-  const toggleEl = `<input type="checkbox" class="hub-rule-toggle" data-action="resp-toggle-rule" data-rule-id="${esc(rule.id)}" ${rule.enabled ? 'checked' : ''}${state.respSaving || !canDisable ? ' disabled' : ''} aria-label="${esc(t('rolesRuleEnabled'))}">`;
+  const toggleEl = renderRoleSwitchHtml({
+    action: 'resp-toggle-rule',
+    checked: rule.enabled,
+    disabled: state.respSaving || !canDisable,
+    ariaLabel: t('rolesRuleEnabled'),
+    ruleId: rule.id,
+  });
   const wrappedToggle = !canDisable
-    ? `<span class="hub-tip-wrap is-tip-l" data-tip="${esc(t('laneAgyKeepOne'))}">${toggleEl}</span>`
+    ? `<span class="hub-tip-wrap is-tip-r" data-tip="${esc(t('laneAgyKeepOne'))}">${toggleEl}</span>`
     : toggleEl;
 
   const routeText = formatSubagentRouteDetail(rule, state, t, {
@@ -1178,12 +1210,12 @@ function renderSingleRoleUnit(
     `<div class="${unitCls}" draggable="${canDrag && !state.respSaving ? 'true' : 'false'}" data-drag-unit="${esc(unitKey)}" data-testid="resp-rule-${esc(rule.id)}">`,
     '  <div class="role-unit-head">',
     `    <span class="lane-grip${canDrag ? '' : ' is-locked'}" aria-hidden="true">${GRIP_SVG}</span>`,
-    `    ${wrappedToggle}`,
     `    <button type="button" class="role-main-btn" data-action="resp-edit-rule" data-rule-id="${esc(rule.id)}"${state.respSaving ? ' disabled' : ''}>`,
     `      <span class="role-name-wrap"><span class="lane-item-name ellipsis">${esc(rule.name)}</span>${isReadOnly ? `<span class="role-ro-tag">${esc(t('respReadOnlyTag'))}</span>` : ''}</span>`,
     `      <span class="role-single-trail">${chainBadgeHtml}<span class="role-route-summary"><span class="conc-dot ${routeDotClass(rule)}" aria-hidden="true"></span><span class="ellipsis">${esc(routeText)}</span></span></span>`,
     '    </button>',
     (makeGroupBtn || delBtn) ? `    <div class="role-hover-acts">${makeGroupBtn}${delBtn}</div>` : '',
+    `    ${wrappedToggle}`,
     '  </div>',
     '</div>',
   ].filter(Boolean).join('\n');
@@ -1419,13 +1451,21 @@ export function renderRolesPane(state: AppState, t: Translator): string {
       showRowReadOnly: !allReadOnly,
     })).join('\n');
 
+    const groupSwitchHtml = renderRoleSwitchHtml({
+      action: 'resp-toggle-group',
+      checked: anyEnabled,
+      disabled: state.respSaving,
+      ariaLabel: title,
+      groupId: g,
+    });
+
     return [
       `<div class="role-unit is-group${anyEnabled ? '' : ' is-disabled'}" draggable="${!state.respSaving ? 'true' : 'false'}" data-drag-unit="${esc(unit.key)}" data-group-card="${esc(g)}" data-testid="resp-group-${esc(g)}">`,
       '  <div class="role-unit-head">',
       `    <span class="lane-grip" aria-hidden="true">${GRIP_SVG}</span>`,
-      `    <input type="checkbox" class="hub-rule-toggle" data-action="resp-toggle-group" data-group-id="${esc(g)}" ${anyEnabled ? 'checked' : ''}${state.respSaving ? ' disabled' : ''} aria-label="${esc(title)}">`,
       `    <span class="role-name-wrap"><span class="lane-item-name ellipsis">${esc(title)}</span>${allReadOnly ? `<span class="role-ro-tag">${esc(t('respReadOnlyTag'))}</span>` : ''}</span>`,
       `    <button type="button" class="quiet-btn lane-add-btn" data-action="resp-add-backup" data-group-id="${esc(g)}" data-testid="resp-add-backup-${esc(g)}"${state.respSaving ? ' disabled' : ''}>${esc(t('respMakeGroupBtn'))}</button>`,
+      `    ${groupSwitchHtml}`,
       '  </div>',
       (list.length > 0 || addingInGroup) ? '  <div class="role-sub-list">' : '',
       list.length > 0 ? subRowsHtml : '',

@@ -1410,6 +1410,10 @@ test('fallback chain helpers, DSH effort filtering, and legacy main-dsh renderin
   assert.match(normalRolesHtml, /data-testid="usage-priority-box"[\s\S]*data-testid="resp-auto-substitute-toggle"/);
   assert.match(normalRolesHtml, /aria-checked="true"[^>]*data-testid="resp-auto-substitute-toggle"/);
   assert.match(normalRolesHtml, /data-testid="resp-rules-list"/);
+  const rulesListSection = normalRolesHtml.slice(normalRolesHtml.indexOf('data-testid="resp-rules-list"'));
+  assert.doesNotMatch(rulesListSection, /<input type="checkbox"/);
+  assert.match(rulesListSection, /role="switch"[^>]*data-action="resp-toggle-group" data-group-id="hard"/);
+  assert.match(rulesListSection, /class="role-switch is-sub" role="switch"[^>]*data-action="resp-toggle-rule" data-rule-id="hard-fix"/);
   assert.match(normalRolesHtml, /data-testid="resp-group-hard"/);
   assert.doesNotMatch(normalRolesHtml, /data-testid="lane-standalone"/);
   assert.match(normalRolesHtml, /data-testid="resp-rank-hard-fix"[^>]*>1</);
