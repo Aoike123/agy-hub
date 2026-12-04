@@ -4,6 +4,13 @@
 
 ---
 
+## [v1.3.0] - 2026-12-04
+
+- **会话内图片展示、输入与灯箱全链路**：支持在 Direct 与 Follow-up 输入框粘贴、拖拽、选择上传图片（单条最多 8 张、单张上限 10 MB，追问队列持久化自动剥离 base64 并按 8 图分批出队）；支持在思考与执行块内外（`.tool-image-strip` 与折叠态 `.worked-media-strip`）展示读图/生图双层缩略图；Markdown 渲染支持远程 `https://`、`data:image/*` 与受工作区/媒体目录/历史引用约束的安全本地代理读图（前置阻断 Windows UNC 与远端 `file://` 并防止历史 symlink 越界），并提供全局灯箱预览（左右切换、`Esc` 关闭、一键复制路径）；补齐 Codex `resume --image` 转发、DSH 附件与 `read_image` 解析，以及网关 `/models` 动态识图能力缓存（`image_models`）与非识图模型提示。
+- **DSH 原生 Chrome MCP 浏览器与逐条命令人工审批**：支持在全局、分工规则或单次会话运行中按需开启隔离的 `chrome-devtools-mcp@0.12.0` 浏览器控制（`read-only` 沙箱下强制禁用写宿主文件的 Chrome MCP，受控 `cwd` 与纯净 `npx-cli.js` 环境变量防止工作区劫持，并在退出/超时/中断时清理进程树）；新增基于文件 IPC 的 `@deepseek-ai/dsh-user-approval` 逐条命令人工审批桥接（默认 `never` 保无人值守，可选 `ask`，支持对象化 `displayReason` 提取、完整命令留存、可写根目录自签校验、多笔重叠审批独立保活与 `/api/approvals` 实时审批卡片）；同步补充 DSH 工具面总表（`/api/tool-surface`）、DeepSeek 官方联网搜索勾选及嵌套子代理树。
+- **三套内置分工预设、顺位降级链与模型体验重构**：将内置分工预设重构为「精兵攻坚 / 并行流水线 / 主控轻载」，支持互斥组顺位降级与自动替补、解耦引擎优先级；全端统一返回按钮与图标为 SVG 及胶囊样式；合入 DSH 全思考档位表（含 `xhigh` / `max`）与统计页模型排序及低效模型折叠。
+- **Windows 无黑框后台 Worker 启动**：新增 [spawn-worker.ts](src/core/spawn-worker.ts) 隐藏控制台启动中继（`windowsHide: true` 且保持可继承隐藏控制台），彻底解决 Windows / Electron（`Antigravity.exe` `ELECTRON_RUN_AS_NODE=1`）环境下启动运行时弹出 `conhost.exe` 黑框及 `0xC0000142` 异常退出的问题。
+
 ## [v1.2.6] - 2026-12-04
 
 - **统一按钮主题与布局对齐**：在 `styles.css` 抽离主题自适应 `--btn-*` 变量统一全端胶囊与按钮对比度；将「+ 新增方案」移至方案胶囊列表末尾（`.scheme-add-pill`）并移除重复的内置存为方案按钮；修正会话页当前对话/项目条左侧多余占位、`h2` 垂直居中以及双胶囊右侧对齐。
