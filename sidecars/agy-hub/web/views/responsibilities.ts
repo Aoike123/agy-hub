@@ -703,10 +703,9 @@ function renderLaneItem(
   const wrappedToggle = !canDisable
     ? `<span class="hub-tip-wrap is-tip-l" data-tip="${esc(t('laneAgyKeepOne'))}">${toggleEl}</span>`
     : toggleEl;
-  const delEl = `<button type="button" class="quiet-btn danger-text lane-del-btn" data-action="resp-delete-rule" data-rule-id="${esc(rule.id)}" aria-label="${esc(t('rolesDeleteRule'))}"${state.respSaving || !canDelete ? ' disabled' : ''}>${CROSS_SVG}</button>`;
-  const wrappedDel = !canDelete
-    ? `<span class="hub-tip-wrap is-tip-r" data-tip="${esc(t('laneAgyKeepOne'))}">${delEl}</span>`
-    : delEl;
+  const delHtml = canDelete
+    ? `<div class="lane-item-acts"><button type="button" class="row-del-btn lane-del-btn" data-action="resp-delete-rule" data-rule-id="${esc(rule.id)}" aria-label="${esc(t('rolesDeleteRule'))}" title="${esc(t('rolesDeleteRule'))}"${state.respSaving ? ' disabled' : ''}>${CROSS_SVG}</button></div>`
+    : '';
 
   return [
     `<div class="lane-item${rule.enabled ? '' : ' is-disabled'}" draggable="${canDrag && !state.respSaving ? 'true' : 'false'}" data-drag-rule-id="${esc(rule.id)}" data-testid="resp-rule-${esc(rule.id)}">`,
@@ -716,9 +715,7 @@ function renderLaneItem(
     `    <span class="ellipsis lane-item-name">${esc(rule.name)}</span>`,
     metaText ? `    <span class="lane-item-meta ellipsis">${esc(metaText)}</span>` : '',
     '  </button>',
-    '  <div class="lane-item-acts">',
-    `    ${wrappedDel}`,
-    '  </div>',
+    delHtml ? `  ${delHtml}` : '',
     '</div>',
   ].filter(Boolean).join('\n');
 }
@@ -833,9 +830,7 @@ export function renderRolesPane(state: AppState, t: Translator): string {
     showUnsavedCustomPill
       ? `<button type="button" class="scheme-pill is-unsaved${wb.globalKey === 'custom:unsaved' ? ' is-global-active' : ''}" role="tab" data-action="resp-select-unsaved" data-testid="resp-unsaved-pill" aria-selected="${wb.viewingKey === 'custom:unsaved'}"${state.respSaving ? ' disabled' : ''}>${wb.globalKey === 'custom:unsaved' ? `<span class="scheme-global-dot" title="${esc(t('respGlobalBadge'))}" aria-hidden="true"></span>` : ''}<span>${esc(t('schemeUnsavedPill'))}</span>${isKeyDirty('custom:unsaved') ? `<span class="scheme-dirty-dot" title="${esc(t('respDraftDirtyBadge'))}" aria-hidden="true"></span>` : ''}</button>`
       : '',
-    !activeCustom && !wb.isRulesDirty
-      ? `<button type="button" class="quiet-btn scheme-save-inline" data-action="resp-new-template" data-testid="resp-save-current-btn"${state.respSaving ? ' disabled' : ''}>${esc(t('schemeSaveCurrentBtn'))}</button>`
-      : '',
+    `<button type="button" class="scheme-pill scheme-add-pill" data-action="resp-new-template" data-testid="resp-new-template-btn" aria-expanded="${Boolean(state.respTemplateCreating)}"${state.respSaving ? ' disabled' : ''}>${esc(t('schemeAddBtn'))}</button>`,
     '  </div>',
     '  <div class="scheme-desc-row">',
     activeCustom
@@ -911,7 +906,6 @@ export function renderRolesPane(state: AppState, t: Translator): string {
     '<section class="pane-sec" data-testid="roles-pane">',
     '  <div class="sec-head-row">',
     `    <h2>${esc(t('laneRoleTitle'))}</h2>`,
-    `    <button type="button" class="resp-act-btn is-secondary resp-new-btn" data-action="resp-new-template" data-testid="resp-new-template-btn" aria-expanded="${Boolean(state.respTemplateCreating)}"${state.respSaving ? ' disabled' : ''}>${esc(t('schemeAddBtn'))}</button>`,
     '  </div>',
     schemeSwitcherHtml,
     applyBarHtml,

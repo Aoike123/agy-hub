@@ -703,7 +703,6 @@ function renderActiveWorkspaceBar(state: AppState, t: Translator): string {
   return [
     '<div class="project-group-head-row agy-ws-row">',
     `  <div class="project-group-head agy-ws-bar is-static" data-testid="agy-ws-context" title="${esc(wsKey)}">`,
-    '    <span class="tree-chev-spacer" aria-hidden="true"></span>',
     `    ${FOLDER_SVG}`,
     `    <span class="project-group-title ellipsis">${esc(title)}</span>`,
     `    <span class="project-group-meta num">${esc(t('agyCurrentProjectBadge'))}</span>`,
@@ -731,7 +730,6 @@ function renderActiveConversationBar(state: AppState, t: Translator): string {
   return [
     '<div class="conv-group-head-row">',
     `  <div class="conv-group-head agy-conv-bar is-static" data-testid="agy-conv-context" title="${esc(tip)}">`,
-    '    <span class="tree-chev-spacer" aria-hidden="true"></span>',
     '    <span class="agy-conv-dot" aria-hidden="true"></span>',
     `    <span class="conv-group-title ellipsis">${esc(meta.title)}</span>`,
     `    <span class="conv-group-meta num">${esc(t('agyCurrentBadge'))}</span>`,

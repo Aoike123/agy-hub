@@ -145,7 +145,7 @@ function renderDshProviderRow(gw: MaskedGatewayProfile, state: AppState, t: Tran
     '    <div class="dsh-prov-acts">',
     `      <button type="button" class="quiet-btn" data-action="gw-test" data-gw-id="${esc(gw.id)}" data-testid="gw-test-${esc(gw.id)}"${isTesting ? ' disabled' : ''}>${esc(isTesting ? t('gatewayTestingBtn') : t('gatewayTestBtn'))}</button>`,
     `      <button type="button" class="quiet-btn" data-action="dsh-edit-provider" data-gw-id="${esc(gw.id)}" data-testid="gw-edit-${esc(gw.id)}">${esc(t('gatewayEditBtn'))}</button>`,
-    `      <button type="button" class="quiet-btn danger-text" data-action="gw-delete" data-gw-id="${esc(gw.id)}" data-testid="gw-delete-${esc(gw.id)}" title="${esc(t('gatewayDeleteBtn'))}">${CROSS_SVG}</button>`,
+    `      <button type="button" class="row-del-btn" data-action="gw-delete" data-gw-id="${esc(gw.id)}" data-testid="gw-delete-${esc(gw.id)}" title="${esc(t('gatewayDeleteBtn'))}" aria-label="${esc(t('gatewayDeleteBtn'))}">${CROSS_SVG}</button>`,
     '    </div>',
     '  </div>',
     modelTags,
@@ -245,7 +245,7 @@ function renderCodexAccountRow(
       ? `      <button type="button" class="quiet-btn" data-action="codex-acct-clear-cooldown" data-account-id="${esc(acct.id)}"${busy ? ' disabled' : ''}>${esc(t('codexAcctClearCooldown'))}</button>`
       : '',
     `      <button type="button" class="wake-toggle" role="switch" aria-checked="${acct.enabled}" data-action="codex-acct-toggle" data-account-id="${esc(acct.id)}" data-testid="codex-acct-toggle-${esc(acct.id)}"${busy ? ' disabled' : ''}><span class="switch-track" aria-hidden="true"></span></button>`,
-    `      <button type="button" class="quiet-btn danger-text" data-action="codex-acct-delete" data-account-id="${esc(acct.id)}" data-testid="codex-acct-delete-${esc(acct.id)}" title="${esc(t('codexAcctDelete'))}" aria-label="${esc(t('codexAcctDelete'))}"${busy ? ' disabled' : ''}>${CROSS_SVG}</button>`,
+    `      <button type="button" class="row-del-btn" data-action="codex-acct-delete" data-account-id="${esc(acct.id)}" data-testid="codex-acct-delete-${esc(acct.id)}" title="${esc(t('codexAcctDelete'))}" aria-label="${esc(t('codexAcctDelete'))}"${busy ? ' disabled' : ''}>${CROSS_SVG}</button>`,
     '    </div>',
     '  </div>',
     subEmail || barsHtml
