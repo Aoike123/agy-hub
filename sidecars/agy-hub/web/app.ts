@@ -3555,15 +3555,14 @@ async function boot(): Promise<void> {
       const presetBtn = target.closest('[data-action="resp-preset"]') as HTMLElement | null;
       if (presetBtn && presetBtn.dataset.preset) {
         const preset = presetBtn.dataset.preset as Exclude<ResponsibilityPreset, 'custom'>;
+        const seq = ++respSaveSeq;
         state.openHubMenu = '';
         state.respTemplateCreating = false;
         state.respTemplateRenamingId = '';
-        state.respSaving = true;
-        showRespToast(t('saving'), false, 0);
-        render(true);
+        showRespToast('', false, 0);
         void applyResponsibilityPresetApi(preset)
           .then((res) => {
-            if (res?.ok && res.config) {
+            if (seq === respSaveSeq && res?.ok && res.config) {
               state.responsibilities = res.config;
               state.respPreview = res.compiled_preview || '';
               state.respEditingRule = null;
@@ -3572,11 +3571,14 @@ async function boot(): Promise<void> {
             }
           })
           .catch((err) => {
-            showRespToast(err instanceof Error ? err.message : String(err), true);
+            if (seq === respSaveSeq) {
+              showRespToast(err instanceof Error ? err.message : String(err), true);
+            }
           })
           .finally(() => {
-            state.respSaving = false;
-            render(true);
+            if (seq === respSaveSeq) {
+              render(true);
+            }
           });
         return;
       }

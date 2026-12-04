@@ -552,10 +552,10 @@ button:disabled { opacity: .52; cursor: default; transform: none; }
 .pane {
   flex: 1 1 auto;
   min-height: 0;
-  overflow-y: auto;
+  overflow-y: scroll;
   overflow-x: hidden;
   scrollbar-gutter: stable;
-  padding: 12px 14px 20px;
+  padding: 12px 8px 20px 14px;
   display: flex;
   flex-direction: column;
 }
@@ -2682,7 +2682,7 @@ h2 .hint {
 .detail-stream {
   flex: 1 1 auto;
   min-height: 0;
-  overflow-y: auto;
+  overflow-y: scroll;
   overflow-x: hidden;
   scrollbar-gutter: stable;
   padding: 2px 10px 28px 16px;
@@ -3905,7 +3905,7 @@ details[open] > summary .chev { transform: rotate(90deg); }
 }
 .drawer-list {
   flex: 1 1 auto;
-  overflow-y: auto;
+  overflow-y: scroll;
   scrollbar-gutter: stable;
   padding: 8px 10px 16px 16px;
   display: flex;
@@ -4511,7 +4511,7 @@ select, option {
 .drill-body {
   flex: 1 1 auto;
   min-height: 0;
-  overflow-y: auto;
+  overflow-y: scroll;
   scrollbar-gutter: stable;
 }
 .drill-step {
@@ -5603,6 +5603,7 @@ select, option {
   background: var(--raise);
   color: var(--dim);
   font-size: var(--fs-sub);
+  font-weight: 500;
   line-height: 1;
   transition: background .12s var(--ease), border-color .12s var(--ease), color .12s var(--ease);
 }
@@ -5614,7 +5615,6 @@ select, option {
   border-color: color-mix(in srgb, var(--accent) 60%, var(--line));
   background: color-mix(in srgb, var(--accent) 16%, var(--raise));
   color: var(--fg);
-  font-weight: 500;
 }
 .scheme-pill.is-custom {
   padding-right: 24px;
@@ -5664,6 +5664,7 @@ select, option {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-height: 24px;
 }
 .scheme-desc {
   margin: 0;
@@ -5673,6 +5674,8 @@ select, option {
 }
 .scheme-rename-btn {
   flex: none;
+  padding: 2px 6px;
+  line-height: 1.4;
   font-size: var(--fs-micro);
 }
 .scheme-name-form {

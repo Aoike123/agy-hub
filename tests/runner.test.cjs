@@ -9,7 +9,7 @@ const runner = import('../dist/core/runner.js');
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-runner-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
   const dataDir = path.join(root, 'data');
   const pkg = path.join(dataDir, 'runtimes', 'codex', 'node_modules', '@openai', 'codex');
   fs.mkdirSync(pkg, { recursive: true });

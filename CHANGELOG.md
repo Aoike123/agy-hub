@@ -4,6 +4,12 @@
 
 ---
 
+## [v1.2.1] - 2026-12-04
+
+- **DSH 服务商密钥自动迁移与探活修复**：在 `gateways.ts` 为旧版 `secret_ref === id` 条目增加幂等、崩溃安全且无锁重入死锁的自动迁移（统一迁移至 `gw:<id>` 并清理无引用旧键），在 `probeGatewayEndpoint` 查库解析已存密钥与 `extra_headers`；前端草稿完整保留 `auth_type`、`secret_ref`、`extra_headers` 及 `openai-responses` 协议，解决编辑页「重新拉取」报错与无新密钥保存丢失密钥的问题。
+- **恢复外部引擎调度强阻断纪律**：在动态编译路由模板、规则与技能文档以及 `stale_mcp` 恢复指引中明确匹配外部引擎职责的任务须通过 `delegate_start` 派发，遇到 `stale_mcp`、配额耗尽或鉴权/配置故障等不可重试阻断须立即停机上报，禁止静默本地回退（物理门禁保持默认关闭）。
+- **修复配置页方案切换画面跳变**：将 `.pane`、`.detail-stream`、`.drawer-list`、`.drill-body` 改为 `overflow-y: scroll` 配合透明滚动条槽位消除 Chromium 6px 横向抖动；固定 `.scheme-desc-row` 高度、统一 `.scheme-pill` 字重，并移除内置预设点击时的置灰重绘闪烁。
+
 ## [v1.2.0] - 2026-12-04
 
 - **Codex 多账号池与自动热切换**：支持通过浏览器登录、设备码、本机迁移或粘贴 `auth.json` 导入多套隔离 `CODEX_HOME`（按 JWT `account_id`/`email` 去重与老目录兼容迁移）；支持「顺位消耗 / 余量优先 / 临期优先」三种调度策略、同 `SESSION_ID` 粘滞绑定、全池耗尽才触发 `quota-guard` 熔断，以及运行期遇限额标冷却并采用策略 B 换号新开线程续跑；引擎页采用对齐 `.dsh-nested` 的拖拽排序账号列表，统计页复用多行胶囊展示各账号额度与切换。
