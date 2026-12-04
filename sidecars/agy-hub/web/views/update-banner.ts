@@ -47,6 +47,7 @@ export interface UpdateBannerRenderResult {
   visible: boolean;
   isErr: boolean;
   isProgress: boolean;
+  isRuntimeBanner?: boolean;
   html: string;
   progressLabel?: string;
   progressPct?: number | null;
@@ -130,6 +131,9 @@ export function buildUpdateBannerState(state: AppState, t: Translator): UpdateBa
     : (state.runtimesProgress?.active ? state.runtimesProgress : null);
 
   if (!info || !info.update_available || !latest || state.dismissedUpdateVersion === latest) {
+    if (state.activeTab === 'engines') {
+      return { visible: false, isErr: false, isProgress: false, html: '' };
+    }
     if (topRtProg && topRtProg.active) {
       const pct = Math.max(0, Math.min(100, Math.round(topRtProg.pct || 0)));
       const label = t('engineBannerUpdating');
@@ -138,8 +142,9 @@ export function buildUpdateBannerState(state: AppState, t: Translator): UpdateBa
         visible: true,
         isErr: false,
         isProgress: true,
+        isRuntimeBanner: true,
         html: `<div class="update-head"><span class="update-msg num"><span class="spin" aria-hidden="true"></span><span class="ellipsis" data-update-label>${esc(label)}</span></span><span class="update-acts"><span class="update-pct num" data-update-pct>${esc(pctText)}</span></span></div>`
-          + `<div class="update-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><div class="update-progress-fill" style="width:${pct}%"></div></div>`,
+          + `<div class="update-progress" data-update-progress role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><div class="update-progress-fill" data-update-fill style="width:${pct}%"></div></div>`,
         progressLabel: label,
         progressPct: pct,
         progressPctText: pctText,
@@ -160,6 +165,7 @@ export function buildUpdateBannerState(state: AppState, t: Translator): UpdateBa
         visible: true,
         isErr: false,
         isProgress: false,
+        isRuntimeBanner: true,
         html: `<span class="update-msg num"><span class="update-dot" aria-hidden="true"></span><span class="ellipsis">${esc(t('engineUpdateBanner', summary))}</span></span>`
           + `<span class="update-acts"><button type="button" class="update-install-btn" data-action="rt-upgrade-all" data-testid="rt-banner-upgrade-btn">${esc(t('engineUpdateAllBtn'))}</button><button type="button" class="update-dismiss" data-dismiss-runtime-update aria-label="${esc(t('dismissUpdate'))}" title="${esc(t('dismissUpdate'))}">&times;</button></span>`,
       };

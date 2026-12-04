@@ -285,6 +285,9 @@ button:disabled { opacity: .52; cursor: default; transform: none; }
   line-height: var(--lh-sub);
   color: var(--fg);
 }
+.update-banner.is-clickable {
+  cursor: pointer;
+}
 .update-banner.is-progress {
   flex-direction: column;
   align-items: stretch;

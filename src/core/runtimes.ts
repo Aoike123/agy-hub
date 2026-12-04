@@ -20,6 +20,7 @@ import {
   getBackendRuntimeDir,
   getManifestFilePath,
   getRuntimesDir,
+  getRuntimeUpdateCacheFilePath,
   resolveCodexHome,
   resolveDataDir,
   resolveHostCodexHome,
@@ -95,6 +96,57 @@ export function loadBackendsManifest(pluginRoot?: string): BackendsManifest {
 export function extractSemver(raw: string): string | null {
   const match = /\bv?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/.exec(String(raw || ''));
   return match ? match[1] : null;
+}
+
+const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+
+export interface ParsedSemver {
+  major: number;
+  minor: number;
+  patch: number;
+  pre: string[];
+}
+
+export function parseSemver(raw: unknown): ParsedSemver | null {
+  if (typeof raw !== 'string') return null;
+  const m = SEMVER_RE.exec(raw.trim());
+  if (!m) return null;
+  return {
+    major: Number(m[1]),
+    minor: Number(m[2]),
+    patch: Number(m[3]),
+    pre: m[4] ? m[4].split('.') : [],
+  };
+}
+
+export function compareSemver(a: unknown, b: unknown): number | null {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (!pa || !pb) return null;
+  if (pa.major !== pb.major) return pa.major > pb.major ? 1 : -1;
+  if (pa.minor !== pb.minor) return pa.minor > pb.minor ? 1 : -1;
+  if (pa.patch !== pb.patch) return pa.patch > pb.patch ? 1 : -1;
+  if (pa.pre.length === 0 && pb.pre.length === 0) return 0;
+  if (pa.pre.length === 0) return 1;
+  if (pb.pre.length === 0) return -1;
+  const len = Math.max(pa.pre.length, pb.pre.length);
+  for (let i = 0; i < len; i += 1) {
+    const ai = pa.pre[i];
+    const bi = pb.pre[i];
+    if (ai === undefined) return -1;
+    if (bi === undefined) return 1;
+    const aNum = /^\d+$/.test(ai);
+    const bNum = /^\d+$/.test(bi);
+    if (aNum && bNum) {
+      const diff = Number(ai) - Number(bi);
+      if (diff !== 0) return diff > 0 ? 1 : -1;
+    } else if (aNum !== bNum) {
+      return aNum ? -1 : 1;
+    } else if (ai !== bi) {
+      return ai > bi ? 1 : -1;
+    }
+  }
+  return 0;
 }
 
 export function findInPath(
@@ -621,14 +673,29 @@ export function buildBackendSpawnSpec(
   };
 }
 
+export function readPackageVersionInDir(
+  runtimeDir: string,
+  pkgName: string,
+): string | null {
+  const pkgJsonPath = join(runtimeDir, 'node_modules', ...pkgName.split('/'), 'package.json');
+  const pkg = readJsonSafe<{ version?: string }>(pkgJsonPath);
+  return pkg && typeof pkg.version === 'string' && pkg.version.trim() ? pkg.version.trim() : null;
+}
+
 export function readManagedPackageVersion(
   dataDir: string,
   backend: BackendId,
   pkgName: string,
 ): string | null {
-  const pkgJsonPath = join(getBackendRuntimeDir(dataDir, backend), 'node_modules', ...pkgName.split('/'), 'package.json');
-  const pkg = readJsonSafe<{ version?: string }>(pkgJsonPath);
-  return pkg && typeof pkg.version === 'string' && pkg.version.trim() ? pkg.version.trim() : null;
+  return readPackageVersionInDir(getBackendRuntimeDir(dataDir, backend), pkgName);
+}
+
+function readCachedLatestVersion(dataDir: string, pkgName: string): string | null {
+  const cache = readJsonSafe<{ packages?: Record<string, { latest?: unknown }> }>(
+    getRuntimeUpdateCacheFilePath(dataDir),
+  );
+  const latest = cache?.packages?.[pkgName]?.latest;
+  return typeof latest === 'string' && parseSemver(latest) ? latest.trim() : null;
 }
 
 export function resolveBackendBinary(
@@ -859,6 +926,8 @@ export async function installOrUpgradeBackend(
     onProgress?: (progress: RuntimeInstallProgress) => void;
     runCommand?: typeof runSubprocess;
     fetchFn?: typeof fetch;
+    targetVersion?: string | null;
+    registries?: string[];
   } = {},
 ): Promise<InstallBackendResult> {
   const env = options.env || process.env;
@@ -890,9 +959,14 @@ export async function installOrUpgradeBackend(
     mkdirSync(stagingDir, { recursive: true });
 
     const rawRegistries = resolveRegistryCandidates(env);
-    const registries = options.runCommand
-      ? rawRegistries.slice(0, 1)
-      : await pickFastestRegistryOrder(rawRegistries, fetchFn);
+    const registries = options.registries?.length
+      ? [...options.registries]
+      : (options.runCommand
+        ? rawRegistries.slice(0, 1)
+        : await pickFastestRegistryOrder(rawRegistries, fetchFn));
+    const minTargetVersion = options.targetVersion !== undefined
+      ? (options.targetVersion || null)
+      : readCachedLatestVersion(dataDir, manifest.package);
     const resolvedNode = resolveModernNodeAndNpm(pluginRoot, dataDir);
     let npmCli = resolvedNode.npmCli;
     if (!npmCli) {
@@ -926,7 +1000,7 @@ export async function installOrUpgradeBackend(
         stagingDir,
         '--registry',
         reg,
-        '--prefer-offline',
+        '--prefer-online',
         '--loglevel=http',
         '--fetch-retries=2',
         '--fetch-retry-mintimeout=2000',
@@ -967,11 +1041,20 @@ export async function installOrUpgradeBackend(
         clearInterval(tickTimer);
       }
       if (installRes.exitCode === 0) {
-        installedOk = true;
-        break;
+        const stagedVer = readPackageVersionInDir(stagingDir, manifest.package);
+        const cmp = minTargetVersion && stagedVer ? compareSemver(stagedVer, minTargetVersion) : null;
+        if (cmp !== null && cmp < 0) {
+          lastErr = `Registry ${reg} served ${manifest.package}@${stagedVer}, expected >= ${minTargetVersion}`;
+        } else {
+          installedOk = true;
+          break;
+        }
+      } else {
+        lastErr = (installRes.stderr || installRes.stdout || `npm exited with code ${installRes.exitCode}`).trim();
       }
-      lastErr = (installRes.stderr || installRes.stdout || `npm exited with code ${installRes.exitCode}`).trim();
       safeRmDir(join(stagingDir, 'node_modules'));
+      safeRmDir(join(stagingDir, 'package.json'));
+      safeRmDir(join(stagingDir, 'package-lock.json'));
     }
 
     if (!installedOk) {

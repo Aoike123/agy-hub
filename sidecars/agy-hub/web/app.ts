@@ -615,6 +615,9 @@ async function boot(): Promise<void> {
     const res = buildUpdateBannerState(state, t);
     el.classList?.toggle('is-err', res.isErr);
     el.classList?.toggle('is-progress', res.isProgress);
+    el.classList?.toggle('is-clickable', Boolean(res.isRuntimeBanner));
+    if (res.isRuntimeBanner) el.setAttribute?.('data-rt-banner-goto', 'engines');
+    else el.removeAttribute?.('data-rt-banner-goto');
     if (!res.visible) {
       el.hidden = true;
       if (el.innerHTML !== '') el.innerHTML = '';
@@ -2870,6 +2873,18 @@ async function boot(): Promise<void> {
         return;
       }
 
+      if (target.closest('[data-rt-banner-goto="engines"]') && !target.closest('button, a')) {
+        state.activeTab = 'engines';
+        state.mobilePane = 'master';
+        state.detailMode = 'run';
+        state.dshProviderDraft = null;
+        state.openHubMenu = '';
+        writeStorage('agyHub.tab', 'engines');
+        render(true);
+        void Promise.all([loadEnginesOverview(), loadGateways(), loadCodexAccounts(false)]).then(() => render());
+        return;
+      }
+
       const openScopeBtn = target.closest('[data-action="open-scope-popover"]') as HTMLElement | null;
       if (openScopeBtn) {
         const scopeType = (openScopeBtn.dataset.scopeType === 'workspace' ? 'workspace' : 'session') as ScopeType;
@@ -4216,11 +4231,6 @@ async function boot(): Promise<void> {
           (id) => state.runtimes?.[id]?.update_available || !state.runtimes?.[id]?.found,
         );
         const list: BackendId[] = targets.length > 0 ? [...targets] : ['codex', 'dsh'];
-        state.activeTab = 'engines';
-        state.mobilePane = 'master';
-        state.detailMode = 'run';
-        state.dshProviderDraft = null;
-        writeStorage('agyHub.tab', 'engines');
         void runRuntimeAction(list, () => upgradeAllRuntimesApi());
         return;
       }

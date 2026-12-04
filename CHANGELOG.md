@@ -4,6 +4,11 @@
 
 ---
 
+## [v1.2.2] - 2026-12-04
+
+- **修复引擎更新命中旧缓存导致进度条走完不升级（Codex / DSH 共用）**：将 `installOrUpgradeBackend` 的 npm 参数从 `--prefer-offline` 改为 `--prefer-online` 以强制向源站校验 `@latest`；新增预期版本（`runtime-update-cache.json` / `targetVersion`）校验与滞后源回退机制，重试前完整清理暂存目录中的 `node_modules`、`package.json` 与 `package-lock.json`，若所有源仍低于预期版本则返回失败并保留原运行时目录。
+- **消除「引擎」页重复更新进度条并修正非引擎页横幅交互**：处于「引擎」页时隐藏顶部全局引擎更新提示与进度条（保留各引擎卡片内进度条与插件自更新提示）；在「会话 / 配置 / 统计」页点击横幅上的「更新引擎」留在当前页以顶部进度条原位展示进度，仅点击引擎横幅非按钮区域时跳转至「引擎」页。
+
 ## [v1.2.1] - 2026-12-04
 
 - **DSH 服务商密钥自动迁移与探活修复**：在 `gateways.ts` 为旧版 `secret_ref === id` 条目增加幂等、崩溃安全且无锁重入死锁的自动迁移（统一迁移至 `gw:<id>` 并清理无引用旧键），在 `probeGatewayEndpoint` 查库解析已存密钥与 `extra_headers`；前端草稿完整保留 `auth_type`、`secret_ref`、`extra_headers` 及 `openai-responses` 协议，解决编辑页「重新拉取」报错与无新密钥保存丢失密钥的问题。

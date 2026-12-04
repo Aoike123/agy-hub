@@ -3,60 +3,18 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { atomicWriteJson, readJsonSafe } from './fs-atomic.js';
 import { getRuntimeUpdateCacheFilePath, resolveDataDir, resolvePluginRoot } from './paths.js';
-import { loadBackendsManifest, probeBackendStatus } from './runtimes.js';
+import {
+  compareSemver,
+  loadBackendsManifest,
+  parseSemver,
+  probeBackendStatus,
+  type ParsedSemver,
+} from './runtimes.js';
 import { BACKEND_IDS, type BackendId, type PackageVersionStatus, type RuntimeBackendInfo } from './types.js';
 
+export { compareSemver, parseSemver, type ParsedSemver };
+
 export const RUNTIME_UPDATE_TTL_MS = 6 * 60 * 60 * 1000;
-const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
-
-export interface ParsedSemver {
-  major: number;
-  minor: number;
-  patch: number;
-  pre: string[];
-}
-
-export function parseSemver(raw: unknown): ParsedSemver | null {
-  if (typeof raw !== 'string') return null;
-  const m = SEMVER_RE.exec(raw.trim());
-  if (!m) return null;
-  return {
-    major: Number(m[1]),
-    minor: Number(m[2]),
-    patch: Number(m[3]),
-    pre: m[4] ? m[4].split('.') : [],
-  };
-}
-
-export function compareSemver(a: unknown, b: unknown): number | null {
-  const pa = parseSemver(a);
-  const pb = parseSemver(b);
-  if (!pa || !pb) return null;
-  if (pa.major !== pb.major) return pa.major > pb.major ? 1 : -1;
-  if (pa.minor !== pb.minor) return pa.minor > pb.minor ? 1 : -1;
-  if (pa.patch !== pb.patch) return pa.patch > pb.patch ? 1 : -1;
-  if (pa.pre.length === 0 && pb.pre.length === 0) return 0;
-  if (pa.pre.length === 0) return 1;
-  if (pb.pre.length === 0) return -1;
-  const len = Math.max(pa.pre.length, pb.pre.length);
-  for (let i = 0; i < len; i += 1) {
-    const ai = pa.pre[i];
-    const bi = pb.pre[i];
-    if (ai === undefined) return -1;
-    if (bi === undefined) return 1;
-    const aNum = /^\d+$/.test(ai);
-    const bNum = /^\d+$/.test(bi);
-    if (aNum && bNum) {
-      const diff = Number(ai) - Number(bi);
-      if (diff !== 0) return diff > 0 ? 1 : -1;
-    } else if (aNum !== bNum) {
-      return aNum ? -1 : 1;
-    } else if (ai !== bi) {
-      return ai > bi ? 1 : -1;
-    }
-  }
-  return 0;
-}
 
 export function resolveNpmRegistry(env: NodeJS.ProcessEnv = process.env): string {
   const envReg = (env.npm_config_registry || env.NPM_CONFIG_REGISTRY || '').trim();

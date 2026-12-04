@@ -525,3 +525,115 @@ test('probeGatewayEndpoint migrates legacy secret_ref === id to gw:id and write 
   assert.equal(lockSecrets['gw:legacy-b'], 'sk-b');
   assert.equal(Object.hasOwn(lockSecrets, 'legacy-b'), false);
 });
+
+test('runtime upgrade uses --prefer-online, cleans stale staging files, and falls back past lagging registries', async t => {
+  const { installOrUpgradeBackend } = await import('../dist/core/runtimes.js');
+  const { runSubprocess } = await import('../dist/core/subprocess.js');
+  const dir = tempDir(t);
+  fs.writeFileSync(path.join(dir, 'runtime-update-cache.json'), JSON.stringify({
+    schema_version: 1,
+    checked_at: Date.now(),
+    registry: 'https://registry.npmjs.org',
+    packages: { '@openai/codex': { latest: '0.174.0' } },
+  }));
+
+  const calls = [];
+  const res = await installOrUpgradeBackend('codex', {
+    dataDir: dir,
+    pluginRoot: dir,
+    env: { ...process.env, NPM_CONFIG_USERCONFIG: path.join(dir, 'npmrc') },
+    registries: ['https://mirror.example.invalid', 'https://registry.npmjs.org'],
+    runCommand: async (command, args, options) => {
+      if (!args.includes('install')) return runSubprocess(command, args, options);
+      const reg = args[args.indexOf('--registry') + 1];
+      const staleLockPresent = fs.existsSync(path.join(options.cwd, 'package-lock.json'));
+      const stalePkgPresent = fs.existsSync(path.join(options.cwd, 'package.json'));
+      calls.push({ reg, args: [...args], staleLockPresent, stalePkgPresent });
+
+      const ver = reg.includes('mirror') ? '0.173.0' : '0.174.0';
+      fs.writeFileSync(path.join(options.cwd, 'package.json'), JSON.stringify({ dependencies: { '@openai/codex': `^${ver}` } }));
+      fs.writeFileSync(path.join(options.cwd, 'package-lock.json'), JSON.stringify({ lockfileVersion: 3, resolvedVersion: ver }));
+      const pkg = path.join(options.cwd, 'node_modules', '@openai', 'codex');
+      fs.mkdirSync(pkg, { recursive: true });
+      fs.writeFileSync(path.join(pkg, 'package.json'), JSON.stringify({ bin: { codex: 'codex.cjs' }, version: ver }));
+      fs.writeFileSync(path.join(pkg, 'codex.cjs'), `console.log('${ver}');`);
+      return { exitCode: 0, stdout: '', stderr: '' };
+    },
+  });
+
+  assert.equal(res.ok, true, res.error);
+  assert.equal(res.installed_version, '0.174.0');
+  assert.equal(calls.length, 2);
+  assert.ok(calls[0].args.includes('--prefer-online'));
+  assert.ok(!calls[0].args.includes('--prefer-offline'));
+  assert.equal(calls[1].staleLockPresent, false);
+  assert.equal(calls[1].stalePkgPresent, false);
+});
+
+test('runtime upgrade fails and preserves existing runtime if all registries serve older than targetVersion', async t => {
+  const { installOrUpgradeBackend } = await import('../dist/core/runtimes.js');
+  const dir = tempDir(t);
+  const target = path.join(dir, 'runtimes', 'codex');
+  fs.mkdirSync(target, { recursive: true });
+  fs.writeFileSync(path.join(target, 'sentinel'), '0.173.0-kept');
+
+  const res = await installOrUpgradeBackend('codex', {
+    dataDir: dir,
+    pluginRoot: dir,
+    env: { ...process.env, NPM_CONFIG_USERCONFIG: path.join(dir, 'npmrc') },
+    registries: ['https://mirror.example.invalid', 'https://registry.npmjs.org'],
+    targetVersion: '0.174.0',
+    runCommand: async (_command, args, options) => {
+      if (!args.includes('install')) return { exitCode: 0, stdout: '0.173.0', stderr: '' };
+      const pkg = path.join(options.cwd, 'node_modules', '@openai', 'codex');
+      fs.mkdirSync(pkg, { recursive: true });
+      fs.writeFileSync(path.join(pkg, 'package.json'), JSON.stringify({ bin: { codex: 'codex.cjs' }, version: '0.173.0' }));
+      fs.writeFileSync(path.join(pkg, 'codex.cjs'), "console.log('0.173.0');");
+      return { exitCode: 0, stdout: '', stderr: '' };
+    },
+  });
+
+  assert.equal(res.ok, false);
+  assert.match(res.error || '', /0\.173\.0.*0\.174\.0/);
+  assert.equal(fs.readFileSync(path.join(target, 'sentinel'), 'utf8'), '0.173.0-kept');
+});
+
+test('dsh runtime upgrade also uses --prefer-online and falls back past stale prerelease registries', async t => {
+  const { installOrUpgradeBackend } = await import('../dist/core/runtimes.js');
+  const { runSubprocess } = await import('../dist/core/subprocess.js');
+  const dir = tempDir(t);
+  fs.writeFileSync(path.join(dir, 'runtime-update-cache.json'), JSON.stringify({
+    schema_version: 1,
+    checked_at: Date.now(),
+    registry: 'https://registry.npmjs.org',
+    packages: { '@deepseek-ai/dsh': { latest: '0.2.2-rc.6' } },
+  }));
+
+  const calls = [];
+  const res = await installOrUpgradeBackend('dsh', {
+    dataDir: dir,
+    pluginRoot: dir,
+    env: { ...process.env, NPM_CONFIG_USERCONFIG: path.join(dir, 'npmrc') },
+    registries: ['https://mirror.example.invalid', 'https://registry.npmjs.org'],
+    runCommand: async (command, args, options) => {
+      if (!args.includes('install')) return runSubprocess(command, args, options);
+      const reg = args[args.indexOf('--registry') + 1];
+      const staleLockPresent = fs.existsSync(path.join(options.cwd, 'package-lock.json'));
+      calls.push({ reg, args: [...args], staleLockPresent });
+
+      const ver = reg.includes('mirror') ? '0.2.2-rc.5' : '0.2.2-rc.6';
+      fs.writeFileSync(path.join(options.cwd, 'package-lock.json'), JSON.stringify({ lockfileVersion: 3, resolvedVersion: ver }));
+      const pkg = path.join(options.cwd, 'node_modules', '@deepseek-ai', 'dsh');
+      fs.mkdirSync(pkg, { recursive: true });
+      fs.writeFileSync(path.join(pkg, 'package.json'), JSON.stringify({ bin: { dsh: 'dsh.cjs' }, version: ver }));
+      fs.writeFileSync(path.join(pkg, 'dsh.cjs'), `console.log('${ver}');`);
+      return { exitCode: 0, stdout: '', stderr: '' };
+    },
+  });
+
+  assert.equal(res.ok, true, res.error);
+  assert.equal(res.installed_version, '0.2.2-rc.6');
+  assert.equal(calls.length, 2);
+  assert.ok(calls[0].args.includes('--prefer-online'));
+  assert.equal(calls[1].staleLockPresent, false);
+});

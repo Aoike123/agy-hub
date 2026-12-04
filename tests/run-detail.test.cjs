@@ -928,3 +928,46 @@ test('session tree renders active workspace/conversation scope bindings & popove
   assert.match(codexStatsHtml, /class="stats-acct-strip"/);
   assert.match(codexStatsHtml, /class="scheme-pill stats-acct-pill"/);
 });
+
+test('global engine update banner hides on engines tab while staying active on other tabs', async () => {
+  const { buildUpdateBannerState } = await import('../sidecars/agy-hub/dist/web/views/update-banner.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+  const t = createTranslator('zh');
+
+  const progressState = {
+    activeTab: 'engines',
+    updateState: 'idle',
+    updateInfo: null,
+    runtimesProgress: null,
+    runtimesProgressByBackend: {
+      codex: { active: true, backend: 'codex', stage: 'installing', message: 'Downloading...', pct: 69, updated_at: 1 },
+    },
+    runtimes: {
+      codex: { id: 'codex', display_name: 'OpenAI Codex CLI', found: true, installed_version: '0.173.0', latest_version: '0.174.0', update_available: true },
+    },
+  };
+  assert.equal(buildUpdateBannerState(progressState, t).visible, false);
+
+  const liveProgress = buildUpdateBannerState({ ...progressState, activeTab: 'live' }, t);
+  assert.equal(liveProgress.visible, true);
+  assert.equal(liveProgress.isProgress, true);
+  assert.equal(liveProgress.isRuntimeBanner, true);
+  assert.match(liveProgress.html, /data-update-progress/);
+  assert.match(liveProgress.html, /data-update-fill/);
+
+  const promptState = { ...progressState, runtimesProgressByBackend: {} };
+  assert.equal(buildUpdateBannerState(promptState, t).visible, false);
+
+  const livePrompt = buildUpdateBannerState({ ...promptState, activeTab: 'live' }, t);
+  assert.equal(livePrompt.visible, true);
+  assert.equal(livePrompt.isRuntimeBanner, true);
+  assert.match(livePrompt.html, /data-testid="rt-banner-upgrade-btn"/);
+
+  const pluginUpdateOnEngines = buildUpdateBannerState({
+    ...progressState,
+    updateInfo: { update_available: true, current_version: '1.2.1', latest_version: '1.2.2', can_self_update: true },
+  }, t);
+  assert.equal(pluginUpdateOnEngines.visible, true);
+  assert.equal(Boolean(pluginUpdateOnEngines.isRuntimeBanner), false);
+  assert.match(pluginUpdateOnEngines.html, /data-testid="update-install-btn"/);
+});
