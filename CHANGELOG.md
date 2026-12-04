@@ -4,6 +4,12 @@
 
 ---
 
+## [v1.6.0] - 2026-12-05
+
+- **Codex / DSH 浏览器 MCP 与档位 2 跨进程实时托管桥接**：`chrome-mcp.ts` 优先直连预装 `runtimes/chrome-mcp` 并加锁按需安装（消除并发 `npx` 缓存竞态），Codex 自动注入 `default_tools_approval_mode="approve"` 与 `startup_timeout_sec=30`；Sidecar 新增受 32 位 hex Token 保护的 `/api/browser/ensure` 与 `/api/browser/release` 本地桥接端点并发布 `<dataDir>/browser-bridge.json`，打通 `runner.ts`、`cli.ts`、`BrowserSessionManager` 对 `closeRunSessions(runId)`、loopback 首跳授权与 MCP 新建页的全生命周期追踪。
+- **子代理真实事件归一化与跨阶段异步聚合**：Codex `collab_tool_call` 为空接收列表兜底稳定 `agent_id` 并补齐 `exit_code` 与终态 `ended` 事件；DSH 将 `subagent_start` 真实 UUID 关联回填父 `subagent` 工具调用去重；前端在 Turn/会话级按 `agent_id` 跨阶段全局配对命令与输出，避免切碎父工具组或虚增父耗时。
+- **详情流 Quiet Editorial 统一重构与输入框上方抬升托盘（`#region-detail-dock`）**：浏览器动作回归原生 `.work-cmd` / `.work-tool-group` 搭配按需轻量 `browser-card` 视口（去除伪 macOS 圆点、单图 `1/1` 与重复步骤抽屉），工具读图缩略图收进 `<details class="work-cmd">` 折叠内并移除思考外重复图片条，思考行跨 `Drafting response` 自动合并去重；将异步子代理列表（`.subagent-list`，默认关闭）与对齐后的无框细线 Diff 行（`.turn-changes-card`）共同移出正文滚动流，作为高一层级的圆角抬升托盘固定于底栏输入框正上方。
+
 ## [v1.5.1] - 2026-12-05
 
 - **修复预设规则属性顺序差异导致「待应用到全局」常驻**：`buildBuiltinPresetsMap` 统一经 `normalizeResponsibilityRule` 规范化输出，前端 `areRulesEqual` 改为与键序无关的逐字段结构比对（保留规则与 `path_globs` 顺序校验），应用到全局后状态即时同步为已应用。
