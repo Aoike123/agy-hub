@@ -1031,6 +1031,29 @@ export interface QueuedFollowup {
   queuedAt: string;
 }
 
+export interface RoleEditExecutorDraft {
+  id: string;
+  enabled: boolean;
+  backend: BackendSelection;
+  gateway_id: string;
+  model: string;
+  reasoning_effort: string;
+}
+
+export interface RoleEditDraft {
+  unitKey: string;
+  isNew: boolean;
+  originalRuleIds: string[];
+  exclusiveGroup: string;
+  owner: 'antigravity' | 'subagent';
+  name: string;
+  match_description: string;
+  notes: string;
+  sandbox: SandboxMode;
+  path_globs: string[];
+  executors: RoleEditExecutorDraft[];
+}
+
 export interface AppState {
   lang: Lang;
   activeTab: ActiveTab;
@@ -1124,6 +1147,7 @@ export interface AppState {
   respNote: string;
   respNoteErr: boolean;
   respEditingRule: ResponsibilityRule | null;
+  respEditingRole?: RoleEditDraft | null;
   respIsNewRule: boolean;
   respMigration: RuleMigrationNotice | null;
   respQuickAddLane: SwimlaneId | null;

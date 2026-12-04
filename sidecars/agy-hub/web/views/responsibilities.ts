@@ -7,6 +7,8 @@ import {
   type BuiltinPresetId,
   type ResponsibilityConfig,
   type ResponsibilityRule,
+  type RoleEditDraft,
+  type RoleEditExecutorDraft,
   type RuleMigrationIssue,
   type RuleMigrationNotice,
   type SwimlaneId,
@@ -359,6 +361,191 @@ export function reorderRoleUnits(
     });
   });
   return cloned.sort((a, b) => a.priority - b.priority);
+}
+
+export function buildRoleEditDraft(rules: ResponsibilityRule[], unitKey: string): RoleEditDraft | null {
+  const sorted = [...rules].sort((a, b) => a.priority - b.priority);
+  if (unitKey.startsWith('group:')) {
+    const gId = unitKey.slice(6).trim();
+    if (!gId) return null;
+    const members = sorted.filter((r) => r.owner === 'subagent' && (r.exclusive_group?.trim() || '') === gId);
+    if (members.length === 0) return null;
+    const primary = members[0];
+    return {
+      unitKey: `group:${gId}`,
+      isNew: false,
+      originalRuleIds: members.map((m) => m.id),
+      exclusiveGroup: gId,
+      owner: 'subagent',
+      name: primary.name,
+      match_description: primary.match_description || '',
+      notes: primary.notes || '',
+      sandbox: primary.sandbox,
+      path_globs: [...(primary.path_globs || [])],
+      executors: members.map((m) => ({
+        id: m.id,
+        enabled: m.enabled,
+        backend: m.backend,
+        gateway_id: m.gateway_id || '',
+        model: m.model || '',
+        reasoning_effort: m.reasoning_effort || '',
+      })),
+    };
+  }
+  if (unitKey.startsWith('rule:')) {
+    const rid = unitKey.slice(5);
+    const found = sorted.find((r) => r.id === rid);
+    if (!found) return null;
+    return {
+      unitKey: `rule:${found.id}`,
+      isNew: false,
+      originalRuleIds: [found.id],
+      exclusiveGroup: '',
+      owner: found.owner,
+      name: found.name,
+      match_description: found.match_description || '',
+      notes: found.notes || '',
+      sandbox: found.sandbox,
+      path_globs: [...(found.path_globs || [])],
+      executors: found.owner === 'subagent'
+        ? [{
+            id: found.id,
+            enabled: found.enabled,
+            backend: found.backend,
+            gateway_id: found.gateway_id || '',
+            model: found.model || '',
+            reasoning_effort: found.reasoning_effort || '',
+          }]
+        : [],
+    };
+  }
+  return null;
+}
+
+export function createNewRoleEditDraft(_rules: ResponsibilityRule[]): RoleEditDraft {
+  return {
+    unitKey: 'new',
+    isNew: true,
+    originalRuleIds: [],
+    exclusiveGroup: '',
+    owner: 'subagent',
+    name: '',
+    match_description: '',
+    notes: '',
+    sandbox: 'workspace-write',
+    path_globs: [],
+    executors: [
+      {
+        id: `exec-${Date.now().toString(36)}`,
+        enabled: true,
+        backend: 'codex',
+        gateway_id: '',
+        model: '',
+        reasoning_effort: 'high',
+      },
+    ],
+  };
+}
+
+export function commitRoleEditDraft(
+  rules: ResponsibilityRule[],
+  draft: RoleEditDraft,
+  state: Pick<AppState, 'doctor' | 'respDshModelEfforts'>,
+): ResponsibilityRule[] {
+  const sorted = [...rules]
+    .sort((a, b) => a.priority - b.priority)
+    .map((r) => ({ ...r, path_globs: [...r.path_globs] }));
+  const origSet = new Set(draft.originalRuleIds);
+  const firstOrigIdx = sorted.findIndex((r) => origSet.has(r.id));
+  const remaining = sorted.filter((r) => !origSet.has(r.id));
+
+  const trimmedName = draft.name.trim();
+  const trimmedDesc = draft.match_description.trim() || trimmedName;
+  const trimmedNotes = draft.notes.trim();
+
+  let replacements: ResponsibilityRule[];
+  if (draft.owner === 'antigravity') {
+    const origAgy = sorted.find((r) => origSet.has(r.id));
+    replacements = [
+      {
+        id: origAgy?.id || draft.originalRuleIds[0] || `agy-${Date.now().toString(36)}`,
+        name: trimmedName,
+        enabled: origAgy ? origAgy.enabled : true,
+        priority: 10,
+        match_description: trimmedDesc,
+        path_globs: [...(draft.path_globs || [])],
+        owner: 'antigravity',
+        backend: 'auto',
+        gateway_id: '',
+        model: '',
+        sandbox: 'workspace-write',
+        reasoning_effort: '',
+        strict_guard: false,
+        notes: trimmedNotes,
+      },
+    ];
+  } else {
+    const rawExecutors: RoleEditExecutorDraft[] = draft.executors.length > 0
+      ? draft.executors
+      : [{ id: `exec-${Date.now().toString(36)}`, enabled: true, backend: 'codex', gateway_id: '', model: '', reasoning_effort: 'high' }];
+    let resolvedGroup = '';
+    if (rawExecutors.length > 1) {
+      const existingGroups = new Set(remaining.map((r) => r.exclusive_group?.trim()).filter(Boolean));
+      const desired = draft.exclusiveGroup.trim();
+      if (desired && !existingGroups.has(desired)) {
+        resolvedGroup = desired;
+      } else {
+        const slugBase = (rawExecutors[0]?.id || 'role').replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 40) || 'group';
+        let cand = `grp-${slugBase}`;
+        let idx = 2;
+        while (existingGroups.has(cand)) cand = `grp-${slugBase}-${idx++}`;
+        resolvedGroup = cand;
+      }
+    }
+    const usedIds = new Set(remaining.map((r) => r.id));
+    replacements = rawExecutors.map((ex, idx) => {
+      let ruleId = ex.id.trim() || `rule-${Date.now().toString(36)}-${idx + 1}`;
+      if (usedIds.has(ruleId)) {
+        let suffix = 2;
+        while (usedIds.has(`${ruleId}-${suffix}`)) suffix += 1;
+        ruleId = `${ruleId}-${suffix}`;
+      }
+      usedIds.add(ruleId);
+      const nextRule: ResponsibilityRule = {
+        id: ruleId,
+        name: trimmedName,
+        enabled: ex.enabled,
+        priority: 10,
+        ...(resolvedGroup ? { exclusive_group: resolvedGroup } : {}),
+        match_description: trimmedDesc,
+        path_globs: [...(draft.path_globs || [])],
+        owner: 'subagent',
+        backend: ex.backend,
+        gateway_id: ex.backend === 'dsh' ? ex.gateway_id : '',
+        model: ex.backend === 'auto' ? '' : ex.model,
+        sandbox: draft.sandbox,
+        reasoning_effort: ex.reasoning_effort,
+        strict_guard: false,
+        notes: trimmedNotes,
+      };
+      const effortInfo = collectRuleEffortChoices(nextRule, state);
+      if (effortInfo.currentUnsupported) {
+        nextRule.reasoning_effort = effortInfo.suggestedEffort;
+      }
+      return nextRule;
+    });
+  }
+
+  let insertBeforeCount = remaining.length;
+  if (!draft.isNew && firstOrigIdx >= 0) {
+    insertBeforeCount = sorted.slice(0, firstOrigIdx).filter((r) => !origSet.has(r.id)).length;
+  }
+  const merged = [
+    ...remaining.slice(0, insertBeforeCount),
+    ...replacements,
+    ...remaining.slice(insertBeforeCount),
+  ];
+  return merged.map((r, idx) => ({ ...r, priority: (idx + 1) * 10 }));
 }
 
 export function resolveGlobalSchemeKey(cfg: ResponsibilityConfig): string {
@@ -1103,19 +1290,137 @@ function renderRoleSwitchHtml(opts: {
   return `<button type="button" class="role-switch${opts.isSub ? ' is-sub' : ''}" role="switch" aria-checked="${opts.checked}" data-action="${opts.action}" ${idAttr}${opts.disabled ? ' disabled' : ''} aria-label="${esc(opts.ariaLabel)}"><span class="switch-track" aria-hidden="true"></span></button>`;
 }
 
+function renderRoleUnitEditor(
+  draft: RoleEditDraft,
+  slots: { codexModels: TreeSlotOption[]; dshModels: TreeSlotOption[] },
+  state: AppState,
+  t: Translator,
+  canDelete = true,
+): string {
+  const titleText = draft.isNew ? t('roleEditorNewTitle') : t('roleEditorTitle');
+  const deleteBtn = !draft.isNew
+    ? `<button type="button" class="quiet-btn danger-text" data-action="resp-delete-unit" data-unit-key="${esc(draft.unitKey)}" data-testid="resp-role-delete"${!canDelete ? ` aria-label="${esc(t('laneAgyKeepOne'))}"` : ''}${state.respSaving || !canDelete ? ' disabled' : ''}>${esc(t('roleEditorDeleteBtn'))}</button>`
+    : '';
+  const wrappedDelete = !draft.isNew && !canDelete
+    ? `<span class="hub-tip-wrap is-tip-l" data-tip="${esc(t('laneAgyKeepOne'))}">${deleteBtn}</span>`
+    : deleteBtn;
+
+  const executorsHtml = draft.owner === 'subagent'
+    ? [
+        '<div class="role-exec-sec">',
+        '  <div class="role-exec-head">',
+        `    <span class="role-exec-title"><span>${esc(t('roleEditorChainLbl'))}</span>${draft.executors.length > 1 ? `<span class="role-exec-hint">· ${esc(t('roleEditorChainFallbackHint'))}</span>` : ''}</span>`,
+        `    <button type="button" class="quiet-btn lane-add-btn" data-action="role-exec-add" data-testid="role-exec-add"${state.respSaving ? ' disabled' : ''}>${esc(t('roleEditorAddExecBtn'))}</button>`,
+        '  </div>',
+        '  <div class="role-exec-list">',
+        ...draft.executors.map((ex, idx) => {
+          const fakeRule: ResponsibilityRule = {
+            id: ex.id,
+            name: draft.name,
+            enabled: ex.enabled,
+            priority: idx + 1,
+            match_description: draft.match_description,
+            path_globs: draft.path_globs,
+            owner: 'subagent',
+            backend: ex.backend,
+            gateway_id: ex.gateway_id,
+            model: ex.model,
+            sandbox: draft.sandbox,
+            reasoning_effort: ex.reasoning_effort,
+            strict_guard: false,
+            notes: draft.notes,
+          };
+          const menuKey = `role-exec-route:${ex.id}`;
+          const menuOpen = state.openHubMenu === menuKey;
+          const engLabel = backendShortLabel(ex.backend, t);
+          const modelLabel = ex.backend === 'auto'
+            ? t('laneAutoModelShort')
+            : (formatEditorModelLabel(fakeRule, state, t) || t('laneDefaultModel'));
+          const effortInfo = collectRuleEffortChoices(fakeRule, state);
+          const activeEffort = String(ex.reasoning_effort || '').trim().toLowerCase();
+          const moveBtns = draft.executors.length > 1
+            ? [
+                `<button type="button" class="quiet-btn role-exec-act-btn" data-action="role-exec-move" data-exec-id="${esc(ex.id)}" data-dir="-1" aria-label="${esc(t('respMoveUpAria'))}" title="${esc(t('respMoveUpAria'))}"${idx === 0 || state.respSaving ? ' disabled' : ''}>↑</button>`,
+                `<button type="button" class="quiet-btn role-exec-act-btn" data-action="role-exec-move" data-exec-id="${esc(ex.id)}" data-dir="1" aria-label="${esc(t('respMoveDownAria'))}" title="${esc(t('respMoveDownAria'))}"${idx >= draft.executors.length - 1 || state.respSaving ? ' disabled' : ''}>↓</button>`,
+              ].join('')
+            : '';
+          const delExecBtn = `<button type="button" class="row-del-btn" data-action="role-exec-remove" data-exec-id="${esc(ex.id)}" aria-label="${esc(t('rolesDeleteRule'))}" title="${esc(t('rolesDeleteRule'))}"${draft.executors.length <= 1 || state.respSaving ? ' disabled' : ''}>${CROSS_SVG}</button>`;
+          return [
+            `<div class="role-exec-row" data-testid="role-exec-row-${esc(ex.id)}">`,
+            `  <span class="role-exec-rank num">${idx + 1}</span>`,
+            '  <div class="hub-popover-wrap is-full">',
+            `    <button type="button" class="role-exec-model-btn" data-action="toggle-hub-menu" data-menu="${esc(menuKey)}" aria-expanded="${menuOpen}"${state.respSaving ? ' disabled' : ''}>`,
+            `      <span class="lane-editor-route-main ellipsis"><span class="conc-dot ${routeDotClass(fakeRule)}" aria-hidden="true"></span><span>${esc(engLabel)}</span><span class="role-exec-sep" aria-hidden="true">·</span><span class="role-exec-model-txt ellipsis">${esc(modelLabel)}</span></span>`,
+            `      ${CHEV_DOWN_SVG}`,
+            '    </button>',
+            menuOpen ? renderModelPopover(fakeRule, slots, t, 'role-exec-route') : '',
+            '  </div>',
+            `  <select class="ctrl-select role-exec-effort" data-action="role-exec-effort" data-exec-id="${esc(ex.id)}" aria-label="${esc(t('rolesRuleEffort'))}"${state.respSaving ? ' disabled' : ''}>`,
+            ...effortInfo.choices.map((ef) => (
+              `<option value="${esc(ef)}"${activeEffort === ef ? ' selected' : ''}>${esc(fmtEffort(ef, state.lang))}</option>`
+            )),
+            '  </select>',
+            `  <div class="role-exec-acts">${moveBtns}${delExecBtn}</div>`,
+            '</div>',
+          ].filter(Boolean).join('\n');
+        }),
+        '  </div>',
+        '</div>',
+      ].join('\n')
+    : [
+        '<div class="role-exec-sec">',
+        `  <span class="role-exec-agy"><span class="conc-dot is-agy" aria-hidden="true"></span><span>${esc(t('rolesOwnerAgy'))}</span></span>`,
+        '</div>',
+      ].join('\n');
+
+  return [
+    '<form id="resp-role-form" class="role-editor" data-testid="resp-role-form">',
+    '  <div class="lane-editor-head">',
+    `    <span class="role-editor-title">${esc(titleText)}</span>`,
+    `    <button type="button" class="quiet-btn lane-editor-close" data-action="resp-cancel-edit" aria-label="${esc(t('close'))}" data-testid="resp-role-close">${CROSS_SVG}</button>`,
+    '  </div>',
+    '  <label class="lane-editor-field">',
+    `    <span class="lane-editor-lbl">${esc(t('roleEditorNameLbl'))}</span>`,
+    `    <input type="text" name="name" class="ctrl-input" required value="${esc(draft.name)}" placeholder="${esc(t('laneAddPh'))}" data-testid="resp-role-name">`,
+    '  </label>',
+    '  <label class="lane-editor-field">',
+    `    <span class="lane-editor-lbl">${esc(t('rolesRuleDesc'))}</span>`,
+    `    <input type="text" name="match_description" class="ctrl-input" value="${esc(draft.match_description)}" placeholder="${esc(t('rolesRuleDescPh'))}" data-testid="resp-role-desc">`,
+    '  </label>',
+    '  <label class="lane-editor-field">',
+    `    <span class="lane-editor-lbl">${esc(t('rolesRuleNotes'))}</span>`,
+    `    <input type="text" name="notes" class="ctrl-input" value="${esc(draft.notes)}" placeholder="${esc(t('rolesRuleNotesPh'))}" data-testid="resp-role-notes">`,
+    '  </label>',
+    draft.owner === 'subagent' ? [
+      '  <div class="role-sandbox-row">',
+      `    <span class="lane-editor-lbl">${esc(t('roleEditorSandboxLbl'))}</span>`,
+      '    <div class="effort-pill-grid" role="group" data-testid="resp-role-sandbox">',
+      ...SANDBOX_MODES.map((sb) => (
+        `      <button type="button" class="effort-pill${sb === 'danger-full-access' ? ' is-danger-opt' : ''}" data-action="role-edit-sandbox" data-sandbox="${esc(sb)}" aria-selected="${draft.sandbox === sb}"${state.respSaving ? ' disabled' : ''}>${esc(fmtSandbox(sb, state.lang))}</button>`
+      )),
+      '    </div>',
+      '  </div>',
+    ].join('\n') : '',
+    executorsHtml,
+    '  <div class="lane-editor-acts">',
+    `    <span>${wrappedDelete}</span>`,
+    '    <div class="lane-editor-acts-r">',
+    `      <button type="button" class="quiet-btn" data-action="resp-cancel-edit" data-testid="resp-role-cancel">${esc(t('close'))}</button>`,
+    `      <button type="submit" class="btn-xs btn-primary" data-testid="resp-role-save"${state.respSaving ? ' disabled' : ''}>${esc(t('rolesSaveRule'))}</button>`,
+    '    </div>',
+    '  </div>',
+    '</form>',
+  ].filter(Boolean).join('\n');
+}
+
 function renderRoleUnitGroupSubRow(
   rule: ResponsibilityRule,
-  slots: { codexModels: TreeSlotOption[]; dshModels: TreeSlotOption[] },
+  _slots: { codexModels: TreeSlotOption[]; dshModels: TreeSlotOption[] },
   state: AppState,
   t: Translator,
   chainStates: Map<string, RuleChainState>,
   opts: { groupId: string; groupIndex: number; groupLen: number; showRowReadOnly: boolean },
 ): string {
-  const isEditing = state.respEditingRule && !state.respIsNewRule && state.respEditingRule.id === rule.id;
-  if (isEditing && state.respEditingRule) {
-    return renderRuleEditor(state.respEditingRule, slots, state, t, true);
-  }
-
   const chain = chainStates.get(rule.id);
   const chainBadgeHtml = formatChainBadgeHtml(rule, chain, t);
   const modelText = formatSubagentRouteDetail(rule, state, t, {
@@ -1162,10 +1467,10 @@ function renderRoleUnitGroupSubRow(
     `<div class="${rowCls}" draggable="${!state.respSaving ? 'true' : 'false'}" data-drag-rule-id="${esc(rule.id)}" data-drag-group="${esc(opts.groupId)}" data-testid="resp-rule-${esc(rule.id)}">`,
     `  <span class="lane-grip is-sub" aria-hidden="true">${GRIP_SVG}</span>`,
     `  ${rankCell}`,
-    `  <button type="button" class="role-sub-btn" data-action="resp-edit-rule" data-rule-id="${esc(rule.id)}"${state.respSaving ? ' disabled' : ''}>`,
+    `  <div class="role-sub-info">`,
     `    <span class="role-eng-cell"><span class="conc-dot ${routeDotClass(rule)}" aria-hidden="true"></span><span class="ellipsis">${esc(engLabel)}</span></span>`,
     `    <span class="role-model-cell ellipsis">${esc(modelText)}</span>`,
-    '  </button>',
+    '  </div>',
     '  <div class="role-sub-trail">',
     chainBadgeHtml ? `    ${chainBadgeHtml}` : '',
     `    <div class="role-hover-acts">${moveBtns}${delBtn}</div>`,
@@ -1185,6 +1490,10 @@ function renderSingleRoleUnit(
 ): string {
   const { canDelete, canDisable, canDrag } = getAgyRuleGuards(rule, guards);
   const unitKey = `rule:${rule.id}`;
+  const isEditingRole = state.respEditingRole && !state.respEditingRole.isNew && state.respEditingRole.unitKey === unitKey;
+  if (isEditingRole && state.respEditingRole) {
+    return `<div class="role-unit is-single is-editing" data-drag-unit="${esc(unitKey)}" data-testid="resp-rule-${esc(rule.id)}">${renderRoleUnitEditor(state.respEditingRole, slots, state, t, canDelete)}</div>`;
+  }
   const isEditing = state.respEditingRule && !state.respIsNewRule && state.respEditingRule.id === rule.id;
   if (isEditing && state.respEditingRule) {
     return `<div class="role-unit is-single is-editing" data-drag-unit="${esc(unitKey)}" data-testid="resp-rule-${esc(rule.id)}">${renderRuleEditor(state.respEditingRule, slots, state, t, canDelete)}</div>`;
@@ -1226,7 +1535,7 @@ function renderSingleRoleUnit(
     '  <div class="role-unit-head">',
     `    <span class="lane-grip${canDrag ? '' : ' is-locked'}" aria-hidden="true">${GRIP_SVG}</span>`,
     `    ${wrappedToggle}`,
-    `    <button type="button" class="role-main-btn" data-action="resp-edit-rule" data-rule-id="${esc(rule.id)}"${state.respSaving ? ' disabled' : ''}>`,
+    `    <button type="button" class="role-main-btn" data-action="resp-edit-unit" data-unit-key="${esc(unitKey)}"${state.respSaving ? ' disabled' : ''}>`,
     `      <span class="role-name-wrap"><span class="lane-item-name ellipsis">${esc(rule.name)}</span>${isReadOnly ? `<span class="role-ro-tag">${esc(t('respReadOnlyTag'))}</span>` : ''}</span>`,
     `      <span class="role-single-trail">${chainBadgeHtml}<span class="role-route-summary"><span class="conc-dot ${routeDotClass(rule)}" aria-hidden="true"></span><span class="ellipsis">${esc(routeText)}</span></span></span>`,
     '    </button>',
@@ -1466,6 +1775,10 @@ export function renderRolesPane(state: AppState, t: Translator): string {
       showRowReadOnly: !allReadOnly,
     })).join('\n');
 
+    if (state.respEditingRole && !state.respEditingRole.isNew && state.respEditingRole.unitKey === unit.key) {
+      return `<div class="role-unit is-group is-editing" data-drag-unit="${esc(unit.key)}" data-group-card="${esc(g)}" data-testid="resp-group-${esc(g)}">${renderRoleUnitEditor(state.respEditingRole, slots, state, t, true)}</div>`;
+    }
+
     const groupCheckHtml = renderRoleCheckHtml({
       action: 'resp-toggle-group',
       checked: anyEnabled,
@@ -1479,7 +1792,9 @@ export function renderRolesPane(state: AppState, t: Translator): string {
       '  <div class="role-unit-head">',
       `    <span class="lane-grip" aria-hidden="true">${GRIP_SVG}</span>`,
       `    ${groupCheckHtml}`,
-      `    <span class="role-name-wrap"><span class="lane-item-name ellipsis">${esc(title)}</span>${allReadOnly ? `<span class="role-ro-tag">${esc(t('respReadOnlyTag'))}</span>` : ''}</span>`,
+      `    <button type="button" class="role-head-btn" data-action="resp-edit-unit" data-unit-key="${esc(unit.key)}" data-testid="resp-edit-unit-${esc(g)}"${state.respSaving ? ' disabled' : ''}>`,
+      `      <span class="role-name-wrap"><span class="lane-item-name ellipsis">${esc(title)}</span>${allReadOnly ? `<span class="role-ro-tag">${esc(t('respReadOnlyTag'))}</span>` : ''}</span>`,
+      '    </button>',
       `    <div class="role-hover-acts"><button type="button" class="quiet-btn role-add-sub-btn" data-action="resp-add-backup" data-group-id="${esc(g)}" data-testid="resp-add-backup-${esc(g)}" aria-label="${esc(t('respMakeGroupBtn'))}" title="${esc(t('respMakeGroupBtn'))}"${state.respSaving ? ' disabled' : ''}>+</button></div>`,
       '  </div>',
       (list.length > 0 || addingInGroup) ? '  <div class="role-sub-list">' : '',
@@ -1491,6 +1806,9 @@ export function renderRolesPane(state: AppState, t: Translator): string {
   }).join('\n');
 
   const addingQuick = Boolean(state.respQuickAddTarget);
+  const newRoleEditor = state.respEditingRole?.isNew
+    ? `<div class="role-unit is-editing" data-testid="resp-role-new-editor">${renderRoleUnitEditor(state.respEditingRole, slots, state, t, false)}</div>`
+    : '';
   const newStandaloneEditor = newRuleDraft && (!newRuleDraft.exclusive_group?.trim() || newRuleDraft.owner === 'antigravity')
     ? renderRuleEditor(newRuleDraft, slots, state, t, false)
     : '';
@@ -1505,10 +1823,10 @@ export function renderRolesPane(state: AppState, t: Translator): string {
     priorityBarHtml,
     '  <div class="role-board-head">',
     `    <span class="role-board-title">${esc(t('respRolesBoardTitle'))}<span class="lane-count num">${units.length}</span></span>`,
-    `    <button type="button" class="quiet-btn lane-add-btn" data-action="lane-add" data-target="subagent|dsh||" data-testid="lane-add-role"${state.respSaving ? ' disabled' : ''}>${esc(t('respAddRoleBtn'))}</button>`,
+    `    <button type="button" class="quiet-btn lane-add-btn" data-action="resp-new-role" data-testid="lane-add-role"${state.respSaving ? ' disabled' : ''}>${esc(t('respAddRoleBtn'))}</button>`,
     '  </div>',
     addingQuick ? renderQuickForm(state.respQuickAddTarget, t) : '',
-    newStandaloneEditor,
+    newRoleEditor || newStandaloneEditor,
     `  <div class="role-list" data-testid="resp-rules-list">${unitsHtml || `<div class="lane-empty">${esc(t('laneEmptyHint'))}</div>`}</div>`,
     '</section>',
   ].filter(Boolean).join('\n');

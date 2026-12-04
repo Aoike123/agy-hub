@@ -1399,7 +1399,13 @@ test('fallback chain helpers, DSH effort filtering, and legacy main-dsh renderin
       updated_at: '',
     },
   };
-  const { reorderRuleInGroup, moveRuleInGroup, reorderRoleUnits } = await import('../sidecars/agy-hub/dist/web/views/responsibilities.js');
+  const {
+    reorderRuleInGroup,
+    moveRuleInGroup,
+    reorderRoleUnits,
+    buildRoleEditDraft,
+    commitRoleEditDraft,
+  } = await import('../sidecars/agy-hub/dist/web/views/responsibilities.js');
   const normalRolesHtml = renderRolesPane(baseRolesState, t);
   assert.match(normalRolesHtml, /data-testid="resp-preset-flagship"/);
   assert.match(normalRolesHtml, /data-testid="resp-preset-balanced"/);
@@ -1414,10 +1420,56 @@ test('fallback chain helpers, DSH effort filtering, and legacy main-dsh renderin
   assert.doesNotMatch(rulesListSection, /<input type="checkbox"/);
   assert.doesNotMatch(rulesListSection, />待命</);
   assert.doesNotMatch(rulesListSection, />\+\s*备选</);
+  assert.doesNotMatch(rulesListSection, /data-action="resp-edit-rule"/);
+  assert.match(rulesListSection, /data-action="resp-edit-unit" data-unit-key="group:hard"/);
   assert.match(rulesListSection, /class="[^"]*\bis-lit\b[^"]*"[^>]*data-testid="resp-rule-hard-fix"/);
   assert.match(rulesListSection, /class="[^"]*\bis-standby\b[^"]*"[^>]*data-testid="resp-rule-hard-fix-kimi"/);
   assert.match(rulesListSection, /class="role-check" role="checkbox"[^>]*data-action="resp-toggle-group" data-group-id="hard"/);
   assert.match(rulesListSection, /class="role-switch is-sub" role="switch"[^>]*data-action="resp-toggle-rule" data-rule-id="hard-fix"/);
+
+  // Unified Role Editor draft/commit helpers & HTML rendering
+  const groupDraft = buildRoleEditDraft(rules, 'group:hard');
+  assert.ok(groupDraft);
+  assert.equal(groupDraft.executors.length, 2);
+  const editedGroupRules = commitRoleEditDraft(rules, {
+    ...groupDraft,
+    name: '架构重构攻坚',
+    match_description: '跨模块并发重构',
+    notes: '补充测试护栏',
+    sandbox: 'read-only',
+  }, dshState);
+  const editedMembers = editedGroupRules.filter((r) => r.exclusive_group === 'hard');
+  assert.equal(editedMembers.length, 2);
+  assert.ok(editedMembers.every((r) => r.name === '架构重构攻坚' && r.match_description === '跨模块并发重构' && r.notes === '补充测试护栏' && r.sandbox === 'read-only'));
+
+  const shrunkRules = commitRoleEditDraft(rules, {
+    ...groupDraft,
+    executors: [groupDraft.executors[0]],
+  }, dshState);
+  assert.equal(shrunkRules.find((r) => r.id === 'hard-fix').exclusive_group, undefined);
+  assert.equal(shrunkRules.find((r) => r.id === 'hard-fix-kimi'), undefined);
+
+  const singleDraft = buildRoleEditDraft(rules, 'rule:research-dsh');
+  const expandedSingleRules = commitRoleEditDraft(rules, {
+    ...singleDraft,
+    executors: [
+      ...singleDraft.executors,
+      { id: 'research-codex-bak', enabled: true, backend: 'codex', gateway_id: '', model: '', reasoning_effort: 'high' },
+    ],
+  }, dshState);
+  const expandedDsh = expandedSingleRules.find((r) => r.id === 'research-dsh');
+  const expandedBak = expandedSingleRules.find((r) => r.id === 'research-codex-bak');
+  assert.ok(expandedDsh.exclusive_group);
+  assert.equal(expandedDsh.exclusive_group, expandedBak.exclusive_group);
+
+  const roleEditorHtml = renderRolesPane({
+    ...baseRolesState,
+    respEditingRole: groupDraft,
+  }, t);
+  assert.match(roleEditorHtml, /data-testid="resp-role-form"/);
+  assert.doesNotMatch(roleEditorHtml, /name="exclusive_group"/);
+  assert.match(roleEditorHtml, /data-testid="role-exec-row-hard-fix"/);
+  assert.match(roleEditorHtml, /data-testid="role-exec-row-hard-fix-kimi"/);
   assert.match(normalRolesHtml, /data-testid="resp-group-hard"/);
   assert.doesNotMatch(normalRolesHtml, /data-testid="lane-standalone"/);
   assert.match(normalRolesHtml, /data-testid="resp-rank-hard-fix"[^>]*>1</);

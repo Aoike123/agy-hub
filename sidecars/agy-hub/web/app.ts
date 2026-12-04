@@ -146,8 +146,11 @@ import { getFilteredSessions, renderSessionTree } from './views/run-tree.js';
 import {
   applyTargetToRule,
   areRulesEqual,
+  buildRoleEditDraft,
   collectReadyModelSlots,
   collectRuleEffortChoices,
+  commitRoleEditDraft,
+  createNewRoleEditDraft,
   decodeRouteTarget,
   hasEnabledRuleInLane,
   moveRuleInGroup,
@@ -382,6 +385,7 @@ async function boot(): Promise<void> {
     respNote: '',
     respNoteErr: false,
     respEditingRule: null,
+    respEditingRole: null,
     respIsNewRule: false,
     respMigration: null,
     respQuickAddLane: null,
@@ -2099,6 +2103,18 @@ async function boot(): Promise<void> {
     }
   }
 
+  function syncRoleEditorInputsFromDom(): void {
+    if (!state.respEditingRole) return;
+    const form = getElById('resp-role-form') as HTMLFormElement | null;
+    if (!form) return;
+    const nameInp = form.querySelector('input[name="name"]') as HTMLInputElement | null;
+    const descInp = form.querySelector('textarea[name="match_description"], input[name="match_description"]') as HTMLTextAreaElement | HTMLInputElement | null;
+    const notesInp = form.querySelector('input[name="notes"]') as HTMLInputElement | null;
+    if (nameInp) state.respEditingRole.name = nameInp.value;
+    if (descInp) state.respEditingRole.match_description = descInp.value;
+    if (notesInp) state.respEditingRole.notes = notesInp.value;
+  }
+
   let respSaveSeq = 0;
 
   function hasEnabledInLane(rules: ResponsibilityRule[], priority: UsagePriority): boolean {
@@ -2128,6 +2144,7 @@ async function boot(): Promise<void> {
       [wb.viewingKey]: cloned,
     };
     state.respEditingRule = null;
+    state.respEditingRole = null;
     state.respIsNewRule = false;
     state.respMigration = null;
     state.openHubMenu = '';
@@ -2179,6 +2196,7 @@ async function boot(): Promise<void> {
     const seq = ++respSaveSeq;
     state.respSaving = true;
     state.respEditingRule = null;
+    state.respEditingRole = null;
     state.respIsNewRule = false;
     state.respMigration = null;
     showRespToast('', false, 0);
@@ -2230,6 +2248,7 @@ async function boot(): Promise<void> {
     state.respSaving = true;
     state.responsibilities = nextCfg;
     state.respEditingRule = null;
+    state.respEditingRole = null;
     state.respIsNewRule = false;
     state.respMigration = null;
     showRespToast('', false, 0);
@@ -4468,37 +4487,26 @@ async function boot(): Promise<void> {
       if (addBackupBtn && addBackupBtn.dataset.groupId && state.responsibilities && !state.respSaving) {
         const gId = addBackupBtn.dataset.groupId;
         const wb = resolveWorkbenchState(state);
-        const members = wb.viewingRules
-          .filter((r) => (r.exclusive_group?.trim() || '') === gId)
-          .sort((a, b) => a.priority - b.priority);
-        const primary = members[0];
-        const maxPri = members.reduce((m, r) => Math.max(m, r.priority || 0), wb.viewingRules.reduce((m, r) => Math.max(m, r.priority || 0), 0));
-        const hasCodex = members.some((r) => r.backend === 'codex');
-        const nextBackend = hasCodex ? 'dsh' : 'codex';
-        state.respIsNewRule = true;
+        const draft = buildRoleEditDraft(wb.viewingRules, `group:${gId}`);
+        if (!draft) return;
+        const hasCodex = draft.executors.some((ex) => ex.backend === 'codex');
+        draft.executors.push({
+          id: `${gId}-b-${Date.now().toString(36)}`,
+          enabled: true,
+          backend: hasCodex ? 'dsh' : 'codex',
+          gateway_id: '',
+          model: '',
+          reasoning_effort: 'high',
+        });
+        state.respEditingRole = draft;
+        state.respEditingRule = null;
+        state.respIsNewRule = false;
         state.respMigration = null;
         state.respQuickAddLane = null;
         state.respQuickAddTarget = '';
         state.openHubMenu = '';
-        state.respEditingRule = {
-          id: `${gId}-b-${Date.now().toString(36)}`,
-          name: primary?.name || gId,
-          enabled: true,
-          priority: maxPri + 1,
-          exclusive_group: gId,
-          match_description: primary?.match_description || '',
-          path_globs: primary?.path_globs ? [...primary.path_globs] : [],
-          owner: 'subagent',
-          backend: nextBackend,
-          gateway_id: '',
-          model: '',
-          sandbox: primary?.sandbox || 'workspace-write',
-          reasoning_effort: 'high',
-          strict_guard: Boolean(primary?.strict_guard),
-          notes: primary?.notes || '',
-        };
         render(true);
-        requestAnimationFrame(() => getElById('resp-rule-form')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }));
+        requestAnimationFrame(() => getElById('resp-role-form')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }));
         return;
       }
 
@@ -4506,40 +4514,180 @@ async function boot(): Promise<void> {
       if (makeGroupBtn && makeGroupBtn.dataset.ruleId && state.responsibilities && !state.respSaving) {
         const rid = makeGroupBtn.dataset.ruleId;
         const wb = resolveWorkbenchState(state);
-        const source = wb.viewingRules.find((r) => r.id === rid);
-        if (!source || source.owner !== 'subagent') return;
-        const slugBase = source.id.replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 48) || 'group';
-        const usedGroups = new Set(wb.viewingRules.map((r) => r.exclusive_group?.trim()).filter(Boolean));
-        let gId = `grp-${slugBase}`;
-        let suffix = 2;
-        while (usedGroups.has(gId)) gId = `grp-${slugBase}-${suffix++}`;
-        const updated = wb.viewingRules.map((r) => (r.id === source.id ? { ...r, exclusive_group: gId } : r));
-        updateDraftRules(updated);
-        const nextBackend = source.backend === 'codex' ? 'dsh' : 'codex';
-        state.respIsNewRule = true;
+        const draft = buildRoleEditDraft(wb.viewingRules, `rule:${rid}`);
+        if (!draft || draft.owner !== 'subagent') return;
+        const hasCodex = draft.executors.some((ex) => ex.backend === 'codex');
+        draft.executors.push({
+          id: `${rid.slice(0, 32)}-b-${Date.now().toString(36)}`,
+          enabled: true,
+          backend: hasCodex ? 'dsh' : 'codex',
+          gateway_id: '',
+          model: '',
+          reasoning_effort: 'high',
+        });
+        state.respEditingRole = draft;
+        state.respEditingRule = null;
+        state.respIsNewRule = false;
         state.respMigration = null;
         state.respQuickAddLane = null;
         state.respQuickAddTarget = '';
         state.openHubMenu = '';
-        state.respEditingRule = {
-          id: `${gId}-b-${Date.now().toString(36)}`,
-          name: source.name,
-          enabled: true,
-          priority: source.priority + 1,
-          exclusive_group: gId,
-          match_description: source.match_description || '',
-          path_globs: [...(source.path_globs || [])],
-          owner: 'subagent',
-          backend: nextBackend,
-          gateway_id: '',
-          model: '',
-          sandbox: source.sandbox,
-          reasoning_effort: 'high',
-          strict_guard: Boolean(source.strict_guard),
-          notes: source.notes || '',
-        };
         render(true);
-        requestAnimationFrame(() => getElById('resp-rule-form')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }));
+        requestAnimationFrame(() => getElById('resp-role-form')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }));
+        return;
+      }
+
+      const editUnitBtn = target.closest('[data-action="resp-edit-unit"]') as HTMLElement | null;
+      if (editUnitBtn && editUnitBtn.dataset.unitKey && state.responsibilities) {
+        const wb = resolveWorkbenchState(state);
+        const draft = buildRoleEditDraft(wb.viewingRules, editUnitBtn.dataset.unitKey);
+        if (draft) {
+          state.respEditingRole = draft;
+          state.respEditingRule = null;
+          state.respIsNewRule = false;
+          state.respMigration = null;
+          state.respQuickAddLane = null;
+          state.respQuickAddTarget = '';
+          state.openHubMenu = '';
+          render(true);
+          requestAnimationFrame(() => {
+            const inp = getElById('resp-role-form')?.querySelector('input[name="name"]') as HTMLInputElement | null;
+            inp?.focus();
+          });
+        }
+        return;
+      }
+
+      if (target.closest('[data-action="resp-new-role"]') && state.responsibilities && !state.respSaving) {
+        const viewing = resolveWorkbenchState(state).viewingRules;
+        state.respEditingRole = createNewRoleEditDraft(viewing);
+        state.respEditingRule = null;
+        state.respIsNewRule = false;
+        state.respMigration = null;
+        state.respQuickAddLane = null;
+        state.respQuickAddTarget = '';
+        state.openHubMenu = '';
+        render(true);
+        requestAnimationFrame(() => {
+          const inp = getElById('resp-role-form')?.querySelector('input[name="name"]') as HTMLInputElement | null;
+          inp?.focus();
+        });
+        return;
+      }
+
+      const roleSandboxBtn = target.closest('[data-action="role-edit-sandbox"]') as HTMLElement | null;
+      if (roleSandboxBtn && state.respEditingRole && roleSandboxBtn.dataset.sandbox) {
+        syncRoleEditorInputsFromDom();
+        state.respEditingRole.sandbox = roleSandboxBtn.dataset.sandbox as SandboxMode;
+        render(true);
+        return;
+      }
+
+      const roleRouteBtn = target.closest('[data-action="role-exec-route"]') as HTMLElement | null;
+      if (roleRouteBtn && state.respEditingRole) {
+        const execId = roleRouteBtn.dataset.ruleId || '';
+        const targetStr = roleRouteBtn.dataset.target || '';
+        const decoded = decodeRouteTarget(targetStr);
+        if (execId && decoded && decoded.owner === 'subagent') {
+          syncRoleEditorInputsFromDom();
+          state.respEditingRole.executors = state.respEditingRole.executors.map((ex) => {
+            if (ex.id !== execId) return ex;
+            const nextExec = {
+              ...ex,
+              backend: decoded.backend,
+              gateway_id: decoded.gateway_id,
+              model: decoded.model,
+            };
+            const effortInfo = collectRuleEffortChoices({
+              id: nextExec.id,
+              name: state.respEditingRole?.name || '',
+              enabled: nextExec.enabled,
+              priority: 10,
+              match_description: '',
+              path_globs: [],
+              owner: 'subagent',
+              backend: nextExec.backend,
+              gateway_id: nextExec.gateway_id,
+              model: nextExec.model,
+              sandbox: state.respEditingRole?.sandbox || 'workspace-write',
+              reasoning_effort: nextExec.reasoning_effort,
+              strict_guard: false,
+              notes: '',
+            }, state);
+            if (effortInfo.currentUnsupported) {
+              nextExec.reasoning_effort = effortInfo.suggestedEffort;
+            }
+            return nextExec;
+          });
+          state.openHubMenu = '';
+          render(true);
+        }
+        return;
+      }
+
+      if (target.closest('[data-action="role-exec-add"]') && state.respEditingRole && state.respEditingRole.owner === 'subagent') {
+        syncRoleEditorInputsFromDom();
+        const hasCodex = state.respEditingRole.executors.some((ex) => ex.backend === 'codex');
+        state.respEditingRole.executors = [
+          ...state.respEditingRole.executors,
+          {
+            id: `exec-${Date.now().toString(36)}-${state.respEditingRole.executors.length + 1}`,
+            enabled: true,
+            backend: hasCodex ? 'dsh' : 'codex',
+            gateway_id: '',
+            model: '',
+            reasoning_effort: 'high',
+          },
+        ];
+        render(true);
+        return;
+      }
+
+      const roleExecRemoveBtn = target.closest('[data-action="role-exec-remove"]') as HTMLElement | null;
+      if (roleExecRemoveBtn && state.respEditingRole && state.respEditingRole.executors.length > 1) {
+        const execId = roleExecRemoveBtn.dataset.execId || '';
+        syncRoleEditorInputsFromDom();
+        state.respEditingRole.executors = state.respEditingRole.executors.filter((ex) => ex.id !== execId);
+        render(true);
+        return;
+      }
+
+      const roleExecMoveBtn = target.closest('[data-action="role-exec-move"]') as HTMLElement | null;
+      if (roleExecMoveBtn && state.respEditingRole && state.respEditingRole.executors.length > 1) {
+        const execId = roleExecMoveBtn.dataset.execId || '';
+        const delta = Number(roleExecMoveBtn.dataset.dir) < 0 ? -1 : 1;
+        syncRoleEditorInputsFromDom();
+        const list = [...state.respEditingRole.executors];
+        const idx = list.findIndex((ex) => ex.id === execId);
+        const dst = idx + delta;
+        if (idx >= 0 && dst >= 0 && dst < list.length) {
+          const [moved] = list.splice(idx, 1);
+          list.splice(dst, 0, moved);
+          state.respEditingRole.executors = list;
+          render(true);
+        }
+        return;
+      }
+
+      const delUnitBtn = target.closest('[data-action="resp-delete-unit"]') as HTMLElement | null;
+      if (delUnitBtn && delUnitBtn.dataset.unitKey && state.responsibilities && !state.respSaving) {
+        const uKey = delUnitBtn.dataset.unitKey;
+        const wb = resolveWorkbenchState(state);
+        const nextRules = wb.viewingRules.filter((r) => {
+          if (uKey.startsWith('group:')) {
+            const gId = uKey.slice(6).trim();
+            return !(r.owner === 'subagent' && (r.exclusive_group?.trim() || '') === gId);
+          }
+          if (uKey.startsWith('rule:')) {
+            return r.id !== uKey.slice(5);
+          }
+          return true;
+        });
+        if (!hasEnabledInLane(nextRules, 'antigravity')) {
+          showAgyKeepOneError();
+          return;
+        }
+        updateDraftRules(nextRules);
         return;
       }
 
@@ -4613,6 +4761,7 @@ async function boot(): Promise<void> {
         delete nextPriMap[wb.viewingKey];
         state.respDraftPriorityByKey = nextPriMap;
         state.respEditingRule = null;
+        state.respEditingRole = null;
         state.respIsNewRule = false;
         state.respMigration = null;
         state.openHubMenu = '';
@@ -4746,6 +4895,7 @@ async function boot(): Promise<void> {
         state.respQuickAddTarget = '';
         state.respQuickAddLane = null;
         state.respEditingRule = null;
+        state.respEditingRole = null;
         state.respIsNewRule = false;
         state.respMigration = null;
         state.openHubMenu = '';
@@ -4760,6 +4910,7 @@ async function boot(): Promise<void> {
         state.respQuickAddTarget = '';
         state.respQuickAddLane = null;
         state.respEditingRule = null;
+        state.respEditingRole = null;
         state.respIsNewRule = false;
         state.respMigration = null;
         state.openHubMenu = '';
@@ -4794,6 +4945,7 @@ async function boot(): Promise<void> {
         state.respQuickAddTarget = '';
         state.respQuickAddLane = null;
         state.respEditingRule = null;
+        state.respEditingRole = null;
         state.respIsNewRule = false;
         state.respMigration = null;
         render(true);
@@ -4807,6 +4959,7 @@ async function boot(): Promise<void> {
           state.respQuickAddTarget = state.respQuickAddTarget === nextTarget ? '' : nextTarget;
           state.respQuickAddLane = null;
           state.respEditingRule = null;
+          state.respEditingRole = null;
           state.respIsNewRule = false;
           state.respMigration = null;
           state.openHubMenu = '';
@@ -4872,6 +5025,7 @@ async function boot(): Promise<void> {
 
       if (target.closest('[data-action="resp-cancel-edit"]')) {
         state.respEditingRule = null;
+        state.respEditingRole = null;
         state.respIsNewRule = false;
         state.respMigration = null;
         state.openHubMenu = '';
@@ -5477,6 +5631,16 @@ async function boot(): Promise<void> {
       const target = ev.target as HTMLElement | null;
       if (!target) return;
 
+      if (target.matches?.('[data-action="role-exec-effort"]') && state.respEditingRole) {
+        const execId = target.getAttribute('data-exec-id') || '';
+        const val = (target as HTMLSelectElement).value;
+        syncRoleEditorInputsFromDom();
+        state.respEditingRole.executors = state.respEditingRole.executors.map((ex) => (
+          ex.id === execId ? { ...ex, reasoning_effort: val } : ex
+        ));
+        return;
+      }
+
       if (target.matches?.('[data-action="edit-rule-readonly"]') && state.respEditingRule) {
         syncEditingRuleDraftFromDom();
         state.respEditingRule.sandbox = (target as HTMLInputElement).checked ? 'read-only' : 'workspace-write';
@@ -5493,6 +5657,7 @@ async function boot(): Promise<void> {
         state.respQuickAddLane = null;
         state.respQuickAddTarget = '';
         state.respEditingRule = null;
+        state.respEditingRole = null;
         state.respMigration = null;
         render(true);
         return;
@@ -5671,6 +5836,28 @@ async function boot(): Promise<void> {
         state.respQuickAddTarget = '';
         state.respQuickAddLane = null;
         updateDraftRules([...rules, baseRule]);
+        return;
+      }
+      if (form.id === 'resp-role-form' && state.responsibilities && state.respEditingRole) {
+        ev.preventDefault();
+        const fd = new FormData(form);
+        const nameVal = String(fd.get('name') || '').trim();
+        if (!nameVal) return;
+        const descVal = String(fd.get('match_description') || '').trim();
+        const notesVal = String(fd.get('notes') || '').trim();
+        const nextDraft = {
+          ...state.respEditingRole,
+          name: nameVal,
+          match_description: descVal || nameVal,
+          notes: notesVal,
+        };
+        const baseRules = resolveWorkbenchState(state).viewingRules;
+        const nextRules = commitRoleEditDraft(baseRules, nextDraft, state);
+        if (!hasEnabledInLane(nextRules, 'antigravity')) {
+          showAgyKeepOneError();
+          return;
+        }
+        updateDraftRules(nextRules);
         return;
       }
       if (form.id === 'resp-rule-form' && state.responsibilities && state.respEditingRule) {
@@ -6230,12 +6417,13 @@ async function boot(): Promise<void> {
           render(true);
           return;
         }
-        if (target.closest('#resp-rule-form')) {
+        if (target.closest('#resp-rule-form') || target.closest('#resp-role-form')) {
           ev.preventDefault();
           if (state.openHubMenu) {
             state.openHubMenu = '';
           } else {
             state.respEditingRule = null;
+            state.respEditingRole = null;
             state.respIsNewRule = false;
             state.respMigration = null;
           }
