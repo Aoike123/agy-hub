@@ -181,23 +181,31 @@ function doFetch(url: string, init: RequestInit): Promise<Response> {
   return fetch(url, init);
 }
 
-async function readErrorMessage(resp: Response, fallback: string): Promise<string> {
+async function readErrorDetails(resp: Response, fallback: string): Promise<{ message: string; code?: string }> {
   if (resp && typeof resp.json === 'function') {
     try {
       const payload = (await resp.json()) as { message?: unknown; error?: unknown } | null;
       if (payload && typeof payload === 'object') {
+        const code = typeof payload.error === 'string' && payload.error.trim() ? payload.error.trim() : undefined;
         if (typeof payload.message === 'string' && payload.message.trim()) {
-          return payload.message.trim();
+          return { message: payload.message.trim(), ...(code ? { code } : {}) };
         }
-        if (typeof payload.error === 'string' && payload.error.trim()) {
-          return payload.error.trim();
+        if (code) {
+          return { message: code, code };
         }
       }
     } catch {
       // Ignore parse failures on non-JSON error responses
     }
   }
-  return fallback;
+  return { message: fallback };
+}
+
+function makeHttpError(status: number, details: { message: string; code?: string }): Error {
+  const err = new Error(details.message) as Error & { status?: number; code?: string };
+  err.status = status;
+  if (details.code) err.code = details.code;
+  return err;
 }
 
 export async function getJson<T = unknown>(
@@ -217,7 +225,7 @@ export async function getJson<T = unknown>(
   }
   const resp = await doFetch(url, { method: 'GET', cache: 'no-store' });
   if (!resp.ok) {
-    throw new Error(await readErrorMessage(resp, `HTTP ${resp.status} for ${url}`));
+    throw makeHttpError(resp.status, await readErrorDetails(resp, `HTTP ${resp.status} for ${url}`));
   }
   return (await resp.json()) as T;
 }
@@ -230,7 +238,7 @@ export async function postJson<T = unknown>(path: string, body: unknown): Promis
     body: JSON.stringify(body ?? {}),
   });
   if (!resp.ok) {
-    throw new Error(await readErrorMessage(resp, `HTTP ${resp.status} for ${path}`));
+    throw makeHttpError(resp.status, await readErrorDetails(resp, `HTTP ${resp.status} for ${path}`));
   }
   return (await resp.json()) as T;
 }

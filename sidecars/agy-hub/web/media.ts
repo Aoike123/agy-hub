@@ -76,6 +76,8 @@ function applyResolvedImageToElement(el: HTMLElement, entry: CachedLocalImage, r
   const group = el.getAttribute('data-img-group') || 'md';
 
   if (entry.status === 'loaded' && entry.dataUrl) {
+    el.classList?.remove('is-local', 'is-cleaned', 'is-error');
+    el.classList?.add('is-loaded');
     el.setAttribute('data-img-state', 'loaded');
     const resolvedPath = entry.path || rawSrc;
     const imgCls = variant === 'browser'
@@ -86,12 +88,16 @@ function applyResolvedImageToElement(el: HTMLElement, entry: CachedLocalImage, r
   }
 
   if (entry.status === 'cleaned') {
+    el.classList?.remove('is-local', 'is-loaded', 'is-error');
+    el.classList?.add('is-cleaned');
     el.setAttribute('data-img-state', 'cleaned');
     const cleanedLabel = el.getAttribute('data-img-cleaned-label') || 'Image cleaned up';
     el.innerHTML = `<span class="media-img-cleaned${variant === 'browser' ? ' is-browser' : ''}" data-testid="media-img-cleaned" title="${esc(rawSrc)}">${esc(cleanedLabel)}</span>`;
     return;
   }
 
+  el.classList?.remove('is-local', 'is-loaded', 'is-cleaned');
+  el.classList?.add('is-error');
   el.setAttribute('data-img-state', 'error');
   const label = el.getAttribute('data-img-err-label') || entry.error || 'Image unavailable';
   el.innerHTML = `<span class="media-img-err" title="${esc(rawSrc)}">${esc(alt || label)}</span>`;
@@ -154,10 +160,19 @@ export function hydrateLocalImages(
           error: res?.message || res?.error || errorLabel,
         });
       })
-      .catch((err): CachedLocalImage => setCacheEntry(key, {
-        status: 'error',
-        error: err instanceof Error ? err.message : errorLabel,
-      }))
+      .catch((err): CachedLocalImage => {
+        const httpErr = err as { code?: string; status?: number } | null;
+        if (httpErr?.code === 'not_found' || httpErr?.status === 404) {
+          return setCacheEntry(key, {
+            status: 'cleaned',
+            error: cleanedLabel,
+          });
+        }
+        return setCacheEntry(key, {
+          status: 'error',
+          error: err instanceof Error ? err.message : errorLabel,
+        });
+      })
       .finally(() => {
         inflightRequests.delete(key);
       });

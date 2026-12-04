@@ -1824,3 +1824,53 @@ test('image HTML/attribute escaping prevents XSS and followup queue strips base6
   assert.equal(batch.browser, true);
   assert.equal(batch.approvalPolicy, 'ask');
 });
+
+test('hydrateLocalImages maps HTTP 404 not_found responses to cleaned state instead of broken error', async (t) => {
+  const { hydrateLocalImages, getCachedLocalImage } = await import('../sidecars/agy-hub/dist/web/media.js');
+  const prevFetch = globalThis.fetch;
+  const prevDoc = globalThis.document;
+  t.after(() => {
+    globalThis.fetch = prevFetch;
+    globalThis.document = prevDoc;
+  });
+
+  const targetClasses = new Set(['media-thumb', 'is-local']);
+  const attrs = new Map([
+    ['data-run-id', 'run-404'],
+    ['data-local-img-src', 'temp/expired.png'],
+    ['data-img-alt', 'expired.png'],
+    ['data-img-variant', 'thumb'],
+    ['data-img-group', 'worked:run-404:1'],
+    ['data-img-cleaned-label', '临时截图已清理'],
+    ['data-img-err-label', '图片不可用'],
+  ]);
+  const el = {
+    innerHTML: '',
+    getAttribute: (k) => attrs.get(k) ?? null,
+    setAttribute: (k, v) => { attrs.set(k, String(v)); },
+    closest: () => null,
+    classList: {
+      add: (...cls) => cls.forEach((c) => targetClasses.add(c)),
+      remove: (...cls) => cls.forEach((c) => targetClasses.delete(c)),
+      has: (c) => targetClasses.has(c),
+    },
+  };
+  const root = { querySelectorAll: () => [el] };
+  globalThis.document = {};
+  globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, error: 'not_found', message: 'Image file not found.' }), {
+    status: 404,
+    headers: { 'Content-Type': 'application/json' },
+  });
+
+  hydrateLocalImages(root, '图片不可用', '临时截图已清理');
+  for (let i = 0; i < 20 && el.getAttribute('data-img-state') === 'loading'; i += 1) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+
+  assert.equal(el.getAttribute('data-img-state'), 'cleaned');
+  assert.equal(targetClasses.has('is-cleaned'), true);
+  assert.equal(targetClasses.has('is-local'), false);
+  assert.match(el.innerHTML, /media-img-cleaned/);
+  assert.match(el.innerHTML, /临时截图已清理/);
+  assert.equal(getCachedLocalImage('run-404', 'temp/expired.png')?.status, 'cleaned');
+});
