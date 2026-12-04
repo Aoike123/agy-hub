@@ -14,8 +14,8 @@ async function fixture(t, timeout = 3000) {
   const env = { AGY_HUB_APPROVAL_DIR: dir, AGY_HUB_DATA_DIR: dataDir, AGY_HUB_RUN_ID: runId, AGY_HUB_APPROVAL_TIMEOUT_MS: String(timeout) };
   const listeners = new Map();
   const events = [];
-  function install(overrides = {}) {
-    installApprovalBridge({ on: (name, fn) => listeners.set(name, fn) }, { ...env, ...overrides }, line => {
+  function install(overrides = {}, sandboxPolicy) {
+    installApprovalBridge({ sandboxPolicy, on: (name, fn) => listeners.set(name, fn) }, { ...env, ...overrides }, line => {
       assert.equal(line.trim().split('\n').length, 1);
       events.push(JSON.parse(line));
     });
@@ -90,16 +90,50 @@ test('invalid IDs, missing requests, invalid decisions and mismatched directorie
   assert.equal(await f.decide({}, async () => 'cancelled'), 'cancelled');
 });
 
-test('command snapshots are bounded across sessions and concurrent approvals retain their own ids', async t => {
+test('active approvals retain long commands in the pending UI and stream', async t => {
   const f = await fixture(t);
   for (let i = 0; i <= 64; i++) f.record('session', String(i), 'x'.repeat(2100));
   const first = f.decide({ callId: '0' });
   const second = f.decide({ callId: '64' });
   const [old, recent] = ['0', '64'].map(call => f.store.listPendingApprovals(f.dataDir).find(req => req.call_id === call));
   assert.notEqual(old.id, recent.id);
-  assert.equal(old.command, undefined);
-  assert.equal(recent.command.length, 2000);
+  for (const request of [old, recent]) {
+    assert.equal(request.command, 'x'.repeat(2100));
+    assert.equal(f.events.find(e => e.approval_id === request.id).command, request.command);
+  }
   f.store.writeApprovalDecision(f.dataDir, f.runId, recent.id, 'allowed-once');
   f.store.writeApprovalDecision(f.dataDir, f.runId, old.id, 'rejected');
   assert.deepEqual(await Promise.all([first, second]), ['rejected', 'allowed-once']);
+  const fallback = f.decide({ callId: 'uncached', arguments: { command: 'npm run check' } });
+  const [req] = f.store.listPendingApprovals(f.dataDir);
+  assert.equal(req.command, 'npm run check');
+  f.store.writeApprovalDecision(f.dataDir, f.runId, req.id, 'rejected');
+  assert.equal(await fallback, 'rejected');
+});
+
+test('approval reasons accept DSH locales, structured display text and the plain fallback', async t => {
+  const f = await fixture(t);
+  for (const [displayReason, expected] of [[{ en: 'Allow command' }, 'Allow command'],
+    ...['title', 'summary', 'message', 'reason', 'text'].map(field => [{ [field]: 'Run build' }, 'Run build']),
+    [{ unknown: {} }, 'execute']]) {
+    const pending = f.decide({ displayReason });
+    const [req] = f.store.listPendingApprovals(f.dataDir);
+    f.store.writeApprovalDecision(f.dataDir, f.runId, req.id, 'rejected');
+    await pending;
+    assert.equal(req.reason, expected);
+    assert.equal(f.events.at(-2).reason, expected);
+  }
+});
+
+test('workspace-write rejects approvals in host temp and active writable grants before publishing', async t => {
+  const f = await fixture(t, 50);
+  f.install({ DSH_PERMISSION_MODE: 'workspace-write' });
+  assert.equal(await f.decide(), 'unavailable');
+  assert.deepEqual(f.events, []);
+  assert.equal(fs.existsSync(f.dir), false);
+  f.install({ DSH_PERMISSION_MODE: 'read-only' }, { resolve: () => ({
+    mode: 'workspace-write', workspaceRoot: process.cwd(), additionalWritableRoots: [f.dataDir],
+  }) });
+  assert.equal(await f.decide(), 'unavailable');
+  assert.equal(fs.existsSync(f.dir), false);
 });

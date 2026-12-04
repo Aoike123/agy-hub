@@ -102,13 +102,9 @@ export function extractLocalMarkdownImagePaths(text: string): string[] {
   const images = /!\[(?:\\.|[^\]\\])*\]\(\s*(?:<([^<>\r\n]+)>|((?:\\[()]|[^\s()]|\([^()\r\n]*\))+))(?:\s+(?:"[^"]*"|'[^']*'|\([^()]*\)))?\s*\)/g;
   for (const match of text.matchAll(images)) {
     const href = (match[1] ?? match[2]).replace(/\\([()])/g, '$1');
-    if (!isRemote(href)) paths.push(href);
+    if (localPath(href) !== undefined) paths.push(href);
   }
   return paths;
-}
-
-function isRemote(path: string): boolean {
-  return path.startsWith('//') || (/^[a-z][a-z\d+.-]*:/i.test(path) && !/^(file:\/\/|[a-z]:[/\\])/i.test(path));
 }
 
 interface ImageLookup {
@@ -118,23 +114,34 @@ interface ImageLookup {
   events?: Pick<StreamEvent, 'kind' | 'images' | 'text'>[];
 }
 
-function localPath(raw: string, cd?: string): string | undefined {
-  if (typeof raw !== 'string' || !raw.trim() || isRemote(raw.trim())) return;
-  const path = /^file:\/\//i.test(raw.trim()) ? fileURLToPath(raw.trim()) : raw.trim();
-  if (isAbsolute(path) || cd) return resolve(cd || '', path);
+function localPath(raw: string): string | undefined {
+  if (typeof raw !== 'string') return;
+  let path = raw.trim();
+  if (/^file:\/\//i.test(path)) {
+    try {
+      const url = new URL(path);
+      if (url.hostname || /^[\\/]{2}/.test(url.pathname)) return;
+      path = fileURLToPath(url);
+    } catch { return; }
+  } else if (/^[a-z][a-z\d+.-]*:/i.test(path) && !/^[a-z]:[/\\]/i.test(path)) {
+    return;
+  }
+  if (path && !/^[\\/]{2}/.test(path)) return path;
 }
 
 export function resolveAllowedImagePath({ dataDir, rawSrc, runCd, events }: ImageLookup) {
+  const src = localPath(rawSrc);
+  if (!src || (runCd && !localPath(runCd))) return failure('path_not_allowed');
   let cd: string | undefined;
   if (runCd?.trim()) {
     try {
       if (statSync(runCd).isDirectory()) cd = realpathSync(runCd);
     } catch { /* Only an existing workspace can authorize paths. */ }
   }
+  if (!isAbsolute(src) && !cd) return failure('path_not_allowed');
+  const path = resolve(cd || '', src);
   let canonical: string;
   try {
-    const path = localPath(rawSrc, cd);
-    if (!path) return failure('path_not_allowed');
     canonical = realpathSync(path);
   } catch {
     return failure('not_found');
@@ -144,14 +151,15 @@ export function resolveAllowedImagePath({ dataDir, rawSrc, runCd, events }: Imag
   try {
     if (inside(join(realpathSync(dataDir), 'attachments'), canonical)) return allowed;
   } catch { /* A cited path may still be available. */ }
+  // External citations authorize only the absolute file named in history.
+  // Re-resolving a historical alias would let a later junction change that grant.
+  if (!isAbsolute(src) || relative(path, canonical) !== '') return failure('path_not_allowed');
   for (const ev of events ?? []) {
     const paths = ev.images?.map(image => image.path) ?? [];
     if ((ev.kind === 'prompt' || ev.kind === 'message') && ev.text) paths.push(...extractLocalMarkdownImagePaths(ev.text));
     for (const raw of paths) {
-      try {
-        const path = localPath(raw, cd);
-        if (path && relative(realpathSync(path), canonical) === '') return allowed;
-      } catch { /* Ignore stale or malformed citations. */ }
+      const cited = localPath(raw);
+      if (cited && isAbsolute(cited) && relative(cited, canonical) === '') return allowed;
     }
   }
   return failure('path_not_allowed');

@@ -232,7 +232,11 @@ async function dispatchDirectRun(request: DirectRequest, pluginRoot: string, dat
   writeFileSync(path, JSON.stringify(pending), { encoding: 'utf8', flag: 'wx' });
   try {
     if (existsSync(join(dataDir, pending.events_file))) throw new Error('Duplicate run_id: ' + run_id);
-    await launcher(request, pluginRoot, dataDir);
+    await launcher({
+      ...request,
+      browser: request.browser ?? setup?.browserEnabled,
+      approval_policy: request.approval_policy ?? setup?.approvalPolicy,
+    }, pluginRoot, dataDir);
   } catch (err) {
     rmSync(path, { force: true });
     throw err;

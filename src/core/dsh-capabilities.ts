@@ -84,8 +84,9 @@ export function describeToolSurface(opts: ToolSurfaceOptions): ToolDescription[]
   if (mode === 'ptc') add('run_code', 'execution', 'available', 'Direct entry point for the PTC tool SDK.');
   if (opts.browserEnabled) {
     for (const name of chromeTools) {
-      add(`mcp__chrome__${name}`, 'browser', 'available',
-        mode === 'ptc' ? 'Chrome DevTools MCP tool available through the run_code SDK.' : 'Registered by the Chrome DevTools MCP server.');
+      add(`mcp__chrome__${name}`, 'browser', readOnly ? 'blocked_by_sandbox' : 'available',
+        readOnly ? 'Chrome MCP requires host file access and is disabled in read-only mode.'
+          : mode === 'ptc' ? 'Chrome DevTools MCP tool available through the run_code SDK.' : 'Registered by the Chrome DevTools MCP server.');
     }
   }
   return rows;

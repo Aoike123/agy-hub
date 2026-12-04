@@ -52,6 +52,67 @@ import type {
   SandboxMode,
 } from './types.js';
 
+// A Windows process tree cannot be recovered from the DSH PID after DSH
+// exits. Put the launcher in a kill-on-close job before spawning DSH so that
+// Chrome descendants (even detached ones) inherit the run's lifetime.
+const windowsBrowserJob = `
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+# Compile the launcher in the managed home, outside the backend's writable temp.
+$backendTemp = $env:TEMP
+$backendTmp = $env:TMP
+$env:TEMP = $env:TMP = $PWD.Path
+Add-Type -Namespace AgyHub -Name BrowserJob -MemberDefinition @'
+[DllImport("kernel32.dll", SetLastError=true)]
+static extern IntPtr CreateJobObject(IntPtr security, string name);
+[DllImport("kernel32.dll", SetLastError=true)]
+static extern bool SetInformationJobObject(IntPtr job, int kind, byte[] limits, uint size);
+[DllImport("kernel32.dll", SetLastError=true)]
+static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+public static void Attach() {
+    IntPtr job = CreateJobObject(IntPtr.Zero, null);
+    // JOBOBJECT_EXTENDED_LIMIT_INFORMATION has LimitFlags at offset 16 on both ABIs.
+    byte[] limits = new byte[IntPtr.Size == 8 ? 144 : 112];
+    BitConverter.GetBytes(0x2000u).CopyTo(limits, 16); // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if (job == IntPtr.Zero || !SetInformationJobObject(job, 9, limits, (uint)limits.Length) ||
+        !AssignProcessToJobObject(job, System.Diagnostics.Process.GetCurrentProcess().Handle))
+        throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+}
+'@
+[AgyHub.BrowserJob]::Attach()
+$env:TEMP = $backendTemp
+$env:TMP = $backendTmp
+$start = New-Object Diagnostics.ProcessStartInfo
+$start.UseShellExecute = $false
+$start.CreateNoWindow = $true
+$start.RedirectStandardInput = $true
+$start.FileName = $env:AGY_HUB_JOB_COMMAND
+$start.Arguments = $env:AGY_HUB_JOB_ARGUMENTS
+$start.WorkingDirectory = $env:AGY_HUB_JOB_CWD
+$start.EnvironmentVariables.Remove('AGY_HUB_JOB_COMMAND')
+$start.EnvironmentVariables.Remove('AGY_HUB_JOB_ARGUMENTS')
+$start.EnvironmentVariables.Remove('AGY_HUB_JOB_CWD')
+$backend = [Diagnostics.Process]::Start($start)
+try { [Console]::OpenStandardInput().CopyTo($backend.StandardInput.BaseStream) }
+catch [IO.IOException] { } # The backend can exit without consuming the prompt.
+finally { $backend.StandardInput.BaseStream.Close() }
+$backend.WaitForExit()
+exit $backend.ExitCode
+`;
+
+function browserJobSpec(spec: ReturnType<typeof buildBackendSpawnSpec>, cd: string) {
+  // ProcessStartInfo on Windows PowerShell takes a single Win32 argument string.
+  const quoteArg = (arg: string) => !arg || /[\s"]/.test(arg)
+    ? '"' + arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1') + '"' : arg;
+  return {
+    command: join(process.env.SystemRoot!, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+    args: ['-NoLogo', '-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-EncodedCommand',
+      Buffer.from(windowsBrowserJob, 'utf16le').toString('base64')],
+    env: { ...spec.env, AGY_HUB_JOB_COMMAND: spec.command, AGY_HUB_JOB_ARGUMENTS: spec.args.map(quoteArg).join(' '),
+      AGY_HUB_JOB_CWD: resolve(cd) },
+  };
+}
+
 export const SUMMARY_MAX_CHARS = 1500;
 const QUOTA_ERROR_RE = /\b(?:usage\s+limit|rate\s+limit\s+reached|quota\s+exceeded)\b/i;
 
@@ -571,12 +632,12 @@ async function launchDetachedWorker(
   const cliPath = existsSync(installedCli) ? installedCli : resolve(dirname(fileURLToPath(import.meta.url)), '..', 'cli.mjs');
   const resolvedNode = resolveModernNodeAndNpm(pluginRoot, dataDir);
   const childEnv: NodeJS.ProcessEnv = { ...env, AGY_HUB_DATA_DIR: dataDir, AGY_HUB_PLUGIN_ROOT: pluginRoot };
-  childEnv.AGY_HUB_WORKER_BROWSER = setup.browserEnabled ? '1' : '0';
-  childEnv.AGY_HUB_WORKER_APPROVAL_POLICY = setup.approvalPolicy;
   if (resolvedNode.isElectron) childEnv.ELECTRON_RUN_AS_NODE = '1';
   else delete childEnv.ELECTRON_RUN_AS_NODE;
   const payload = JSON.stringify({
     ...req,
+    browser: setup.browserEnabled,
+    approval_policy: setup.approvalPolicy,
     backend: setup.backend,
     gateway_id: setup.gateway.id,
     sandbox: setup.effectiveSandbox,
@@ -656,12 +717,6 @@ async function runProcessExecution(
       setup.effectiveEffort = req.reasoning_effort ?? '';
       setup.effectiveDshSessionMode = req.dsh_session_mode ?? undefined;
       setup.overridesApplied = options.parentOverrides;
-      if (setup.backend === 'dsh') {
-        const browser = env.AGY_HUB_WORKER_BROWSER;
-        if (browser === '1' || browser === '0') setup.browserEnabled = browser === '1';
-        const policy = env.AGY_HUB_WORKER_APPROVAL_POLICY;
-        if (policy === 'ask' || policy === 'never') setup.approvalPolicy = policy;
-      }
     }
     if (setup.backend === 'codex' && setup.gateway.protocol === 'native-oauth' && !env.CODEX_HOME?.trim()) {
       const routing = { pinnedAccountId: setup.pinnedAccountId, sessionId: cleanedSession };
@@ -926,9 +981,11 @@ async function runProcessExecution(
     await new Promise<void>((resolveChild) => {
       let child;
       try {
-        child = spawn(spec.command, spec.args, {
-          cwd: cdStr,
-          env: spec.env,
+        const windowsJob = prepared.browserEnabled && process.platform === 'win32';
+        const launchSpec = windowsJob ? browserJobSpec(spec, cdStr) : spec;
+        child = spawn(launchSpec.command, launchSpec.args, {
+          cwd: windowsJob ? prepared.isolatedHomeDir : cdStr,
+          env: launchSpec.env,
           windowsHide: true,
           detached: process.platform !== 'win32',
           stdio: ['pipe', 'pipe', 'pipe'],
@@ -954,11 +1011,12 @@ async function runProcessExecution(
         }
       };
       options.signal?.addEventListener('abort', cancelChild, { once: true });
+      if (options.signal?.aborted) cancelChild();
       let lastActivityMs = Date.now();
       const timeoutMs = setup.effectiveTimeout * 1000;
-      const activeApprovalIds = new Set<string>();
+      const approvalDeadlines = new Map<string, number>();
       let approvalKeepaliveUntil = 0;
-      const awaitingApproval = () => activeApprovalIds.size > 0 && Date.now() < approvalKeepaliveUntil;
+      const awaitingApproval = () => Date.now() < approvalKeepaliveUntil;
       const timeoutChild = () => {
         if (cancelled || timedOut || child.exitCode !== null || child.signalCode !== null) return;
         if (awaitingApproval()) return touchActivity();
@@ -987,12 +1045,18 @@ async function runProcessExecution(
       cancelWatcher.unref();
 
       const stopWatching = () => {
-        activeApprovalIds.clear();
+        approvalDeadlines.clear();
+        approvalKeepaliveUntil = 0;
         options.signal?.removeEventListener('abort', cancelChild);
         clearInterval(cancelWatcher);
         if (timeoutTimer) clearTimeout(timeoutTimer);
       };
-      drainAfterExit(child, stopWatching);
+      drainAfterExit(child, () => {
+        stopWatching();
+        if (prepared.browserEnabled && process.platform !== 'win32' && !cancelled && !timedOut) {
+          killProcessTree(child.pid);
+        }
+      });
 
       child.stdout?.on('data', (chunk: Buffer) => {
         if (chunk.length > 0) touchActivity();
@@ -1023,11 +1087,16 @@ async function runProcessExecution(
         for (const ev of parsed.events) {
           if (setup.approvalPolicy === 'ask' && ev.approval_id) {
             if (ev.kind === 'approval_requested') {
-              if (!activeApprovalIds.size) approvalKeepaliveUntil = Date.now() + approvalTimeoutMs(prepared.env) + 15000;
-              activeApprovalIds.add(ev.approval_id);
+              const deadline = Date.now() + approvalTimeoutMs(prepared.env) + 15000;
+              approvalDeadlines.set(ev.approval_id, deadline);
+              approvalKeepaliveUntil = Math.max(approvalKeepaliveUntil, deadline);
               touchActivity();
             } else if (ev.kind === 'approval_decided') {
-              activeApprovalIds.delete(ev.approval_id);
+              approvalDeadlines.delete(ev.approval_id);
+              approvalKeepaliveUntil = 0;
+              for (const deadline of approvalDeadlines.values()) {
+                approvalKeepaliveUntil = Math.max(approvalKeepaliveUntil, deadline);
+              }
             }
           }
           if (setup.reportedSandbox !== 'read-only' &&

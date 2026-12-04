@@ -38,8 +38,10 @@ import {
   saveEngineSettingsApi,
   saveGatewayApi,
   saveResponsibilitiesApi,
+  selectFollowupQueueBatch,
   sendDirectRunApi,
   sendFollowupApi,
+  serializeFollowupQueueStorage,
   setAutoSubstituteApi,
   setCodexAutoWakeApi,
   startCodexLoginApi,
@@ -482,12 +484,19 @@ async function boot(): Promise<void> {
   let followTarget: number | null = null;
   let lastStreamTop = 0;
 
-  function persistFollowupQueue(): void {
+  function persistFollowupQueue(): boolean {
     if (state.followupQueue.length === 0) {
       removeStorage(FOLLOWUP_QUEUE_STORAGE_KEY);
-      return;
+      return true;
     }
-    writeStorage(FOLLOWUP_QUEUE_STORAGE_KEY, JSON.stringify(state.followupQueue));
+    try {
+      if (typeof localStorage !== 'undefined' && typeof localStorage.setItem === 'function') {
+        localStorage.setItem(FOLLOWUP_QUEUE_STORAGE_KEY, serializeFollowupQueueStorage(state.followupQueue));
+      }
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   function loadFollowupQueue(): QueuedFollowup[] {
@@ -2337,8 +2346,8 @@ async function boot(): Promise<void> {
         sandbox: (state.directSandbox || 'workspace-write') as SandboxMode,
         conversation_id: state.conversationId || undefined,
         ...(readyImagePaths.length > 0 ? { images: readyImagePaths } : {}),
-        ...(state.directBrowser ? { browser: true } : {}),
-        ...(state.directApprovalPolicy === 'ask' ? { approval_policy: 'ask' as const } : {}),
+        browser: Boolean(state.directBrowser),
+        approval_policy: state.directApprovalPolicy === 'ask' ? 'ask' : 'never',
       });
       if (!res?.ok || !res.run_id) {
         throw new Error(res?.message || res?.error || 'Direct launch failed');
@@ -3094,28 +3103,16 @@ async function boot(): Promise<void> {
         continue;
       }
 
-      const mergedNote = matched.map((m) => m.note).filter((s) => s.trim()).join('\n\n');
-      const mergedImagePaths: string[] = [];
-      const seenImgPaths = new Set<string>();
-      let model = '';
-      let effort = '';
-      let sandbox = '';
-      let browser: boolean | undefined;
-      let approvalPolicy: ApprovalPolicy | undefined;
-      for (const m of matched) {
-        if (m.model) model = m.model;
-        if (m.effort) effort = m.effort;
-        if (m.sandbox) sandbox = m.sandbox;
-        if (m.browser !== undefined) browser = Boolean(m.browser);
-        if (m.approval_policy) approvalPolicy = m.approval_policy;
-        if (Array.isArray(m.images)) {
-          for (const img of m.images) {
-            if (!img.path || seenImgPaths.has(img.path) || mergedImagePaths.length >= MAX_CLIENT_IMAGES) continue;
-            seenImgPaths.add(img.path);
-            mergedImagePaths.push(img.path);
-          }
-        }
-      }
+      const {
+        batch,
+        mergedNote,
+        mergedImagePaths,
+        model,
+        effort,
+        sandbox,
+        browser,
+        approvalPolicy,
+      } = selectFollowupQueueBatch(matched, MAX_CLIENT_IMAGES);
 
       queueDispatching.add(dispatchKey);
       let restoredDraft = false;
@@ -3128,14 +3125,14 @@ async function boot(): Promise<void> {
           reasoning_effort: effort || undefined,
           sandbox: sandbox || undefined,
           ...(mergedImagePaths.length > 0 ? { images: mergedImagePaths } : {}),
-          ...(browser ? { browser: true } : {}),
-          ...(approvalPolicy === 'ask' ? { approval_policy: 'ask' as const } : {}),
+          browser: Boolean(browser),
+          approval_policy: approvalPolicy === 'ask' ? 'ask' : 'never',
           lang: state.lang,
         });
         if (!res.ok || !res.started || !res.run_id) {
           throw new Error(res.message || res.error || t('followupFailed'));
         }
-        const removeSet = new Set(matched);
+        const removeSet = new Set(batch);
         state.followupQueue = state.followupQueue.filter((item) => !removeSet.has(item));
         persistFollowupQueue();
         await loadRuns(false, true);
@@ -3160,7 +3157,7 @@ async function boot(): Promise<void> {
         }
       } catch {
         if (isCurrentSelected()) {
-          restoreQueuedItemsToDraft(matched);
+          restoreQueuedItemsToDraft(batch);
           restoredDraft = true;
         }
       } finally {
@@ -3192,17 +3189,17 @@ async function boot(): Promise<void> {
         effort: state.followupEffort,
         sandbox: state.followupSandbox,
         ...(readyAtts.length > 0 ? { images: readyAtts } : {}),
-        ...(state.followupBrowser ? { browser: true } : {}),
-        ...(state.followupApprovalPolicy === 'ask' ? { approval_policy: 'ask' as const } : {}),
+        browser: Boolean(state.followupBrowser),
+        approval_policy: state.followupApprovalPolicy === 'ask' ? 'ask' : 'never',
         queuedAt: new Date().toISOString(),
       });
-      persistFollowupQueue();
+      const persistedOk = persistFollowupQueue();
       state.followupDraft = '';
       state.followupImages = [];
       const inp = getElById('followup-input') as HTMLTextAreaElement | null;
       if (inp) inp.value = '';
-      state.followupNote = t('queuedNote');
-      state.followupNoteErr = false;
+      state.followupNote = persistedOk ? t('queuedNote') : `${t('queuedNote')} (storage full — keep tab open)`;
+      state.followupNoteErr = !persistedOk;
       state.quickMenu = '';
       render(true);
       return;
@@ -3222,8 +3219,8 @@ async function boot(): Promise<void> {
         reasoning_effort: state.followupEffort || undefined,
         sandbox: state.followupSandbox || undefined,
         ...(readyImagePaths.length > 0 ? { images: readyImagePaths } : {}),
-        ...(state.followupBrowser ? { browser: true } : {}),
-        ...(state.followupApprovalPolicy === 'ask' ? { approval_policy: 'ask' as const } : {}),
+        browser: Boolean(state.followupBrowser),
+        approval_policy: state.followupApprovalPolicy === 'ask' ? 'ask' : 'never',
         lang: state.lang,
       });
       if (!res.ok || !res.started || !res.run_id) {

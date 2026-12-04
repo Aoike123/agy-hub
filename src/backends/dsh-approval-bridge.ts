@@ -1,30 +1,59 @@
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, realpathSync, rmSync, watch, type FSWatcher } from 'node:fs';
-import { dirname, isAbsolute, join, normalize, relative, sep } from 'node:path';
-import { approvalDirForRun, approvalTimeoutMs, assertApprovalId, readApprovalDecision } from '../core/approvals.js';
+import { mkdirSync, rmSync, watch, type FSWatcher } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, isAbsolute, join, normalize } from 'node:path';
+import { approvalDirForRun, approvalTimeoutMs, assertApprovalId, isWritableApprovalDir, readApprovalDecision } from '../core/approvals.js';
 import { atomicWriteText } from '../core/fs-atomic.js';
 import { redactSecrets } from '../core/gateways.js';
 import type { ApprovalOutcome, PendingApproval } from '../core/types.js';
 
 export const name = 'agy-hub-approval-bridge';
+export const inject = ['sandboxPolicy'];
 
 interface ApprovalRequest {
   agent: { id?: string; session?: { id: string } };
   toolName: string;
   callId?: string;
+  arguments?: string | Record<string, unknown>;
   reason?: string;
-  displayReason?: string;
+  displayReason?: string | Record<string, unknown>;
   signal?: AbortSignal;
 }
 
 interface CallEvent {
   type: string;
-  data?: { callId?: string; arguments?: string };
+  data?: { callId?: string; arguments?: string; message?: { toolCallId?: string } };
 }
 
 interface BridgeContext {
+  sandboxPolicy?: { resolve(request: { session?: { id: string } }): {
+    mode: string; workspaceRoot: string; additionalWritableRoots?: string[];
+  } };
   on(event: 'session/event', listener: (session: { id: string }, event: CallEvent) => void): unknown;
   on(event: 'approval/request', listener: (req: ApprovalRequest, next: () => Promise<ApprovalOutcome>) => Promise<ApprovalOutcome>): unknown;
+}
+
+function approvalReason(req: ApprovalRequest): string | undefined {
+  const display = req.displayReason;
+  if (typeof display === 'string') return display.trim() || req.reason;
+  if (display) {
+    for (const field of ['title', 'summary', 'message', 'reason', 'text', 'en']) {
+      const value = display[field];
+      if (typeof value === 'string' && value.trim()) return value;
+    }
+  }
+  return req.reason;
+}
+
+function commandFromArgs(args: ApprovalRequest['arguments']): string | undefined {
+  if (args === undefined) return;
+  let input = args;
+  if (typeof args === 'string') {
+    try { input = JSON.parse(args); }
+    catch { return args; }
+  }
+  if (input && typeof input === 'object' && typeof input.command === 'string') return input.command;
+  return typeof args === 'string' ? args : JSON.stringify(args);
 }
 
 function waitForDecision(dir: string, id: string, expires: number, signal?: AbortSignal): Promise<ApprovalOutcome> {
@@ -71,18 +100,15 @@ export function installApprovalBridge(ctx: BridgeContext, env: NodeJS.ProcessEnv
   const calls = new Map<string, string>();
   const key = (session: string, id: string) => JSON.stringify([session, id]);
   ctx.on('session/event', (session, event) => {
-    if (event?.type !== 'tool/call' || !session?.id || !event.data?.callId) return;
+    if (!session?.id) return;
+    if (event?.type === 'tool/result' && event.data?.message?.toolCallId) {
+      calls.delete(key(session.id, event.data.message.toolCallId));
+    }
+    if (event?.type !== 'tool/call' || !event.data?.callId) return;
     const args = event.data.arguments;
     if (typeof args !== 'string') return;
-    let command = args;
-    try {
-      const input = JSON.parse(args);
-      if (typeof input?.command === 'string') command = input.command;
-    } catch { /* Keep the original argument text. */ }
     const call = key(session.id, event.data.callId);
-    calls.delete(call);
-    calls.set(call, command.slice(0, 2000));
-    if (calls.size > 64) calls.delete(calls.keys().next().value!);
+    calls.set(call, commandFromArgs(args) ?? args);
   });
 
   ctx.on('approval/request', async (req, next) => {
@@ -99,15 +125,16 @@ export function installApprovalBridge(ctx: BridgeContext, env: NodeJS.ProcessEnv
       const expires = now + approvalTimeoutMs(env);
       const sessionId = req.agent?.session?.id ?? req.agent?.id;
       if (!sessionId || !req.toolName) return 'unavailable';
-      mkdirSync(dir, { recursive: true, mode: 0o700 });
-      if (env.DSH_PERMISSION_MODE === 'workspace-write') {
-        // A command must not be able to write its own host decision in the writable workspace.
-        const fromWorkspace = relative(realpathSync(process.cwd()), realpathSync(dir));
-        if (!isAbsolute(fromWorkspace) && fromWorkspace !== '..' && !fromWorkspace.startsWith('..' + sep)) return 'unavailable';
+      const policy = ctx.sandboxPolicy?.resolve({ session: req.agent.session });
+      if (policy?.mode === 'workspace-write' || env.DSH_PERMISSION_MODE === 'workspace-write') {
+        const roots = [process.cwd(), tmpdir(), env.TEMP, env.TMP, '/tmp', policy?.workspaceRoot,
+          ...(policy?.additionalWritableRoots ?? [])];
+        if (isWritableApprovalDir(dir, roots)) return 'unavailable';
       }
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
       const redact = (s?: string) => s && redactSecrets(s, dataDir, [env.AGY_HUB_API_KEY ?? '', env.AGY_HUB_DEEPSEEK_SEARCH_KEY ?? '']);
-      const reason = redact(req.displayReason || req.reason);
-      const command = redact(req.callId ? calls.get(key(sessionId, req.callId)) : undefined);
+      const reason = redact(approvalReason(req));
+      const command = redact(commandFromArgs(req.arguments) ?? (req.callId ? calls.get(key(sessionId, req.callId)) : undefined));
       const request: PendingApproval = {
         id, run_id: runId, session_id: sessionId, tool_name: req.toolName, call_id: req.callId,
         reason, command, created_at: new Date(now).toISOString(), expires_at: new Date(expires).toISOString(),

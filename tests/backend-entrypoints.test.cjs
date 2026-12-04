@@ -160,6 +160,8 @@ test('MCP stays connected after an on-disk plugin upgrade instead of self-exitin
 
 test('CLI worker validates and forwards native browser and approval settings from stdin', t => {
   const dir = tempDir(t);
+  const cd = path.join(dir, 'workspace');
+  fs.mkdirSync(cd);
   const pkg = path.join(dir, 'runtimes', 'dsh', 'node_modules', '@deepseek-ai', 'dsh');
   fs.mkdirSync(pkg, { recursive: true });
   fs.writeFileSync(path.join(pkg, 'package.json'), '{"bin":"dsh.cjs"}');
@@ -175,7 +177,7 @@ test('CLI worker validates and forwards native browser and approval settings fro
   function worker(fields) {
     return spawnSync(process.execPath, [path.join(__dirname, '../dist/cli.mjs'), 'worker'], {
       env: { ...process.env, AGY_HUB_DATA_DIR: dir, AGY_HUB_PLUGIN_ROOT: dir, TEST_KEY: 'test-worker-key', AGY_HUB_DSH_BIN: '', DSH_BIN: '' },
-      input: JSON.stringify({ run_id: 'worker-test', cd: dir, prompt: 'inspect', backend: 'dsh', gateway_id: 'local', ...fields }),
+      input: JSON.stringify({ run_id: 'worker-test', cd, prompt: 'inspect', backend: 'dsh', gateway_id: 'local', ...fields }),
       encoding: 'utf8', timeout: 10000, windowsHide: true,
     });
   }

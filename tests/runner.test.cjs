@@ -279,6 +279,91 @@ test('a read-only global setting applies to the actual backend command', async t
   assert.equal(result.sandbox, 'read-only');
 });
 
+function browserFixture(t, source) {
+  const { root, options } = fixture(t);
+  const cd = path.join(root, 'workspace');
+  fs.mkdirSync(cd);
+  const pkg = path.join(options.dataDir, 'runtimes', 'dsh', 'node_modules', '@deepseek-ai', 'dsh');
+  fs.mkdirSync(pkg, { recursive: true });
+  fs.writeFileSync(path.join(pkg, 'package.json'), JSON.stringify({ bin: 'fake.cjs' }));
+  fs.writeFileSync(path.join(pkg, 'fake.cjs'), source);
+  Object.assign(options.env, { AGY_HUB_DSH_BIN: '', DSH_BIN: '', LOCAL_GATEWAY_KEY: 'test-key' });
+  fs.writeFileSync(path.join(options.dataDir, 'gateways.json'), JSON.stringify({ gateways: [{
+    id: 'local', protocol: 'openai-completions', base_url: 'http://localhost', auth_type: 'env', secret_ref: 'LOCAL_GATEWAY_KEY',
+  }] }));
+  return { options, request: { prompt: 'test', cd, backend: 'dsh', gateway: 'local', browser: true } };
+}
+
+test('explicit worker options take precedence over stale inherited browser and approval settings', async t => {
+  const { options, request } = browserFixture(t, [
+    "const yaml = require('node:fs').readFileSync(process.argv[process.argv.indexOf('--patch') + 1], 'utf8');",
+    "const policy = process.argv[process.argv.indexOf('--approval-policy') + 1];",
+    "console.log(JSON.stringify({ type: 'final', text: [yaml.includes('id: mcp-chrome'), policy].join(' ') }));",
+  ].join('\n'));
+  options.env.AGY_HUB_WORKER_BROWSER = '1';
+  options.env.AGY_HUB_WORKER_APPROVAL_POLICY = 'ask';
+  const result = await (await runner).executeRun({ ...request, browser: false, approval_policy: 'never' },
+    { ...options, parentOverrides: [] });
+  assert.equal(result.agent_messages, 'false never');
+});
+
+test('a second overlapping approval extends the idle keepalive past the first deadline', async t => {
+  const { RunStreamRecorder } = await import('../dist/core/history.js');
+  const { options, request } = browserFixture(t, [
+    "function emit(id) { console.log(JSON.stringify({ type: 'approval_requested', approval_id: id })); }",
+    "emit('approval_one');",
+    "setTimeout(() => emit('approval_two'), 100);",
+    "setTimeout(() => console.log(JSON.stringify({ type: 'final', text: 'done' })), 1550);",
+  ].join('\n'));
+  options.env.AGY_HUB_APPROVAL_TIMEOUT_MS = '1000';
+  const clock = Date.now;
+  let offset = 0;
+  t.mock.method(Date, 'now', () => clock() + offset);
+  const emit = RunStreamRecorder.prototype.emitEvent;
+  t.mock.method(RunStreamRecorder.prototype, 'emitEvent', function (event) {
+    const result = emit.call(this, event);
+    if (event.kind === 'approval_requested') offset += 10000;
+    return result;
+  });
+  const result = await (await runner).executeRun({ ...request, browser: false, approval_policy: 'ask', timeout_seconds: 1 }, options);
+  assert.equal(offset, 20000);
+  assert.equal(result.status, 'completed', result.error);
+});
+
+for (const status of ['completed', 'error', 'timeout', 'cancelled']) {
+  test('browser process tree is cleaned up on ' + status, async t => {
+    const { options, request } = browserFixture(t, [
+      "const fs = require('node:fs');",
+      "const child = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { detached: process.platform === 'win32', stdio: 'ignore', windowsHide: true });",
+      "child.unref();",
+      "fs.writeFileSync('child.pid', String(child.pid));",
+      "console.log(JSON.stringify({ type: 'status', phase: 'turn_start' }));",
+      status === 'completed' ? [
+        "let prompt = ''; process.stdin.setEncoding('utf8').on('data', part => prompt += part).on('end', () => {",
+        "  console.log(JSON.stringify({ type: 'final', text: prompt.split('\\n')[0] }));",
+        "});",
+      ].join('\n')
+        : status === 'error' ? 'process.exitCode = 2;' : 'setInterval(() => {}, 5000);',
+    ].join('\n'));
+    const marker = path.join(request.cd, 'child.pid');
+    const controller = new AbortController();
+    const timer = setInterval(() => {
+      if (status === 'cancelled' && fs.existsSync(marker)) controller.abort();
+    }, 30);
+    t.after(() => clearInterval(timer));
+    const result = await (await runner).executeRun({ ...request, timeout_seconds: status === 'timeout' ? 3 : 10 },
+      { ...options, signal: controller.signal });
+    assert.equal(result.status, status, result.error);
+    if (status === 'completed') assert.equal(result.agent_messages, request.prompt);
+    const pid = Number(fs.readFileSync(marker, 'utf8'));
+    try {
+      assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+    } finally {
+      try { process.kill(pid, 'SIGKILL'); } catch {}
+    }
+  });
+}
+
 test('detached DSH keeps a pending approval alive and persists redacted tool, agent and approval fields', async t => {
   const { root, options } = fixture(t);
   const { listPendingApprovals, writeApprovalDecision } = await import('../dist/core/approvals.js');
@@ -290,7 +375,7 @@ test('detached DSH keeps a pending approval alive and persists redacted tool, ag
   fs.writeFileSync(path.join(pkg, 'fake.cjs'), `
     (async () => {
       const patch = require('node:fs').readFileSync(process.argv[process.argv.indexOf('--patch') + 1], 'utf8');
-      if (process.argv[process.argv.indexOf('--approval-policy') + 1] !== 'ask' || !patch.includes('id: mcp-chrome')) process.exit(2);
+      if (process.argv[process.argv.indexOf('--approval-policy') + 1] !== 'ask') process.exit(2);
       const bridgeUrl = JSON.parse(patch.match(/id: agy-hub-approval-bridge\\s+name: (.+)/)[1]);
       const listeners = new Map();
       (await import(bridgeUrl)).apply({ on: (name, fn) => listeners.set(name, fn) });
@@ -308,7 +393,7 @@ test('detached DSH keeps a pending approval alive and persists redacted tool, ag
   const workspace = path.join(root, 'workspace');
   fs.mkdirSync(workspace);
   const started = await startRunBackground({ prompt: 'build', cd: workspace, backend: 'dsh', gateway: 'local',
-    browser: true, approval_policy: 'ask', timeout_seconds: 1 }, options);
+    sandbox: 'read-only', approval_policy: 'ask', timeout_seconds: 1 }, options);
   assert.equal(started.status, 'running', started.error);
   const run = started.run_id;
   const deadline = Date.now() + 5000;

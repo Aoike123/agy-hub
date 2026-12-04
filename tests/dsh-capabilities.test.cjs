@@ -82,6 +82,8 @@ test('gateway probe caches image modalities per gateway and declares only suppor
 test('DSH injects isolated native Chrome MCP and appends instructions only on opt-in', async t => {
   const { dshAdapter } = await import('../dist/backends/dsh.js');
   const input = fixture(t);
+  input.baseEnv = { Path: path.join(input.dataDir, 'workspace', 'node_modules', '.bin'),
+    NPM_CONFIG_USERCONFIG: 'workspace/.npmrc', npm_config_script_shell: 'workspace/shell', NODE_OPTIONS: '--inspect' };
   for (const [browser, browserPath] of [[undefined], [false], [true], [true, '/Applications/Chrome Test']]) {
     const p = dshAdapter.prepareIsolation({ ...input, browser, browserPath });
     const yaml = fs.readFileSync(p.patchFilePath, 'utf8');
@@ -89,14 +91,39 @@ test('DSH injects isolated native Chrome MCP and appends instructions only on op
     assert.equal(yaml.includes('id: mcp-chrome'), browser === true);
     const { stdinText } = dshAdapter.buildCommand({ ...input, prompt: 'inspect' }, p);
     if (browser) {
-      assert.match(yaml, /serverName: chrome\n\s+transport: stdio\n\s+command: npx/);
-      assert.deepEqual(JSON.parse(yaml.match(/^\s+args: (.+)$/m)[1]), ['-y', 'chrome-devtools-mcp@0.12.0', '--headless',
+      const node = JSON.parse(yaml.match(/^\s+command: (.+)$/m)[1]);
+      assert.ok(path.isAbsolute(node) && fs.existsSync(node));
+      assert.equal(JSON.parse(yaml.match(/^\s+cwd: (.+)$/m)[1]), p.isolatedHomeDir);
+      const [npx, ...args] = JSON.parse(yaml.match(/^\s+args: (.+)$/m)[1]);
+      assert.ok(path.isAbsolute(npx) && fs.existsSync(npx));
+      assert.equal(path.basename(npx), 'npx-cli.js');
+      const env = JSON.parse(yaml.match(/^\s+env: (.+)$/m)[1]);
+      assert.equal(env.NPM_CONFIG_USERCONFIG, path.join(p.isolatedHomeDir, '.npmrc'));
+      assert.equal(env.npm_config_script_shell, '');
+      assert.equal(env.NODE_OPTIONS, '');
+      assert.ok(!env.Path.includes(input.baseEnv.Path));
+      assert.throws(() => dshAdapter.buildCommand({ ...input, cd: input.dataDir }, p), /outside the workspace/);
+      assert.deepEqual(args, ['-y', 'chrome-devtools-mcp@0.12.0', '--headless',
         '--isolated', '--no-category-emulation', '--no-category-performance', '--no-category-network',
         ...(browserPath ? ['--executablePath', browserPath] : [])]);
       assert.match(stdinText, /mcp__chrome__\* tools for navigation, screenshots, console inspection, and page evaluation\.$/);
     } else {
       assert.equal(stdinText, 'inspect');
     }
+  }
+});
+
+test('read-only never starts Chrome or advertises host file access', async t => {
+  const { dshAdapter } = await import('../dist/backends/dsh.js');
+  const { describeToolSurface } = await import('../dist/core/dsh-capabilities.js');
+  const input = { ...fixture(t), sandbox: 'read-only', browser: true };
+  const prepared = dshAdapter.prepareIsolation(input);
+  assert.equal(prepared.browserEnabled, false);
+  assert.doesNotMatch(fs.readFileSync(prepared.patchFilePath, 'utf8'), /mcp-chrome/);
+  assert.equal(dshAdapter.buildCommand({ ...input, prompt: 'inspect' }, prepared).stdinText, 'inspect');
+  const rows = describeToolSurface({ ...input, browserEnabled: true, gatewayId: 'chat', model: 'glm-5.3' });
+  for (const name of ['upload_file', 'take_screenshot', 'take_snapshot']) {
+    assert.equal(rows.find(row => row.tool === 'mcp__chrome__' + name).status, 'blocked_by_sandbox');
   }
 });
 

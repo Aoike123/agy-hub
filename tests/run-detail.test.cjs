@@ -1677,3 +1677,77 @@ test('DSH UI surfaces: approvals, tool timeline, subagent tree, composers, tool 
   assert.equal(sorted[0], 'kimi-k3.1-pro');
   assert.equal(visibleModelCount(['kimi-k3.1-pro', 'minimax-m4', 'gpt-4o'], 5) <= 3, true);
 });
+
+test('image HTML/attribute escaping prevents XSS and followup queue strips base64 and batches >8 images safely', async () => {
+  const { renderMarkdownHtml } = await import('../sidecars/agy-hub/dist/web/markdown.js');
+  const { buildDetailStreamItems, renderDetailFooter, renderLightboxHtml } = await import('../sidecars/agy-hub/dist/web/views/run-detail.js');
+  const { serializeFollowupQueueStorage, selectFollowupQueueBatch } = await import('../sidecars/agy-hub/dist/web/api.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+
+  const t = createTranslator('en');
+  const xssAlt = '" onerror="alert(1)"><script>alert(1)</script>';
+  const xssSrc = 'artifacts/a" onclick="alert(2).png';
+  const mdHtml = renderMarkdownHtml(`![${xssAlt}](<${xssSrc}>) ![remote](https://example.com/q.png?a=1&b=2#x"onmouseover="alert(3))`);
+  assert.doesNotMatch(mdHtml, /<script/i);
+  assert.doesNotMatch(mdHtml, /<[^>]*["']\s*on(?:error|load|click|mouseover)\s*=/i);
+
+  const run = {
+    run_id: 'xss-run', timestamp: '2026-12-04T09:20:00Z', status: 'completed', duration_ms: 100,
+    session_id: 'sid-xss', mode: 'dsh', model: 'deepseek-v4.1-flash', title: 'XSS', prompt_preview: 'hi', error: '',
+  };
+  const maliciousAtt = {
+    id: 'a" onclick="bad()',
+    path: 'media/a" onerror="bad().png',
+    name: 'bad"><img src=x onerror=alert(9)>.png',
+    mime: 'image/png',
+    bytes: 50,
+    previewUrl: 'data:image/png;base64,AA==" onerror="alert(8)',
+  };
+  const footerHtml = renderDetailFooter({
+    lang: 'en', selectedRunId: 'xss-run', gateways: [], followupDraft: '', followupModel: '', followupEffort: '', followupSandbox: '', followupQueue: [],
+    followupImages: [maliciousAtt], followupBrowser: false, followupApprovalPolicy: 'never',
+    sessions: [{ session_key: 'session:dsh:sid-xss', latest_run_id: 'xss-run', runs: [run] }],
+    detailCache: new Map([['xss-run', { run, events: [], workedBlocks: [] }]]),
+  }, t);
+  assert.doesNotMatch(footerHtml, /<img\s+src=x/i);
+  assert.doesNotMatch(footerHtml, /<[^>]*["']\s*on(?:error|load|click|mouseover)\s*=/i);
+
+  const lbHtml = renderLightboxHtml({
+    copiedKey: '',
+    lightbox: {
+      items: [{ src: maliciousAtt.previewUrl, alt: xssAlt, path: maliciousAtt.path, meta: '"><svg onload=alert(1)>' }],
+      index: 0,
+    },
+  }, t);
+  assert.doesNotMatch(lbHtml, /<script/i);
+  assert.doesNotMatch(lbHtml, /<svg onload=/i);
+  assert.doesNotMatch(lbHtml, /<[^>]*["']\s*on(?:error|load|click|mouseover)\s*=/i);
+
+  const streamHtml = buildDetailStreamItems({
+    lang: 'en', selectedRunId: 'xss-run', gateways: [], expandedPrompts: new Set(), openKeys: new Set(), closedKeys: new Set(),
+    sessions: [{ session_key: 'session:dsh:sid-xss', latest_run_id: 'xss-run', runs: [run] }],
+    detailCache: new Map([['xss-run', { run, events: [{ seq: 1, kind: 'prompt', phase_id: '', text: 'hi', images: [{ path: maliciousAtt.path, name: maliciousAtt.name }] }], workedBlocks: [] }]]),
+  }, t).items.map(i => i.html).join('\n');
+  assert.doesNotMatch(streamHtml, /<img\s+src=x/i);
+  assert.doesNotMatch(streamHtml, /<[^>]*["']\s*on(?:error|load|click|mouseover)\s*=/i);
+
+  const bigQueue = [
+    {
+      sessionKey: 's1', runId: 'r1', note: 'first', model: '', effort: '', queuedAt: '2026-12-04T09:00:00Z',
+      browser: true, approval_policy: 'ask',
+      images: Array.from({ length: 5 }, (_, i) => ({ id: `i${i}`, path: `p/${i}.png`, name: `${i}.png`, mime: 'image/png', bytes: 10, previewUrl: 'data:image/png;base64,' + 'A'.repeat(2048) })),
+    },
+    {
+      sessionKey: 's1', runId: 'r1', note: 'second', model: '', effort: '', queuedAt: '2026-12-04T09:00:05Z',
+      browser: false, approval_policy: 'never',
+      images: Array.from({ length: 5 }, (_, i) => ({ id: `j${i}`, path: `p/${i + 5}.png`, name: `${i + 5}.png`, mime: 'image/png', bytes: 10, previewUrl: 'data:image/png;base64,' + 'B'.repeat(2048) })),
+    },
+  ];
+  const serialized = serializeFollowupQueueStorage(bigQueue);
+  assert.equal(serialized.includes('A'.repeat(100)), false);
+  const batch = selectFollowupQueueBatch(bigQueue, 8);
+  assert.equal(batch.batch.length, 1);
+  assert.equal(batch.mergedImagePaths.length, 5);
+  assert.equal(batch.browser, true);
+  assert.equal(batch.approvalPolicy, 'ask');
+});

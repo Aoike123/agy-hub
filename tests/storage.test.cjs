@@ -129,14 +129,47 @@ test('media distinguishes upload and display formats, checks byte limits and res
     try {
       require('node:fs').symlinkSync(outside, join(cd, 'linked'), 'junction');
     } catch (err) {
-      if (err.code === 'EPERM' && process.platform === 'win32') return t.skip('Windows denied junction creation');
-      throw err;
+      if (err.code !== 'EPERM' || process.platform !== 'win32') throw err;
+      // Restricted Windows hosts can still exercise the authorization decision.
+      const fs = require('node:fs');
+      const realpath = fs.realpathSync;
+      const mock = t.mock.method(fs, 'realpathSync', path =>
+        path === join(cd, 'linked', 'extra.gif') ? external : realpath(path));
+      const { syncBuiltinESMExports } = require('node:module');
+      syncBuiltinESMExports();
+      t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
     }
     assert.equal(readAllowedImageAsDataUrl({ dataDir: dir, runCd: cd, rawSrc: 'linked/extra.gif' }).error, 'path_not_allowed');
+    const events = [{ kind: 'message', text: '![](linked/extra.gif)' }];
+    for (const rawSrc of ['linked/extra.gif', external]) {
+      assert.equal(readAllowedImageAsDataUrl({ ...lookup, rawSrc, events }).error, 'path_not_allowed');
+    }
   });
   assert.deepEqual(extractLocalMarkdownImagePaths(
     '![](<a b.png>) ![](sub/a(1).png "title") ![](https://host/img.jpg) ![](data:image/png;base64,xxx)'
   ), ['a b.png', 'sub/a(1).png']);
+});
+
+test('remote image references are rejected before touching the filesystem', async t => {
+  const fs = require('node:fs');
+  const { syncBuiltinESMExports } = require('node:module');
+  const { resolveAllowedImagePath, extractLocalMarkdownImagePaths } = await import('../dist/core/media.js');
+  const touched = [];
+  const mocks = ['realpathSync', 'statSync'].map(name => t.mock.method(fs, name, path => {
+    touched.push(path);
+    throw new Error('unexpected filesystem access');
+  }));
+  syncBuiltinESMExports();
+  try {
+    for (const rawSrc of [String.raw`\\server\share\a.png`, '//server/share/a.png', 'file://server/share/a.png', 'file:////server/share/a.png']) {
+      assert.equal(resolveAllowedImagePath({ dataDir: '.', runCd: '.', rawSrc }).error, 'path_not_allowed');
+      assert.deepEqual(extractLocalMarkdownImagePaths('![](' + rawSrc + ')'), []);
+    }
+    assert.deepEqual(touched, []);
+  } finally {
+    for (const mock of mocks) mock.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
 
 test('image references round-trip through prompt and tool history alongside legacy events', async t => {

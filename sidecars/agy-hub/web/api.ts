@@ -19,6 +19,7 @@ import type {
   Lang,
   MaskedGatewayProfile,
   PendingApproval,
+  QueuedFollowup,
   ResponsibilityConfig,
   ResponsibilityPreset,
   ResponsibilityRule,
@@ -615,4 +616,72 @@ export function decideApprovalApi(payload: {
   decision: 'allowed-once' | 'rejected';
 }): Promise<{ ok: boolean; error?: string; message?: string }> {
   return postJson('/api/approvals/decide', payload);
+}
+
+/** Strip multi-MB base64 data URLs before persisting queued followups to localStorage. */
+export function serializeFollowupQueueStorage(items: QueuedFollowup[]): string {
+  const compact = items.map((item) => (
+    Array.isArray(item.images) && item.images.length > 0
+      ? { ...item, images: item.images.map(({ previewUrl: _drop, ...rest }) => ({ ...rest, previewUrl: '' })) }
+      : item
+  ));
+  return JSON.stringify(compact);
+}
+
+export interface FollowupQueueBatch {
+  batch: QueuedFollowup[];
+  mergedNote: string;
+  mergedImagePaths: string[];
+  model: string;
+  effort: string;
+  sandbox: string;
+  browser?: boolean;
+  approvalPolicy?: ApprovalPolicy;
+}
+
+/** Select the longest non-splitting prefix batch of queued followups within the max-image budget. */
+export function selectFollowupQueueBatch(matched: QueuedFollowup[], maxImages = 8): FollowupQueueBatch {
+  const batch: QueuedFollowup[] = [];
+  const mergedImagePaths: string[] = [];
+  const seenImgPaths = new Set<string>();
+  let model = '';
+  let effort = '';
+  let sandbox = '';
+  let browser: boolean | undefined;
+  let approvalPolicy: ApprovalPolicy | undefined;
+
+  for (const item of matched) {
+    const itemPaths: string[] = [];
+    if (Array.isArray(item.images)) {
+      for (const img of item.images) {
+        if (!img.path || seenImgPaths.has(img.path) || itemPaths.includes(img.path)) continue;
+        itemPaths.push(img.path);
+      }
+    }
+    if (batch.length > 0 && mergedImagePaths.length + itemPaths.length > maxImages) {
+      break;
+    }
+    batch.push(item);
+    for (const p of itemPaths) {
+      if (mergedImagePaths.length >= maxImages) break;
+      seenImgPaths.add(p);
+      mergedImagePaths.push(p);
+    }
+    if (item.model) model = item.model;
+    if (item.effort) effort = item.effort;
+    if (item.sandbox) sandbox = item.sandbox;
+    if (item.browser !== undefined) browser = Boolean(item.browser);
+    if (item.approval_policy) approvalPolicy = item.approval_policy;
+  }
+
+  return {
+    batch,
+    mergedNote: batch.map((m) => m.note).filter((s) => s.trim()).join('\n\n'),
+    mergedImagePaths,
+    model,
+    effort,
+    sandbox,
+    browser,
+    approvalPolicy,
+  };
 }

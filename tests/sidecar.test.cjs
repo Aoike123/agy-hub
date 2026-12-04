@@ -50,6 +50,43 @@ test('direct runs inherit configured permissions and report the resolved gateway
   });
 });
 
+test('direct and followup workers use explicit browser and approval settings ahead of responsibility defaults', async t => {
+  const { startDirectRun, followup, readPendingRun } = await import('../sidecars/agy-hub/dist/actions.js');
+  const { waitForRun } = await import('../dist/core/runner.js');
+  const dataDir = tempDir(t);
+  const pluginRoot = join(__dirname, '..');
+  const cd = join(dataDir, 'workspace');
+  mkdirSync(cd);
+  setEnv(t, { LOCAL_GATEWAY_KEY: 'fixture', AGY_HUB_DISABLE_AUTO_PULL: '1', AGY_HUB_DSH_BIN: '', DSH_BIN: '' });
+  const pkg = join(dataDir, 'runtimes', 'dsh', 'node_modules', '@deepseek-ai', 'dsh');
+  mkdirSync(pkg, { recursive: true });
+  writeFileSync(join(pkg, 'package.json'), JSON.stringify({ bin: 'fake.cjs' }));
+  writeFileSync(join(pkg, 'fake.cjs'), [
+    "const yaml = require('node:fs').readFileSync(process.argv[process.argv.indexOf('--patch') + 1], 'utf8');",
+    "const policy = process.argv[process.argv.indexOf('--approval-policy') + 1];",
+    "console.log(JSON.stringify({ type: 'final', text: [yaml.includes('id: mcp-chrome'), policy].join(' ') }));",
+  ].join('\n'));
+  writeFileSync(join(dataDir, 'gateways.json'), JSON.stringify({ gateways: [{ id: 'local', protocol: 'openai-completions',
+    base_url: 'http://localhost', auth_type: 'env', secret_ref: 'LOCAL_GATEWAY_KEY' }] }));
+  writeFileSync(join(dataDir, 'responsibilities.json'), JSON.stringify({ preset: 'custom', rules: [{ id: 'browse',
+    name: 'Browse', match_description: 'browser tasks', backend: 'dsh', gateway_id: 'local', browser: true, approval_policy: 'ask' }] }));
+  const body = { prompt: 'inspect', cd, responsibility_id: 'browse', session_id: 'existing' };
+  const overrides = { browser: false, approval_policy: 'never' };
+  let original;
+  await startDirectRun(pluginRoot, dataDir, body, async req => {
+    original = readPendingRun(dataDir, req.run_id);
+    assert.deepEqual([req.browser, req.approval_policy], [true, 'ask']);
+  });
+  for (const start of [
+    () => startDirectRun(pluginRoot, dataDir, { ...body, ...overrides }),
+    () => followup(pluginRoot, dataDir, original, { action: 'resume', ...overrides }),
+  ]) {
+    const result = await waitForRun((await start()).run_id, 10, { dataDir, pluginRoot });
+    assert.equal(result.status, 'completed', result.error);
+    assert.equal(result.agent_messages, 'false never');
+  }
+});
+
 test('saving and deleting a panel default updates the gateway used by the worker', async (t) => {
   const dir = tempDir(t);
   setEnv(t, {
@@ -222,7 +259,7 @@ test('sidecar describes configured DSH tools and persists gateway, rule and doct
   assert.equal(row('edit').status, 'blocked_by_sandbox');
   assert.equal(row('subagent').status, 'disabled_by_mode');
   assert.equal(row('web_search').status, 'available');
-  assert.equal(row('mcp__chrome__navigate_page').status, 'available');
+  assert.equal(row('mcp__chrome__navigate_page').status, 'blocked_by_sandbox');
   assert.match(row('pwsh').reason, /per-command approval/);
   const rule = { id: 'browse', name: 'Browser', match_description: 'browser tasks', backend: 'dsh', browser: false, approval_policy: 'never' };
   const mainRule = { id: 'main', owner: 'antigravity', name: 'Main', match_description: 'main tasks' };

@@ -1,5 +1,5 @@
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { atomicWriteText, readJsonSafe } from './fs-atomic.js';
 import { assertSafeRunId } from './paths.js';
 import type { ApprovalOutcome, PendingApproval } from './types.js';
@@ -25,6 +25,28 @@ export function approvalDirForRun(dataDir: string, runId: string): string {
   assertDirectory(root);
   assertDirectory(dir);
   return dir;
+}
+
+function physicalPath(path: string): string {
+  try { return realpathSync.native(path); }
+  catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    return resolve(path);
+  }
+}
+
+export function isWritableApprovalDir(dir: string, roots: (string | undefined)[]): boolean {
+  const writable = roots.filter((root): root is string => Boolean(root)).map(physicalPath);
+  // Check each existing ancestor as well. A writable parent can replace a link
+  // even when the current link target itself lies outside the writable roots.
+  for (let path = dir; ; path = dirname(path)) {
+    const physical = physicalPath(path);
+    if (writable.some(root => {
+      const rel = relative(root, physical);
+      return !isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep);
+    })) return true;
+    if (dirname(path) === path) return false;
+  }
 }
 
 function readPending(dir: string, runId: string, id: string): PendingApproval | null {

@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { atomicWriteText } from '../core/fs-atomic.js';
 import { approvalDirForRun } from '../core/approvals.js';
 import { resolveOfficialDeepSeekSearch } from '../core/gateways.js';
 import { dshImageModels } from '../core/model-pool.js';
 import { getIsolatedHomeDir } from '../core/paths.js';
+import { resolveModernNodeAndNpm } from '../core/runtimes.js';
 import type { DshSessionMode, GatewayProtocol, StreamEvent } from '../core/types.js';
 import { shortenPath, streamImageRef } from './base.js';
 import type {
@@ -267,6 +268,52 @@ function yamlQuote(val: string): string {
   return JSON.stringify(String(val ?? ''));
 }
 
+function chromeStdio(dataDir: string, isolatedHomeDir: string, env: NodeJS.ProcessEnv, browserPath?: string) {
+  const cwd = realpathSync(isolatedHomeDir);
+  const node = process.versions.electron ? resolveModernNodeAndNpm(undefined, dataDir).nodeBin : process.execPath;
+  const nodeDir = dirname(node);
+  const npx = [
+    join(nodeDir, 'node_modules', 'npm', 'bin', 'npx-cli.js'),
+    join(nodeDir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npx-cli.js'),
+    join(dataDir, 'runtimes', '_npm', 'package', 'bin', 'npx-cli.js'),
+    ...(process.platform === 'linux' ? ['/usr/share/nodejs/npm/bin/npx-cli.js'] : []),
+  ].find(candidate => isAbsolute(candidate) && existsSync(candidate));
+  if (!isAbsolute(node) || !npx) {
+    throw new Error('Chrome MCP requires a managed Node.js runtime with npm installed.');
+  }
+  const systemDirs = process.platform === 'win32'
+    ? [join(process.env.SystemRoot!, 'System32')] : ['/usr/bin', '/bin'];
+  const path = [nodeDir, ...systemDirs].join(delimiter);
+  const childEnv: Record<string, string> = {
+    PATH: path, NODE_OPTIONS: '', NODE_PATH: '', INIT_CWD: cwd,
+    npm_config_prefix: cwd, npm_config_cache: join(cwd, 'npm-cache'),
+    npm_config_userconfig: join(cwd, '.npmrc'), npm_config_globalconfig: join(cwd, 'global.npmrc'),
+  };
+  // The transport overlays its env onto the parent. Neutralize npm lifecycle
+  // settings and Node preload paths even when the hub was started by npm.
+  for (const key of Object.keys(env)) {
+    if (/^npm_/i.test(key)) childEnv[key] = childEnv[key.toLowerCase()] ?? '';
+    else if (['PATH', 'NODE_OPTIONS', 'NODE_PATH', 'INIT_CWD'].includes(key.toUpperCase())) {
+      childEnv[key] = childEnv[key.toUpperCase()];
+    }
+  }
+  return [
+    '- insert:',
+    '    - id: mcp-chrome',
+    '      name: "@deepseek-ai/dsh-mcp-client"',
+    '      config:',
+    '        serverName: chrome',
+    '        transport: stdio',
+    '        cwd: ' + yamlQuote(cwd),
+    '        command: ' + yamlQuote(node),
+    '        args: ' + JSON.stringify([npx, '-y', 'chrome-devtools-mcp@0.12.0', '--headless', '--isolated',
+      '--no-category-emulation', '--no-category-performance', '--no-category-network',
+      ...(browserPath ? ['--executablePath', browserPath] : [])]),
+    '        env: ' + JSON.stringify(childEnv),
+    '        failOnStartupError: true',
+  ];
+}
+
 function mapDshReasoningEffort(effort: string | undefined): string {
   const normalized = String(effort ?? '').trim().toLowerCase();
   if (!normalized) return '';
@@ -484,19 +531,7 @@ export const dshAdapter = {
         '    apiKeyEnv: "AGY_HUB_DEEPSEEK_SEARCH_KEY"',
         `    baseURL: ${yamlQuote(search.baseURL)}`,
       ] : []),
-      ...(browser === true ? [
-        '- insert:',
-        '    - id: mcp-chrome',
-        '      name: "@deepseek-ai/dsh-mcp-client"',
-        '      config:',
-        '        serverName: chrome',
-        '        transport: stdio',
-        '        command: npx',
-        `        args: ${JSON.stringify(['-y', 'chrome-devtools-mcp@0.12.0', '--headless', '--isolated',
-          '--no-category-emulation', '--no-category-performance', '--no-category-network',
-          ...(browserPath ? ['--executablePath', browserPath] : [])])}`,
-        '        failOnStartupError: true',
-      ] : []),
+      ...(browser && sandbox !== 'read-only' ? chromeStdio(dataDir, isolatedHomeDir, env, browserPath) : []),
       ...(env.AGY_HUB_APPROVAL_DIR ? [
         '- insert:',
         '    - id: agy-hub-approval-bridge',
@@ -530,7 +565,7 @@ export const dshAdapter = {
       isolatedHomeDir,
       patchFilePath,
       secrets,
-      browserEnabled: browser === true,
+      browserEnabled: browser === true && sandbox !== 'read-only',
       imageCapable: imageModels.has(effectiveModel.toLowerCase()),
     };
   },
@@ -559,6 +594,12 @@ export const dshAdapter = {
         + input.image.map(path => '- ' + path).join('\n');
     }
     if (prepared.browserEnabled) {
+      if (input.cd) {
+        const rel = relative(realpathSync(input.cd), realpathSync(prepared.isolatedHomeDir));
+        if (!isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep)) {
+          throw new Error('Chrome MCP requires its managed home to be outside the workspace.');
+        }
+      }
       stdinText += '\n\nBrowser automation is enabled via native MCP tools (mcp__chrome__*). Do NOT launch chrome, msedge, chromium, or playwright browsers directly in pwsh/bash (Windows sandbox blocks them); always use mcp__chrome__* tools for navigation, screenshots, console inspection, and page evaluation.';
     }
     return { args, stdinText };
@@ -599,7 +640,7 @@ export const dshAdapter = {
       const approvalId = strField(payload, ['approval_id']);
       if (/^[A-Za-z0-9_-]{8,80}$/.test(approvalId)) {
         out.events.push({ kind: evType, approval_id: approvalId, tool: strField(payload, ['tool']),
-          command: strField(payload, ['command']), text: strField(payload, ['reason', 'outcome']),
+          command: typeof payload.command === 'string' ? payload.command : undefined, text: strField(payload, ['reason', 'outcome']),
           title: evType === 'approval_requested' ? 'Command approval requested' : 'Command approval decided',
           raw_type: evType });
       }
