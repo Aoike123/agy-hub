@@ -144,16 +144,23 @@ export function renderLiveBrowserViewportHtml(options: {
 
   const frameW = frame?.width || 1280;
   const frameH = frame?.height || 800;
-  const aspectRatio = waitingForPage ? '' : ` style="aspect-ratio:${frameW} / ${frameH};"`;
-  const stageHtml = [
-    `<div class="browser-live-stage${waitingForPage ? ' is-waiting' : ''}${showControls ? ' is-interactive' : ''}" data-browser-canvas="${esc(sid)}" data-frame-w="${frameW}" data-frame-h="${frameH}"${aspectRatio}${showControls ? ' tabindex="0"' : ''}>`,
-    frameSrc
-      ? `  <img class="browser-live-frame" src="${esc(frameSrc)}" alt="${esc(session.title || session.url || 'Browser live view')}" draggable="false">`
-      : `  <div class="browser-vp-skel"><span class="browser-thinking-dots" aria-hidden="true"><span></span><span></span><span></span></span><span>${esc(t('browserLiveWaiting'))}</span></div>`,
-    renderLiveCursorHtml(session, t),
-    controlFoot ? `  <div class="browser-live-foot">${controlFoot}</div>` : '',
-    '</div>',
-  ].filter(Boolean).join('\n');
+  const stageHtml = frameSrc
+    ? [
+        `<div class="browser-live-stage${showControls ? ' is-interactive' : ''}">`,
+        `  <div class="browser-live-surface" data-browser-canvas="${esc(sid)}" data-frame-w="${frameW}" data-frame-h="${frameH}"${showControls ? ' tabindex="0"' : ''}>`,
+        `    <img class="browser-live-frame" src="${esc(frameSrc)}" alt="${esc(session.title || session.url || 'Browser live view')}" draggable="false">`,
+        renderLiveCursorHtml(session, t),
+        '  </div>',
+        controlFoot ? `  <div class="browser-live-foot">${controlFoot}</div>` : '',
+        '</div>',
+      ].filter(Boolean).join('\n')
+    : [
+        `<div class="browser-live-stage${waitingForPage ? ' is-waiting' : ''}${showControls ? ' is-interactive' : ''}" data-browser-canvas="${esc(sid)}" data-frame-w="${frameW}" data-frame-h="${frameH}"${showControls ? ' tabindex="0"' : ''}>`,
+        `  <div class="browser-vp-skel"><span class="browser-thinking-dots" aria-hidden="true"><span></span><span></span><span></span></span><span>${esc(t('browserLiveWaiting'))}</span></div>`,
+        renderLiveCursorHtml(session, t),
+        controlFoot ? `  <div class="browser-live-foot">${controlFoot}</div>` : '',
+        '</div>',
+      ].filter(Boolean).join('\n');
 
   return [
     bannerHtml,

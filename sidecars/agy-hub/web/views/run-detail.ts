@@ -45,6 +45,7 @@ import {
   SANDBOX_MODES,
   type AppState,
   type ApprovalPolicy,
+  type BrowserTabSnapshot,
   type CachedRunDetail,
   type ComposerImageAttachment,
   type HistoryRecord,
@@ -889,18 +890,16 @@ function renderToolGroup(
   ].join('\n');
 }
 
-function renderBrowserMediaHtml(
-  runId: string,
-  group: MergedCommandEvent[],
+function renderTurnBrowserAnchorItem(
+  turnRun: HistoryRecord,
+  liveSession: BrowserTabSnapshot,
   state: AppState,
   t: Translator,
-  isRunning: boolean,
-): string {
-  const sessionIdHint = group.find((item) => item.browser_session_id)?.browser_session_id;
-  const liveSession = findLiveBrowserSession(state, runId, sessionIdHint);
-  if (!liveSession) return '';
-
-  const cardKey = `bc:${runId}:${group[0].seq}`;
+): ReconcileItem {
+  const runId = turnRun.run_id;
+  const isRunning = turnRun.status === 'running';
+  const isSticky = isRunning || liveSession.mode !== 'agent';
+  const cardKey = `bc:${runId}:${liveSession.session_id}`;
   const fullUrl = liveSession.url;
   const waitingForPage = isBlankBrowserUrl(fullUrl);
   const urlDisplay = waitingForPage ? t('browserWaitingPage') : fullUrl.replace(/^https?:\/\//i, '');
@@ -950,12 +949,38 @@ function renderBrowserMediaHtml(
       ].join('\n')
     : '';
 
-  return [
+  const cardHtml = [
     `<div class="browser-card is-live" data-testid="browser-card" data-browser-card-key="${esc(cardKey)}" data-run-id="${esc(runId)}">`,
     topHtml,
     viewportHtml,
     '</div>',
   ].filter(Boolean).join('\n');
+
+  const html = [
+    `<div class="stream-browser-anchor${isSticky ? ' is-sticky' : ''}${vpCollapsed ? ' is-collapsed' : ''}" data-testid="stream-browser-anchor" data-browser-card-key="${esc(cardKey)}" data-run-id="${esc(runId)}">`,
+    cardHtml,
+    '</div>',
+  ].join('\n');
+
+  const sig = [
+    liveSession.session_id,
+    liveSession.url,
+    liveSession.mode,
+    liveSession.loading ? '1' : '0',
+    liveSession.handoff_reason || '',
+    isRunning ? '1' : '0',
+    isSticky ? '1' : '0',
+    isInteractiveOpen ? '1' : '0',
+    vpCollapsed ? '1' : '0',
+    liveSession.latest_frame ? '1' : '0',
+    `${liveSession.latest_frame?.width || 0}x${liveSession.latest_frame?.height || 0}`,
+    liveSession.cursor ? '1' : '0',
+    state.browserUrlDrafts?.[liveSession.session_id] || '',
+    state.copiedKey === `url:${cardKey}` ? '1' : '0',
+    state.lang,
+  ].join(':');
+
+  return { key: cardKey, sig, html };
 }
 
 interface TurnSubagentTrack {
@@ -1185,7 +1210,6 @@ function renderWorkedBlock(
   latestReasoningSeq = -1,
   activeReasoningSeq = -1,
   autoOpenBlock = isRunning,
-  allowLiveBrowser = true,
 ): { key: string; sig: string; html: string } | null {
   const displayItems = mergeBlockEvents(block.events || []);
   if (displayItems.length === 0) return null;
@@ -1222,16 +1246,8 @@ function renderWorkedBlock(
   flushTools();
 
   let logicalStepCount = 0;
-  let lastBrowserSegIdx = -1;
-  for (const [idx, seg] of segments.entries()) {
-    if (seg.type === 'tools') {
-      logicalStepCount += seg.items.length;
-      if (seg.items.some((item) => describeToolEvent(item.command, item.title, t, item.tool).category === 'browser')) {
-        lastBrowserSegIdx = idx;
-      }
-    } else {
-      logicalStepCount += 1;
-    }
+  for (const seg of segments) {
+    logicalStepCount += seg.type === 'tools' ? seg.items.length : 1;
   }
   const label = fmtWorkedBlockLabel(block.duration_ms, Math.max(1, logicalStepCount), state.lang);
 
@@ -1257,11 +1273,6 @@ function renderWorkedBlock(
         isRunning,
         autoOpenBlock && segIdx === activeToolGroupIdx,
       ));
-      if (allowLiveBrowser && segIdx === lastBrowserSegIdx) {
-        const browserItems = seg.items.filter((item) => describeToolEvent(item.command, item.title, t, item.tool).category === 'browser');
-        const mediaHtml = renderBrowserMediaHtml(runId, browserItems, state, t, isRunning);
-        if (mediaHtml) chunks.push(mediaHtml);
-      }
       continue;
     }
 
@@ -1497,7 +1508,9 @@ function appendTurnStreamItems(
   state: AppState,
   t: Translator,
   isActiveRunningTurn = true,
+  allowLiveBrowser = false,
 ): void {
+  const turnStartIdx = items.length;
   const turnRunning = turnRun.status === 'running';
   const events = turnCached?.events ?? [];
   const workedBlocks = turnCached?.workedBlocks ?? [];
@@ -1526,12 +1539,6 @@ function appendTurnStreamItems(
         .filter((b) => b.end_seq > lastResponseSeq && (b.events || []).some((e) => !subagentSeqs.has(e.seq)))
         .at(-1)?.start_seq ?? -1)
     : -1;
-  const lastBrowserBlockStartSeq = workedBlocks
-    .filter((b) => (b.events || []).some((e) =>
-      !subagentSeqs.has(e.seq)
-      && (e.kind === 'command' || e.kind === 'command_output')
-      && describeToolEvent(e.command || '', e.title || '', t, e.tool).category === 'browser'))
-    .at(-1)?.start_seq ?? -1;
 
   const blockByStart = new Map<number, WorkedBlock>();
   for (const b of workedBlocks) {
@@ -1560,7 +1567,6 @@ function appendTurnStreamItems(
           latestReasoningSeq,
           activeReasoningSeq,
           block.start_seq === activeBlockStartSeq,
-          block.start_seq === lastBrowserBlockStartSeq,
         );
         if (rendered) {
           items.push(rendered);
@@ -1628,6 +1634,23 @@ function appendTurnStreamItems(
       sig: `warn:${turnCached.error}`,
       html: renderStreamBanner('warn', 'detail-load-error', turnCached.error),
     });
+  }
+
+  if (allowLiveBrowser) {
+    const sessionIdHint = events.find((e) => e.browser_session_id)?.browser_session_id;
+    const liveSession = findLiveBrowserSession(state, turnRun.run_id, sessionIdHint);
+    if (liveSession) {
+      const firstTurnItem = items[turnStartIdx];
+      const afterPrompt = Boolean(
+        firstTurnItem
+        && (firstTurnItem.key === `fb:${turnRun.run_id}:prompt` || firstTurnItem.html.includes('data-testid="stream-prompt"')),
+      );
+      items.splice(
+        afterPrompt ? turnStartIdx + 1 : turnStartIdx,
+        0,
+        renderTurnBrowserAnchorItem(turnRun, liveSession, state, t),
+      );
+    }
   }
 }
 
@@ -2002,12 +2025,31 @@ export function buildDetailStreamItems(state: AppState, t: Translator): {
   ];
 
   const activeRunningTurnId = [...turns].reverse().find((tr) => tr.status === 'running')?.run_id ?? '';
+  let activeBrowserTurnId = '';
+  for (const tr of [...turns].reverse()) {
+    const hint = (state.detailCache.get(tr.run_id)?.events ?? []).find((e) => e.browser_session_id)?.browser_session_id;
+    const sessMatch = findLiveBrowserSession(state, tr.run_id, hint);
+    if (!sessMatch) continue;
+    if (!activeBrowserTurnId) activeBrowserTurnId = tr.run_id;
+    if (tr.status === 'running' || sessMatch.mode !== 'agent') {
+      activeBrowserTurnId = tr.run_id;
+      break;
+    }
+  }
   for (const [idx, turnRun] of turns.entries()) {
     if (turns.length > 1) {
       const html = `<h2 class="stream-turn-heading"><strong>${esc(t('turnLabel', idx + 1))}</strong><span>${esc(fmtRunStatus(turnRun.status, state.lang))}</span>${liveDurSpan(turnRun, 0, state.lang)}</h2>`;
       items.push({ key: `turn:${turnRun.run_id}`, sig: html, html });
     }
-    appendTurnStreamItems(items, turnRun, state.detailCache.get(turnRun.run_id), state, t, turnRun.run_id === activeRunningTurnId);
+    appendTurnStreamItems(
+      items,
+      turnRun,
+      state.detailCache.get(turnRun.run_id),
+      state,
+      t,
+      turnRun.run_id === activeRunningTurnId,
+      turnRun.run_id === activeBrowserTurnId,
+    );
     if (turnRun.status !== 'running') continue;
     const turnCached = state.detailCache.get(turnRun.run_id);
     const runEvents = turnCached?.events ?? [];

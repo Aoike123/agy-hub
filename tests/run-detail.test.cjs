@@ -1856,7 +1856,7 @@ test('DSH UI surfaces: engine-neutral composers/config/rules, browser stream & a
   assert.doesNotMatch(noShotHtml, /data-testid="browser-card"/);
   assert.doesNotMatch(noShotHtml, /browser-card-viewport/);
 
-  // Tier 2 Live Built-in Browser Viewport: Live Cursor, Red Stop Takeover, Toolbar & Sign-in Handoff
+  // Live Built-in Browser Anchors cleanly inside detail stream: right below turn prompt and above worked blocks
   const liveAgentState = {
     ...baseState,
     browserSessions: {
@@ -1874,8 +1874,20 @@ test('DSH UI surfaces: engine-neutral composers/config/rules, browser stream & a
       },
     },
   };
-  const liveAgentHtml = buildDetailStreamItems(liveAgentState, t).items.map((i) => i.html).join('\n');
+  const liveItems = buildDetailStreamItems(liveAgentState, t).items;
+  const promptIdx = liveItems.findIndex((i) => i.html.includes('data-testid="stream-prompt"'));
+  const anchorIdx = liveItems.findIndex((i) => i.html.includes('data-testid="stream-browser-anchor"'));
+  const workedIdx = liveItems.findIndex((i) => i.html.includes('data-testid="worked-block"'));
+  assert.ok(promptIdx >= 0 && anchorIdx === promptIdx + 1 && workedIdx > anchorIdx, 'browser anchor must sit directly below prompt and above worked blocks');
+  const liveStreamHtml = liveItems.map((i) => i.html).join('\n');
+  assert.equal((liveStreamHtml.match(/data-testid="stream-browser-anchor"/g) || []).length, 1);
+  assert.equal((liveStreamHtml.match(/data-testid="browser-card"/g) || []).length, 1);
+  assert.doesNotMatch(liveItems[workedIdx].html, /data-testid="browser-card"/);
+
+  const liveAgentHtml = liveItems[anchorIdx].html;
+  assert.match(liveAgentHtml, /class="stream-browser-anchor is-sticky" data-testid="stream-browser-anchor"/);
   assert.match(liveAgentHtml, /class="browser-card is-live" data-testid="browser-card"/);
+  assert.match(liveAgentHtml, /class="browser-live-surface" data-browser-canvas="bs-1"/);
   assert.match(liveAgentHtml, /class="browser-live-frame" src="data:image\/jpeg;base64,AAAA"/);
   assert.match(liveAgentHtml, /class="mini-copy-btn browser-url-copy" data-copy-text="https:\/\/example\.com\/login"/);
   assert.match(liveAgentHtml, /<span class="browser-acts-sep" aria-hidden="true"><\/span><button type="button" class="browser-mode-btn"/);
@@ -1884,8 +1896,60 @@ test('DSH UI surfaces: engine-neutral composers/config/rules, browser stream & a
   assert.match(liveAgentHtml, /data-testid="browser-live-cursor"/);
   assert.match(liveAgentHtml, /思考中…/);
 
+  // Collapsed running anchor retains compact sticky chrome without viewport body
+  const collapsedItems = buildDetailStreamItems({
+    ...liveAgentState,
+    browserCardCollapsed: new Set(['bc:dsh-ui-1:bs-1']),
+  }, t).items;
+  const collapsedAnchorHtml = collapsedItems.find((i) => i.html.includes('data-testid="stream-browser-anchor"'))?.html || '';
+  assert.match(collapsedAnchorHtml, /class="stream-browser-anchor is-sticky is-collapsed"/);
+  assert.doesNotMatch(collapsedAnchorHtml, /browser-card-viewport/);
+
+  // Completed turn drops sticky behavior and returns to normal stream flow
+  const completedBrowserItems = buildDetailStreamItems({
+    ...liveAgentState,
+    sessions: [{ ...baseState.sessions[0], status: 'completed', runs: [completedRun] }],
+    detailCache: new Map([['dsh-ui-1', { run: completedRun, events, workedBlocks: computeWorkedBlocks(events) }]]),
+  }, t).items;
+  const completedAnchorHtml = completedBrowserItems.find((i) => i.html.includes('data-testid="stream-browser-anchor"'))?.html || '';
+  assert.match(completedAnchorHtml, /class="stream-browser-anchor" data-testid="stream-browser-anchor"/);
+  assert.doesNotMatch(completedAnchorHtml, /is-sticky/);
+
+  // Multi-turn session with two browser sessions keeps only 1 live browser anchor in the active turn
+  const turn2Run = { ...run, run_id: 'dsh-ui-2', title: 'Turn 2', prompt_preview: 'Next click' };
+  const turn2Events = [
+    { seq: 1, kind: 'prompt', phase_id: '', text: 'Next click' },
+    { seq: 2, kind: 'command_output', phase_id: 'p1', tool: 'mcp__chrome__click', browser_session_id: 'bs-2', command: 'Click #go', exit_code: null, duration_ms: 0 },
+  ];
+  const multiTurnHtml = buildDetailStreamItems({
+    ...liveAgentState,
+    sessions: [{
+      session_key: 'session:dsh:sid-dsh-ui',
+      latest_run_id: 'dsh-ui-2',
+      runs: [completedRun, turn2Run],
+      status: 'running',
+    }],
+    detailCache: new Map([
+      ['dsh-ui-1', { run: completedRun, events, workedBlocks: computeWorkedBlocks(events) }],
+      ['dsh-ui-2', { run: turn2Run, events: turn2Events, workedBlocks: computeWorkedBlocks(turn2Events) }],
+    ]),
+    browserSessions: {
+      ...liveAgentState.browserSessions,
+      'bs-2': {
+        ...liveAgentState.browserSessions['bs-1'],
+        session_id: 'bs-2',
+        run_id: 'dsh-ui-2',
+        url: 'https://example.com/step2',
+      },
+    },
+  }, t).items.map((i) => i.html).join('\n');
+  assert.equal((multiTurnHtml.match(/data-testid="browser-card"/g) || []).length, 1);
+  assert.match(multiTurnHtml, /data-browser-card-key="bc:dsh-ui-2:bs-2"/);
+
+  const getAnchorHtml = (st) => buildDetailStreamItems(st, t).items.find((i) => i.html.includes('data-testid="stream-browser-anchor"'))?.html || '';
+
   // Cursor action variants: click with ripple + localized pill, pure move arrow without empty pill, and type pill
-  const clickCursorHtml = buildDetailStreamItems({
+  const clickCursorHtml = getAnchorHtml({
     ...liveAgentState,
     browserSessions: {
       'bs-1': {
@@ -1893,12 +1957,12 @@ test('DSH UI surfaces: engine-neutral composers/config/rules, browser stream & a
         cursor: { x: 160, y: 120, action: 'click', label: 'Click Me', thinking: false, ts: '2026-12-04T10:00:01Z' },
       },
     },
-  }, t).items.map((i) => i.html).join('\n');
+  });
   assert.match(clickCursorHtml, /class="browser-live-cursor is-clicking"/);
   assert.match(clickCursorHtml, /class="browser-cursor-ripple"/);
   assert.match(clickCursorHtml, />点击 Click Me</);
 
-  const moveCursorHtml = buildDetailStreamItems({
+  const moveCursorHtml = getAnchorHtml({
     ...liveAgentState,
     browserSessions: {
       'bs-1': {
@@ -1906,11 +1970,11 @@ test('DSH UI surfaces: engine-neutral composers/config/rules, browser stream & a
         cursor: { x: 240, y: 200, action: 'move', label: '', thinking: false, ts: '2026-12-04T10:00:02Z' },
       },
     },
-  }, t).items.map((i) => i.html).join('\n');
+  });
   assert.match(moveCursorHtml, /data-testid="browser-live-cursor"/);
   assert.doesNotMatch(moveCursorHtml, /browser-cursor-pill/);
 
-  const typeCursorHtml = buildDetailStreamItems({
+  const typeCursorHtml = getAnchorHtml({
     ...liveAgentState,
     browserSessions: {
       'bs-1': {
@@ -1918,7 +1982,7 @@ test('DSH UI surfaces: engine-neutral composers/config/rules, browser stream & a
         cursor: { x: 300, y: 260, action: 'type', label: '搜索框', thinking: false, ts: '2026-12-04T10:00:03Z' },
       },
     },
-  }, t).items.map((i) => i.html).join('\n');
+  });
   assert.match(typeCursorHtml, />输入 搜索框</);
 
   for (const [url, lang, waitingPage] of [['about:blank', 'en', 'Waiting for page…'], ['', 'zh', '等待打开页面…']]) {
@@ -1927,7 +1991,7 @@ test('DSH UI surfaces: engine-neutral composers/config/rules, browser stream & a
       ...liveAgentState,
       lang,
       browserSessions: { 'bs-1': { ...liveAgentState.browserSessions['bs-1'], url } },
-    }, translate).items.map((i) => i.html).join('\n');
+    }, translate).items.find((i) => i.html.includes('data-testid="stream-browser-anchor"'))?.html || '';
     assert.match(waitingHtml, /class="browser-url-main is-waiting"/);
     assert.ok(waitingHtml.includes(`<span class="mono ellipsis">${waitingPage}</span>`));
     assert.match(waitingHtml, /class="browser-live-stage is-waiting"[^>]*data-browser-canvas="bs-1"/);
@@ -1935,12 +1999,12 @@ test('DSH UI surfaces: engine-neutral composers/config/rules, browser stream & a
     assert.doesNotMatch(waitingHtml, /browser-url-copy|browser-live-frame|data:image\/jpeg|aspect-ratio:/);
   }
 
-  const takeoverHtml = buildDetailStreamItems({
+  const takeoverHtml = getAnchorHtml({
     ...liveAgentState,
     browserSessions: {
       'bs-1': { ...liveAgentState.browserSessions['bs-1'], mode: 'human_takeover', url: 'about:blank' },
     },
-  }, t).items.map((i) => i.html).join('\n');
+  });
   assert.match(takeoverHtml, /data-testid="browser-takeover-banner"/);
   assert.match(takeoverHtml, /data-testid="browser-toolbar"/);
   assert.match(takeoverHtml, /class="browser-mode-btn is-active"[^>]*aria-pressed="true"/);
@@ -1948,31 +2012,38 @@ test('DSH UI surfaces: engine-neutral composers/config/rules, browser stream & a
   assert.equal(takeoverHtml.match(/data-nav-action="reload"[^>]*>([\s\S]*?)<\/button>/)?.[1], REFRESH_SVG);
   assert.match(takeoverHtml, /data-testid="browser-resume-btn"/);
 
-  const handoffHtml = buildDetailStreamItems({
+  const handoffHtml = getAnchorHtml({
     ...liveAgentState,
     browserSessions: {
       'bs-1': { ...liveAgentState.browserSessions['bs-1'], mode: 'paused_handoff', handoff_reason: 'Please complete 2FA sign-in' },
     },
-  }, t).items.map((i) => i.html).join('\n');
+  });
   assert.match(handoffHtml, /<span class="browser-status-warn">等待验证<\/span>/);
   assert.match(handoffHtml, /data-testid="browser-handoff-banner"/);
   assert.match(handoffHtml, /Please complete 2FA sign-in/);
   assert.match(handoffHtml, /data-testid="browser-resume-btn"/);
 
-  // Two separate worked blocks containing browser calls in the same turn still render at most 1 live browser card
+  // Two separate worked blocks containing browser calls keep 1 single sticky anchor above blocks and 0 inside worked blocks
   const splitBrowserEvents = [
     { seq: 1, kind: 'prompt', phase_id: '', text: 'Check two steps' },
     { seq: 2, kind: 'command_output', phase_id: 'p1', tool: 'mcp__chrome__navigate_page', browser_session_id: 'bs-1', command: 'Browse https://example.com/step1', exit_code: 0, duration_ms: 120 },
     { seq: 3, kind: 'message', phase_id: '', text: 'middle reply between worked blocks' },
     { seq: 4, kind: 'command_output', phase_id: 'p2', tool: 'mcp__chrome__click', browser_session_id: 'bs-1', command: 'Browser · click #next', exit_code: null, duration_ms: 0 },
   ];
-  const splitBrowserHtml = buildDetailStreamItems({
+  const splitState = {
     ...liveAgentState,
     openKeys: new Set(['wb:dsh-ui-1:2', 'wb:dsh-ui-1:4']),
     detailCache: new Map([['dsh-ui-1', { run: { ...run, status: 'running' }, events: splitBrowserEvents, workedBlocks: computeWorkedBlocks(splitBrowserEvents) }]]),
-  }, t).items.map((i) => i.html).join('\n');
+  };
+  const splitItems = buildDetailStreamItems(splitState, t).items;
+  const splitBrowserHtml = splitItems.map((i) => i.html).join('\n');
   assert.equal((splitBrowserHtml.match(/data-testid="browser-card"/g) || []).length, 1);
-  assert.ok(splitBrowserHtml.lastIndexOf('data-testid="browser-card"') > splitBrowserHtml.indexOf('middle reply between worked blocks'));
+  assert.ok(splitItems.findIndex((i) => i.html.includes('data-testid="stream-browser-anchor"')) < splitItems.findIndex((i) => i.html.includes('data-testid="worked-block"')));
+  for (const it of splitItems) {
+    if (it.html.includes('data-testid="worked-block"')) {
+      assert.doesNotMatch(it.html, /data-testid="browser-card"/);
+    }
+  }
 
   const treeHtml = renderSessionTree(baseState, t);
   assert.match(treeHtml, /data-testid="session-approval-badge"/);

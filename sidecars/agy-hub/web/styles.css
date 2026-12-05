@@ -2803,7 +2803,6 @@ h2 .hint {
   flex-direction: column;
   gap: 16px;
 }
-.detail-stream.has-live-browser { padding-bottom: min(34vh, 260px); }
 .detail-stream.is-following { overflow-anchor: none; }
 @media (prefers-reduced-motion: no-preference) {
   .detail-stream.is-following { scroll-behavior: smooth; }
@@ -7867,10 +7866,46 @@ select, option {
   font-size: 11.5px;
   line-height: 22px;
 }
+.stream-browser-anchor {
+  position: relative;
+  flex: none;
+  z-index: 1;
+}
+.stream-browser-anchor > .browser-card {
+  margin: 0;
+}
+.stream-browser-anchor.is-sticky {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  margin: -6px 0 -4px;
+  padding: 6px 0 4px;
+  background: linear-gradient(
+    to bottom,
+    var(--surface) 0%,
+    var(--surface) calc(100% - 8px),
+    color-mix(in srgb, var(--surface) 0%, transparent) 100%
+  );
+}
+.stream-browser-anchor.is-sticky > .browser-card {
+  box-shadow: 0 10px 24px -14px rgba(0, 0, 0, .48), 0 0 0 1px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+.stream-browser-anchor.is-sticky.is-collapsed > .browser-card {
+  box-shadow: 0 6px 14px -8px rgba(0, 0, 0, .36);
+}
+@media (prefers-color-scheme: light) {
+  .stream-browser-anchor.is-sticky > .browser-card {
+    box-shadow: 0 10px 24px -14px rgba(15, 23, 42, .16), 0 0 0 1px color-mix(in srgb, var(--accent) 18%, transparent);
+  }
+  .stream-browser-anchor.is-sticky.is-collapsed > .browser-card {
+    box-shadow: 0 6px 14px -8px rgba(15, 23, 42, .11);
+  }
+}
 .browser-live-stage {
   position: relative;
   width: 100%;
-  min-height: 180px;
+  min-height: 156px;
+  max-height: min(42vh, 360px);
   background: color-mix(in srgb, var(--fg) 3%, var(--surface));
   overflow: hidden;
   display: flex;
@@ -7879,17 +7914,26 @@ select, option {
   outline: none;
 }
 .browser-live-stage.is-waiting {
-  min-height: 168px;
-  aspect-ratio: auto !important;
+  min-height: 156px;
 }
-.browser-live-stage.is-interactive {
+.browser-live-surface {
+  position: relative;
+  display: inline-flex;
+  max-width: 100%;
+  max-height: min(42vh, 360px);
+  line-height: 0;
+  outline: none;
+}
+.browser-live-stage.is-interactive .browser-live-surface,
+.browser-live-stage.is-waiting.is-interactive {
   cursor: crosshair;
 }
 .browser-live-frame {
-  width: 100%;
-  height: 100%;
-  object-fit: contain;
   display: block;
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: min(42vh, 360px);
   user-select: none;
 }
 .browser-live-cursor {

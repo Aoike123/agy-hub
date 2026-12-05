@@ -497,9 +497,7 @@ async function boot(): Promise<void> {
   let renderUseRaf = false;
   let followTarget: number | null = null;
   let lastStreamTop = 0;
-  let browserFocusKey = '';
-  let browserFocusDetached = false;
-  let browserFocusProgrammaticUntil = 0;
+  let alignedBrowserAnchorKey = '';
 
   function persistFollowupQueue(): boolean {
     if (state.followupQueue.length === 0) {
@@ -1228,7 +1226,10 @@ async function boot(): Promise<void> {
         && streamRenderedKey.startsWith('items:')
         && currentRunIds.some((rid) => streamRenderedRunIds.has(rid));
       const sameStream = exactSameStream || sameSessionByRun;
-      if (!sameStream) followTarget = null;
+      if (!sameStream) {
+        followTarget = null;
+        alignedBrowserAnchorKey = '';
+      }
 
       if (detailRes.mode === 'items') {
         if (!sameStream) {
@@ -1245,56 +1246,53 @@ async function boot(): Promise<void> {
         }
       }
 
-      const liveVp = streamEl.querySelector<HTMLElement>('.browser-card.is-live .browser-card-viewport.is-live');
-      const liveCard = liveVp && !liveVp.closest('details:not([open])')
-        ? liveVp.closest<HTMLElement>('.browser-card.is-live')
-        : null;
-      streamEl.classList.toggle('has-live-browser', Boolean(liveCard));
-
-      if (liveCard) {
-        const nextFocusKey = `${state.selectedRunId}:${liveCard.dataset.browserCardKey || ''}`;
-        if (nextFocusKey !== browserFocusKey) {
-          browserFocusKey = nextFocusKey;
-          browserFocusDetached = false;
-        }
-        streamEl.classList.toggle('is-following', false);
-        if (!browserFocusDetached && typeof streamEl.getBoundingClientRect === 'function') {
-          const streamRect = streamEl.getBoundingClientRect();
-          const cardRect = liveCard.getBoundingClientRect();
-          if (streamEl.clientHeight > 0 && cardRect.height > 0) {
-            const desiredTop = Math.max(12, Math.round((streamEl.clientHeight - cardRect.height) * 0.36));
-            const cardTopInStream = (cardRect.top - streamRect.top) + streamEl.scrollTop;
-            const maxScroll = Math.max(0, streamEl.scrollHeight - streamEl.clientHeight);
-            const targetTop = Math.max(0, Math.min(maxScroll, Math.round(cardTopInStream - desiredTop)));
-            if (Math.abs(targetTop - streamEl.scrollTop) > 12) {
-              browserFocusProgrammaticUntil = Date.now() + 450;
-              followTarget = null;
-              lastStreamTop = streamEl.scrollTop;
-              streamEl.scrollTo({ top: targetTop, behavior: sameStream ? 'smooth' : 'instant' });
+      const stickyAnchor = streamEl.querySelector<HTMLElement>('.stream-browser-anchor.is-sticky:not(.is-collapsed)');
+      let didAlignBrowser = false;
+      if (stickyAnchor) {
+        const nextAnchorKey = `${state.selectedRunId}:${stickyAnchor.dataset.browserCardKey || ''}`;
+        if (nextAnchorKey !== alignedBrowserAnchorKey) {
+          alignedBrowserAnchorKey = nextAnchorKey;
+          if (typeof streamEl.getBoundingClientRect === 'function' && streamEl.clientHeight > 0) {
+            const streamRect = streamEl.getBoundingClientRect();
+            const anchorRect = stickyAnchor.getBoundingClientRect();
+            const anchorTopInStream = anchorRect.top - streamRect.top + streamEl.scrollTop;
+            if (
+              anchorRect.top < streamRect.top - 4
+              || anchorRect.bottom > streamRect.bottom + 4
+              || anchorRect.top > streamRect.top + streamEl.clientHeight * 0.32
+            ) {
+              const targetOffset = Math.round(Math.min(110, streamEl.clientHeight * 0.16));
+              const maxScroll = Math.max(0, streamEl.scrollHeight - streamEl.clientHeight);
+              const desiredTop = Math.max(0, Math.min(maxScroll, anchorTopInStream - targetOffset));
+              if (Math.abs(desiredTop - streamEl.scrollTop) > 4) {
+                lastStreamTop = desiredTop;
+                followTarget = null;
+                streamEl.scrollTo({ top: desiredTop, behavior: sameStream ? 'smooth' : 'instant' });
+                didAlignBrowser = true;
+              }
             }
           }
-          state.hasNewBelow = false;
         }
+      } else if (!streamEl.querySelector('.stream-browser-anchor.is-sticky')) {
+        alignedBrowserAnchorKey = '';
+      }
+
+      streamEl.classList.toggle('is-following', state.stickToBottom);
+      if (!didAlignBrowser && state.stickToBottom) {
+        const bottom = Math.max(0, streamEl.scrollHeight - streamEl.clientHeight);
+        if (bottom !== followTarget && Math.abs(bottom - streamEl.scrollTop) > 1) {
+          lastStreamTop = streamEl.scrollTop;
+          followTarget = bottom;
+          streamEl.scrollTo({ top: bottom, behavior: sameStream ? 'auto' : 'instant' });
+        }
+        state.hasNewBelow = false;
       } else {
-        browserFocusKey = '';
-        browserFocusDetached = false;
-        streamEl.classList.toggle('is-following', state.stickToBottom);
-        if (state.stickToBottom) {
-          const bottom = Math.max(0, streamEl.scrollHeight - streamEl.clientHeight);
-          if (bottom !== followTarget && Math.abs(bottom - streamEl.scrollTop) > 1) {
-            lastStreamTop = streamEl.scrollTop;
-            followTarget = bottom;
-            streamEl.scrollTo({ top: bottom, behavior: sameStream ? 'auto' : 'instant' });
-          }
-          state.hasNewBelow = false;
-        } else {
-          followTarget = null;
-          if (
-            selectedRun?.status === 'running'
-            && (streamEl.scrollHeight > prevScrollHeight + 4 || streamEl.children.length > prevChildCount)
-          ) {
-            state.hasNewBelow = true;
-          }
+        followTarget = null;
+        if (
+          selectedRun?.status === 'running'
+          && (streamEl.scrollHeight > prevScrollHeight + 4 || streamEl.children.length > prevChildCount)
+        ) {
+          state.hasNewBelow = true;
         }
       }
     }
@@ -1491,8 +1489,6 @@ async function boot(): Promise<void> {
     if (runId === state.selectedRunId) return;
     state.selectedRunId = runId;
     state.browserSessions = {};
-    browserFocusKey = '';
-    browserFocusDetached = false;
     browserSessionsRequest = null;
     syncBrowserEventStream();
     syncBrowserPoll();
@@ -3931,7 +3927,7 @@ async function boot(): Promise<void> {
           if (!state.browserCardCollapsed) state.browserCardCollapsed = new Set<string>();
           if (state.browserCardCollapsed.has(cardKey)) {
             state.browserCardCollapsed.delete(cardKey);
-            browserFocusDetached = false;
+            alignedBrowserAnchorKey = '';
           } else {
             state.browserCardCollapsed.add(cardKey);
           }
@@ -4154,7 +4150,6 @@ async function boot(): Promise<void> {
       if (target.closest('[data-action="jump-latest"]')) {
         state.stickToBottom = true;
         state.hasNewBelow = false;
-        browserFocusDetached = false;
         render();
         return;
       }
@@ -6423,22 +6418,9 @@ async function boot(): Promise<void> {
       }
     }, true);
 
-    const detachBrowserFocus = (ev: Event) => {
-      if (!browserFocusKey) return;
-      const target = ev.target as HTMLElement | null;
-      if (target?.closest?.('#region-detail-stream')) browserFocusDetached = true;
-    };
-    root.addEventListener('wheel', detachBrowserFocus, { passive: true, capture: true });
-    root.addEventListener('touchstart', detachBrowserFocus, { passive: true, capture: true });
-
     root.addEventListener('scroll', (ev: Event) => {
       const target = ev.target as HTMLElement | null;
       if (!target || target.id !== 'region-detail-stream') return;
-      if (Date.now() < browserFocusProgrammaticUntil) {
-        lastStreamTop = target.scrollTop;
-        return;
-      }
-      if (browserFocusKey) browserFocusDetached = true;
       const dist = target.scrollHeight - target.clientHeight - target.scrollTop;
       const nearBottom = dist < 48;
       const following = nearBottom || (followTarget !== null && target.scrollTop > lastStreamTop);
