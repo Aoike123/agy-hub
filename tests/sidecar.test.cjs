@@ -1119,14 +1119,17 @@ test('self-update recovers an interrupted install and retries transient rollback
   assert.equal(readFileSync(previous, 'utf8'), '{}');
   assert.ok(existsSync(added));
   assert.equal(existsSync(obsolete), false);
+  const realRoot = realpathSync(rootDir);
+  const previousReal = join(realRoot, 'mcp_config.json');
+  const addedReal = join(realRoot, 'hooks.json');
   let copies = 0, unlinks = 0;
   const copy = fs.copyFileSync, unlink = fs.unlinkSync;
   replaceBuiltin(t, fs, 'copyFileSync', (src, dest, ...rest) => {
-    if (dest === previous && ++copies === 1) throw Object.assign(new Error('busy'), { code: 'EPERM' });
+    if ((dest === previous || dest === previousReal) && ++copies === 1) throw Object.assign(new Error('busy'), { code: 'EPERM' });
     return copy(src, dest, ...rest);
   });
   replaceBuiltin(t, fs, 'unlinkSync', path => {
-    if (path === added && ++unlinks === 1) throw Object.assign(new Error('locked'), { code: 'EBUSY' });
+    if ((path === added || path === addedReal) && ++unlinks === 1) throw Object.assign(new Error('locked'), { code: 'EBUSY' });
     return unlink(path);
   });
   await scopeSidecar(t, false, undefined, { rootDir, dataDir: join(dir, 'other-data') });
