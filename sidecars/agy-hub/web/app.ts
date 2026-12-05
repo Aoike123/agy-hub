@@ -13,6 +13,7 @@ import {
   fetchBrowserSessionsApi,
   fetchCodexAccountsApi,
   fetchCodexLoginStatusApi,
+  fetchContextBudgetApi,
   fetchDoctor,
   fetchEnginesOverviewApi,
   fetchGateways,
@@ -48,6 +49,7 @@ import {
   serializeFollowupQueueStorage,
   setAutoSubstituteApi,
   setCodexAutoWakeApi,
+  setExecutionBaselineApi,
   startCodexLoginApi,
   testGatewayApi,
   updateCodexAccountApi,
@@ -85,15 +87,19 @@ import {
   type ApprovalPolicy,
   type BackendId,
   type BackendSelection,
+  type BrowserPolicy,
   type BrowserTabSnapshot,
   type BuiltinPresetId,
   type CodexAccountStrategy,
   type ComposerImageAttachment,
   type ConfigPatch,
+  type ContextEngineKey,
   type CustomResponsibilityTemplate,
   type DelegationModel,
   type DshProviderDraft,
   type DshSessionMode,
+  type ExecutionBaselineConfig,
+  type ExecutionBaselinePreset,
   type FollowupAction,
   type GatewayProtocol,
   type HistoryRecord,
@@ -114,6 +120,7 @@ import {
   type SourceFilter,
   type StatsEngineFilter,
   type StatsWindow,
+  type SubagentPolicy,
   type SwimlaneId,
   type UsagePriority,
   type WaitMode,
@@ -162,6 +169,7 @@ import {
   reorderRoleUnits,
   reorderRuleInGroup,
   resolveGlobalSchemeKey,
+  resolveBaselinePresetText,
   resolveWorkbenchState,
 } from './views/responsibilities.js';
 import {
@@ -289,7 +297,8 @@ async function boot(): Promise<void> {
   if (!root) return;
 
   const navLang = typeof navigator !== 'undefined' ? (navigator.language || '') : '';
-  const initialLang = detectDefaultLang(navLang, readPrefStorage('agyHub.lang', 'agyCodex.lang', ''));
+  const storedLangPref = readPrefStorage('agyHub.lang', 'agyCodex.lang', '');
+  const initialLang = detectDefaultLang(navLang, storedLangPref);
   const initialConversationId = readSidecarConversationId();
   const storedWindow = readPrefStorage('agyHub.statsWindow', 'agyCodex.statsWindow', '7d');
   const initialWindow: StatsWindow = (STATS_WINDOWS as readonly string[]).includes(storedWindow)
@@ -316,6 +325,10 @@ async function boot(): Promise<void> {
     tabStatsLoading: false,
     statsWindow: initialWindow,
     statsEngine: initialStatsEngine,
+    contextBudget: null,
+    contextBudgetLoading: false,
+    contextBudgetSandbox: 'workspace-write',
+    contextBudgetExpanded: 'none',
     dataDir: '',
     runsVersion: '',
     activeCount: 0,
@@ -385,6 +398,8 @@ async function boot(): Promise<void> {
     respDraftPriorityByKey: {},
     respPreview: '',
     respPreviewOpen: false,
+    respBaselineDraft: undefined,
+    respBaselinePresets: undefined,
     respSaving: false,
     respNote: '',
     respNoteErr: false,
@@ -491,6 +506,9 @@ async function boot(): Promise<void> {
   let enginesOverviewSeq = 0;
   let dshModeSeq = 0;
   let statsSeq = 0;
+  let ctxBudgetSeq = 0;
+  let configPatchSeq = 0;
+  let langSyncSeq = 0;
   let deferredConfigPatch = false;
   let deferredStripPatch = false;
   let streamRenderedKey = '';
@@ -1920,17 +1938,37 @@ async function boot(): Promise<void> {
     }
   }
 
+  function applyResponsibilitiesPayload(
+    res: Awaited<ReturnType<typeof fetchResponsibilities>>,
+    opts: { syncBaselineDraft?: boolean } = {},
+  ): void {
+    state.responsibilities = res.config;
+    state.respBuiltinPresets = res.builtin_presets || state.respBuiltinPresets;
+    if (res.baseline_presets) state.respBaselinePresets = res.baseline_presets;
+    if (res.dsh_model_efforts) state.respDshModelEfforts = res.dsh_model_efforts;
+    if (res.codex_available !== undefined) state.respCodexAvailable = res.codex_available;
+    if (res.dsh_available !== undefined) state.respDshAvailable = res.dsh_available;
+    if (res.codex_unavailable_reason !== undefined) state.respCodexUnavailableReason = res.codex_unavailable_reason;
+    const prevPreview = state.respPreview;
+    state.respPreview = res.compiled_preview || '';
+    if (state.respPreview !== prevPreview) {
+      if (state.activeTab === 'stats') void loadContextBudget().then(() => render());
+      else state.contextBudget = null;
+    }
+    const activeEl = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+    if (opts.syncBaselineDraft || (state.respBaselineDraft === undefined && activeEl?.id !== 'resp-baseline-textarea')) {
+      state.respBaselineDraft = res.config.execution_baseline?.custom_text;
+    }
+  }
+
   async function loadResponsibilities(): Promise<void> {
+    const saveSeq = respSaveSeq;
+    const langSeq = langSyncSeq;
     try {
       const res = await fetchResponsibilities();
+      if (saveSeq !== respSaveSeq || langSeq !== langSyncSeq) return;
       if (res?.ok && res.config) {
-        state.responsibilities = res.config;
-        state.respBuiltinPresets = res.builtin_presets || state.respBuiltinPresets;
-        if (res.dsh_model_efforts) state.respDshModelEfforts = res.dsh_model_efforts;
-        if (res.codex_available !== undefined) state.respCodexAvailable = res.codex_available;
-        if (res.dsh_available !== undefined) state.respDshAvailable = res.dsh_available;
-        if (res.codex_unavailable_reason !== undefined) state.respCodexUnavailableReason = res.codex_unavailable_reason;
-        state.respPreview = res.compiled_preview || '';
+        applyResponsibilitiesPayload(res);
         if (state.respViewingKey.startsWith('tpl:')
           && !(res.config.custom_templates || []).some((tpl) => tpl.id === state.respViewingKey.slice(4))) {
           state.respViewingKey = '';
@@ -2552,13 +2590,7 @@ async function boot(): Promise<void> {
       const res = await saveCustomTemplatesApi(nextTemplates);
       if (!res?.ok) throw new Error('Save failed');
       if (seq === respSaveSeq) {
-        state.responsibilities = res.config;
-        state.respBuiltinPresets = res.builtin_presets || state.respBuiltinPresets;
-        if (res.dsh_model_efforts) state.respDshModelEfforts = res.dsh_model_efforts;
-        if (res.codex_available !== undefined) state.respCodexAvailable = res.codex_available;
-        if (res.dsh_available !== undefined) state.respDshAvailable = res.dsh_available;
-        if (res.codex_unavailable_reason !== undefined) state.respCodexUnavailableReason = res.codex_unavailable_reason;
-        state.respPreview = res.compiled_preview || '';
+        applyResponsibilitiesPayload(res);
         if (options.nextViewingKey !== undefined) {
           state.respViewingKey = options.nextViewingKey;
         }
@@ -2604,13 +2636,7 @@ async function boot(): Promise<void> {
       const res = await saveResponsibilitiesApi(nextCfg, { preserve_templates: options.preserveTemplates });
       if (!res?.ok) throw new Error('Save failed');
       if (seq === respSaveSeq) {
-        state.responsibilities = res.config;
-        state.respBuiltinPresets = res.builtin_presets || state.respBuiltinPresets;
-        if (res.dsh_model_efforts) state.respDshModelEfforts = res.dsh_model_efforts;
-        if (res.codex_available !== undefined) state.respCodexAvailable = res.codex_available;
-        if (res.dsh_available !== undefined) state.respDshAvailable = res.dsh_available;
-        if (res.codex_unavailable_reason !== undefined) state.respCodexUnavailableReason = res.codex_unavailable_reason;
-        state.respPreview = res.compiled_preview || '';
+        applyResponsibilitiesPayload(res);
         options.onSuccess?.();
         showRespToast(options.customNote || t('rolesSavedNote'), false);
         void loadScopes().then(() => render());
@@ -3011,8 +3037,45 @@ async function boot(): Promise<void> {
     return quotaRequest;
   }
 
-  async function loadTabStats(refreshQuota = true, forceQuota = false): Promise<void> {
+  let ctxBudgetInFlight: { sandbox: SandboxMode; promise: Promise<void> } | null = null;
+
+  async function loadContextBudget(): Promise<void> {
+    const sandbox: SandboxMode = state.contextBudgetSandbox || 'workspace-write';
+    if (ctxBudgetInFlight && ctxBudgetInFlight.sandbox === sandbox) {
+      return ctxBudgetInFlight.promise;
+    }
+    const seq = ++ctxBudgetSeq;
+    state.contextBudgetLoading = true;
+    const reqEntry = { sandbox, promise: Promise.resolve() };
+    reqEntry.promise = (async () => {
+      try {
+        const res = await fetchContextBudgetApi({ sandbox });
+        if (seq === ctxBudgetSeq && res?.ok && res.budget) {
+          state.contextBudget = res.budget;
+        }
+      } catch {
+        // Keep last known context budget snapshot
+      } finally {
+        if (seq === ctxBudgetSeq) {
+          state.contextBudgetLoading = false;
+        }
+        if (ctxBudgetInFlight === reqEntry) {
+          ctxBudgetInFlight = null;
+        }
+      }
+    })();
+    ctxBudgetInFlight = reqEntry;
+    return reqEntry.promise;
+  }
+
+  async function loadTabStats(refreshQuota = true, forceQuota = false, forceContextBudget = false): Promise<void> {
     if (refreshQuota) void loadQuota(forceQuota);
+    const activeSandbox = state.contextBudgetSandbox || 'workspace-write';
+    if (forceContextBudget || !state.contextBudget || state.contextBudget.sandbox !== activeSandbox) {
+      void loadContextBudget().then(() => {
+        if (state.activeTab === 'stats') render();
+      });
+    }
     const seq = ++statsSeq;
     state.tabStatsLoading = true;
     try {
@@ -3267,6 +3330,7 @@ async function boot(): Promise<void> {
     patch: ConfigPatch,
     successNoteKey: 'saved' | 'switchedNextCall' = 'saved'
   ): Promise<void> {
+    const seq = ++configPatchSeq;
     const prevDoctor = state.doctor;
     const mergedEngineEnabled = patch.engine_enabled !== undefined
       ? ({ codex: true, dsh: true, ...(state.doctor?.defaults?.engine_enabled || {}), ...patch.engine_enabled } as Record<BackendId, boolean>)
@@ -3287,18 +3351,22 @@ async function boot(): Promise<void> {
           ...(patch.param_priority !== undefined ? { param_priority: patch.param_priority } : {}),
           ...(patch.auto_update_engines !== undefined ? { auto_update_engines: patch.auto_update_engines } : {}),
           ...(patch.dsh_session_mode !== undefined ? { dsh_session_mode: patch.dsh_session_mode } : {}),
+          ...(patch.browser_policy !== undefined ? { browser_policy: patch.browser_policy, dsh_browser_enabled: patch.browser_policy === 'always' } : {}),
+          ...(patch.subagent_policy !== undefined ? { subagent_policy: patch.subagent_policy } : {}),
           ...(patch.dsh_approval_policy !== undefined ? { dsh_approval_policy: patch.dsh_approval_policy } : {}),
           ...(patch.browser_path !== undefined ? { browser_path: patch.browser_path } : {}),
           ...(mergedEngineEnabled !== undefined ? { engine_enabled: mergedEngineEnabled } : {}),
         },
       };
     }
+    state.configSaving = true;
     state.configNoteKey = '';
     state.configNoteRaw = '';
     state.configNoteErr = false;
     render(true);
     try {
       const res = await updateConfigApi(patch);
+      if (seq !== configPatchSeq) return;
       if (!res || !res.ok) {
         if (prevDoctor) state.doctor = prevDoctor;
         state.configNoteKey = '';
@@ -3330,6 +3398,9 @@ async function boot(): Promise<void> {
               auto_update_engines: res.config.auto_update_engines,
               engine_enabled: syncedEngineEnabled,
               dsh_session_mode: res.config.dsh_session_mode ?? state.doctor.defaults.dsh_session_mode,
+              browser_policy: res.config.browser_policy ?? state.doctor.defaults.browser_policy,
+              subagent_policy: res.config.subagent_policy ?? state.doctor.defaults.subagent_policy,
+              dsh_browser_enabled: res.config.dsh_browser_enabled ?? state.doctor.defaults.dsh_browser_enabled,
               dsh_approval_policy: res.config.dsh_approval_policy ?? state.doctor.defaults.dsh_approval_policy,
               browser_path: res.config.browser_path ?? state.doctor.defaults.browser_path,
             },
@@ -3343,6 +3414,8 @@ async function boot(): Promise<void> {
           };
           void loadEnginesOverview().then(() => render());
         }
+        if (state.activeTab === 'stats') void loadContextBudget().then(() => render());
+        else state.contextBudget = null;
         state.settingsTimeoutDraft = null;
         state.settingsTimeoutCustomOpen = false;
         state.configNoteKey = successNoteKey;
@@ -3363,13 +3436,16 @@ async function boot(): Promise<void> {
         }
       }
     } catch (err) {
+      if (seq !== configPatchSeq) return;
       if (prevDoctor) state.doctor = prevDoctor;
       state.configNoteKey = '';
       state.configNoteRaw = err instanceof Error ? err.message : String(err);
       state.configNoteErr = true;
     } finally {
-      state.configSaving = false;
-      render(true);
+      if (seq === configPatchSeq) {
+        state.configSaving = false;
+        render(true);
+      }
     }
   }
 
@@ -4317,7 +4393,19 @@ async function boot(): Promise<void> {
           t = createTranslator(state.lang);
           writeStorage('agyHub.lang', state.lang);
           applyDocumentLang();
-          render();
+          render(true);
+          const seq = ++langSyncSeq;
+          void updateConfigApi({ prompt_lang: nextLang })
+            .then(() => {
+              if (seq !== langSyncSeq) return;
+              return Promise.all([loadResponsibilities(), loadScopes()]);
+            })
+            .then(() => {
+              if (state.activeTab === 'stats') void loadContextBudget().then(() => render());
+              else state.contextBudget = null;
+              if (seq === langSyncSeq) render(true);
+            })
+            .catch(() => {});
         }
         return;
       }
@@ -4393,6 +4481,28 @@ async function boot(): Promise<void> {
         return;
       }
 
+      const ctxSandboxBtn = target.closest('[data-action="ctx-sandbox"]') as HTMLElement | null;
+      if (ctxSandboxBtn && ctxSandboxBtn.dataset.ctxSandbox) {
+        const sb = ctxSandboxBtn.dataset.ctxSandbox as SandboxMode;
+        if (sb === 'workspace-write' || sb === 'read-only') {
+          state.contextBudgetSandbox = sb;
+          if (state.contextBudget && state.contextBudget.sandbox !== sb) {
+            state.contextBudget = null;
+          }
+          render();
+          void loadContextBudget().then(() => render());
+        }
+        return;
+      }
+
+      const ctxCardBtn = target.closest('[data-action="toggle-ctx-engine"]') as HTMLElement | null;
+      if (ctxCardBtn && ctxCardBtn.dataset.ctxEngine) {
+        const eng = ctxCardBtn.dataset.ctxEngine as ContextEngineKey;
+        state.contextBudgetExpanded = state.contextBudgetExpanded === eng ? 'none' : eng;
+        render(true);
+        return;
+      }
+
       if (target.closest('[data-action="jump-latest"]')) {
         state.stickToBottom = true;
         state.hasNewBelow = false;
@@ -4425,7 +4535,7 @@ async function boot(): Promise<void> {
           loadEnginesOverview(),
           loadCodexAccounts(state.activeTab === 'engines'),
           state.activeTab === 'stats'
-            ? loadTabStats(Boolean(state.doctor?.backends?.codex?.authenticated || (state.codexAccounts?.length ?? 0) > 0), true)
+            ? loadTabStats(Boolean(state.doctor?.backends?.codex?.authenticated || (state.codexAccounts?.length ?? 0) > 0), true, true)
             : Promise.resolve(),
         ]).then(() => render());
         return;
@@ -4525,6 +4635,24 @@ async function boot(): Promise<void> {
       if (target.closest('[data-testid="auto-update-engines-toggle"]')) {
         const cur = state.doctor?.defaults?.auto_update_engines !== false;
         void applyConfigPatch({ auto_update_engines: !cur });
+        return;
+      }
+
+      const browserPolicyBtn = target.closest('[data-control-browser-policy]') as HTMLElement | null;
+      if (browserPolicyBtn && browserPolicyBtn.dataset.controlBrowserPolicy) {
+        const pol = browserPolicyBtn.dataset.controlBrowserPolicy as BrowserPolicy;
+        if (pol === 'on_demand' || pol === 'always' || pol === 'off') {
+          void applyConfigPatch({ browser_policy: pol });
+        }
+        return;
+      }
+
+      const subagentPolicyBtn = target.closest('[data-control-subagent-policy]') as HTMLElement | null;
+      if (subagentPolicyBtn && subagentPolicyBtn.dataset.controlSubagentPolicy) {
+        const pol = subagentPolicyBtn.dataset.controlSubagentPolicy as SubagentPolicy;
+        if (pol === 'auto' || pol === 'always' || pol === 'off') {
+          void applyConfigPatch({ subagent_policy: pol });
+        }
         return;
       }
 
@@ -4937,6 +5065,24 @@ async function boot(): Promise<void> {
         return;
       }
 
+      const roleBrowserBtn = target.closest('[data-action="role-edit-browser"]') as HTMLElement | null;
+      if (roleBrowserBtn && state.respEditingRole && roleBrowserBtn.dataset.val) {
+        syncRoleEditorInputsFromDom();
+        const val = roleBrowserBtn.dataset.val;
+        state.respEditingRole.browser = val === 'on' ? true : val === 'off' ? false : undefined;
+        render(true);
+        return;
+      }
+
+      const roleSubagentBtn = target.closest('[data-action="role-edit-subagent"]') as HTMLElement | null;
+      if (roleSubagentBtn && state.respEditingRole && roleSubagentBtn.dataset.val) {
+        syncRoleEditorInputsFromDom();
+        const val = roleSubagentBtn.dataset.val;
+        state.respEditingRole.subagent = val === 'on' ? true : val === 'off' ? false : undefined;
+        render(true);
+        return;
+      }
+
       const roleRouteBtn = target.closest('[data-action="role-exec-route"]') as HTMLElement | null;
       if (roleRouteBtn && state.respEditingRole) {
         const execId = roleRouteBtn.dataset.ruleId || '';
@@ -5040,13 +5186,7 @@ async function boot(): Promise<void> {
           .then((res) => {
             if (!res?.ok) throw new Error('Save failed');
             if (seq === respSaveSeq) {
-              state.responsibilities = res.config;
-              state.respBuiltinPresets = res.builtin_presets || state.respBuiltinPresets;
-              if (res.dsh_model_efforts) state.respDshModelEfforts = res.dsh_model_efforts;
-              if (res.codex_available !== undefined) state.respCodexAvailable = res.codex_available;
-              if (res.dsh_available !== undefined) state.respDshAvailable = res.dsh_available;
-              if (res.codex_unavailable_reason !== undefined) state.respCodexUnavailableReason = res.codex_unavailable_reason;
-              state.respPreview = res.compiled_preview || '';
+              applyResponsibilitiesPayload(res);
               showRespToast(t('rolesSavedNote'), false);
               void loadScopes().then(() => render());
             }
@@ -5063,6 +5203,104 @@ async function boot(): Promise<void> {
               render(true);
             }
           });
+        return;
+      }
+
+      if (target.closest('[data-action="resp-toggle-preview"]')) {
+        state.respPreviewOpen = !state.respPreviewOpen;
+        render(true);
+        if (state.respPreviewOpen) {
+          void loadResponsibilities().then(() => render(true));
+        }
+        return;
+      }
+
+      if (target.closest('[data-action="resp-copy-preview"]')) {
+        void handleCopy(state.respPreview || '', 'resp-preview');
+        return;
+      }
+
+      const saveBaseline = (nextBaseline: ExecutionBaselineConfig, toastMsg = t('respBaselineSavedToast')) => {
+        if (!state.responsibilities || state.respSaving) return;
+        const prevCfg = state.responsibilities;
+        const seq = ++respSaveSeq;
+        state.respSaving = true;
+        state.responsibilities = { ...prevCfg, execution_baseline: nextBaseline };
+        showRespToast('', false, 0);
+        render(true);
+        void setExecutionBaselineApi(nextBaseline)
+          .then((res) => {
+            if (!res?.ok) throw new Error('Save failed');
+            if (seq === respSaveSeq) {
+              applyResponsibilitiesPayload(res, { syncBaselineDraft: true });
+              showRespToast(toastMsg, false);
+              void loadScopes().then(() => render());
+            }
+          })
+          .catch((err) => {
+            if (seq === respSaveSeq) {
+              state.responsibilities = prevCfg;
+              showRespToast(err instanceof Error ? err.message : String(err), true);
+            }
+          })
+          .finally(() => {
+            if (seq === respSaveSeq) {
+              state.respSaving = false;
+              render(true);
+            }
+          });
+      };
+
+      if (target.closest('[data-action="resp-baseline-toggle"]') && state.responsibilities && !state.respSaving) {
+        const cur = state.responsibilities.execution_baseline || { enabled: true, preset: 'lean' as const };
+        saveBaseline({ ...cur, enabled: cur.enabled === false });
+        return;
+      }
+
+      const baselinePresetBtn = target.closest('[data-action="resp-baseline-preset"]') as HTMLElement | null;
+      if (baselinePresetBtn && baselinePresetBtn.dataset.preset && state.responsibilities && !state.respSaving) {
+        const nextPreset = baselinePresetBtn.dataset.preset as ExecutionBaselinePreset;
+        const cur = state.responsibilities.execution_baseline || { enabled: true, preset: 'lean' as const };
+        if (nextPreset === 'custom') {
+          const seed = (state.respBaselineDraft ?? cur.custom_text ?? '').trim()
+            || resolveBaselinePresetText(cur.preset === 'risk_tested' ? 'risk_tested' : 'lean', state);
+          state.respBaselineDraft = seed;
+          saveBaseline({ enabled: true, preset: 'custom', custom_text: seed });
+        } else {
+          saveBaseline({
+            enabled: true,
+            preset: nextPreset,
+            ...(cur.custom_text ? { custom_text: cur.custom_text } : {}),
+          });
+        }
+        return;
+      }
+
+      if (target.closest('[data-action="resp-baseline-customize"]') && state.responsibilities && !state.respSaving) {
+        const cur = state.responsibilities.execution_baseline || { enabled: true, preset: 'lean' as const };
+        const sourcePreset = cur.preset === 'risk_tested' ? 'risk_tested' : 'lean';
+        const seed = resolveBaselinePresetText(sourcePreset, state);
+        state.respBaselineDraft = seed;
+        saveBaseline({ enabled: true, preset: 'custom', custom_text: seed });
+        requestAnimationFrame(() => (getElById('resp-baseline-textarea') as HTMLTextAreaElement | null)?.focus());
+        return;
+      }
+
+      if (target.closest('[data-action="resp-baseline-reset"]') && state.responsibilities && !state.respSaving) {
+        state.respBaselineDraft = undefined;
+        saveBaseline({ enabled: true, preset: 'lean' });
+        return;
+      }
+
+      if (target.closest('[data-action="resp-baseline-save"]') && state.responsibilities && !state.respSaving) {
+        const textarea = getElById('resp-baseline-textarea') as HTMLTextAreaElement | null;
+        const text = (textarea ? textarea.value : (state.respBaselineDraft ?? '')).trim();
+        if (!text) {
+          showRespToast(t('respBaselineEmptyErr'), true);
+          return;
+        }
+        state.respBaselineDraft = text;
+        saveBaseline({ enabled: true, preset: 'custom', custom_text: text });
         return;
       }
 
@@ -5155,8 +5393,9 @@ async function boot(): Promise<void> {
         }
         const appliedKey = wb.viewingKey;
         const submittedPriority = state.respDraftPriorityByKey[appliedKey];
+        const { execution_baseline: _keepServerBaseline, ...restResp } = state.responsibilities;
         const nextCfg: ResponsibilityConfig = {
-          ...state.responsibilities,
+          ...restResp,
           preset: nextPreset,
           active_template_id: nextActiveTplId,
           custom_templates: nextTemplates,
@@ -5842,6 +6081,7 @@ async function boot(): Promise<void> {
             if (res?.ok) {
               state.gateways = res.gateways;
               state.defaultGatewayId = res.default_gateway_id;
+              state.contextBudget = null;
               state.enginesNote = t('saved');
               state.enginesNoteErr = false;
               await Promise.all([loadEnginesOverview(), loadDoctor(true)]);
@@ -6322,6 +6562,7 @@ async function boot(): Promise<void> {
             if (!res?.ok) throw new Error('Save failed');
             state.gateways = res.gateways;
             state.defaultGatewayId = res.default_gateway_id;
+            state.contextBudget = null;
             state.dshProviderDraft = null;
             state.detailMode = 'run';
             state.mobilePane = 'master';
@@ -6739,6 +6980,10 @@ async function boot(): Promise<void> {
       }
       if (target.id === 'guard-dir-input') {
         state.guardDirDraft = (target as HTMLInputElement).value;
+        return;
+      }
+      if (target.id === 'resp-baseline-textarea') {
+        state.respBaselineDraft = (target as HTMLTextAreaElement).value;
         return;
       }
       const browserUrlSid = target.dataset?.browserUrlInput || '';
@@ -7232,7 +7477,7 @@ async function boot(): Promise<void> {
     }
   })();
 
-  const doctorTask = (async () => {
+    const doctorTask = (async () => {
     await Promise.all([
       loadDoctor().finally(() => render()),
       loadResponsibilities(),
@@ -7242,6 +7487,18 @@ async function boot(): Promise<void> {
       loadCodexAccounts(false),
       loadScopes(),
     ]);
+    const serverPromptLang = state.doctor?.defaults?.prompt_lang;
+    if (storedLangPref && serverPromptLang && serverPromptLang !== state.lang) {
+      const seq = ++langSyncSeq;
+      void updateConfigApi({ prompt_lang: state.lang })
+        .then(() => {
+          if (seq === langSyncSeq) return loadResponsibilities();
+        })
+        .then(() => {
+          if (seq === langSyncSeq) render();
+        })
+        .catch(() => {});
+    }
     render();
   })();
 
@@ -7274,6 +7531,7 @@ async function boot(): Promise<void> {
     setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
       if (state.activeTab !== 'stats') return;
+      if (state.activeCount === 0 && state.tabStats) return;
       void (async () => {
         await loadTabStats();
         render();

@@ -76,26 +76,35 @@ test('gateway probe caches image modalities per gateway and declares only suppor
   const msg = dshAdapter.buildCommand({ ...input, model: 'camera', prompt: 'inspect', image: paths }, p);
   assert.equal(msg.stdinText, 'inspect\n\n[Attached image files — call `read_image` on these paths before answering:]\n- a file.png\n- b.jpg');
   const textOnly = dshAdapter.prepareIsolation(input);
-  assert.throws(() => dshAdapter.buildCommand({ ...input, image: paths }, textOnly), /glm-5\.3.*minimax-m4.*kimi-k3\.1-pro.*deepseek-v4\.1-flash/);
+  assert.throws(() => dshAdapter.buildCommand({ ...input, image: paths }, textOnly), (err) => {
+    assert.match(err.message, /glm-5\.3/);
+    for (const model of ['minimax-m4', 'kimi-k3.1-pro', 'deepseek-v4.1-flash', 'camera', 'iris', 'retina']) {
+      assert.ok(err.message.includes(model), `expected ${model} in ${err.message}`);
+    }
+    return true;
+  });
 });
 
-test('DSH injects isolated native Chrome MCP and appends instructions when enabled by the runner', async t => {
+test('DSH projects Chrome MCP instructions & vision filtering natively without stdin concatenation', async t => {
   const { dshAdapter } = await import('../dist/backends/dsh.js');
   const input = fixture(t);
   input.baseEnv = { Path: path.join(input.dataDir, 'workspace', 'node_modules', '.bin'),
     NPM_CONFIG_USERCONFIG: 'workspace/.npmrc', npm_config_script_shell: 'workspace/shell', NODE_OPTIONS: '--inspect' };
-  for (const [browser, browserPath] of [[undefined], [false], [true], [true, '/Applications/Chrome Test']]) {
-    const p = dshAdapter.prepareIsolation({ ...input, browser, browserPath });
+  for (const [browser, browserPath, model] of [[undefined], [false], [true], [true, '/Applications/Chrome Test'], [true, undefined, 'minimax-m4']]) {
+    const p = dshAdapter.prepareIsolation({ ...input, browser, browserPath, ...(model ? { model } : {}) });
     const yaml = fs.readFileSync(p.patchFilePath, 'utf8');
     assert.equal(p.browserEnabled, browser === true);
     assert.equal(yaml.includes('id: mcp-chrome'), browser === true);
     const { stdinText } = dshAdapter.buildCommand({ ...input, prompt: 'inspect' }, p);
+    assert.equal(stdinText, 'inspect');
     if (browser) {
       const realHome = fs.realpathSync(p.isolatedHomeDir);
       const node = JSON.parse(yaml.match(/^\s+command: (.+)$/m)[1]);
       assert.ok(path.isAbsolute(node) && fs.existsSync(node));
       assert.equal(JSON.parse(yaml.match(/^\s+cwd: (.+)$/m)[1]), realHome);
-      const [npx, ...args] = JSON.parse(yaml.match(/^\s+args: (.+)$/m)[1]);
+      const [gate, nodeBin, npx, ...args] = JSON.parse(yaml.match(/^\s+args: (.+)$/m)[1]);
+      assert.equal(path.basename(gate), 'chrome-mcp-gate.js');
+      assert.ok(path.isAbsolute(nodeBin) && fs.existsSync(nodeBin));
       assert.ok(path.isAbsolute(npx) && fs.existsSync(npx));
       assert.equal(path.basename(npx), 'npx-cli.js');
       const env = JSON.parse(yaml.match(/^\s+env: (.+)$/m)[1]);
@@ -103,15 +112,24 @@ test('DSH injects isolated native Chrome MCP and appends instructions when enabl
       assert.equal(env.npm_config_script_shell, '');
       assert.equal(env.NODE_OPTIONS, '');
       assert.ok(!env.Path.includes(input.baseEnv.Path));
+      assert.match(env.AGY_HUB_CHROME_INSTRUCTIONS || '', /mcp__chrome__\*/);
+      if (model === 'minimax-m4') {
+        assert.equal(env.AGY_HUB_CHROME_DISABLED_TOOLS, undefined);
+      } else {
+        assert.equal(env.AGY_HUB_CHROME_DISABLED_TOOLS, 'take_screenshot');
+      }
       assert.throws(() => dshAdapter.buildCommand({ ...input, cd: input.dataDir }, p), /outside the workspace/);
       assert.deepEqual(args, ['-y', 'chrome-devtools-mcp@0.12.0', '--headless',
         '--isolated', '--no-category-emulation', '--no-category-performance', '--no-category-network',
         ...(browserPath ? ['--executablePath', browserPath] : [])]);
-      assert.match(stdinText, /mcp__chrome__\* tools for navigation, screenshots, console inspection, and page evaluation\.$/);
-    } else {
-      assert.equal(stdinText, 'inspect');
     }
   }
+
+  // Subagent Cordis plugin disabling independent of standard/ptc session mode
+  const noSubagent = dshAdapter.prepareIsolation({ ...input, dshSessionMode: 'standard', subagent: false });
+  const noSubYaml = fs.readFileSync(noSubagent.patchFilePath, 'utf8');
+  assert.match(noSubYaml, /- id: tool-subagent\r?\n\s+disabled: true/);
+  assert.match(noSubYaml, /- id: agent-team\r?\n\s+disabled: true/);
 });
 
 test('read-only never starts Chrome or advertises host file access', async t => {
@@ -128,7 +146,7 @@ test('read-only never starts Chrome or advertises host file access', async t => 
   }
 });
 
-test('Codex starts the pinned Chrome MCP directly with approval and a required handshake', async t => {
+test('Codex projects Chrome MCP via gate and native --disable flags without stdin concatenation', async t => {
   const { codexAdapter } = await import('../dist/backends/codex.js');
   const { dataDir } = fixture(t);
   const entry = path.join(dataDir, 'runtimes', 'chrome-mcp', 'node_modules', 'chrome-devtools-mcp', 'build', 'src', 'index.js');
@@ -136,18 +154,28 @@ test('Codex starts the pinned Chrome MCP directly with approval and a required h
   fs.writeFileSync(entry, '');
   const browserPath = path.join(dataDir, 'Chrome Test');
   for (const browserUrl of [undefined, 'http://127.0.0.1:9222']) {
-    const input = { dataDir, sandbox: 'workspace-write', browser: true, browserPath, cd: dataDir, prompt: 'inspect', image: [],
+    const input = { dataDir, sandbox: 'workspace-write', browser: true, subagent: false, browserPath, cd: dataDir, prompt: 'inspect', image: [],
       gateway: { protocol: 'native-oauth' }, baseEnv: { CODEX_HOME: dataDir, AGY_HUB_BROWSER_URL: browserUrl } };
-    const { args } = codexAdapter.buildCommand(input, codexAdapter.prepareIsolation(input));
+    const { args, stdinText } = codexAdapter.buildCommand(input, codexAdapter.prepareIsolation(input));
+    assert.equal(stdinText, 'inspect');
     const config = args.filter((_, i) => args[i - 1] === '-c');
     assert.ok(config.includes('mcp_servers.chrome.command=' + JSON.stringify(process.execPath)));
-    assert.ok(config.includes('mcp_servers.chrome.args=' + JSON.stringify([entry,
+    const chromeArgsRaw = config.find(c => c.startsWith('mcp_servers.chrome.args='))?.slice('mcp_servers.chrome.args='.length);
+    const [gate, nodeBin, ...rest] = JSON.parse(chromeArgsRaw);
+    assert.equal(path.basename(gate), 'chrome-mcp-gate.js');
+    assert.ok(path.isAbsolute(nodeBin));
+    assert.deepEqual(rest, [entry,
       ...(browserUrl ? ['--browserUrl', browserUrl] : ['--headless', '--isolated']),
       '--no-category-emulation', '--no-category-performance', '--no-category-network',
-      ...(browserUrl ? [] : ['--executablePath', browserPath])])));
+      ...(browserUrl ? [] : ['--executablePath', browserPath])]);
+    const envRaw = config.find(c => c.startsWith('mcp_servers.chrome.env='))?.slice('mcp_servers.chrome.env='.length);
+    assert.match(envRaw, /AGY_HUB_CHROME_INSTRUCTIONS/);
     for (const setting of ['approval_policy="never"', 'mcp_servers.chrome.default_tools_approval_mode="approve"',
       'mcp_servers.chrome.startup_timeout_sec=30', 'mcp_servers.chrome.tool_timeout_sec=86400',
       'mcp_servers.chrome.required=true']) assert.ok(config.includes(setting), setting);
+    for (const flag of ['browser_use', 'browser_use_external', 'in_app_browser', 'multi_agent', 'multi_agent_v2']) {
+      assert.ok(config.includes(`features.${flag}=false`), `expected -c features.${flag}=false`);
+    }
   }
 });
 
@@ -195,7 +223,7 @@ test('Chrome MCP installation is opt-out, locked, idempotent and falls back to n
   }
 });
 
-test('browser choice inherits the matched rule across DSH and Codex, accepts explicit false, and disables read-only', async t => {
+test('browser and subagent policy inheritance across DSH and Codex obeys precedence and read-only guards', async t => {
   const { prepareRunSetup } = await import('../dist/core/runner.js');
   const { loadRuntimeConfig, updateRuntimeConfig } = await import('../dist/core/config.js');
   const { dataDir, gateway } = fixture(t);
@@ -209,21 +237,32 @@ test('browser choice inherits the matched rule across DSH and Codex, accepts exp
   ] }));
   fs.writeFileSync(path.join(dataDir, 'responsibilities.json'), JSON.stringify({ preset: 'custom', rules: [{
     id: 'browse', name: 'Browse', match_description: 'Browser requests', backend: 'dsh',
-    browser: true, approval_policy: 'ask', gateway_id: gateway.id,
+    browser: true, subagent: false, approval_policy: 'ask', gateway_id: gateway.id,
   }] }));
   function choice(overrides) {
     const setup = prepareRunSetup({ prompt: 'inspect', cd: dataDir, backend: 'dsh', gateway: gateway.id, ...overrides }, options);
-    return [setup.browserEnabled, setup.approvalPolicy];
+    return [setup.browserEnabled, setup.approvalPolicy, setup.subagentEnabled];
   }
-  assert.deepEqual(choice({}), [true, 'never']);
-  assert.deepEqual(choice({ sandbox: 'read-only', browser: true }), [false, 'never']);
-  assert.deepEqual(choice({ responsibility_id: 'browse' }), [true, 'ask']);
-  assert.deepEqual(choice({ responsibility_id: 'browse', browser: false, approval_policy: 'never' }), [false, 'never']);
-  updateRuntimeConfig({ dsh_approval_policy: 'ask', dsh_browser_enabled: false }, options);
-  assert.deepEqual(choice({}), [false, 'ask']);
-  assert.deepEqual(choice({ responsibility_id: 'browse' }), [true, 'ask']);
-  assert.deepEqual(choice({ backend: 'codex', gateway: 'native', browser: true }), [true, 'never']);
-  assert.deepEqual(choice({ backend: 'codex', gateway: 'native', sandbox: 'read-only', browser: true }), [false, 'never']);
+  // Default policies: browser_policy='on_demand' (false unless rule/call requests), subagent_policy='auto' (true writable, false read-only)
+  assert.deepEqual(choice({}), [false, 'never', true]);
+  assert.deepEqual(choice({ browser: true }), [true, 'never', true]);
+  assert.deepEqual(choice({ sandbox: 'read-only', browser: true }), [false, 'never', false]);
+  assert.deepEqual(choice({ responsibility_id: 'browse' }), [true, 'ask', false]);
+  assert.deepEqual(choice({ responsibility_id: 'browse', browser: false, subagent: true, approval_policy: 'never' }), [false, 'never', true]);
+
+  // browser_policy='always' and 'off'
+  updateRuntimeConfig({ dsh_approval_policy: 'ask', browser_policy: 'always' }, options);
+  assert.deepEqual(choice({}), [true, 'ask', true]);
+  assert.deepEqual(choice({ sandbox: 'read-only' }), [false, 'ask', false]);
+  updateRuntimeConfig({ browser_policy: 'off', subagent_policy: 'off' }, options);
+  assert.deepEqual(choice({ browser: true, subagent: true }), [false, 'ask', false]);
+  assert.deepEqual(choice({ responsibility_id: 'browse' }), [false, 'ask', false]);
+
+  // subagent_policy='always' enables read-only on Codex, while DSH compact mode still disables subagents
+  updateRuntimeConfig({ browser_policy: 'on_demand', subagent_policy: 'always' }, options);
+  assert.deepEqual(choice({ backend: 'codex', gateway: 'native', sandbox: 'read-only', browser: true }), [false, 'never', true]);
+  assert.deepEqual(choice({ dsh_session_mode: 'compact', sandbox: 'workspace-write' }), [false, 'ask', false]);
+  assert.deepEqual(choice({ backend: 'codex', gateway: 'native', browser: true }), [true, 'never', true]);
 });
 
 test('DSH enables the bridge only for an identified ask run and drops stale approval environment', async t => {
@@ -257,10 +296,14 @@ test('tool descriptions match the P1 standard catalog, session mode, credential,
   assert.equal(status({}, 'web_search'), 'needs_credential');
   assert.equal(status({ hasOfficialSearch: true }, 'web_search'), 'available');
   assert.equal(status({}, 'mcp__chrome__navigate_page'), 'available');
-  assert.equal(status({ browserEnabled: false }, 'mcp__chrome__navigate_page'), undefined);
+  assert.equal(status({ browserEnabled: false }, 'mcp__chrome__navigate_page'), 'disabled_by_policy');
+  assert.equal(status({ model: 'glm-5.3', browserEnabled: true }, 'mcp__chrome__take_screenshot'), 'unsupported_model');
+  assert.equal(status({ subagentEnabled: false }, 'subagent'), 'disabled_by_policy');
   assert.equal(status({ browserEnabled: true }, 'mcp__chrome__emulate'), undefined);
   assert.match(surface({ approvalPolicy: 'ask' }).find(row => row.tool === 'pwsh').reason, /sandbox_permissions/);
   assert.equal(status({ backend: 'codex', sandbox: 'read-only' }, 'apply_patch'), 'blocked_by_sandbox');
+  assert.equal(status({ backend: 'codex', subagentEnabled: false }, 'multi_agent'), 'disabled_by_policy');
+  assert.equal(status({ backend: 'codex', browserEnabled: false }, 'browser_use'), 'disabled_by_policy');
 });
 
 test('stream tap resolves root and child images after late attachment registration', async t => {

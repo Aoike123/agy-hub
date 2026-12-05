@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { atomicWriteText } from '../core/fs-atomic.js';
 import { approvalDirForRun } from '../core/approvals.js';
 import { resolveOfficialDeepSeekSearch } from '../core/gateways.js';
-import { dshImageModels } from '../core/model-pool.js';
+import { dshImageModels, KNOWN_DSH_IMAGE_MODELS } from '../core/model-pool.js';
 import { getIsolatedHomeDir } from '../core/paths.js';
 import type { DshSessionMode, GatewayProtocol, StreamEvent } from '../core/types.js';
 import { shortenPath, streamImageRef } from './base.js';
@@ -361,9 +361,23 @@ function yamlQuote(val: string): string {
   return JSON.stringify(String(val ?? ''));
 }
 
-function chromeStdio(dataDir: string, isolatedHomeDir: string, env: NodeJS.ProcessEnv, browserPath?: string, runId?: string) {
+function chromeStdio(
+  dataDir: string,
+  isolatedHomeDir: string,
+  env: NodeJS.ProcessEnv,
+  browserPath?: string,
+  runId?: string,
+  visionCapable?: boolean,
+) {
   const chrome = resolveChromeMcpLaunchSpec({
-    dataDir, isolatedHomeDir, env, browserPath, browserUrl: env.AGY_HUB_BROWSER_URL?.trim(), runId,
+    dataDir,
+    isolatedHomeDir,
+    env,
+    browserPath,
+    browserUrl: env.AGY_HUB_BROWSER_URL?.trim(),
+    runId,
+    injectInstructions: true,
+    visionCapable,
   });
   if (!chrome) {
     throw new Error('Chrome MCP requires a managed Node.js runtime with npm installed.');
@@ -414,7 +428,7 @@ const HEADLESS_ALWAYS_DISABLED_PLUGIN_IDS = [
   'typert-loader',
 ] as const;
 
-const COMPACT_ONLY_DISABLED_PLUGIN_IDS = [
+export const SUBAGENT_PLUGIN_IDS = [
   'tool-agent-team',
   'agent-team',
   'tool-subagent',
@@ -423,6 +437,9 @@ const COMPACT_ONLY_DISABLED_PLUGIN_IDS = [
   'subagent-spawn-in-process',
   'subagent-fork-in-process',
   'subagent',
+] as const;
+
+const COMPACT_ONLY_DISABLED_PLUGIN_IDS = [
   'tool-workflow',
   'workflow-ptc',
   'ptc-runtime',
@@ -475,6 +492,7 @@ function cleanupLegacyBrokenConfig(isolatedHomeDir: string): void {
 
 interface DshIsolation extends PreparedIsolation {
   imageCapable: boolean;
+  imageModels: string[];
 }
 
 type AgentFields = Pick<StreamEvent, 'agent_id' | 'parent_agent_id' | 'agent_title'>;
@@ -488,7 +506,7 @@ export const dshAdapter = {
   ]),
 
   prepareIsolation({ dataDir, gateway, secret, model, reasoningEffort, sandbox, dshSessionMode, baseEnv,
-    browser, browserPath, approvalPolicy, runId }: Parameters<BackendAdapter['prepareIsolation']>[0]): DshIsolation {
+    browser, subagent, browserPath, approvalPolicy, runId }: Parameters<BackendAdapter['prepareIsolation']>[0]): DshIsolation {
     const env: NodeJS.ProcessEnv = { ...baseEnv };
     const secrets: string[] = [];
     const sessionMode: DshSessionMode = dshSessionMode ?? 'standard';
@@ -513,25 +531,30 @@ export const dshAdapter = {
     const dshApi = mapProtocolToDshApi(gateway.protocol);
     const effectiveModel = (model || gateway.default_model || 'deepseek-chat').trim();
     const declaredModels: string[] = [];
+    const seenModels = new Set<string>();
     for (const candidate of [effectiveModel, ...(gateway.models || [])]) {
       const trimmed = String(candidate || '').trim();
-      if (trimmed && !declaredModels.includes(trimmed)) {
+      if (trimmed && !seenModels.has(trimmed)) {
+        seenModels.add(trimmed);
         declaredModels.push(trimmed);
       }
     }
 
     const dshEffort = mapDshReasoningEffort(reasoningEffort);
     const imageModels = dshImageModels(dataDir, gateway.id);
+    const imageCapable = imageModels.has(effectiveModel.toLowerCase());
+    const subagentEnabled = sessionMode !== 'compact' && subagent !== false;
     const headerEntries = Object.entries(gateway.extra_headers || {}).filter(([k]) => k.trim().length > 0);
     const tapUrl = new URL('./dsh-stream-tap.js', import.meta.url);
     const hasTap = existsSync(fileURLToPath(tapUrl));
-    const disabledIds: string[] = [
+    const disabledIds: string[] = [...new Set([
       ...HEADLESS_ALWAYS_DISABLED_PLUGIN_IDS,
+      ...(!subagentEnabled ? SUBAGENT_PLUGIN_IDS : []),
       ...(sessionMode === 'compact' ? COMPACT_ONLY_DISABLED_PLUGIN_IDS.filter(
         id => !search || !['tool-web', 'web', 'web-search-deepseek'].includes(id),
       ) : []),
       ...(sessionMode === 'ptc' ? PTC_ONLY_DISABLED_PLUGIN_IDS : []),
-    ];
+    ])];
     const executorPinLines: string[] = sessionMode === 'ptc'
       ? [
           '- id: tool-executor-native',
@@ -601,7 +624,9 @@ export const dshAdapter = {
         '    apiKeyEnv: "AGY_HUB_DEEPSEEK_SEARCH_KEY"',
         `    baseURL: ${yamlQuote(search.baseURL)}`,
       ] : []),
-      ...(browser === true && sandbox !== 'read-only' ? chromeStdio(dataDir, isolatedHomeDir, env, browserPath, runId) : []),
+      ...(browser === true && sandbox !== 'read-only'
+        ? chromeStdio(dataDir, isolatedHomeDir, env, browserPath, runId, imageCapable)
+        : []),
       ...(env.AGY_HUB_APPROVAL_DIR ? [
         '- insert:',
         '    - id: agy-hub-approval-bridge',
@@ -636,11 +661,13 @@ export const dshAdapter = {
       patchFilePath,
       secrets,
       browserEnabled: browser === true && sandbox !== 'read-only',
-      imageCapable: imageModels.has(effectiveModel.toLowerCase()),
+      subagentEnabled,
+      imageCapable,
+      imageModels: [...imageModels],
     };
   },
 
-  buildCommand(input: AdapterExecutionInput, prepared: PreparedIsolation & Partial<Pick<DshIsolation, 'imageCapable'>>): { args: string[]; stdinText: string } {
+  buildCommand(input: AdapterExecutionInput, prepared: PreparedIsolation & Partial<Pick<DshIsolation, 'imageCapable' | 'imageModels'>>): { args: string[]; stdinText: string } {
     const args: string[] = ['--profile', 'headless'];
     if (prepared.patchFilePath) {
       args.push('--patch', prepared.patchFilePath);
@@ -659,7 +686,7 @@ export const dshAdapter = {
 
     let stdinText = input.prompt;
     if (input.image?.length) {
-      if (!prepared.imageCapable) throw new Error(dshImageError(input.model || input.gateway.default_model));
+      if (!prepared.imageCapable) throw new Error(dshImageError(input.model || input.gateway.default_model, prepared.imageModels));
       stdinText += '\n\n[Attached image files — call `read_image` on these paths before answering:]\n'
         + input.image.map(path => '- ' + path).join('\n');
     }
@@ -670,7 +697,6 @@ export const dshAdapter = {
           throw new Error('Chrome MCP requires its managed home to be outside the workspace.');
         }
       }
-      stdinText += '\n\nBrowser automation is enabled via native MCP tools (mcp__chrome__*). Do NOT launch chrome, msedge, chromium, or playwright browsers directly in pwsh/bash (Windows sandbox blocks them); always use mcp__chrome__* tools for navigation, screenshots, console inspection, and page evaluation.';
     }
     return { args, stdinText };
   },
@@ -989,6 +1015,8 @@ export const dshAdapter = {
   },
 } satisfies BackendAdapter;
 
-export function dshImageError(model: string): string {
-  return `DSH model "${model || 'deepseek-chat'}" does not support image input. Use minimax-m4, kimi-k3.1-pro, or deepseek-v4.1-flash.`;
+export function dshImageError(model: string, supportedModels?: Iterable<string>): string {
+  const candidates = [...new Set([...(supportedModels ?? KNOWN_DSH_IMAGE_MODELS)].map(m => m.trim()).filter(Boolean))];
+  const list = candidates.length > 0 ? candidates.join(', ') : KNOWN_DSH_IMAGE_MODELS.join(', ');
+  return `DSH model "${model || 'deepseek-chat'}" does not support image input. Supported vision models: ${list}.`;
 }

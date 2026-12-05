@@ -14,6 +14,9 @@ import type {
   BackendSelection,
   CustomResponsibilityTemplate,
   DelegationModel,
+  ExecutionBaselineConfig,
+  ExecutionBaselinePreset,
+  PromptLang,
   QuotaGuard,
   ReasoningEffort,
   ResponsibilityConfig,
@@ -26,7 +29,24 @@ import type {
 } from './types.js';
 
 export const ALLOWED_USAGE_PRIORITIES = new Set<string>(['matrix', 'antigravity', 'codex', 'dsh']);
+export const ALLOWED_BASELINE_PRESETS = new Set<string>(['lean', 'risk_tested', 'custom']);
 export const BUILTIN_PRESET_IDS = ['flagship', 'balanced', 'budget'] as const;
+
+export const DEFAULT_EXECUTION_BASELINE: ExecutionBaselineConfig = {
+  enabled: true,
+  preset: 'lean',
+};
+
+export const BUILTIN_EXECUTION_BASELINES: Record<Exclude<ExecutionBaselinePreset, 'custom'>, Record<PromptLang, string>> = {
+  lean: {
+    zh: '按任务性质路由并保持最小改动，不擅自重构或增加抽象层；按风险做针对性验证，不弱化已有断言，无关历史失败只报告不越界修改；子代理仅运行分配范围内的局部检查，合流、全量验证与实机验收由主控完成；两轮受阻或返工后暂停并汇报根因与选项。',
+    en: 'Route by task nature with minimal edits and no unsolicited refactors; verify by risk without relaxing assertions and report unrelated failures without out-of-scope edits; subagents run only assigned local checks while the main assistant handles integration, full fast suites, and live smoke; pause after 2 blocked or rework rounds to report root cause and options.',
+  },
+  risk_tested: {
+    zh: '按任务性质路由并保持最小改动，不擅自重构或增加抽象层；按风险写测试：纯 UI/配置/文档免单测（以类型检查、构建和实机冒烟收口），非显而易见 Bug 或核心状态/并发改动补 1 条最小 Red→Green 行为用例，避免过度 mock、测内部细节或弱化断言；按「typecheck/lint → 受影响测试 → build」快失败执行并保持精简输出；子代理内循环只跑局部检查，合流或改共享核心后由主控跑一次全量快测，非明确要求不跑慢 E2E 或付费 API 测试；无关历史失败只报不改；两轮受阻或返工后暂停并汇报根因与选项。',
+    en: 'Route by task nature with minimal edits and no unsolicited refactors; write risk-targeted tests only: skip unit tests for pure UI/config/docs (close with typecheck, build, and live smoke), and add 1 minimal Red->Green behavior test for non-obvious bugs or core/state/concurrency changes without over-mocking, testing internals, or relaxing assertions; fail fast via typecheck/lint -> affected tests -> build with concise output; subagents run only assigned local checks while the main assistant runs one full fast suite after integration or shared-core changes (avoid slow E2E or live paid API tests unless requested); report unrelated failures without out-of-scope edits; pause after 2 blocked or rework rounds to report root cause and options.',
+  },
+};
 
 export const RESPONSIBILITIES_START_MARKER = '<!-- agy-hub:responsibilities:start -->';
 export const RESPONSIBILITIES_END_MARKER = '<!-- agy-hub:responsibilities:end -->';
@@ -71,12 +91,211 @@ function pickModelFromPool(
   return { gateway_id: '', model: '' };
 }
 
-const IMPL = '只修改分配的文件并保持最小改动；运行指定的局部检查命令；修 Bug 时补一条最小 Red→Green 行为用例，保持现有断言强度';
-const CODEX_FIX = '先写清契约边界与局部验收命令；一次完成定位、修复与验证，不中途反问；修 Bug 或改核心逻辑时补一条最小 Red→Green 行为用例，保持现有断言强度；结论须写明根因、改动与未验证风险';
-const KIMI_FIX = '先写清契约边界与局部验收命令；只做小而精确的改动（输出上限约 31K），需要大段新写时输出补丁方案交由主控或实现规则落地；修 Bug 时补一条最小 Red→Green 行为用例；只读诊断时可单次升到 max';
-const REVIEW = '只读审查：只报告 P0/P1 阻断问题、并发安全问题与缺失的关键回归验证；每条须附文件行号、触发条件与影响，不确定的标注待验证；被审代码由 minimax-m4 编写时改派 kimi-k3.1-pro 审查';
-const RESEARCH = '只读：只返回带文件路径与行号的结构化结论，未实际读到的内容不推测，保护主控上下文';
-const WRITER = '中文自然表达、去 AI 腔；术语、数字、命令与链接以仓库现状为准，不确定处标注待核实；只改分配的文档与文案文件';
+type BilingualText = Record<PromptLang, string>;
+
+interface RoleTextEntry {
+  name: BilingualText;
+  match: BilingualText;
+  notes: BilingualText;
+  legacyNames?: string[];
+  legacyMatches?: string[];
+  legacyNotes?: string[];
+}
+
+const ROLE_TEXTS: Record<string, RoleTextEntry> = {
+  'main-daily': {
+    name: { zh: '全栈日常主力与实机验收', en: 'Full-stack daily lead & live check' },
+    match: {
+      zh: '日常开发、需求拆解、界面交互、跨模块合流与最终实机验收',
+      en: 'Routine features, requirement breakdown, UI/UX, cross-module integration, and final live check',
+    },
+    notes: {
+      zh: '把关需求拆解、合流验证与最终实机验收',
+      en: 'Own requirement breakdown, integration checks, and final live verification',
+    },
+    legacyNotes: ['按任务性质判断归属并保持最小改动；合流时自查常规改动，按风险选择测试并负责最终收口'],
+  },
+  'main-orchestrate': {
+    name: { zh: '契约编排、合流与实机验收', en: 'Contract orchestration, integration & live check' },
+    match: {
+      zh: '需求拆解、接口契约与文件边界划分、任务分发、合流后跨模块验证、界面交互与最终实机验收',
+      en: 'Requirement breakdown, interface contracts, file boundaries, dispatch, post-merge checks, UI, and final live check',
+    },
+    notes: {
+      zh: '分发前写清允许修改的文件与局部验收命令；合流后统一执行跨模块验证',
+      en: 'Specify allowed files and local check commands before dispatch; run cross-module checks after merging',
+    },
+    legacyNotes: ['分发前为每条线写清允许修改的文件与局部验收命令；合流后统一执行跨模块验证'],
+  },
+  'main-lite': {
+    name: { zh: '决策、视觉定调与实机验收', en: 'Decisions, visual direction & live check' },
+    match: {
+      zh: '需求拆解、架构与接口契约拍板、核心视觉定调、一两行的顺手小改与最终实机验收',
+      en: 'Requirement breakdown, architecture/interface sign-off, visual direction, tiny 1-2 line tweaks, and final live check',
+    },
+    notes: {
+      zh: '聚焦决策、视觉定调与验收，阅读与实现按矩阵分发给外部引擎',
+      en: 'Focus on decisions, visuals, and acceptance; route reading and implementation by matrix',
+    },
+    legacyNotes: ['主控上下文集中在决策与验收，阅读与实现按矩阵分发给对应规则'],
+  },
+  'hard-fix': {
+    name: { zh: '疑难攻坚与深层根因', en: 'Hard fixes & deep root-cause debugging' },
+    match: {
+      zh: '跨模块疑难 Bug、并发竞态、复杂状态机与深层根因定位修复，以及主控两轮未解决的问题',
+      en: 'Cross-module bugs, concurrency races, complex state machines, deep root-cause fixes, and issues unresolved after 2 local attempts',
+    },
+    notes: {
+      zh: '派单附契约边界与局部验收命令；一步完成定位修复并汇报根因、改动与残留风险',
+      en: 'Include contract boundaries and local check commands; locate and fix end-to-end, reporting root cause, changes, and residual risks',
+    },
+    legacyMatches: ['疑难根因与复杂核心逻辑，以及实现规则两轮未闭环的问题'],
+    legacyNotes: [
+      '先写清契约边界与局部验收命令；一次完成定位、修复与验证，不中途反问；修 Bug 或改核心逻辑时补一条最小 Red→Green 行为用例，保持现有断言强度；结论须写明根因、改动与未验证风险',
+      '先写清契约边界与局部验收命令；只做小而精确的改动（输出上限约 31K），需要大段新写时输出补丁方案交由主控或实现规则落地；修 Bug 时补一条最小 Red→Green 行为用例；只读诊断时可单次升到 max',
+    ],
+  },
+  'core-build': {
+    name: { zh: '核心逻辑与跨模块重构', en: 'Core logic & cross-module refactoring' },
+    match: {
+      zh: '复杂核心逻辑、跨模块重构与疑难定位',
+      en: 'Complex core logic, cross-module refactoring, and deep debugging',
+    },
+    notes: {
+      zh: '派单附契约边界与局部验收命令；一步完成定位重构并汇报根因、改动与残留风险',
+      en: 'Include contract boundaries and local check commands; complete end-to-end, reporting root cause, changes, and residual risks',
+    },
+    legacyNotes: [
+      '先写清契约边界与局部验收命令；一次完成定位、修复与验证，不中途反问；修 Bug 或改核心逻辑时补一条最小 Red→Green 行为用例，保持现有断言强度；结论须写明根因、改动与未验证风险',
+      '先写清契约边界与局部验收命令；只做小而精确的改动（输出上限约 31K），需要大段新写时输出补丁方案交由主控或实现规则落地；修 Bug 时补一条最小 Red→Green 行为用例；只读诊断时可单次升到 max',
+    ],
+  },
+  'impl-dsh': {
+    name: { zh: '常规功能并行实现', en: 'Parallel routine implementation' },
+    match: {
+      zh: '契约明确的常规前后端功能、批量改造与脚本工具',
+      en: 'Well-scoped frontend/backend features, batch edits, and scripts/tooling',
+    },
+    notes: {
+      zh: '仅修改分配文件并跑通局部检查，完成后交审查规则复核',
+      en: 'Edit only assigned files, run local checks, and hand off for review',
+    },
+    legacyNames: ['常规功能实现'],
+    legacyMatches: ['常规前后端功能、批量改造与脚本工具'],
+    legacyNotes: [
+      '只修改分配的文件并保持最小改动；运行指定的局部检查命令；修 Bug 时补一条最小 Red→Green 行为用例，保持现有断言强度；完成后交审查规则复核',
+      '只修改分配的文件并保持最小改动；运行指定的局部检查命令；修 Bug 时补一条最小 Red→Green 行为用例，保持现有断言强度',
+    ],
+  },
+  'longform-dsh': {
+    name: { zh: '大段新代码与模块 0→1', en: 'Large new code & 0-to-1 modules' },
+    match: {
+      zh: '单轮大段新代码、组件或模块 0→1、结合截图修复',
+      en: 'Substantial new code, 0-to-1 components/modules, and screenshot-guided fixes',
+    },
+    notes: {
+      zh: '仅修改分配文件并跑通局部检查，完成后交审查规则复核',
+      en: 'Edit only assigned files, run local checks, and hand off for review',
+    },
+    legacyMatches: ['大段新代码、模块 0→1、结合截图修复'],
+    legacyNotes: [
+      '只修改分配的文件并保持最小改动；运行指定的局部检查命令；修 Bug 时补一条最小 Red→Green 行为用例，保持现有断言强度；完成后交审查规则复核',
+      '只修改分配的文件并保持最小改动；运行指定的局部检查命令；修 Bug 时补一条最小 Red→Green 行为用例，保持现有断言强度',
+    ],
+  },
+  'code-review': {
+    name: { zh: '关键改动终审与深度审计', en: 'Critical diff review & deep audit' },
+    match: {
+      zh: '核心或高风险 Diff 终审、全仓/模块深度代码审计、并发与安全隐患排查',
+      en: 'Final review of core/high-risk diffs, module-wide audits, and concurrency/security checks',
+    },
+    notes: {
+      zh: '只读审查：仅报 P0/P1 阻断问题、并发/安全隐患与缺失关键回归验证，每条附文件行号与触发条件',
+      en: 'Read-only review: report only P0/P1 blockers, concurrency/security risks, and missing regression checks with file/line and trigger',
+    },
+    legacyMatches: ['关键改动终审与全仓审计'],
+    legacyNotes: [
+      '只读审查：只报告 P0/P1 阻断问题、并发安全问题与缺失的关键回归验证；每条须附文件行号、触发条件与影响，不确定的标注待验证；被审代码由 minimax-m4 编写时改派 kimi-k3.1-pro 审查',
+    ],
+  },
+  'code-review-balanced': {
+    name: { zh: '并行产出与核心改动审查', en: 'Parallel output & core diff review' },
+    match: {
+      zh: '所有并行产出与核心改动的独立审查',
+      en: 'Independent review of all parallel worker outputs and core changes',
+    },
+    notes: {
+      zh: '只读审查：核对文件边界、需求遗漏、并发/状态风险与测试有效性；仅报 P0/P1 阻断问题并附行号与影响',
+      en: 'Read-only review: verify file scope, missing requirements, state/concurrency risks, and test validity; report only P0/P1 blockers with line numbers and impact',
+    },
+    legacyMatches: ['所有并行产出与核心改动的异构审查'],
+    legacyNotes: [
+      '只读审查：重点核对是否越出分配文件、需求遗漏、状态与并发问题及测试有效性；只报告 P0/P1 阻断问题；每条须附文件行号与影响；被审代码由 minimax-m4 编写时改派 kimi-k3.1-pro 审查',
+    ],
+  },
+  'docs-dsh': {
+    name: { zh: '中文文档与文案', en: 'Documentation & copywriting' },
+    match: {
+      zh: 'README、CHANGELOG、发布说明、界面文案与 i18n 中文词条的撰写与润色',
+      en: 'Authoring and polishing README, CHANGELOG, release notes, UI copy, and i18n strings',
+    },
+    notes: {
+      zh: '只改分配的文档与文案文件；自然表达、去 AI 腔，术语、数字、命令与链接以仓库现状为准',
+      en: 'Edit only assigned doc/copy files; keep prose natural and verify terms, numbers, commands, and links against the repo',
+    },
+    legacyNotes: ['中文自然表达、去 AI 腔；术语、数字、命令与链接以仓库现状为准，不确定处标注待核实；只改分配的文档与文案文件'],
+  },
+  'research-dsh': {
+    name: { zh: '大仓只读调研', en: 'Read-only codebase research' },
+    match: {
+      zh: '跨模块只读扫库、调用链追踪与长日志梳理',
+      en: 'Cross-module repo scanning, call-chain tracing, and long log analysis',
+    },
+    notes: {
+      zh: '只读调研：只返回带文件路径与行号的结构化结论，未实际读取的内容不推测',
+      en: 'Read-only: return structured findings with file paths and line numbers only; never guess unread code',
+    },
+    legacyMatches: ['大仓只读扫库、依赖梳理与日志整理', '大仓扫库、调用链与长日志'],
+    legacyNotes: ['只读：只返回带文件路径与行号的结构化结论，未实际读到的内容不推测，保护主控上下文'],
+  },
+};
+
+function resolveRoleTextKey(rule: ResponsibilityRule): string | undefined {
+  if (rule.id === 'code-review' || rule.id === 'code-review-m4') {
+    const balanced = ROLE_TEXTS['code-review-balanced'];
+    const candidates = [balanced.name.zh, balanced.name.en, ...(balanced.legacyNames || [])];
+    if (candidates.includes(rule.name)) return 'code-review-balanced';
+    return 'code-review';
+  }
+  if (rule.id === 'hard-fix-kimi') return 'hard-fix';
+  if (rule.id === 'core-build-kimi') return 'core-build';
+  return Object.hasOwn(ROLE_TEXTS, rule.id) ? rule.id : undefined;
+}
+
+function matchEntryField(value: string, text: BilingualText, legacy: string[] | undefined, targetLang: PromptLang): string {
+  const trimmed = value.trim();
+  if (!trimmed) return trimmed;
+  if (trimmed === text.zh || trimmed === text.en || (legacy && legacy.includes(trimmed))) {
+    return text[targetLang];
+  }
+  return value;
+}
+
+export function localizeBuiltinRuleText(
+  rule: ResponsibilityRule,
+  lang: PromptLang = 'zh',
+): Pick<ResponsibilityRule, 'name' | 'match_description' | 'notes'> {
+  const key = resolveRoleTextKey(rule);
+  if (!key) {
+    return { name: rule.name, match_description: rule.match_description, notes: rule.notes };
+  }
+  const entry = ROLE_TEXTS[key];
+  return {
+    name: matchEntryField(rule.name, entry.name, entry.legacyNames, lang),
+    match_description: matchEntryField(rule.match_description, entry.match, entry.legacyMatches, lang),
+    notes: matchEntryField(rule.notes, entry.notes, entry.legacyNotes, lang),
+  };
+}
 
 type PresetId = Exclude<ResponsibilityPreset, 'custom'>;
 
@@ -98,7 +317,7 @@ export function canonicalPresetId(id: string): typeof BUILTIN_PRESET_IDS[number]
   }
 }
 
-function makePresetRules(preset: PresetId, pool?: AvailableModelPool): ResponsibilityRule[] {
+function makePresetRules(preset: PresetId, pool?: AvailableModelPool, lang: PromptLang = 'zh'): ResponsibilityRule[] {
   const routes = {
     main: { owner: 'antigravity', backend: '', gateway_id: '', model: '' },
     astra: { owner: 'subagent', backend: 'codex', ...pickModelFromPool('codex', ['gpt-6.2-astra', 'astra'], pool) },
@@ -110,72 +329,81 @@ function makePresetRules(preset: PresetId, pool?: AvailableModelPool): Responsib
   } as const;
 
   function rule(
-    priority: number, id: string, name: string, match_description: string, route: keyof typeof routes,
-    reasoning_effort: ReasoningEffort, notes: string, sandbox: SandboxMode = 'workspace-write',
+    priority: number, id: string, textKey: keyof typeof ROLE_TEXTS, route: keyof typeof routes,
+    reasoning_effort: ReasoningEffort, sandbox: SandboxMode = 'workspace-write',
   ): ResponsibilityRule {
-    return { priority, id, name, match_description, ...routes[route], reasoning_effort, notes, sandbox,
-      enabled: true, path_globs: [], strict_guard: false };
+    const entry = ROLE_TEXTS[textKey];
+    return {
+      priority,
+      id,
+      name: entry.name[lang],
+      match_description: entry.match[lang],
+      ...routes[route],
+      reasoning_effort,
+      notes: entry.notes[lang],
+      sandbox,
+      enabled: true,
+      path_globs: [],
+      strict_guard: false,
+    };
   }
 
-  function hardPair(priority: number, id: string, name: string, match: string, effort: ReasoningEffort): ResponsibilityRule[] {
+  function hardPair(priority: number, id: 'hard-fix' | 'core-build', effort: ReasoningEffort): ResponsibilityRule[] {
     return [
-      { ...rule(priority, id, name, match, 'astra', effort, CODEX_FIX), exclusive_group: 'hard' },
-      { ...rule(priority + 1, id + '-kimi', name, match, 'kimi', 'high', KIMI_FIX), exclusive_group: 'hard' },
+      { ...rule(priority, id, id, 'astra', effort), exclusive_group: 'hard' },
+      { ...rule(priority + 1, `${id}-kimi`, id, 'kimi', 'high'), exclusive_group: 'hard' },
     ];
   }
 
-  function reviewPair(priority: number, name: string, match: string, notes = REVIEW): ResponsibilityRule[] {
+  function reviewPair(priority: number, textKey: 'code-review' | 'code-review-balanced'): ResponsibilityRule[] {
     return [
-      { ...rule(priority, 'code-review', name, match, 'sol', 'max', notes, 'read-only'), exclusive_group: 'review' },
-      { ...rule(priority + 1, 'code-review-m4', name, match, 'm4', 'max', notes, 'read-only'), exclusive_group: 'review' },
+      { ...rule(priority, 'code-review', textKey, 'sol', 'max', 'read-only'), exclusive_group: 'review' },
+      { ...rule(priority + 1, 'code-review-m4', textKey, 'm4', 'max', 'read-only'), exclusive_group: 'review' },
     ];
   }
 
   switch (canonicalPresetId(preset)) {
     case 'balanced':
       return [
-        rule(10, 'main-orchestrate', '契约编排、合流与实机验收', '需求拆解、接口契约与文件边界划分、任务分发、合流后跨模块验证、界面交互与最终实机验收',
-          'main', '', '分发前为每条线写清允许修改的文件与局部验收命令；合流后统一执行跨模块验证'),
-        ...hardPair(20, 'core-build', '核心逻辑与跨模块重构', '复杂核心逻辑、跨模块重构与疑难定位', 'high'),
-        rule(30, 'impl-dsh', '常规功能并行实现', '契约明确的常规前后端功能、批量改造与脚本工具', 'flash', 'max', IMPL + '；完成后交审查规则复核'),
-        rule(35, 'longform-dsh', '大段新代码与模块 0→1', '单轮大段新代码、组件或模块 0→1、结合截图修复', 'm4', 'xhigh', IMPL + '；完成后交审查规则复核'),
-        ...reviewPair(40, '并行产出与核心改动审查', '所有并行产出与核心改动的异构审查',
-          '只读审查：重点核对是否越出分配文件、需求遗漏、状态与并发问题及测试有效性；只报告 P0/P1 阻断问题；每条须附文件行号与影响；被审代码由 minimax-m4 编写时改派 kimi-k3.1-pro 审查'),
-        rule(45, 'docs-dsh', '中文文档与文案', 'README、CHANGELOG、发布说明、界面文案与 i18n 中文词条的撰写与润色', 'writer', 'high', WRITER),
-        rule(50, 'research-dsh', '大仓只读调研', '大仓只读扫库、依赖梳理与日志整理', 'flash', 'max', RESEARCH, 'read-only'),
+        rule(10, 'main-orchestrate', 'main-orchestrate', 'main', ''),
+        ...hardPair(20, 'core-build', 'high'),
+        rule(30, 'impl-dsh', 'impl-dsh', 'flash', 'max'),
+        rule(35, 'longform-dsh', 'longform-dsh', 'm4', 'xhigh'),
+        ...reviewPair(40, 'code-review-balanced'),
+        rule(45, 'docs-dsh', 'docs-dsh', 'writer', 'high'),
+        rule(50, 'research-dsh', 'research-dsh', 'flash', 'max', 'read-only'),
       ];
     case 'budget':
       return [
-        rule(10, 'main-lite', '决策、视觉定调与实机验收', '需求拆解、架构与接口契约拍板、核心视觉定调、一两行的顺手小改与最终实机验收',
-          'main', '', '主控上下文集中在决策与验收，阅读与实现按矩阵分发给对应规则'),
-        rule(20, 'impl-dsh', '常规功能实现', '常规前后端功能、批量改造与脚本工具', 'flash', 'max', IMPL),
-        rule(25, 'longform-dsh', '大段新代码与模块 0→1', '大段新代码、模块 0→1、结合截图修复', 'm4', 'xhigh', IMPL),
-        ...hardPair(30, 'hard-fix', '疑难攻坚与深层根因', '疑难根因与复杂核心逻辑，以及实现规则两轮未闭环的问题', 'max'),
-        ...reviewPair(40, '关键改动终审与深度审计', '关键改动终审与全仓审计'),
-        rule(45, 'docs-dsh', '中文文档与文案', 'README、CHANGELOG、发布说明、界面文案与 i18n 中文词条的撰写与润色', 'writer', 'high', WRITER),
-        rule(50, 'research-dsh', '大仓只读调研', '大仓扫库、调用链与长日志', 'flash', 'max', RESEARCH, 'read-only'),
+        rule(10, 'main-lite', 'main-lite', 'main', ''),
+        rule(20, 'impl-dsh', 'impl-dsh', 'flash', 'max'),
+        rule(25, 'longform-dsh', 'longform-dsh', 'm4', 'xhigh'),
+        ...hardPair(30, 'hard-fix', 'max'),
+        ...reviewPair(40, 'code-review'),
+        rule(45, 'docs-dsh', 'docs-dsh', 'writer', 'high'),
+        rule(50, 'research-dsh', 'research-dsh', 'flash', 'max', 'read-only'),
       ];
     default:
       return [
-        rule(10, 'main-daily', '全栈日常主力与实机验收', '日常开发、需求拆解、界面交互、跨模块合流与最终实机验收',
-          'main', '', '按任务性质判断归属并保持最小改动；合流时自查常规改动，按风险选择测试并负责最终收口'),
-        ...hardPair(20, 'hard-fix', '疑难攻坚与深层根因', '跨模块疑难 Bug、并发竞态、复杂状态机与深层根因定位修复，以及主控两轮未解决的问题', 'max'),
-        ...reviewPair(30, '关键改动终审与深度审计', '核心或高风险 Diff 终审、全仓/模块深度代码审计、并发与安全隐患排查'),
-        rule(40, 'research-dsh', '大仓只读调研', '跨模块只读扫库、调用链追踪与长日志梳理', 'flash', 'max', RESEARCH, 'read-only'),
+        rule(10, 'main-daily', 'main-daily', 'main', ''),
+        ...hardPair(20, 'hard-fix', 'max'),
+        ...reviewPair(30, 'code-review'),
+        rule(40, 'research-dsh', 'research-dsh', 'flash', 'max', 'read-only'),
       ];
   }
 }
 
-export function buildBuiltinPresetsMap(pool?: AvailableModelPool): Record<typeof BUILTIN_PRESET_IDS[number], ResponsibilityRule[]> {
+export function buildBuiltinPresetsMap(pool?: AvailableModelPool, lang: PromptLang = 'zh'): Record<typeof BUILTIN_PRESET_IDS[number], ResponsibilityRule[]> {
   return Object.fromEntries(BUILTIN_PRESET_IDS.map(id => [
-    id, makePresetRules(id, pool).map(normalizeResponsibilityRule),
+    id, makePresetRules(id, pool, lang).map(normalizeResponsibilityRule),
   ])) as Record<typeof BUILTIN_PRESET_IDS[number], ResponsibilityRule[]>;
 }
 
 export function buildPresetConfig(
   preset: Exclude<ResponsibilityPreset, 'custom'> = 'flagship',
-  overrides?: Partial<Pick<ResponsibilityConfig, 'usage_priority' | 'default_delegation_model' | 'default_wait_mode' | 'fallback_owner'>>,
+  overrides?: Partial<Pick<ResponsibilityConfig, 'usage_priority' | 'default_delegation_model' | 'default_wait_mode' | 'fallback_owner' | 'execution_baseline'>>,
   pool?: AvailableModelPool,
+  lang: PromptLang = 'zh',
 ): ResponsibilityConfig {
   const storedPreset = canonicalPresetId(preset) ?? 'flagship';
   const usagePriority = overrides?.usage_priority && ALLOWED_USAGE_PRIORITIES.has(overrides.usage_priority)
@@ -186,10 +414,13 @@ export function buildPresetConfig(
     preset: storedPreset,
     auto_substitute: true,
     usage_priority: usagePriority,
+    execution_baseline: overrides?.execution_baseline
+      ? normalizeExecutionBaseline(overrides.execution_baseline)
+      : { ...DEFAULT_EXECUTION_BASELINE },
     default_delegation_model: overrides?.default_delegation_model || 'flash_lite',
     default_wait_mode: overrides?.default_wait_mode || 'native_wait',
     fallback_owner: overrides?.fallback_owner || (storedPreset === 'budget' ? 'subagent' : 'antigravity'),
-    rules: makePresetRules(storedPreset, pool),
+    rules: makePresetRules(storedPreset, pool, lang),
     updated_at: new Date().toISOString(),
   };
 }
@@ -246,6 +477,7 @@ export function normalizeResponsibilityRule(raw: unknown, index = 0): Responsibi
     throw new Error(`Rule "${id}" has invalid approval_policy`);
   }
   if (r.browser !== undefined && typeof r.browser !== 'boolean') throw new Error(`Rule "${id}" has invalid browser setting`);
+  if (r.subagent !== undefined && typeof r.subagent !== 'boolean') throw new Error(`Rule "${id}" has invalid subagent setting`);
   const priority = Number.isFinite(rawPriority) ? Math.round(rawPriority) : (index + 1) * 10;
 
   return {
@@ -264,6 +496,7 @@ export function normalizeResponsibilityRule(raw: unknown, index = 0): Responsibi
     reasoning_effort: effortRaw as ReasoningEffort,
     strict_guard: owner === 'subagent' ? Boolean(r.strict_guard) : false,
     ...(r.browser !== undefined ? { browser: r.browser } : {}),
+    ...(r.subagent !== undefined ? { subagent: r.subagent } : {}),
     ...(approvalPolicy !== undefined ? { approval_policy: approvalPolicy } : {}),
     notes: String(r.notes || '').trim(),
   };
@@ -351,6 +584,66 @@ function normalizeCustomTemplates(raw: unknown, strict = false): CustomResponsib
   return out;
 }
 
+export function containsManagedMarkers(text: string): boolean {
+  return text.includes(RESPONSIBILITIES_START_MARKER) || text.includes(RESPONSIBILITIES_END_MARKER);
+}
+
+export function stripManagedMarkers(text: string): string {
+  return text
+    .replaceAll(RESPONSIBILITIES_START_MARKER, '')
+    .replaceAll(RESPONSIBILITIES_END_MARKER, '')
+    .trim();
+}
+
+export function normalizeExecutionBaseline(raw: unknown, strict = false): ExecutionBaselineConfig {
+  if (raw === undefined || raw === null) {
+    return { ...DEFAULT_EXECUTION_BASELINE };
+  }
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    if (strict) throw new Error('execution_baseline must be an object');
+    return { ...DEFAULT_EXECUTION_BASELINE };
+  }
+  const r = raw as Record<string, unknown>;
+  if (strict && r.enabled !== undefined && typeof r.enabled !== 'boolean') {
+    throw new Error('execution_baseline.enabled must be a boolean');
+  }
+  const enabled = r.enabled === undefined ? true : Boolean(r.enabled);
+  const presetRaw = String(r.preset ?? 'lean').trim().toLowerCase();
+  if (strict && r.preset !== undefined && !ALLOWED_BASELINE_PRESETS.has(presetRaw)) {
+    throw new Error(`Unsupported execution_baseline.preset: ${String(r.preset)}`);
+  }
+  const preset: ExecutionBaselinePreset = ALLOWED_BASELINE_PRESETS.has(presetRaw)
+    ? (presetRaw as ExecutionBaselinePreset)
+    : 'lean';
+  if (strict && r.custom_text !== undefined && typeof r.custom_text !== 'string') {
+    throw new Error('execution_baseline.custom_text must be a string');
+  }
+  const customRaw = typeof r.custom_text === 'string' ? r.custom_text.trim() : '';
+  if (strict && containsManagedMarkers(customRaw)) {
+    throw new Error('Custom execution baseline cannot contain managed responsibility markers');
+  }
+  if (strict && customRaw.length > 2000) {
+    throw new Error('execution_baseline.custom_text cannot exceed 2000 characters');
+  }
+  const custom_text = stripManagedMarkers(customRaw).slice(0, 2000);
+  if (strict && preset === 'custom' && enabled && !custom_text) {
+    throw new Error('Custom execution baseline text cannot be empty when enabled');
+  }
+  return {
+    enabled,
+    preset,
+    ...(custom_text ? { custom_text } : {}),
+  };
+}
+
+export function resolveExecutionBaselineText(config: ResponsibilityConfig, lang: PromptLang = 'zh'): string {
+  const baseline = normalizeExecutionBaseline(config.execution_baseline);
+  if (!baseline.enabled) return '';
+  if (baseline.preset === 'custom') return stripManagedMarkers(baseline.custom_text || '');
+  const preset = baseline.preset === 'risk_tested' ? 'risk_tested' : 'lean';
+  return BUILTIN_EXECUTION_BASELINES[preset][lang];
+}
+
 export function validateResponsibilityConfig(
   raw: unknown,
   options: { strict?: boolean } = {},
@@ -390,6 +683,8 @@ export function validateResponsibilityConfig(
     ? rawActiveId
     : '';
 
+  const execution_baseline = normalizeExecutionBaseline(c.execution_baseline, Boolean(options.strict));
+
   if (options.strict && !hasEnabledRuleForPriority(rules, 'antigravity')) {
     throw new Error('主助手分组必须保留至少一条已启用场景，无法清空。');
   }
@@ -401,6 +696,7 @@ export function validateResponsibilityConfig(
     ...(active_template_id ? { active_template_id } : {}),
     ...(custom_templates.length > 0 ? { custom_templates } : {}),
     usage_priority,
+    execution_baseline,
     default_delegation_model,
     default_wait_mode,
     fallback_owner,
@@ -489,8 +785,21 @@ export function resolveEffectiveRules(config: ResponsibilityConfig, opts: RuleEn
   return { rules, substituted, rerouted, prioritySelected };
 }
 
-export function compileAgentsRoutingBlock(config: ResponsibilityConfig, opts?: { codexAvailable?: boolean; dshAvailable?: boolean; quotaGuard?: QuotaGuard | null } | string): string {
+export interface CompileRoutingBlockOptions {
+  codexAvailable?: boolean;
+  dshAvailable?: boolean;
+  quotaGuard?: QuotaGuard | null;
+  lang?: PromptLang;
+  mode?: 'full' | 'delta';
+}
+
+export function compileAgentsRoutingBlock(
+  config: ResponsibilityConfig,
+  opts?: CompileRoutingBlockOptions | string,
+): string {
   const options = typeof opts === 'object' ? opts : undefined;
+  const lang: PromptLang = options?.lang === 'en' ? 'en' : 'zh';
+  const mode: 'full' | 'delta' = options?.mode === 'delta' ? 'delta' : 'full';
   const availability = { codexAvailable: options?.codexAvailable ?? true, dshAvailable: options?.dshAvailable ?? true };
   const { rules, substituted } = resolveEffectiveRules(config, availability);
   const activeRules = rules
@@ -498,66 +807,140 @@ export function compileAgentsRoutingBlock(config: ResponsibilityConfig, opts?: {
     .sort((a, b) => a.priority - b.priority);
 
   const usagePriority = resolveUsagePriority(config.usage_priority, availability);
-  const baselineCallout = '> **Execution Baseline**: Route by task nature (never rigid paths) · minimal edits (avoid unsolicited refactors or extra abstraction layers) · **risk-targeted tests only**: skip unit tests for pure UI/config/docs (close with typecheck, build, and live smoke); add 1 minimal Red->Green behavior test for non-obvious bugs or core/state/concurrency changes; avoid over-mocking, testing internals, or relaxing existing assertions; fail fast via `typecheck/lint -> affected tests -> build` with concise output (`--only-failures`); run narrow checks in inner loop, full fast suite once at handoff or shared-core changes, and avoid slow E2E/live paid API tests unless requested; parallel workers run only assigned local checks while the main assistant runs cross-module/full and live verification after merging; report unrelated pre-existing failures without out-of-scope edits · pause and report root cause plus options after 2 blocked/rework rounds.';
-  const priorityCallout = usagePriority === 'antigravity'
-    ? '> **Usage Priority Override: Antigravity Main Assistant**. Prioritize handling tasks directly in the Antigravity main assistant without restricting by task type; honor explicit `backend`/gateway/model requests.'
-    : usagePriority === 'codex' || usagePriority === 'dsh'
-      ? `> **Usage Priority Override: ${usagePriority === 'codex' ? 'Codex' : 'DSH'}**. Prefer routing tasks via \`delegate_start\` with \`backend="${usagePriority}"\` (using \`sandbox="read-only"\` for read-only tasks) across routine \`antigravity\` rules as well, without hardcoding UI vs. backend task splits. Explicit \`backend="${usagePriority === 'codex' ? 'dsh' : 'codex'}"\`/gateway/model calls remain honored.`
-      : '';
-  const fallbackLabel = config.fallback_owner === 'subagent' ? 'concurrent engine subagent' : 'Antigravity main assistant';
-  const dispatchPolicy = usagePriority === 'antigravity'
-    ? 'Handle routine work directly in the Antigravity Main Assistant and leave unmatched tasks on Antigravity main assistant. Use external `delegate_start` when the user explicitly specifies an engine/gateway/model or for a non-routine handoff (uppercase `PROMPT`, absolute `cd`, `responsibility_id`).'
-    : `Honor explicit \`backend\` and role assignments. Tasks matching an external-engine role MUST be dispatched via \`delegate_start\` (uppercase \`PROMPT\`, absolute \`cd\`, \`responsibility_id\`)—never silently edited locally in the main assistant; leave unmatched tasks on ${fallbackLabel}.`;
-  const dispatchCallout = `> **Dispatch Contract**: ${dispatchPolicy} Write concise English \`PROMPT\`s using precise engineering terms (\`concurrency race\`, \`state consistency\`, \`resource lifecycle\`, \`error handling\`; append \`Reply in Chinese.\` for Chinese chats). Run each returned \`wait_command\` once in host background shell—once \`task_id\` is returned, wait for the exit notification and avoid polling (\`schedule\`, \`manage_task\`, duplicate waits, or heartbeats; use \`delegate_wait\` only with no shell and no active waiter). Read \`final_output_path\` or \`cli.mjs result <run_id>\` on demand for full output, reuse \`SESSION_ID\` for follow-ups, and use a relay subagent only if host constraints require it (returning solely \`run_id\`, \`SESSION_ID\`, \`final_output_path\`). On an upstream policy decline for a benign local task, clarify technical scope and narrow target files (at most 2 attempts); pause and report if still declined (read-only audits may fall back locally). On any non-retryable or blocking MCP/engine failure (such as \`stale_mcp\`, quota exhaustion, auth/config errors, or unavailable backend), STOP immediately and report the blocker to the user—NEVER silently fall back to local edits in the main assistant without explicit user approval.`;
-  const hasAnyGlobs = activeRules.some((r) => r.path_globs.length > 0);
-  const guardResetText = options?.quotaGuard && new Date(options.quotaGuard.resets_at).toLocaleString();
-  const lines = [
-    baselineCallout,
-    ...(!availability.codexAvailable && hasEnabledRuleForPriority(config.rules, 'codex')
-      ? ['', `> **Codex 暂不可用**（${guardResetText ? `预计 ${guardResetText} 重置` : '引擎已停用'}）。标记为 ↪ 的路由是用户预先授权的降级替补，按矩阵正常派发；未配置可用替补的 Codex 规则暂停派发并向用户报告。`] : []),
-    ...(!availability.dshAvailable && hasEnabledRuleForPriority(config.rules, 'dsh')
-      ? ['', '> **DSH 暂不可用**（引擎已停用）。标记为 ↪ 的路由是用户预先授权的降级替补，按矩阵正常派发；未配置可用替补的 DSH 规则暂停派发并向用户报告。'] : []),
-    ...(priorityCallout ? ['', priorityCallout] : []),
-    '',
-    dispatchCallout,
-    '',
-    hasAnyGlobs
-      ? '| ID | 职责与判断标准 | 路径范围 | 归属 / 引擎（模型 · 思考） | 权限 |'
-      : '| ID | 职责与判断标准 | 归属 / 引擎（模型 · 思考） | 权限 |',
-    hasAnyGlobs
-      ? '| :--- | :--- | :--- | :--- | :--- |'
-      : '| :--- | :--- | :--- | :--- |',
+  const hasEnabledExternal = activeRules.some((r) => r.owner === 'subagent');
+  const hasStrictGuard = activeRules.some((r) => r.owner === 'subagent' && r.strict_guard && r.path_globs.length > 0);
+  const availableEngines = [
+    ...(availability.codexAvailable ? ['`codex`'] : []),
+    ...(availability.dshAvailable ? ['`dsh`'] : []),
   ];
+  const fallbackZh = config.fallback_owner === 'subagent' ? '并发子代理' : 'Antigravity 主控';
+  const fallbackEn = config.fallback_owner === 'subagent' ? 'concurrent engine subagent' : 'Antigravity main assistant';
+  const guardResetText = options?.quotaGuard && new Date(options.quotaGuard.resets_at).toLocaleString();
+
+  const lines: string[] = [];
+  if (!availability.codexAvailable && hasEnabledRuleForPriority(config.rules, 'codex')) {
+    lines.push(lang === 'en'
+      ? `> **Codex unavailable** (${guardResetText ? `resets ~${guardResetText}` : 'engine disabled'}). Routes marked ↪ are authorized fallbacks and dispatch normally; pause and report Codex rules with no available fallback.`
+      : `> **Codex 暂不可用**（${guardResetText ? `预计 ${guardResetText} 重置` : '引擎已停用'}）。标记为 ↪ 的路由为授权替补，按矩阵正常派发；无可用替补的 Codex 规则暂停派发并向用户报告。`);
+  }
+  if (!availability.dshAvailable && hasEnabledRuleForPriority(config.rules, 'dsh')) {
+    lines.push(lang === 'en'
+      ? '> **DSH unavailable** (engine disabled). Routes marked ↪ are authorized fallbacks and dispatch normally; pause and report DSH rules with no available fallback.'
+      : '> **DSH 暂不可用**（引擎已停用）。标记为 ↪ 的路由为授权替补，按矩阵正常派发；无可用替补的 DSH 规则暂停派发并向用户报告。');
+  }
+
+  let modeLine = '';
+  if (usagePriority === 'antigravity') {
+    modeLine = lang === 'en'
+      ? 'Active mode: **Main Assistant First**. Handle routine work directly in the Antigravity main assistant; load the `agy-hub` skill and dispatch via `delegate_start` only when the user explicitly specifies an engine, gateway, or model.'
+      : '当前模式：**全力主助手（Antigravity 主控）**。常规任务优先由主控直接处理；仅当用户显式指定引擎、网关或模型时，加载 `agy-hub` skill 并通过 `delegate_start` 派发。';
+  } else if (usagePriority === 'codex' || usagePriority === 'dsh') {
+    const engineLabel = usagePriority === 'codex' ? 'Codex' : 'DSH';
+    const otherBackend = usagePriority === 'codex' ? 'dsh' : 'codex';
+    modeLine = lang === 'en'
+      ? `Active mode: **${engineLabel} Priority** (\`usage_priority: ${usagePriority}\`). Also route routine tasks via \`delegate_start\` with \`backend="${usagePriority}"\` (\`sandbox="read-only"\` for read-only work); explicit \`backend="${otherBackend}"\`/gateway/model calls remain honored; unmatched tasks stay on ${fallbackEn}.`
+      : `当前模式：**优先消耗 ${engineLabel}**（\`usage_priority: ${usagePriority}\`）。除显式指定 \`backend="${otherBackend}"\`/网关/模型外，常规主控规则也优先通过 \`delegate_start\` 派发 \`backend="${usagePriority}"\`（只读任务使用 \`sandbox="read-only"\`）；未命中规则归 ${fallbackZh}。`;
+  } else {
+    const enginesText = lang === 'en'
+      ? (availableEngines.length ? availableEngines.join(', ') : 'none available')
+      : (availableEngines.length ? availableEngines.join('、') : '无可用外部引擎');
+    modeLine = lang === 'en'
+      ? `Active mode: **By Responsibility Matrix** (unmatched tasks go to **${fallbackEn}**). Available engines: ${enginesText}.`
+      : `当前模式：**按分工矩阵路由**（未命中规则归 **${fallbackZh}**）。可用引擎：${enginesText}。`;
+  }
+  if (lines.length) lines.push('');
+  lines.push(modeLine);
+
+  const usesExternal = hasEnabledExternal || usagePriority === 'codex' || usagePriority === 'dsh';
+  const bullets: string[] = [];
+  if (usagePriority !== 'antigravity' && usesExternal) {
+    bullets.push(lang === 'en'
+      ? '- **Routing Rule**: When a task matches an external-engine rule, load the `agy-hub` skill and dispatch via `delegate_start` (uppercase `PROMPT`, absolute `cd`, `responsibility_id`)—never silently edit locally instead; honor explicit user `backend`/model overrides.'
+      : '- **路由铁律**：命中外部引擎规则时，先加载 `agy-hub` skill，再通过 `delegate_start`（必填大写 `PROMPT`、绝对路径 `cd` 与 `responsibility_id`）派发，禁止主控静默改写本地代码替代；用户显式指定引擎或模型时优先遵循。');
+  }
+  if (hasStrictGuard) {
+    bullets.push(lang === 'en'
+      ? '- **Path Guard**: Paths marked 🔒 are strictly guarded; dispatch edits through `delegate_start` instead of editing directly.'
+      : '- **路径门禁**：带 🔒 标记的路径受严格保护，主控不得直接修改，须通过 `delegate_start` 委派对应规则处理。');
+  }
+  if (mode === 'full') {
+    if (usesExternal || usagePriority === 'antigravity') {
+      bullets.push(lang === 'en'
+        ? '- **Failure Boundary**: On blocking errors (`stale_mcp`, quota exhaustion, auth/config failure, or unavailable backend), STOP and report to the user—never silently fall back to local edits without explicit approval (read-only inspection may fall back locally after 2 policy declines).'
+        : '- **故障边界**：遇 `stale_mcp`、额度耗尽、鉴权/配置错误或引擎不可用等阻断异常时，立即停止并向用户报告；未经明确同意不得回退主控本地修改（只读调研在连续两次策略拒答后可转由主控本地完成）。');
+    }
+    if (usagePriority !== 'antigravity' && usesExternal) {
+      bullets.push(lang === 'en'
+        ? '- **Workflow Integration**: In `/plan`, annotate external waves with `delegate_start`, `responsibility_id`, and local checks; in `/swarm` and `/teamwork`, pass isolated workspace/worktree paths as `cd` with `source="teamwork"`.'
+        : '- **工作流联动**：`/plan` 在外派阶段标明 `delegate_start`、`responsibility_id` 与局部验收命令；`/swarm` 与 `/teamwork` 为并行修改传入隔离工作区/worktree 绝对路径作为 `cd` 并标记 `source="teamwork"`。');
+    }
+    const baselineText = resolveExecutionBaselineText(config, lang);
+    if (baselineText) {
+      bullets.push(lang === 'en'
+        ? `- **Execution Baseline**: ${baselineText}`
+        : `- **执行基线**：${baselineText}`);
+    }
+  }
+  if (bullets.length) {
+    lines.push('', ...bullets);
+  }
+
+  const hasAnyGlobs = activeRules.some((r) => r.path_globs.length > 0);
+  lines.push('');
+  if (lang === 'en') {
+    lines.push(hasAnyGlobs
+      ? '| ID | Role & Match Criteria | Paths | Owner / Engine (Model · Effort) | Sandbox |'
+      : '| ID | Role & Match Criteria | Owner / Engine (Model · Effort) | Sandbox |');
+  } else {
+    lines.push(hasAnyGlobs
+      ? '| ID | 职责与判断标准 | 路径范围 | 归属 / 引擎（模型 · 思考） | 权限 |'
+      : '| ID | 职责与判断标准 | 归属 / 引擎（模型 · 思考） | 权限 |');
+  }
+  lines.push(hasAnyGlobs
+    ? '| :--- | :--- | :--- | :--- | :--- |'
+    : '| :--- | :--- | :--- | :--- |');
 
   const sanitizeCell = (s: string) => s.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ').trim();
 
   for (const r of activeRules) {
-    const nameCell = sanitizeCell(r.name);
-    const matchCell = sanitizeCell(r.match_description);
-    const notesPart = r.notes ? ` (${sanitizeCell(r.notes)})` : '';
+    const localized = localizeBuiltinRuleText(r, lang);
+    const nameCell = sanitizeCell(localized.name);
+    const matchCell = sanitizeCell(localized.match_description);
+    const notesPart = localized.notes ? ` (${sanitizeCell(localized.notes)})` : '';
     const fullDesc = matchCell && matchCell !== nameCell
       ? `${nameCell}: ${matchCell}${notesPart}`
       : `${nameCell || matchCell}${notesPart}`;
     let route: string;
     let execOpts: string;
     if (r.owner === 'antigravity') {
-      route = '**Antigravity 主控**';
+      route = lang === 'en' ? '**Antigravity Main**' : '**Antigravity 主控**';
       execOpts = '—';
     } else {
       const engPrefix = `**${r.backend || 'auto'}**${r.gateway_id ? ` @ \`${sanitizeCell(r.gateway_id)}\`` : ''}`;
       const modelText = sanitizeCell(r.model || '');
       const effortText = sanitizeCell(r.reasoning_effort || '');
-      const detail = modelText && effortText
-        ? `（\`${modelText}\` · \`${effortText}\`）`
-        : modelText
-          ? `（\`${modelText}\` · 思考跟随默认）`
-          : effortText
-            ? `（自动选模 · \`${effortText}\`）`
-            : '（自动选模 · 思考跟随默认）';
+      let detail: string;
+      if (lang === 'en') {
+        detail = modelText && effortText
+          ? ` (\`${modelText}\` · \`${effortText}\`)`
+          : modelText
+            ? ` (\`${modelText}\` · default effort)`
+            : effortText
+              ? ` (auto model · \`${effortText}\`)`
+              : ' (auto model · default effort)';
+      } else {
+        detail = modelText && effortText
+          ? `（\`${modelText}\` · \`${effortText}\`）`
+          : modelText
+            ? `（\`${modelText}\` · 思考跟随默认）`
+            : effortText
+              ? `（自动选模 · \`${effortText}\`）`
+              : '（自动选模 · 思考跟随默认）';
+      }
       route = `${engPrefix}${detail}`;
       execOpts = `\`${r.sandbox}\`${r.strict_guard ? ' 🔒' : ''}`;
     }
-    if (substituted.includes(r.id)) route += ' ↪ 替补';
+    if (substituted.includes(r.id)) route += lang === 'en' ? ' ↪ fallback' : ' ↪ 替补';
     if (hasAnyGlobs) {
       const globs = r.path_globs.length ? sanitizeCell(r.path_globs.join(', ')) : '—';
       lines.push(`| \`${r.id}\` | ${fullDesc} | ${globs} | ${route} | ${execOpts} |`);
@@ -600,27 +983,54 @@ export function isDshAvailable(dataDir: string): boolean {
   return loadRuntimeConfig({ dataDir }).engine_enabled?.dsh !== false;
 }
 
-export function compileQuotaPolicy(config: ResponsibilityConfig, guard: QuotaGuard, dshAvailable = true): string {
-  const options = { codexAvailable: false, dshAvailable, quotaGuard: guard };
+export function compileQuotaPolicy(
+  config: ResponsibilityConfig,
+  guard: QuotaGuard,
+  dshAvailable = true,
+  opts?: { lang?: PromptLang; mode?: 'full' | 'delta' },
+): string {
+  const lang: PromptLang = opts?.lang === 'en' ? 'en' : 'zh';
+  const mode: 'full' | 'delta' = opts?.mode === 'delta' ? 'delta' : 'full';
+  const options: CompileRoutingBlockOptions = { codexAvailable: false, dshAvailable, quotaGuard: guard, lang, mode };
   if ((config.usage_priority === 'dsh' && dshAvailable) || config.usage_priority === 'antigravity') {
     return compileAgentsRoutingBlock(config, options);
   }
   if (!hasEnabledRuleForPriority(config.rules, 'codex')) return compileAgentsRoutingBlock(config, options);
-  if (config.auto_substitute === false) return quotaRoutingBlock(guard);
+  if (config.auto_substitute === false) return quotaRoutingBlock(guard, lang);
 
-  const { rules, substituted } = resolveEffectiveRules(config, options);
+  const { rules, substituted } = resolveEffectiveRules(config, { codexAvailable: false, dshAvailable });
   const hasActiveSubagent = rules.some(r => r.enabled && r.owner === 'subagent');
   const hasGroupedAlternative = config.rules.some(r => r.enabled && r.exclusive_group && !isCodexRule(r));
   return substituted.length || (hasActiveSubagent && hasGroupedAlternative)
-    ? compileAgentsRoutingBlock(config, options) : quotaRoutingBlock(guard);
+    ? compileAgentsRoutingBlock(config, options) : quotaRoutingBlock(guard, lang);
 }
 
-export function syncResponsibilitiesToPlugin(pluginRoot: string, config: ResponsibilityConfig, codexEnabled = true, dshEnabled = true): boolean {
-  return replaceAgentsManagedBlock(pluginRoot, compileAgentsRoutingBlock(config, { codexAvailable: codexEnabled, dshAvailable: dshEnabled }));
+export function syncResponsibilitiesToPlugin(
+  pluginRoot: string,
+  config: ResponsibilityConfig,
+  codexEnabled = true,
+  dshEnabled = true,
+  lang: PromptLang = 'zh',
+): boolean {
+  return replaceAgentsManagedBlock(pluginRoot, compileAgentsRoutingBlock(config, {
+    codexAvailable: codexEnabled,
+    dshAvailable: dshEnabled,
+    lang,
+    mode: 'full',
+  }));
 }
 
-export function applyQuotaRoutingPolicy(dataDir: string, pluginRoot: string, guard: QuotaGuard, config = loadResponsibilities(dataDir)): QuotaGuard {
-  const applied = replaceAgentsManagedBlock(pluginRoot, compileQuotaPolicy(config, guard, isDshAvailable(dataDir)));
+export function applyQuotaRoutingPolicy(
+  dataDir: string,
+  pluginRoot: string,
+  guard: QuotaGuard,
+  config = loadResponsibilities(dataDir),
+): QuotaGuard {
+  const { prompt_lang } = loadRuntimeConfig({ dataDir });
+  const applied = replaceAgentsManagedBlock(
+    pluginRoot,
+    compileQuotaPolicy(config, guard, isDshAvailable(dataDir), { lang: prompt_lang || 'zh', mode: 'full' }),
+  );
   if (applied !== guard.policy_applied) {
     guard = { ...guard, policy_applied: applied };
     atomicWriteJson(quotaGuardPath(dataDir), guard);
@@ -633,8 +1043,14 @@ export function syncStoredRoutingPolicy(dataDir: string, pluginRoot: string): bo
     const config = loadResponsibilities(dataDir);
     const guard = readQuotaGuard(dataDir);
     if (guard) return applyQuotaRoutingPolicy(dataDir, pluginRoot, guard, config).policy_applied;
-    const { engine_enabled } = loadRuntimeConfig({ dataDir });
-    return syncResponsibilitiesToPlugin(pluginRoot, config, engine_enabled?.codex !== false, engine_enabled?.dsh !== false);
+    const { engine_enabled, prompt_lang } = loadRuntimeConfig({ dataDir });
+    return syncResponsibilitiesToPlugin(
+      pluginRoot,
+      config,
+      engine_enabled?.codex !== false,
+      engine_enabled?.dsh !== false,
+      prompt_lang || 'zh',
+    );
   });
 }
 
@@ -687,6 +1103,22 @@ export function setAutoSubstitute(dataDir: string, pluginRoot: string, autoSubst
   }));
 }
 
+export function setExecutionBaseline(
+  dataDir: string,
+  pluginRoot: string,
+  rawBaseline: unknown,
+): ResponsibilityConfig {
+  return updateResponsibilitiesAndSync(dataDir, pluginRoot, () => {
+    const existing = loadResponsibilities(dataDir);
+    const execution_baseline = normalizeExecutionBaseline(rawBaseline, true);
+    return {
+      ...existing,
+      execution_baseline,
+      updated_at: new Date().toISOString(),
+    };
+  });
+}
+
 export function saveResponsibilities(
   dataDir: string,
   pluginRoot: string,
@@ -694,22 +1126,25 @@ export function saveResponsibilities(
 ): ResponsibilityConfig {
   return updateResponsibilitiesAndSync(dataDir, pluginRoot, () => {
     let input = nextRaw;
-    let existing: ResponsibilityConfig | undefined;
-    if (nextRaw && typeof nextRaw === 'object' && 'preserve_templates' in nextRaw && nextRaw.preserve_templates === true) {
-      existing = loadResponsibilities(dataDir);
+    const existing = loadResponsibilities(dataDir);
+    if (nextRaw && typeof nextRaw === 'object') {
       const incoming = nextRaw as Record<string, unknown>;
+      const hasPreserve = 'preserve_templates' in incoming && incoming.preserve_templates === true;
       const activeId = typeof incoming.active_template_id === 'string' ? incoming.active_template_id.trim() : '';
-      const deleted = activeId && !existing.custom_templates?.some(tpl => tpl.id === activeId);
+      const deleted = hasPreserve && activeId && !existing.custom_templates?.some(tpl => tpl.id === activeId);
+      const preserveBaseline = hasPreserve && incoming.preserve_baseline !== false;
       input = {
         ...incoming,
-        custom_templates: existing.custom_templates,
+        ...(hasPreserve ? { custom_templates: existing.custom_templates } : {}),
         ...(deleted ? { active_template_id: undefined, preset: 'custom' } : {}),
+        ...((preserveBaseline || incoming.execution_baseline === undefined) && existing.execution_baseline
+          ? { execution_baseline: existing.execution_baseline } : {}),
       };
     }
     const validated = validateResponsibilityConfig(input, { strict: true });
     validated.updated_at = new Date().toISOString();
     const active = validated.custom_templates?.find(tpl => tpl.id === validated.active_template_id);
-    if (active && (!existing || validated.usage_priority !== existing.usage_priority
+    if (active && (validated.usage_priority !== existing.usage_priority
       || validated.fallback_owner !== existing.fallback_owner || JSON.stringify(validated.rules) !== JSON.stringify(existing.rules))) {
       active.usage_priority = validated.usage_priority;
       active.fallback_owner = validated.fallback_owner;
@@ -728,11 +1163,13 @@ export function applyResponsibilityPreset(
 ): ResponsibilityConfig {
   return updateResponsibilitiesAndSync(dataDir, pluginRoot, () => {
     const existing = loadResponsibilities(dataDir);
+    const { prompt_lang } = loadRuntimeConfig({ dataDir });
     const config = buildPresetConfig(preset, {
       usage_priority: existing.usage_priority || 'matrix',
       default_delegation_model: existing.default_delegation_model,
       default_wait_mode: existing.default_wait_mode,
-    }, pool);
+      execution_baseline: existing.execution_baseline,
+    }, pool, prompt_lang || 'zh');
     config.auto_substitute = existing.auto_substitute !== false;
     if (existing.custom_templates?.length) config.custom_templates = existing.custom_templates;
     return config;

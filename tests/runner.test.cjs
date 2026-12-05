@@ -296,7 +296,7 @@ test('Codex injects Chrome MCP launch overrides and browser instructions only in
     assert.equal(result.status, 'completed', result.error);
     return JSON.parse(result.agent_messages);
   };
-  const active = await run('workspace-write');
+  const active = await run('workspace-write', true);
   const overrides = active.args.filter((arg, i) => active.args[i - 1] === '-c' && arg.startsWith('mcp_servers.chrome.'));
   assert.equal(overrides.length, 7);
   const setting = name => {
@@ -315,10 +315,11 @@ test('Codex injects Chrome MCP launch overrides and browser instructions only in
   assert.deepEqual(args, ['-y', 'chrome-devtools-mcp@0.12.0', '--headless', '--isolated', '--no-category-emulation',
     '--no-category-performance', '--no-category-network', '--executablePath', browserPath]);
   assert.match(setting('env'), /"AGY_HUB_RUN_ID" = /);
+  assert.match(setting('env'), /"AGY_HUB_CHROME_INSTRUCTIONS" = /);
   assert.match(setting('env'), /"npm_lifecycle_script" = ""/);
   assert.match(setting('env'), /"NODE_PATH" = ""/);
   assert.ok(setting('env').includes('"INIT_CWD" = ' + JSON.stringify(fs.realpathSync(options.env.CODEX_HOME))));
-  assert.match(active.prompt, /^inspect\s+[\s\S]*mcp__chrome__/);
+  assert.equal(active.prompt, 'inspect');
   for (const [sandbox, browser] of [['read-only', true], ['workspace-write', false]]) {
     const inactive = await run(sandbox, browser);
     assert.equal(inactive.prompt, 'inspect');
@@ -548,7 +549,7 @@ test('runner accepts cache-only gateway models and records the effort sent to DS
     if (!patch.includes('model: "kimi-k3.1-pro"') || !patch.includes('reasoningEffort: "max"')) process.exit(2);
     let prompt = '';
     process.stdin.on('data', s => prompt += s).on('end', () => {
-      if (!prompt.includes('[Attached image files') || !prompt.includes('\\n- sample.png\\n') || !patch.includes('id: mcp-chrome')) process.exit(3);
+      if (!prompt.includes('[Attached image files') || !prompt.includes('\\n- sample.png') || prompt.includes('mcp__chrome__') || !patch.includes('id: mcp-chrome')) process.exit(3);
       console.log(JSON.stringify({ type: 'final', text: 'done ' + process.env.AGY_HUB_DEEPSEEK_SEARCH_KEY }));
     });
   `);
@@ -563,7 +564,7 @@ test('runner accepts cache-only gateway models and records the effort sent to DS
   const cd = path.join(root, 'workspace');
   fs.mkdirSync(cd);
   const result = await (await runner).executeRun({ prompt: 'test', cd, backend: 'dsh', gateway: 'local',
-    model: 'kimi-k3.1-pro', image: ['sample.png'], reasoning_effort: 'xhigh' }, options);
+    model: 'kimi-k3.1-pro', image: ['sample.png'], browser: true, reasoning_effort: 'xhigh' }, options);
   assert.equal(result.status, 'completed', result.error);
   assert.equal(result.reasoning_effort, 'max');
   const records = fs.readFileSync(path.join(options.dataDir, 'history.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);

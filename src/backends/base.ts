@@ -49,6 +49,7 @@ export interface ParsedLineOutput {
 
 export interface PreparedIsolation {
   browserEnabled?: boolean;
+  subagentEnabled?: boolean;
   env: NodeJS.ProcessEnv;
   isolatedHomeDir: string;
   patchFilePath?: string;
@@ -92,6 +93,7 @@ export interface BackendAdapter {
   prepareIsolation(options: {
     approvalPolicy?: ApprovalPolicy;
     browser?: boolean;
+    subagent?: boolean;
     browserPath?: string;
     runId?: string;
     codexHomeOverride?: string;

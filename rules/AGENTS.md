@@ -1,25 +1,19 @@
-# Agy Hub Orchestration Rules (Antigravity x Concurrent Multi-Engine Subagents)
-
-When `agy-hub` is enabled, route tasks strictly according to the managed Responsibility Matrix below. For work matching an external engine role (deep code audit, concurrency/lifecycle review, cross-module root-cause analysis, or multi-module parallel fan-out), read `skills/agy-hub/SKILL.md` first (load `references/*.md` only on demand) and dispatch directly via `agy-hub` MCP—never silently fall back to local edits in the main assistant when an external-engine dispatch is blocked (`stale_mcp`, quota exhaustion, or auth/config errors). `Codex` and `DSH` (plus enabled providers) stay concurrently ready with zero single-channel lock; pass `backend` and `model` directly per task under isolated Node 24 runtimes and homes.
-
-- **Workflow integration (`/plan`, `/swarm`, `/teamwork`)**:
-  - **`/plan`**: Annotate phases or waves matching external-engine roles with `delegate_start`, `responsibility_id`, `backend`, `cd`, and local checks before `Proceed` so execution MUST dispatch them via `agy-hub` rather than falling back to local edits. Small straightforward adjustments can stay in the main assistant.
-  - **`/swarm`**: Keep `/swarm` as the top-level coordination board. Coordinator or workers can dispatch specialized external-engine sub-units via `delegate_start` (passing that worker's isolated workspace path as `cd`, and `source="teamwork"` for parallel edits), while leaving UI, visual verification, and board coordination on native swarm workers.
-  - **`/teamwork`**: Split non-overlapping modules by matrix—keep architecture contracts, UI/visuals, branch integration, and final verification in the main assistant, and fan out backend/core modules, targeted regressions, codebase scans, or cross-reviews via `delegate_start` (`source="teamwork"`, isolated worktree `cd`). Avoid overlapping edits on the same files across native subagents and external engines.
-
-## 用户自定义职责矩阵（受管自动编译）
+# Agy Hub Routing Rules
 
 <!-- agy-hub:responsibilities:start -->
 
-> **Execution Baseline**: Route by task nature (never rigid paths) · minimal edits (avoid unsolicited refactors or extra abstraction layers) · **risk-targeted tests only**: skip unit tests for pure UI/config/docs (close with typecheck, build, and live smoke); add 1 minimal Red->Green behavior test for non-obvious bugs or core/state/concurrency changes; avoid over-mocking, testing internals, or relaxing existing assertions; fail fast via `typecheck/lint -> affected tests -> build` with concise output (`--only-failures`); run narrow checks in inner loop, full fast suite once at handoff or shared-core changes, and avoid slow E2E/live paid API tests unless requested; parallel workers run only assigned local checks while the main assistant runs cross-module/full and live verification after merging; report unrelated pre-existing failures without out-of-scope edits · pause and report root cause plus options after 2 blocked/rework rounds.
+当前模式：**按分工矩阵路由**（未命中规则归 **Antigravity 主控**）。可用引擎：`codex`、`dsh`。
 
-> **Dispatch Contract**: Honor explicit `backend` and role assignments. Tasks matching an external-engine role MUST be dispatched via `delegate_start` (uppercase `PROMPT`, absolute `cd`, `responsibility_id`)—never silently edited locally in the main assistant; leave unmatched tasks on Antigravity main assistant. Write concise English `PROMPT`s using precise engineering terms (`concurrency race`, `state consistency`, `resource lifecycle`, `error handling`; append `Reply in Chinese.` for Chinese chats). Run each returned `wait_command` once in host background shell—once `task_id` is returned, wait for the exit notification and avoid polling (`schedule`, `manage_task`, duplicate waits, or heartbeats; use `delegate_wait` only with no shell and no active waiter). Read `final_output_path` or `cli.mjs result <run_id>` on demand for full output, reuse `SESSION_ID` for follow-ups, and use a relay subagent only if host constraints require it (returning solely `run_id`, `SESSION_ID`, `final_output_path`). On an upstream policy decline for a benign local task, clarify technical scope and narrow target files (at most 2 attempts); pause and report if still declined (read-only audits may fall back locally). On any non-retryable or blocking MCP/engine failure (such as `stale_mcp`, quota exhaustion, auth/config errors, or unavailable backend), STOP immediately and report the blocker to the user—NEVER silently fall back to local edits in the main assistant without explicit user approval.
+- **路由铁律**：命中外部引擎规则时，先加载 `agy-hub` skill，再通过 `delegate_start`（必填大写 `PROMPT`、绝对路径 `cd` 与 `responsibility_id`）派发，禁止主控静默改写本地代码替代；用户显式指定引擎或模型时优先遵循。
+- **故障边界**：遇 `stale_mcp`、额度耗尽、鉴权/配置错误或引擎不可用等阻断异常时，立即停止并向用户报告；未经明确同意不得回退主控本地修改（只读调研在连续两次策略拒答后可转由主控本地完成）。
+- **工作流联动**：`/plan` 在外派阶段标明 `delegate_start`、`responsibility_id` 与局部验收命令；`/swarm` 与 `/teamwork` 为并行修改传入隔离工作区/worktree 绝对路径作为 `cd` 并标记 `source="teamwork"`。
+- **执行基线**：按任务性质路由并保持最小改动，不擅自重构或增加抽象层；按风险做针对性验证，不弱化已有断言，无关历史失败只报告不越界修改；子代理仅运行分配范围内的局部检查，合流、全量验证与实机验收由主控完成；两轮受阻或返工后暂停并汇报根因与选项。
 
 | ID | 职责与判断标准 | 归属 / 引擎（模型 · 思考） | 权限 |
 | :--- | :--- | :--- | :--- |
-| `main-daily` | 全栈日常主力与实机验收: 日常开发、需求拆解、界面交互、跨模块合流与最终实机验收 (按任务性质判断归属并保持最小改动；合流时自查常规改动，按风险选择测试并负责最终收口) | **Antigravity 主控** | — |
-| `hard-fix` | 疑难攻坚与深层根因: 跨模块疑难 Bug、并发竞态、复杂状态机与深层根因定位修复，以及主控两轮未解决的问题 (先写清契约边界与局部验收命令；一次完成定位、修复与验证，不中途反问；修 Bug 或改核心逻辑时补一条最小 Red→Green 行为用例，保持现有断言强度；结论须写明根因、改动与未验证风险) | **codex**（`gpt-6.2-astra` · `max`） | `workspace-write` |
-| `code-review` | 关键改动终审与深度审计: 核心或高风险 Diff 终审、全仓/模块深度代码审计、并发与安全隐患排查 (只读审查：只报告 P0/P1 阻断问题、并发安全问题与缺失的关键回归验证；每条须附文件行号、触发条件与影响，不确定的标注待验证；被审代码由 minimax-m4 编写时改派 kimi-k3.1-pro 审查) | **codex**（`gpt-6.2-sol` · `max`） | `read-only` |
-| `research-dsh` | 大仓只读调研: 跨模块只读扫库、调用链追踪与长日志梳理 (只读：只返回带文件路径与行号的结构化结论，未实际读到的内容不推测，保护主控上下文) | **dsh**（`deepseek-v4.1-flash` · `max`） | `read-only` |
+| `main-daily` | 全栈日常主力与实机验收: 日常开发、需求拆解、界面交互、跨模块合流与最终实机验收 (把关需求拆解、合流验证与最终实机验收) | **Antigravity 主控** | — |
+| `hard-fix` | 疑难攻坚与深层根因: 跨模块疑难 Bug、并发竞态、复杂状态机与深层根因定位修复，以及主控两轮未解决的问题 (派单附契约边界与局部验收命令；一步完成定位修复并汇报根因、改动与残留风险) | **codex**（`gpt-6.2-astra` · `max`） | `workspace-write` |
+| `code-review` | 关键改动终审与深度审计: 核心或高风险 Diff 终审、全仓/模块深度代码审计、并发与安全隐患排查 (只读审查：仅报 P0/P1 阻断问题、并发/安全隐患与缺失关键回归验证，每条附文件行号与触发条件) | **codex**（`gpt-6.2-sol` · `max`） | `read-only` |
+| `research-dsh` | 大仓只读调研: 跨模块只读扫库、调用链追踪与长日志梳理 (只读调研：只返回带文件路径与行号的结构化结论，未实际读取的内容不推测) | **dsh**（`deepseek-v4.1-flash` · `max`） | `read-only` |
 
 <!-- agy-hub:responsibilities:end -->

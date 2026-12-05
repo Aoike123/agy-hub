@@ -7,6 +7,20 @@ import { resolveModernNodeAndNpm } from '../core/runtimes.js';
 
 const chromePackage = 'chrome-devtools-mcp@0.12.0';
 
+export function buildChromeMcpInstructions(options?: {
+  platform?: NodeJS.Platform;
+  visionCapable?: boolean;
+}): string {
+  const platform = options?.platform ?? process.platform;
+  const base = platform === 'win32'
+    ? 'Use mcp__chrome__* tools for browser navigation, DOM inspection, and page evaluation. Do not launch chrome/msedge/chromium/playwright via shell (Windows sandbox blocks browser binaries).'
+    : 'Use mcp__chrome__* tools for browser navigation, DOM inspection, and page evaluation instead of launching local browser binaries via shell.';
+  const visionNote = options?.visionCapable === false
+    ? 'This model lacks image input: take_screenshot is disabled; use take_snapshot, evaluate_script, and list_console_messages instead.'
+    : 'Prefer take_snapshot or evaluate_script for DOM checks; use take_screenshot only when visual verification is needed.';
+  return `${base} ${visionNote}`;
+}
+
 function installedChromeEntry(prefix: string): string | undefined {
   const entry = join(prefix, 'node_modules', 'chrome-devtools-mcp', 'build', 'src', 'index.js');
   return existsSync(entry) && !existsSync(join(prefix, '.install-incomplete')) ? entry : undefined;
@@ -61,6 +75,9 @@ export function resolveChromeMcpLaunchSpec(options: {
   browserPath?: string;
   browserUrl?: string;
   runId?: string;
+  visionCapable?: boolean;
+  injectInstructions?: boolean;
+  disabledTools?: string[];
 }): { command: string; args: string[]; env: Record<string, string> } | null {
   const { dataDir, isolatedHomeDir, env, browserPath, browserUrl, runId } = options;
   const node = process.versions.electron ? resolveModernNodeAndNpm(undefined, dataDir).nodeBin : process.execPath;
@@ -85,12 +102,29 @@ export function resolveChromeMcpLaunchSpec(options: {
     '--no-category-emulation', '--no-category-performance', '--no-category-network',
     ...(!browserUrl && browserPath ? ['--executablePath', browserPath] : [])];
   const baseEnv = chromeEnv(node, realpathSync(isolatedHomeDir), env);
-  if (runId?.trim()) {
+  const disabledTools = [...new Set([
+    ...(options.disabledTools ?? []),
+    ...(options.visionCapable === false ? ['take_screenshot'] : []),
+  ].map(name => String(name || '').trim()).filter(Boolean))];
+  const injectInstructions = Boolean(options.injectInstructions);
+  const hasRunId = Boolean(runId?.trim());
+  if (hasRunId || injectInstructions || disabledTools.length > 0) {
     const gateScriptPath = fileURLToPath(new URL('./chrome-mcp-gate.js', import.meta.url));
+    const gateEnv: Record<string, string> = { ...baseEnv };
+    if (hasRunId) {
+      gateEnv.AGY_HUB_DATA_DIR = dataDir;
+      gateEnv.AGY_HUB_RUN_ID = runId!.trim();
+    }
+    if (injectInstructions) {
+      gateEnv.AGY_HUB_CHROME_INSTRUCTIONS = buildChromeMcpInstructions({ visionCapable: options.visionCapable });
+    }
+    if (disabledTools.length > 0) {
+      gateEnv.AGY_HUB_CHROME_DISABLED_TOOLS = disabledTools.join(',');
+    }
     return {
       command: node,
       args: [gateScriptPath, node, ...mcpArgs],
-      env: { ...baseEnv, AGY_HUB_DATA_DIR: dataDir, AGY_HUB_RUN_ID: runId.trim() },
+      env: gateEnv,
     };
   }
   return {

@@ -67,6 +67,7 @@ import type { BrowserSessionController } from '../../../dist/core/browser-types.
 import { BrowserSessionManager } from '../../../dist/core/browser-session.js';
 import { atomicWriteJson, readJsonSafe, withFileLock } from '../../../dist/core/fs-atomic.js';
 import { describeToolSurface } from '../../../dist/core/dsh-capabilities.js';
+import { computeContextBudget } from '../../../dist/core/context-budget.js';
 import { collectAvailableModelPool, dshImageModels } from '../../../dist/core/model-pool.js';
 import {
   deleteGatewayProfile,
@@ -108,14 +109,17 @@ import { clearScopeBinding, listAvailableScopeTemplates, loadScopesStore, saveSc
 import {
   applyResponsibilityPreset,
   buildBuiltinPresetsMap,
+  BUILTIN_EXECUTION_BASELINES,
   compileAgentsRoutingBlock,
   compileQuotaPolicy,
   isCodexAvailable,
   isDshAvailable,
   loadResponsibilities,
+  localizeBuiltinRuleText,
   saveCustomTemplates,
   saveResponsibilities,
   setAutoSubstitute,
+  setExecutionBaseline,
   syncStoredRoutingPolicy,
   type AvailableModelPool,
 } from '../../../dist/core/responsibilities.js';
@@ -464,6 +468,8 @@ export async function startSidecarApp(
             auto_update_engines: DEFAULT_RUNTIME_CONFIG.auto_update_engines,
             engine_enabled: DEFAULT_RUNTIME_CONFIG.engine_enabled,
             dsh_session_mode: DEFAULT_RUNTIME_CONFIG.dsh_session_mode,
+            browser_policy: DEFAULT_RUNTIME_CONFIG.browser_policy,
+            subagent_policy: DEFAULT_RUNTIME_CONFIG.subagent_policy,
             dsh_approval_policy: DEFAULT_RUNTIME_CONFIG.dsh_approval_policy,
             dsh_browser_enabled: DEFAULT_RUNTIME_CONFIG.dsh_browser_enabled,
             browser_path: DEFAULT_RUNTIME_CONFIG.browser_path,
@@ -517,9 +523,12 @@ export async function startSidecarApp(
     const guard = readQuotaGuard(dataDir);
     const codexAvailable = !guard && isCodexAvailable(dataDir);
     const dshAvailable = isDshAvailable(dataDir);
+    const lang = loadRuntimeConfig({ dataDir }).prompt_lang || 'zh';
     return {
-      compiled_preview: guard ? compileQuotaPolicy(config, guard, dshAvailable)
-        : compileAgentsRoutingBlock(config, { codexAvailable, dshAvailable }),
+      compiled_preview: guard ? compileQuotaPolicy(config, guard, dshAvailable, { lang, mode: 'full' })
+        : compileAgentsRoutingBlock(config, { codexAvailable, dshAvailable, lang, mode: 'full' }),
+      prompt_lang: lang,
+      baseline_presets: BUILTIN_EXECUTION_BASELINES,
       dsh_model_efforts: KNOWN_DSH_MODEL_EFFORTS,
       codex_available: codexAvailable,
       dsh_available: dshAvailable,
@@ -528,7 +537,12 @@ export async function startSidecarApp(
   }
 
   function responsibilityResponse(dataDir: string, config: ResponsibilityConfig, pool: AvailableModelPool) {
-    return jsonResponse({ ok: true, config, ...responsibilityPreview(dataDir, config), builtin_presets: buildBuiltinPresetsMap(pool) });
+    const preview = responsibilityPreview(dataDir, config);
+    const localizedConfig: ResponsibilityConfig = {
+      ...config,
+      rules: config.rules.map((r) => ({ ...r, ...localizeBuiltinRuleText(r, preview.prompt_lang) })),
+    };
+    return jsonResponse({ ok: true, config: localizedConfig, ...preview, builtin_presets: buildBuiltinPresetsMap(pool, preview.prompt_lang) });
   }
 
   app.api('/api/responsibilities', async () => {
@@ -549,6 +563,19 @@ export async function startSidecarApp(
       if (typeof payload.auto_substitute !== 'boolean') throw new Error('auto_substitute must be a boolean');
       const dataDir = resolveDataDir();
       const saved = setAutoSubstitute(dataDir, PLUGIN_ROOT, payload.auto_substitute);
+      patchCachedDoctor(dataDir, PLUGIN_ROOT, { responsibilities: saved });
+      return responsibilityResponse(dataDir, saved, collectAvailableModelPool(dataDir));
+    } catch (err) {
+      return jsonResponse({ ok: false, error: 'invalid_responsibilities', message: (err as Error).message }, 400);
+    }
+  }, 'POST');
+
+  app.api('/api/responsibilities/baseline', async (data, ctx) => {
+    try {
+      const payload = mergePayload(data, ctx);
+      const baseline = payload.execution_baseline ?? payload;
+      const dataDir = resolveDataDir();
+      const saved = setExecutionBaseline(dataDir, PLUGIN_ROOT, baseline);
       patchCachedDoctor(dataDir, PLUGIN_ROOT, { responsibilities: saved });
       return responsibilityResponse(dataDir, saved, collectAvailableModelPool(dataDir));
     } catch (err) {
@@ -892,15 +919,50 @@ export async function startSidecarApp(
         dataDir, config, requestedGatewayId: typeof data?.gateway_id === 'string' ? data.gateway_id : undefined,
         requestedModel: data?.model,
       }) : undefined;
+      const effectiveSandbox = config.default_sandbox === 'read-only' ? 'read-only' : sandbox;
+      const browserEnabled = config.browser_policy === 'off'
+        ? false
+        : data?.browser === undefined
+          ? config.browser_policy === 'always'
+          : truthy(data.browser);
+      const subagentEnabled = config.subagent_policy === 'off'
+        ? false
+        : data?.subagent !== undefined
+          ? truthy(data.subagent)
+          : config.subagent_policy === 'always'
+            ? true
+            : effectiveSandbox !== 'read-only';
       return jsonResponse({ ok: true, tools: describeToolSurface({
-        backend: backend ?? route?.backend, dataDir, gatewayId: route?.gateway.id ?? gatewayId,
+        backend: backend ?? route?.backend,
+        dataDir,
+        gatewayId: route?.gateway.id ?? gatewayId,
         model: data?.model || (route?.gateway ?? gateway)?.default_model || config.default_model,
-        sessionMode, sandbox: config.default_sandbox === 'read-only' ? 'read-only' : sandbox,
-        browserEnabled: data?.browser === undefined ? config.dsh_browser_enabled : truthy(data.browser),
+        sessionMode,
+        sandbox: effectiveSandbox,
+        browserEnabled,
+        subagentEnabled,
         approvalPolicy,
       }) });
     } catch (err) {
       return jsonResponse({ ok: false, error: 'invalid_tool_surface', message: (err as Error).message }, 400);
+    }
+  }, 'GET');
+
+  app.api('/api/context-budget', (data) => {
+    const dataDir = resolveDataDir();
+    const sandbox = data?.sandbox ?? loadRuntimeConfig({ dataDir }).default_sandbox;
+    if (!isChoice(SANDBOX_MODES, sandbox)) {
+      return jsonResponse({ ok: false, error: 'invalid_context_budget', message: 'Invalid sandbox mode' }, 400);
+    }
+    try {
+      const budget = computeContextBudget({
+        dataDir,
+        pluginRoot: PLUGIN_ROOT,
+        sandbox,
+      });
+      return jsonResponse({ ok: true, budget });
+    } catch (err) {
+      return jsonResponse({ ok: false, error: 'failed', message: (err as Error).message }, 500);
     }
   }, 'GET');
 
@@ -1630,7 +1692,9 @@ export async function startSidecarApp(
     }
 
     try {
-      if (payload.engine_enabled !== undefined) syncStoredRoutingPolicy(dataDir, PLUGIN_ROOT);
+      if (payload.engine_enabled !== undefined || payload.prompt_lang !== undefined) {
+        syncStoredRoutingPolicy(dataDir, PLUGIN_ROOT);
+      }
       const doctor = patchCachedDoctor(dataDir, PLUGIN_ROOT, { config });
       return jsonResponse({ ok: true, config, ...(doctor ? { doctor } : {}) }, 200);
     } catch (err) {

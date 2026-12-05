@@ -7,6 +7,12 @@ export type GatewayAuthType = 'native' | 'secret' | 'env';
 export type DelegationModel = 'flash_lite' | 'flash' | 'inherit';
 export type WaitMode = 'native_wait' | 'mcp_wait';
 export type UsagePriority = 'matrix' | 'antigravity' | 'codex' | 'dsh';
+export type ExecutionBaselinePreset = 'lean' | 'risk_tested' | 'custom';
+export interface ExecutionBaselineConfig {
+  enabled: boolean;
+  preset: ExecutionBaselinePreset;
+  custom_text?: string;
+}
 export type BuiltinPresetId = 'flagship' | 'balanced' | 'budget';
 export type ResponsibilityPreset =
   | BuiltinPresetId
@@ -35,6 +41,9 @@ export type ApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled' | 'unava
 export type FollowupAction = 'resume' | 'review' | 'retry';
 export type DelegationPreference = 'conservative' | 'balanced' | 'aggressive';
 export type DshSessionMode = 'compact' | 'standard' | 'ptc';
+export type BrowserPolicy = 'on_demand' | 'always' | 'off';
+export type SubagentPolicy = 'auto' | 'always' | 'off';
+export type ContextEngineKey = 'antigravity' | 'codex' | 'dsh';
 
 export interface StreamImageRef {
   path: string;
@@ -137,8 +146,51 @@ export interface PendingApproval {
 export interface ToolSurfaceItem {
   tool: string;
   category: string;
-  status: 'available' | 'disabled_by_mode' | 'blocked_by_sandbox' | 'needs_credential' | 'unsupported_model';
+  status: 'available' | 'disabled_by_mode' | 'disabled_by_policy' | 'blocked_by_sandbox' | 'needs_credential' | 'unsupported_model';
   reason: string;
+}
+
+export interface ContextBudgetSegment {
+  id: 'rules' | 'mcp_tools' | 'native_tools' | 'subagent_tools' | 'browser_tools' | 'browser_instructions';
+  tokens: number;
+  chars?: number;
+  count?: number;
+  projection?: 'always_on' | 'on_demand' | 'mcp_initialize' | 'native_cli' | 'cordis_patch';
+}
+
+export interface ContextBudgetOnDemandItem {
+  name: string;
+  chars: number;
+  tokens: number;
+}
+
+export interface EngineContextBudget {
+  engine: ContextEngineKey;
+  injected_tokens: number;
+  injected_chars: number;
+  tool_surface_tokens?: number;
+  exposed_tools_count: number;
+  total_tools_count: number;
+  stdin_injected_tokens: number;
+  browser_enabled: boolean;
+  subagent_enabled: boolean;
+  model?: string;
+  gateway_id?: string;
+  mode?: string;
+  projection_label: string;
+  segments: ContextBudgetSegment[];
+  on_demand_items?: ContextBudgetOnDemandItem[];
+  tools?: ToolSurfaceItem[];
+}
+
+export interface ContextBudgetReport {
+  generated_at: string;
+  sandbox: SandboxMode;
+  browser_policy: BrowserPolicy;
+  subagent_policy: SubagentPolicy;
+  antigravity: EngineContextBudget;
+  codex: EngineContextBudget;
+  dsh: EngineContextBudget;
 }
 
 export const LANGS: readonly Lang[] = ['en', 'zh'] as const;
@@ -147,6 +199,8 @@ export const SCOPE_FILTERS: readonly ScopeFilter[] = ['conversation', 'workspace
 export const STATS_WINDOWS: readonly StatsWindow[] = ['today', '7d', '30d', 'all'] as const;
 export const BACKEND_IDS: readonly BackendId[] = ['dsh', 'codex'] as const;
 export const DSH_SESSION_MODES: readonly DshSessionMode[] = ['compact', 'standard', 'ptc'] as const;
+export const BROWSER_POLICIES: readonly BrowserPolicy[] = ['on_demand', 'always', 'off'] as const;
+export const SUBAGENT_POLICIES: readonly SubagentPolicy[] = ['auto', 'always', 'off'] as const;
 export const GATEWAY_PROTOCOLS: readonly GatewayProtocol[] = [
   'native-oauth',
   'openai-responses',
@@ -409,8 +463,12 @@ export interface DoctorDefaultsInfo {
   auto_update_engines?: boolean;
   engine_enabled?: Record<BackendId, boolean>;
   dsh_session_mode?: DshSessionMode;
+  browser_policy?: BrowserPolicy;
+  subagent_policy?: SubagentPolicy;
+  dsh_browser_enabled?: boolean;
   dsh_approval_policy?: ApprovalPolicy;
   browser_path?: string;
+  prompt_lang?: Lang;
 }
 
 export interface DoctorHookInfo {
@@ -458,6 +516,7 @@ export interface MaskedGatewayProfile {
 
 export interface ResponsibilityRule {
   browser?: boolean;
+  subagent?: boolean;
   approval_policy?: ApprovalPolicy;
   id: string;
   exclusive_group?: string;
@@ -508,6 +567,7 @@ export interface ResponsibilityConfig {
   active_template_id?: string;
   custom_templates?: CustomResponsibilityTemplate[];
   usage_priority?: UsagePriority;
+  execution_baseline?: ExecutionBaselineConfig;
   default_delegation_model: DelegationModel;
   default_wait_mode: WaitMode;
   fallback_owner: ResponsibilityOwner;
@@ -603,8 +663,12 @@ export interface RuntimeConfig {
   auto_update_engines?: boolean;
   engine_enabled?: Partial<Record<BackendId, boolean>>;
   dsh_session_mode?: DshSessionMode;
+  browser_policy?: BrowserPolicy;
+  subagent_policy?: SubagentPolicy;
+  dsh_browser_enabled?: boolean;
   dsh_approval_policy?: ApprovalPolicy;
   browser_path?: string;
+  prompt_lang?: Lang;
 }
 
 export interface ConfigPatch {
@@ -626,8 +690,12 @@ export interface ConfigPatch {
   auto_update_engines?: boolean;
   engine_enabled?: Partial<Record<BackendId, boolean>>;
   dsh_session_mode?: DshSessionMode;
+  browser_policy?: BrowserPolicy;
+  subagent_policy?: SubagentPolicy;
+  dsh_browser_enabled?: boolean;
   dsh_approval_policy?: ApprovalPolicy;
   browser_path?: string;
+  prompt_lang?: Lang;
 }
 
 export interface EngineModelSlot {
@@ -1054,6 +1122,8 @@ export interface RoleEditDraft {
   match_description: string;
   notes: string;
   sandbox: SandboxMode;
+  browser?: boolean;
+  subagent?: boolean;
   path_globs: string[];
   executors: RoleEditExecutorDraft[];
 }
@@ -1147,6 +1217,8 @@ export interface AppState {
   respDraftPriorityByKey: Record<string, UsagePriority>;
   respPreview: string;
   respPreviewOpen: boolean;
+  respBaselineDraft?: string;
+  respBaselinePresets?: Record<'lean' | 'risk_tested', Record<Lang, string>>;
   respSaving: boolean;
   respNote: string;
   respNoteErr: boolean;
@@ -1221,6 +1293,10 @@ export interface AppState {
   toolSurfaceLoading?: boolean;
   toolSurfaceItems?: ToolSurfaceItem[];
   toolSurfaceKey?: string;
+  contextBudget?: ContextBudgetReport | null;
+  contextBudgetLoading?: boolean;
+  contextBudgetSandbox?: SandboxMode;
+  contextBudgetExpanded?: 'none' | ContextEngineKey;
   browserPathDraft?: string;
   wakeState: CodexWakePayload | null;
   wakeToggleBusy: boolean;

@@ -679,13 +679,17 @@ test('sidecar describes configured DSH tools and persists gateway, rule and doct
   assert.equal(overview.gateways.find(g => g.id === 'vision').deepseek_official, true);
   for (const id of ['minimax-m4', 'camera']) assert.ok(overview.dsh_image_models.vision.includes(id));
   const browserRows = async () => (await get('tool-surface', { backend: 'dsh' })).tools.filter(t => t.category === 'browser');
-  assert.equal((await get('doctor')).defaults.dsh_browser_enabled, true);
-  assert.ok((await browserRows()).some(row => row.status === 'available'));
-  const config = { dsh_browser_enabled: false, dsh_approval_policy: 'ask', browser_path: 'test/chrome' };
+  const defaultDoc = await get('doctor');
+  assert.equal(defaultDoc.defaults.browser_policy, 'on_demand');
+  assert.equal(defaultDoc.defaults.subagent_policy, 'auto');
+  assert.equal(defaultDoc.defaults.dsh_browser_enabled, false);
+  assert.ok((await browserRows()).every(row => row.status === 'disabled_by_policy'));
+  const config = { browser_policy: 'always', subagent_policy: 'off', dsh_approval_policy: 'ask', browser_path: 'test/chrome' };
   await post('config', config);
   const doctor = await get('doctor');
   for (const [key, value] of Object.entries(config)) assert.equal(doctor.defaults[key], value);
-  assert.deepEqual(await browserRows(), []);
+  assert.equal(doctor.defaults.dsh_browser_enabled, true);
+  assert.ok((await browserRows()).some(row => row.status === 'available'));
   assert.ok((await get('tool-surface')).ok);
   const tools = (await get('tool-surface', { backend: 'dsh', gateway_id: 'vision', model: 'camera',
     session_mode: 'compact', sandbox: 'read-only', browser: 'true', approval_policy: 'ask' })).tools;
@@ -696,13 +700,27 @@ test('sidecar describes configured DSH tools and persists gateway, rule and doct
   assert.equal(row('web_search').status, 'available');
   assert.equal(row('mcp__chrome__navigate_page').status, 'blocked_by_sandbox');
   assert.match(row('pwsh').reason, /per-command approval/);
-  const rule = { id: 'browse', name: 'Browser', match_description: 'browser tasks', backend: 'dsh', browser: false, approval_policy: 'never' };
+  const rule = { id: 'browse', name: 'Browser', match_description: 'browser tasks', backend: 'dsh', browser: false, subagent: false, approval_policy: 'never' };
   const mainRule = { id: 'main', owner: 'antigravity', name: 'Main', match_description: 'main tasks' };
   const saved = await post('responsibilities/save', { preset: 'custom', rules: [rule, mainRule] });
   const templates = await post('responsibilities/templates/save', { custom_templates: [{ id: 'custom-1', name: 'Test', rules: [rule] }] });
   for (const result of [saved.config.rules[0], templates.config.custom_templates[0].rules[0]]) {
-    assert.deepEqual([result.browser, result.approval_policy], [false, 'never']);
+    assert.deepEqual([result.browser, result.subagent, result.approval_policy], [false, false, 'never']);
   }
+
+  // /api/context-budget returns 3-engine measurements and obeys sandbox parameter
+  const budgetWrite = await get('context-budget', { sandbox: 'workspace-write' });
+  assert.equal(budgetWrite.ok, true);
+  assert.equal(budgetWrite.budget.browser_policy, 'always');
+  assert.equal(budgetWrite.budget.subagent_policy, 'off');
+  assert.equal(budgetWrite.budget.antigravity.stdin_injected_tokens, 0);
+  assert.equal(budgetWrite.budget.codex.stdin_injected_tokens, 0);
+  assert.equal(budgetWrite.budget.dsh.stdin_injected_tokens, 0);
+  assert.equal(budgetWrite.budget.codex.browser_enabled, true);
+  assert.equal(budgetWrite.budget.dsh.subagent_enabled, false);
+  const budgetRo = await get('context-budget', { sandbox: 'read-only' });
+  assert.equal(budgetRo.budget.codex.browser_enabled, false);
+  assert.equal(budgetRo.budget.dsh.browser_enabled, false);
 });
 
 test('/api/runs since stays unchanged across a 15-second boundary for a live run', async t => {
@@ -1457,4 +1475,47 @@ test('sidecar /api/gateways/probe migrates legacy secret_ref and edit-save witho
   assert.equal(edited.saved.has_secret, true);
   assert.equal(edited.saved.secret_masked, 'wbk_****Pgxg');
   assert.equal(edited.saved.secret_ref, 'gw:workbuddy-abcd');
+});
+
+test('execution baseline and prompt_lang endpoints update AGENTS.md and previews dynamically', async t => {
+  const { dir, get, post, routes } = await scopeSidecar(t);
+  const agents = join(dir, 'rules', 'AGENTS.md');
+  mkdirSync(dirname(agents), { recursive: true });
+  writeFileSync(agents, '# Agy Hub\n\n<!-- agy-hub:responsibilities:start -->\n\n<!-- agy-hub:responsibilities:end -->\n');
+
+  const initial = await get('responsibilities');
+  assert.equal(initial.prompt_lang, 'zh');
+  assert.equal(initial.config.execution_baseline?.preset, 'lean');
+  assert.ok(initial.baseline_presets?.lean?.zh && initial.baseline_presets?.risk_tested?.en);
+
+  const risk = await post('responsibilities/baseline', { enabled: true, preset: 'risk_tested' });
+  assert.equal(risk.config.execution_baseline?.preset, 'risk_tested');
+  assert.match(risk.compiled_preview, /Red→Green/);
+  assert.ok(readFileSync(agents, 'utf8').includes(risk.compiled_preview));
+
+  const badBaseline = await routes.get('POST /api/responsibilities/baseline')({}, { body: { enabled: true, preset: 'custom', custom_text: '' } });
+  assert.equal(badBaseline.status, 400);
+  const markerBaseline = await routes.get('POST /api/responsibilities/baseline')(
+    {}, { body: { enabled: true, preset: 'custom', custom_text: 'x <!-- agy-hub:responsibilities:start -->' } },
+  );
+  assert.equal(markerBaseline.status, 400);
+
+  // Stale panel save with preserve_templates: true must not clobber newer on-disk execution_baseline.
+  const staleSave = await post('responsibilities/save', {
+    preserve_templates: true,
+    config: { ...initial.config, execution_baseline: { enabled: true, preset: 'lean' } },
+  });
+  assert.equal(staleSave.config.execution_baseline?.preset, 'risk_tested');
+
+  const disabled = await post('responsibilities/baseline', { enabled: false, preset: 'risk_tested' });
+  assert.equal(disabled.config.execution_baseline?.enabled, false);
+  assert.doesNotMatch(disabled.compiled_preview, /执行基线/);
+
+  await post('config', { prompt_lang: 'en' });
+  const enResp = await get('responsibilities');
+  assert.equal(enResp.prompt_lang, 'en');
+  assert.match(enResp.compiled_preview, /Active mode: \*\*By Responsibility Matrix\*\*/);
+  assert.equal(enResp.builtin_presets.flagship[0].name, 'Full-stack daily lead & live check');
+  assert.equal(enResp.config.rules[0].name, 'Full-stack daily lead & live check');
+  assert.ok(readFileSync(agents, 'utf8').includes(enResp.compiled_preview));
 });

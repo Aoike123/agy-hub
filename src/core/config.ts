@@ -10,20 +10,25 @@ import {
 } from './paths.js';
 import {
   BACKEND_IDS,
+  BROWSER_POLICIES,
   DSH_SESSION_MODES,
   REASONING_EFFORT_VALUES,
   SANDBOX_MODES,
+  SUBAGENT_POLICIES,
   type BackendId,
   type BackendSelection,
+  type BrowserPolicy,
   type ConfigPatch,
   type DelegationModel,
   type DshSessionMode,
   type ModelParamConfig,
   type ParamPriority,
+  type PromptLang,
   type ReasoningEffort,
   type ReasoningSummary,
   type RuntimeConfig,
   type SandboxMode,
+  type SubagentPolicy,
   type WaitMode,
 } from './types.js';
 
@@ -35,6 +40,9 @@ export const ALLOWED_DELEGATION_MODELS = new Set<string>(['flash_lite', 'flash',
 export const ALLOWED_WAIT_MODES = new Set<string>(['native_wait', 'mcp_wait']);
 export const ALLOWED_PARAM_PRIORITIES = new Set<string>(['panel', 'role', 'call']);
 export const ALLOWED_DSH_SESSION_MODES = new Set<string>(DSH_SESSION_MODES);
+export const ALLOWED_BROWSER_POLICIES = new Set<string>(BROWSER_POLICIES);
+export const ALLOWED_SUBAGENT_POLICIES = new Set<string>(SUBAGENT_POLICIES);
+export const ALLOWED_PROMPT_LANGS = new Set<string>(['zh', 'en']);
 
 export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = {
   schema_version: 2,
@@ -54,9 +62,12 @@ export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = {
   auto_update_engines: true,
   engine_enabled: { dsh: true, codex: true },
   dsh_session_mode: 'standard',
-  dsh_browser_enabled: true,
+  browser_policy: 'on_demand',
+  subagent_policy: 'auto',
+  dsh_browser_enabled: false,
   dsh_approval_policy: 'never',
   model_params: {},
+  prompt_lang: 'zh',
   updated_at: '',
 };
 
@@ -310,6 +321,37 @@ export function loadRuntimeConfig(options: LoadConfigOptions = {}): RuntimeConfi
     ? (rawDshMode as DshSessionMode)
     : DEFAULT_RUNTIME_CONFIG.dsh_session_mode;
 
+  const rawBrowserPolicy = typeof stored.browser_policy === 'string'
+    ? stored.browser_policy.trim().toLowerCase()
+    : ((env.AGY_HUB_BROWSER_POLICY || '').trim().toLowerCase());
+  const legacyEnvBrowser = env.AGY_HUB_DSH_BROWSER_ENABLED !== undefined
+    ? parseBool(env.AGY_HUB_DSH_BROWSER_ENABLED, false)
+    : undefined;
+  const legacyStoredBrowser = stored.dsh_browser_enabled !== undefined
+    ? parseBool(stored.dsh_browser_enabled, false)
+    : undefined;
+  const browser_policy: BrowserPolicy = ALLOWED_BROWSER_POLICIES.has(rawBrowserPolicy)
+    ? (rawBrowserPolicy as BrowserPolicy)
+    : legacyStoredBrowser !== undefined
+      ? (legacyStoredBrowser ? 'always' : 'on_demand')
+      : legacyEnvBrowser !== undefined
+        ? (legacyEnvBrowser ? 'always' : 'on_demand')
+        : DEFAULT_RUNTIME_CONFIG.browser_policy;
+
+  const rawSubagentPolicy = typeof stored.subagent_policy === 'string'
+    ? stored.subagent_policy.trim().toLowerCase()
+    : ((env.AGY_HUB_SUBAGENT_POLICY || '').trim().toLowerCase());
+  const subagent_policy: SubagentPolicy = ALLOWED_SUBAGENT_POLICIES.has(rawSubagentPolicy)
+    ? (rawSubagentPolicy as SubagentPolicy)
+    : DEFAULT_RUNTIME_CONFIG.subagent_policy;
+
+  const rawPromptLang = typeof stored.prompt_lang === 'string'
+    ? stored.prompt_lang.trim().toLowerCase()
+    : '';
+  const prompt_lang: PromptLang = ALLOWED_PROMPT_LANGS.has(rawPromptLang)
+    ? (rawPromptLang as PromptLang)
+    : 'zh';
+
   return {
     schema_version: 2,
     default_backend,
@@ -328,12 +370,14 @@ export function loadRuntimeConfig(options: LoadConfigOptions = {}): RuntimeConfi
     auto_update_engines: parseBool(stored.auto_update_engines, parseBool(env.AGY_HUB_AUTO_UPDATE_ENGINES, true)),
     engine_enabled: normalizeEngineEnabled(stored.engine_enabled),
     dsh_session_mode,
-    dsh_browser_enabled: parseBool(stored.dsh_browser_enabled,
-      parseBool(env.AGY_HUB_DSH_BROWSER_ENABLED, DEFAULT_RUNTIME_CONFIG.dsh_browser_enabled)),
+    browser_policy,
+    subagent_policy,
+    dsh_browser_enabled: browser_policy === 'always',
     dsh_approval_policy: stored.dsh_approval_policy === 'ask' ? 'ask' : 'never',
     ...(typeof stored.browser_path === 'string' && stored.browser_path.trim()
       ? { browser_path: stored.browser_path.trim() } : {}),
     model_params: normalizeModelParams(stored.model_params),
+    prompt_lang,
     updated_at: typeof stored.updated_at === 'string' ? stored.updated_at : '',
   };
 }
@@ -508,9 +552,30 @@ function applyConfigPatch(
     if (typeof patch.browser_path !== 'string') throw new Error('browser_path must be a string');
     next.browser_path = patch.browser_path.trim() || undefined;
   }
-  if (patch.dsh_browser_enabled !== undefined) {
+  if (patch.browser_policy !== undefined) {
+    if (typeof patch.browser_policy !== 'string') {
+      throw new Error(`Unsupported browser_policy: ${patch.browser_policy}`);
+    }
+    const val = patch.browser_policy.trim().toLowerCase();
+    if (!ALLOWED_BROWSER_POLICIES.has(val)) {
+      throw new Error(`Unsupported browser_policy: ${patch.browser_policy}`);
+    }
+    next.browser_policy = val as BrowserPolicy;
+    next.dsh_browser_enabled = val === 'always';
+  } else if (patch.dsh_browser_enabled !== undefined) {
     if (typeof patch.dsh_browser_enabled !== 'boolean') throw new Error('dsh_browser_enabled must be a boolean');
     next.dsh_browser_enabled = patch.dsh_browser_enabled;
+    next.browser_policy = patch.dsh_browser_enabled ? 'always' : 'on_demand';
+  }
+  if (patch.subagent_policy !== undefined) {
+    if (typeof patch.subagent_policy !== 'string') {
+      throw new Error(`Unsupported subagent_policy: ${patch.subagent_policy}`);
+    }
+    const val = patch.subagent_policy.trim().toLowerCase();
+    if (!ALLOWED_SUBAGENT_POLICIES.has(val)) {
+      throw new Error(`Unsupported subagent_policy: ${patch.subagent_policy}`);
+    }
+    next.subagent_policy = val as SubagentPolicy;
   }
   if (patch.dsh_approval_policy !== undefined) {
     if (patch.dsh_approval_policy !== 'ask' && patch.dsh_approval_policy !== 'never') {
@@ -544,12 +609,37 @@ function applyConfigPatch(
     }
     next.model_params = merged;
   }
+  if (patch.prompt_lang !== undefined) {
+    const val = typeof patch.prompt_lang === 'string' ? patch.prompt_lang.trim().toLowerCase() : '';
+    if (!ALLOWED_PROMPT_LANGS.has(val)) {
+      throw new Error(`Unsupported prompt_lang: ${patch.prompt_lang}`);
+    }
+    next.prompt_lang = val as PromptLang;
+  }
 
   next.updated_at = new Date().toISOString();
   // An unrelated panel change must not turn the browser environment fallback into a stored override.
   const configPath = getConfigFilePath(dataDir);
-  const storedBrowser = patch.dsh_browser_enabled ?? readJsonSafe<ConfigPatch>(configPath)?.dsh_browser_enabled;
-  atomicWriteJson(configPath, { ...next, dsh_browser_enabled: storedBrowser });
+  const existingStored = readJsonSafe<ConfigPatch>(configPath);
+  const storedBrowser = patch.dsh_browser_enabled !== undefined
+    ? patch.dsh_browser_enabled
+    : patch.browser_policy !== undefined
+      ? next.dsh_browser_enabled
+      : existingStored?.dsh_browser_enabled;
+  const storedBrowserPolicy = patch.browser_policy !== undefined
+    ? next.browser_policy
+    : patch.dsh_browser_enabled !== undefined
+      ? next.browser_policy
+      : existingStored?.browser_policy;
+  const storedSubagentPolicy = patch.subagent_policy !== undefined
+    ? next.subagent_policy
+    : existingStored?.subagent_policy;
+  atomicWriteJson(configPath, {
+    ...next,
+    browser_policy: storedBrowserPolicy,
+    subagent_policy: storedSubagentPolicy,
+    dsh_browser_enabled: storedBrowser,
+  });
 
   let hookEnabled = readHooksState(pluginRoot).enabled;
   if (patch.hook_enabled !== undefined) {

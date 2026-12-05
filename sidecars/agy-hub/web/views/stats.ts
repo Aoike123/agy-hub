@@ -11,7 +11,10 @@ import {
   type AppState,
   type CodexAccountEntry,
   type CodexQuota,
+  type ContextBudgetSegment,
+  type ContextEngineKey,
   type DailyActivity,
+  type EngineContextBudget,
   type HourlyActivity,
   type ModelCatalogEntry,
   type QuotaCycle,
@@ -20,6 +23,7 @@ import {
   type StatsEngineFilter,
   type StatsSummary,
   type StatsWindow,
+  type ToolSurfaceItem,
 } from '../types.js';
 
 const CHEV = '<svg class="chev" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 2.5L8 6l-3.5 3.5"/></svg>';
@@ -1304,6 +1308,197 @@ function renderLocalOverviewSection(
   ].filter(Boolean).join('\n');
 }
 
+function ctxEngineTitle(engine: ContextEngineKey, t: Translator): string {
+  if (engine === 'antigravity') return t('ctxEngineAgy');
+  if (engine === 'codex') return t('ctxEngineCodex');
+  return t('ctxEngineDsh');
+}
+
+function ctxSegmentLabel(id: ContextBudgetSegment['id'], t: Translator): string {
+  switch (id) {
+    case 'rules': return t('ctxSegRules');
+    case 'mcp_tools': return t('ctxSegMcpTools');
+    case 'native_tools': return t('ctxSegNativeTools');
+    case 'subagent_tools': return t('ctxSegSubagent');
+    case 'browser_tools': return t('ctxSegBrowserTools');
+    case 'browser_instructions': return t('ctxSegBrowserInstr');
+  }
+}
+
+function ctxToolStatusMeta(status: ToolSurfaceItem['status'], t: Translator): { label: string; cls: string } {
+  switch (status) {
+    case 'available': return { label: t('toolStatusAvailable'), cls: 'is-ok' };
+    case 'disabled_by_policy': return { label: t('toolStatusDisabledPolicy'), cls: 'is-muted' };
+    case 'disabled_by_mode': return { label: t('toolStatusDisabledMode'), cls: 'is-muted' };
+    case 'blocked_by_sandbox': return { label: t('toolStatusBlockedSandbox'), cls: 'is-warn' };
+    case 'needs_credential': return { label: t('toolStatusNeedsCred'), cls: 'is-warn' };
+    case 'unsupported_model': return { label: t('toolStatusUnsupportedModel'), cls: 'is-muted' };
+  }
+}
+
+function renderContextEngineCard(
+  entry: EngineContextBudget,
+  expandedEngine: 'none' | ContextEngineKey,
+  isSingleColumn: boolean,
+  t: Translator,
+): string {
+  const isExpanded = expandedEngine === entry.engine;
+  const displaySegments = entry.segments.filter((seg) => seg.tokens > 0);
+  const segSum = displaySegments.reduce((acc, seg) => acc + seg.tokens, 0);
+  const barHtml = segSum > 0
+    ? [
+        '<div class="ctx-bar" aria-hidden="true">',
+        ...displaySegments.map((seg) => {
+          const pct = Math.max(4, Math.round((seg.tokens / segSum) * 100));
+          return `<span class="ctx-bar-seg is-${esc(seg.id)}" style="width:${pct}%" title="${esc(ctxSegmentLabel(seg.id, t))}: ${seg.tokens} tok"></span>`;
+        }),
+        '</div>',
+      ].join('')
+    : '<div class="ctx-bar is-empty" aria-hidden="true"></div>';
+
+  const statusPills: string[] = [
+    `<span class="ctx-pill num">${esc(t('ctxToolsExposed', entry.exposed_tools_count, entry.total_tools_count))}</span>`,
+    `<span class="ctx-pill num is-ok">${esc(t('ctxStdinConcat', entry.stdin_injected_tokens))}</span>`,
+  ];
+  if (entry.engine !== 'antigravity') {
+    statusPills.push(`<span class="ctx-pill ${entry.browser_enabled ? 'is-on' : 'is-off'}">${esc(entry.browser_enabled ? t('ctxBrowserOn') : t('ctxBrowserOff'))}</span>`);
+    statusPills.push(`<span class="ctx-pill ${entry.subagent_enabled ? 'is-on' : 'is-off'}">${esc(entry.subagent_enabled ? t('ctxSubagentOn') : t('ctxSubagentOff'))}</span>`);
+  }
+
+  return [
+    `<button type="button" class="ctx-card${isSingleColumn ? ' is-wide' : ''}${isExpanded ? ' is-active' : ''}" data-action="toggle-ctx-engine" data-ctx-engine="${esc(entry.engine)}" data-testid="ctx-card-${esc(entry.engine)}" aria-expanded="${isExpanded}">`,
+    '  <div class="ctx-card-head">',
+    `    <span class="ctx-card-title">${esc(ctxEngineTitle(entry.engine, t))}</span>`,
+    `    <span class="ctx-proj-tag">${esc(entry.projection_label)}</span>`,
+    '  </div>',
+    '  <div class="ctx-card-kpi">',
+    `    <span class="ctx-kpi-fig num">${esc(fmtCompactTokens(entry.injected_tokens))}<span class="ctx-kpi-unit">tok</span></span>`,
+    `    <span class="ctx-kpi-sub">${esc(t('ctxInjectedLbl'))}${entry.tool_surface_tokens && entry.tool_surface_tokens !== entry.injected_tokens ? ` · ${esc(t('ctxSurfaceLbl'))} ${esc(fmtCompactTokens(entry.tool_surface_tokens))} tok` : ''}</span>`,
+    '  </div>',
+    `  ${barHtml}`,
+    `  <div class="ctx-pill-row">${statusPills.join('')}</div>`,
+    '</button>',
+  ].join('\n');
+}
+
+function renderContextEngineDetail(entry: EngineContextBudget, t: Translator): string {
+  const segRows = entry.segments.map((seg) => [
+    '<div class="ctx-seg-row">',
+    `  <span class="ctx-seg-lbl"><span class="ctx-dot is-${esc(seg.id)}" aria-hidden="true"></span><span>${esc(ctxSegmentLabel(seg.id, t))}</span></span>`,
+    `  <span class="ctx-seg-val num">${seg.count !== undefined && seg.count > 0 ? `${seg.count} · ` : ''}${seg.tokens.toLocaleString()} tok</span>`,
+    '</div>',
+  ].join('\n')).join('\n');
+
+  let extraHtml = '';
+  if (entry.engine === 'antigravity' && entry.on_demand_items && entry.on_demand_items.length > 0) {
+    extraHtml = [
+      `<div class="ctx-subhead">${esc(t('ctxOnDemandTitle'))}</div>`,
+      '<div class="ctx-tool-list">',
+      ...entry.on_demand_items.map((item) => (
+        `<div class="ctx-tool-row"><span class="ctx-tool-name">${esc(item.name)}</span><span class="ctx-tool-meta num">${item.tokens.toLocaleString()} tok · ${item.chars.toLocaleString()} c</span></div>`
+      )),
+      '</div>',
+    ].join('\n');
+  } else if (entry.tools && entry.tools.length > 0) {
+    const grouped = new Map<string, ToolSurfaceItem[]>();
+    for (const tool of entry.tools) {
+      const list = grouped.get(tool.category);
+      if (list) list.push(tool);
+      else grouped.set(tool.category, [tool]);
+    }
+    const catBlocks: string[] = [];
+    for (const [category, list] of grouped.entries()) {
+      const availCount = list.filter((it) => it.status === 'available').length;
+      if (category === 'browser' && list.length > 5 && availCount === 0) {
+        const chromeItem = list.find((it) => it.tool.startsWith('mcp__chrome__')) || list[0];
+        const firstStatus = ctxToolStatusMeta(chromeItem.status, t);
+        const chromeCount = list.filter((it) => it.tool.startsWith('mcp__chrome__')).length;
+        const suffix = list.length > chromeCount ? ' + built-in' : '';
+        catBlocks.push([
+          '<div class="ctx-tool-row">',
+          `  <span class="ctx-tool-name">browser (${chromeCount} Chrome MCP${suffix})</span>`,
+          `  <span class="ctx-status-pill ${firstStatus.cls}">${esc(firstStatus.label)}</span>`,
+          '</div>',
+        ].join('\n'));
+        continue;
+      }
+      for (const item of list) {
+        const meta = ctxToolStatusMeta(item.status, t);
+        catBlocks.push([
+          `<div class="ctx-tool-row" title="${esc(item.reason)}">`,
+          `  <span class="ctx-tool-name">${esc(item.tool)}</span>`,
+          `  <span class="ctx-status-pill ${meta.cls}">${esc(meta.label)}</span>`,
+          '</div>',
+        ].join('\n'));
+      }
+    }
+    extraHtml = [
+      `<div class="ctx-subhead">${esc(t('ctxToolListTitle'))}</div>`,
+      `<div class="ctx-tool-list">${catBlocks.join('\n')}</div>`,
+    ].join('\n');
+  }
+
+  return [
+    `<div class="ctx-detail" data-testid="ctx-detail-${esc(entry.engine)}">`,
+    '  <div class="ctx-detail-head">',
+    `    <span class="ctx-detail-title">${esc(ctxEngineTitle(entry.engine, t))}${entry.model ? ` · ${esc(entry.model)}` : ''}${entry.mode ? ` (${esc(entry.mode)})` : ''}</span>`,
+    `    <span class="dim num">${entry.injected_tokens.toLocaleString()} tok · ${entry.injected_chars.toLocaleString()} c</span>`,
+    '  </div>',
+    `  <div class="ctx-seg-list">${segRows}</div>`,
+    extraHtml,
+    '</div>',
+  ].filter(Boolean).join('\n');
+}
+
+function renderContextBudgetSection(
+  state: AppState,
+  engines: ContextEngineKey[],
+  t: Translator,
+): string {
+  const activeSandbox = state.contextBudgetSandbox || 'workspace-write';
+  const budget = state.contextBudget && state.contextBudget.sandbox === activeSandbox
+    ? state.contextBudget
+    : null;
+  const expanded = state.contextBudgetExpanded || 'none';
+
+  const sandboxBtns = [
+    `<button type="button" class="pill" data-action="ctx-sandbox" data-ctx-sandbox="workspace-write" data-testid="ctx-sandbox-write" aria-selected="${activeSandbox !== 'read-only'}">${esc(t('ctxSandboxWrite'))}</button>`,
+    `<button type="button" class="pill" data-action="ctx-sandbox" data-ctx-sandbox="read-only" data-testid="ctx-sandbox-readonly" aria-selected="${activeSandbox === 'read-only'}">${esc(t('ctxSandboxReadOnly'))}</button>`,
+  ].join('');
+
+  if (!budget) {
+    return [
+      '<section class="stats-sec ctx-sec" data-testid="stats-context-budget">',
+      '  <div class="stats-sec-head">',
+      `    <div class="pool-label">${esc(t('ctxBudgetTitle'))}</div>`,
+      `    <div class="period-bar" role="group">${sandboxBtns}</div>`,
+      '  </div>',
+      `  <p class="stats-empty-inline">${esc(t('ctxBudgetLoading'))}</p>`,
+      '</section>',
+    ].join('\n');
+  }
+
+  const entries: EngineContextBudget[] = engines.map((k) => budget[k]);
+  const gridCls = entries.length === 1 ? 'ctx-grid is-single' : 'ctx-grid';
+  const cardsHtml = entries.map((e) => renderContextEngineCard(e, expanded, entries.length === 1, t)).join('\n');
+  const detailTarget = expanded !== 'none'
+    ? entries.find((e) => e.engine === expanded)
+    : undefined;
+
+  return [
+    '<section class="stats-sec ctx-sec" data-testid="stats-context-budget">',
+    '  <div class="stats-sec-head">',
+    `    <div class="pool-label">${esc(t('ctxBudgetTitle'))}</div>`,
+    `    <div class="period-bar" role="group">${sandboxBtns}</div>`,
+    '  </div>',
+    budget.browser_policy === 'on_demand'
+      ? `  <p class="ctx-policy-note">${esc(t('ctxPolicyNoteOnDemand'))}</p>`
+      : '',
+    `  <div class="${gridCls}">${cardsHtml}</div>`,
+    detailTarget ? renderContextEngineDetail(detailTarget, t) : `<p class="ctx-expand-hint">${esc(t('ctxExpandHint'))}</p>`,
+    '</section>',
+  ].filter(Boolean).join('\n');
+}
 export function renderStatsPane(state: AppState, t: Translator): string {
   const stats: StatsSummary | null = state.tabStats ?? state.stats;
   const engCats: Array<{ id: StatsEngineFilter; label: string }> = [
@@ -1349,6 +1544,7 @@ export function renderStatsPane(state: AppState, t: Translator): string {
   );
 
   if (state.statsEngine === 'codex') {
+    const codexCtxHtml = renderContextBudgetSection(state, ['codex'], t);
     if (!codexAuthed) {
       return [
         engSwitchHtml,
@@ -1360,6 +1556,7 @@ export function renderStatsPane(state: AppState, t: Translator): string {
         `    <button type="button" class="btn-xs" data-action="goto-engines">${esc(t('issueGotoEngines'))}</button>`,
         '  </div>',
         '</section>',
+        codexCtxHtml,
       ].join('\n');
     }
     if (hasQuota && state.quota) {
@@ -1371,11 +1568,13 @@ export function renderStatsPane(state: AppState, t: Translator): string {
         renderQuotaSection(state.quota, state, t, state.lang, true, t('quotaTitleShort'), false),
         renderAccountUsageSection(state.quota, state, winBtns, t, t('accountUsageShort')),
         renderCyclesSection(state.quota, state, t, t('cycleTitleShort')),
+        codexCtxHtml,
       ].filter(Boolean).join('\n');
     }
     return [
       engSwitchHtml,
       renderLocalOverviewSection(t('statsCodexTitle'), stats, state, scopeBtns, winBtns, false, t),
+      codexCtxHtml,
       state.quotaFailed ? `<p class="meta" style="padding:8px 14px;">${esc(t('quotaFailed'))}</p>` : '',
     ].filter(Boolean).join('\n');
   }
@@ -1384,16 +1583,18 @@ export function renderStatsPane(state: AppState, t: Translator): string {
     return [
       engSwitchHtml,
       renderLocalOverviewSection(t('statsDshTitle'), stats, state, scopeBtns, winBtns, false, t),
+      renderContextBudgetSection(state, ['dsh'], t),
     ].join('\n');
   }
 
   // 'all' — Always place Agy Hub cross-engine dispatch stats on top (compact 1-line when 0 runs),
-  // followed by Codex account limits & cycle history (keeping Codex account usage in the Codex tab).
+  // followed by Injected Context & Tool Exposure, then Codex account limits & cycle history.
   const localOverviewHtml = renderLocalOverviewSection(t('localRuns'), stats, state, scopeBtns, winBtns, true, t);
 
   return [
     engSwitchHtml,
     localOverviewHtml,
+    renderContextBudgetSection(state, ['antigravity', 'codex', 'dsh'], t),
     codexAuthed && state.quotaFailed ? `<p class="meta" style="padding:8px 14px;">${esc(t('quotaFailed'))}</p>` : '',
     hasQuota && state.quota ? [
       renderQuotaSection(state.quota, state, t, state.lang, false, undefined, true),

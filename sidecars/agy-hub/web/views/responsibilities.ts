@@ -5,6 +5,9 @@ import {
   SANDBOX_MODES,
   type AppState,
   type BuiltinPresetId,
+  type ExecutionBaselineConfig,
+  type ExecutionBaselinePreset,
+  type Lang,
   type ResponsibilityConfig,
   type ResponsibilityRule,
   type RoleEditDraft,
@@ -381,6 +384,8 @@ export function buildRoleEditDraft(rules: ResponsibilityRule[], unitKey: string)
       match_description: primary.match_description || '',
       notes: primary.notes || '',
       sandbox: primary.sandbox,
+      browser: primary.browser,
+      subagent: primary.subagent,
       path_globs: [...(primary.path_globs || [])],
       executors: members.map((m) => ({
         id: m.id,
@@ -406,6 +411,8 @@ export function buildRoleEditDraft(rules: ResponsibilityRule[], unitKey: string)
       match_description: found.match_description || '',
       notes: found.notes || '',
       sandbox: found.sandbox,
+      browser: found.browser,
+      subagent: found.subagent,
       path_globs: [...(found.path_globs || [])],
       executors: found.owner === 'subagent'
         ? [{
@@ -524,6 +531,8 @@ export function commitRoleEditDraft(
         gateway_id: ex.backend === 'dsh' ? ex.gateway_id : '',
         model: ex.backend === 'auto' ? '' : ex.model,
         sandbox: draft.sandbox,
+        ...(draft.browser !== undefined ? { browser: draft.browser } : {}),
+        ...(draft.subagent !== undefined ? { subagent: draft.subagent } : {}),
         reasoning_effort: ex.reasoning_effort,
         strict_guard: false,
         notes: trimmedNotes,
@@ -598,6 +607,7 @@ export function areRulesEqual(a: ResponsibilityRule[], b: ResponsibilityRule[]):
       && rule.reasoning_effort === other.reasoning_effort
       && Boolean(rule.strict_guard) === Boolean(other.strict_guard)
       && rule.browser === other.browser
+      && rule.subagent === other.subagent
       && rule.approval_policy === other.approval_policy
       && rule.notes === other.notes;
   });
@@ -1422,6 +1432,30 @@ function renderRoleUnitEditor(
       )),
       '    </div>',
       '  </div>',
+      '  <div class="role-sandbox-row">',
+      `    <span class="lane-editor-lbl">${esc(t('roleBrowserLbl'))}${draft.sandbox === 'read-only' ? ` <span class="dim">(${esc(t('roleReadOnlyBrowserHint'))})</span>` : ''}</span>`,
+      '    <div class="effort-pill-grid" role="group" data-testid="resp-role-browser">',
+      ...([
+        { val: 'inherit', label: t('roleOverrideInherit'), selected: draft.browser === undefined },
+        { val: 'on', label: t('roleOverrideOn'), selected: draft.browser === true },
+        { val: 'off', label: t('roleOverrideOff'), selected: draft.browser === false },
+      ]).map((opt) => (
+        `      <button type="button" class="effort-pill" data-action="role-edit-browser" data-val="${opt.val}" aria-selected="${opt.selected}"${state.respSaving ? ' disabled' : ''}>${esc(opt.label)}</button>`
+      )),
+      '    </div>',
+      '  </div>',
+      '  <div class="role-sandbox-row">',
+      `    <span class="lane-editor-lbl">${esc(t('roleSubagentLbl'))}</span>`,
+      '    <div class="effort-pill-grid" role="group" data-testid="resp-role-subagent">',
+      ...([
+        { val: 'inherit', label: t('roleOverrideInherit'), selected: draft.subagent === undefined },
+        { val: 'on', label: t('roleOverrideOn'), selected: draft.subagent === true },
+        { val: 'off', label: t('roleOverrideOff'), selected: draft.subagent === false },
+      ]).map((opt) => (
+        `      <button type="button" class="effort-pill" data-action="role-edit-subagent" data-val="${opt.val}" aria-selected="${opt.selected}"${state.respSaving ? ' disabled' : ''}>${esc(opt.label)}</button>`
+      )),
+      '    </div>',
+      '  </div>',
     ].join('\n') : '',
     executorsHtml,
     '  <div class="lane-editor-acts">',
@@ -1557,6 +1591,140 @@ function renderSingleRoleUnit(
     '  </div>',
     '</div>',
   ].filter(Boolean).join('\n');
+}
+
+export const DEFAULT_WEB_BASELINE_PRESETS: Record<'lean' | 'risk_tested', Record<Lang, string>> = {
+  lean: {
+    zh: '按任务性质路由并保持最小改动，不擅自重构或增加抽象层；按风险做针对性验证，不弱化已有断言，无关历史失败只报告不越界修改；子代理仅运行分配范围内的局部检查，合流、全量验证与实机验收由主控完成；两轮受阻或返工后暂停并汇报根因与选项。',
+    en: 'Route by task nature with minimal edits and no unsolicited refactors; verify by risk without relaxing assertions and report unrelated failures without out-of-scope edits; subagents run only assigned local checks while the main assistant handles integration, full fast suites, and live smoke; pause after 2 blocked or rework rounds to report root cause and options.',
+  },
+  risk_tested: {
+    zh: '按任务性质路由并保持最小改动，不擅自重构或增加抽象层；按风险写测试：纯 UI/配置/文档免单测（以类型检查、构建和实机冒烟收口），非显而易见 Bug 或核心状态/并发改动补 1 条最小 Red→Green 行为用例，避免过度 mock、测内部细节或弱化断言；按「typecheck/lint → 受影响测试 → build」快失败执行并保持精简输出；子代理内循环只跑局部检查，合流或改共享核心后由主控跑一次全量快测，非明确要求不跑慢 E2E 或付费 API 测试；无关历史失败只报不改；两轮受阻或返工后暂停并汇报根因与选项。',
+    en: 'Route by task nature with minimal edits and no unsolicited refactors; write risk-targeted tests only: skip unit tests for pure UI/config/docs (close with typecheck, build, and live smoke), and add 1 minimal Red->Green behavior test for non-obvious bugs or core/state/concurrency changes without over-mocking, testing internals, or relaxing assertions; fail fast via typecheck/lint -> affected tests -> build with concise output; subagents run only assigned local checks while the main assistant runs one full fast suite after integration or shared-core changes (avoid slow E2E or live paid API tests unless requested); report unrelated failures without out-of-scope edits; pause after 2 blocked or rework rounds to report root cause and options.',
+  },
+};
+
+export function resolveBaselinePresetText(
+  preset: 'lean' | 'risk_tested',
+  state: Pick<AppState, 'respBaselinePresets' | 'lang'>,
+): string {
+  const map = state.respBaselinePresets || DEFAULT_WEB_BASELINE_PRESETS;
+  return map[preset]?.[state.lang] || DEFAULT_WEB_BASELINE_PRESETS[preset][state.lang];
+}
+
+function estimateClientTokens(text: string): number {
+  const len = text.length;
+  if (len === 0) return 0;
+  let cjk = 0;
+  for (let i = 0; i < len; i += 1) {
+    const code = text.charCodeAt(i);
+    if (
+      (code >= 0x3400 && code <= 0x9fff)
+      || (code >= 0xf900 && code <= 0xfaff)
+      || (code >= 0x3000 && code <= 0x303f)
+      || (code >= 0xff00 && code <= 0xffef)
+    ) {
+      cjk += 1;
+    }
+  }
+  const other = len - cjk;
+  return Math.ceil(cjk / 1.5) + Math.ceil(other / 3.8);
+}
+
+function renderPromptPreviewPanel(
+  state: AppState,
+  isDifferentFromGlobal: boolean,
+  t: Translator,
+): string {
+  if (!state.respPreviewOpen) return '';
+  const previewText = state.respPreview || '';
+  const copied = state.copiedKey === 'resp-preview';
+  const langLabel = state.lang === 'zh' ? '中文' : 'EN';
+  const charCount = previewText.length;
+  const tokenEst = estimateClientTokens(previewText);
+  return [
+    '<div class="resp-preview-panel" data-testid="resp-preview-panel">',
+    '  <div class="resp-preview-head">',
+    '    <div class="resp-preview-meta">',
+    `      <span class="resp-preview-title">${esc(t('respPreviewTitle'))}</span>`,
+    `      <span class="pill-mini">${esc(langLabel)}</span>`,
+    `      <span class="dim num">${esc(t('respPreviewChars', charCount))} · ${esc(t('respPreviewTokens', tokenEst))}</span>`,
+    isDifferentFromGlobal ? `      <span class="resp-status-badge is-pending">${esc(t('respPreviewDraftHint'))}</span>` : '',
+    '    </div>',
+    '    <div class="resp-preview-acts">',
+    `      <button type="button" class="quiet-btn" data-action="resp-copy-preview" data-testid="resp-preview-copy"${previewText ? '' : ' disabled'}>${esc(copied ? t('respPreviewCopied') : t('respPreviewCopy'))}</button>`,
+    `      <button type="button" class="quiet-btn lane-editor-close" data-action="resp-toggle-preview" aria-label="${esc(t('close'))}" data-testid="resp-preview-close">${CROSS_SVG}</button>`,
+    '    </div>',
+    '  </div>',
+    `  <pre class="resp-preview-code" data-testid="resp-preview-code">${esc(previewText || t('respPreviewEmpty'))}</pre>`,
+    '</div>',
+  ].filter(Boolean).join('\n');
+}
+
+function renderExecutionBaselineBox(
+  cfg: ResponsibilityConfig,
+  state: AppState,
+  t: Translator,
+): string {
+  const baseline: ExecutionBaselineConfig = cfg.execution_baseline || { enabled: true, preset: 'lean' };
+  const enabled = baseline.enabled !== false;
+  const preset: ExecutionBaselinePreset = baseline.preset === 'risk_tested' || baseline.preset === 'custom'
+    ? baseline.preset
+    : 'lean';
+  const presets: Array<{ id: ExecutionBaselinePreset; label: string }> = [
+    { id: 'lean', label: t('respBaselineLean') },
+    { id: 'risk_tested', label: t('respBaselineRiskTested') },
+    { id: 'custom', label: t('respBaselineCustom') },
+  ];
+  const disabledAttr = state.respSaving ? ' disabled' : '';
+
+  let bodyHtml = '';
+  if (!enabled) {
+    bodyHtml = `  <p class="usage-priority-desc">${esc(t('respBaselineDisabledHint'))}</p>`;
+  } else {
+    const segBtns = presets.map((opt) => (
+      `<button type="button" class="seg-btn" data-action="resp-baseline-preset" data-preset="${opt.id}" data-testid="resp-baseline-${opt.id}" aria-selected="${preset === opt.id}"${disabledAttr}>${esc(opt.label)}</button>`
+    )).join('');
+
+    let detailHtml = '';
+    if (preset === 'custom') {
+      const draftVal = state.respBaselineDraft !== undefined
+        ? state.respBaselineDraft
+        : (baseline.custom_text || resolveBaselinePresetText('lean', state));
+      detailHtml = [
+        `  <textarea id="resp-baseline-textarea" class="lane-editor-textarea resp-baseline-textarea" rows="4" maxlength="2000" placeholder="${esc(t('respBaselineCustomPh'))}" data-testid="resp-baseline-textarea"${disabledAttr}>${esc(draftVal)}</textarea>`,
+        '  <div class="resp-baseline-acts">',
+        `    <button type="button" class="quiet-btn" data-action="resp-baseline-reset" data-testid="resp-baseline-reset"${disabledAttr}>${esc(t('respBaselineReset'))}</button>`,
+        `    <button type="button" class="btn-xs btn-primary" data-action="resp-baseline-save" data-testid="resp-baseline-save"${disabledAttr}>${esc(t('respBaselineSave'))}</button>`,
+        '  </div>',
+      ].join('\n');
+    } else {
+      const previewTxt = resolveBaselinePresetText(preset, state);
+      detailHtml = [
+        `  <p class="resp-baseline-preview" data-testid="resp-baseline-text">${esc(previewTxt)}</p>`,
+        '  <div class="resp-baseline-acts">',
+        `    <button type="button" class="quiet-btn" data-action="resp-baseline-customize" data-testid="resp-baseline-customize"${disabledAttr}>${esc(t('respBaselineCustomize'))}</button>`,
+        '  </div>',
+      ].join('\n');
+    }
+
+    bodyHtml = [
+      `  <div class="seg seg-3" role="group">${segBtns}</div>`,
+      detailHtml,
+    ].join('\n');
+  }
+
+  return [
+    '<div class="usage-priority-box resp-baseline-box" data-testid="resp-baseline-box">',
+    '  <div class="usage-priority-head">',
+    `    <span class="usage-priority-lbl">${esc(t('respBaselineTitle'))}</span>`,
+    `    <button type="button" class="wake-toggle" role="switch" aria-checked="${enabled}" aria-label="${esc(t('respBaselineEnableAria'))}" data-action="resp-baseline-toggle" data-testid="resp-baseline-toggle"${disabledAttr}>`,
+    '      <span class="switch-track" aria-hidden="true"></span>',
+    '    </button>',
+    '  </div>',
+    bodyHtml,
+    '</div>',
+  ].join('\n');
 }
 
 function formatPriorityShort(priority: UsagePriority, t: Translator): string {
@@ -1831,7 +1999,9 @@ export function renderRolesPane(state: AppState, t: Translator): string {
     '<section class="pane-sec" data-testid="roles-pane">',
     '  <div class="sec-head-row">',
     `    <h2>${esc(t('laneRoleTitle'))}</h2>`,
+    `    <button type="button" class="quiet-btn" data-action="resp-toggle-preview" data-testid="resp-preview-btn" aria-expanded="${Boolean(state.respPreviewOpen)}">${esc(t('respPreviewBtn'))}</button>`,
     '  </div>',
+    renderPromptPreviewPanel(state, wb.isDifferentFromGlobal, t),
     schemeSwitcherHtml,
     applyBarHtml,
     priorityBarHtml,
@@ -1842,6 +2012,7 @@ export function renderRolesPane(state: AppState, t: Translator): string {
     addingQuick ? renderQuickForm(state.respQuickAddTarget, t) : '',
     newRoleEditor || newStandaloneEditor,
     `  <div class="role-list" data-testid="resp-rules-list">${unitsHtml || `<div class="lane-empty">${esc(t('laneEmptyHint'))}</div>`}</div>`,
+    renderExecutionBaselineBox(cfg, state, t),
     '</section>',
   ].filter(Boolean).join('\n');
 }

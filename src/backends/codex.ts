@@ -235,7 +235,7 @@ export const codexAdapter: BackendAdapter = {
   id: 'codex',
   supportedProtocols: new Set<GatewayProtocol>(['native-oauth', 'openai-responses']),
 
-  prepareIsolation({ dataDir, gateway, secret, model, baseEnv, codexHomeOverride, browser, browserPath, sandbox, runId }): CodexIsolation {
+  prepareIsolation({ dataDir, gateway, secret, model, baseEnv, codexHomeOverride, browser, subagent, browserPath, sandbox, runId }): CodexIsolation {
     const env: NodeJS.ProcessEnv = { ...baseEnv };
     const secrets: string[] = [];
     const isolatedHomeDir = gateway.protocol === 'native-oauth'
@@ -245,9 +245,23 @@ export const codexAdapter: BackendAdapter = {
     env.CODEX_HOME = isolatedHomeDir;
     const chromeMcp = browser === true && sandbox !== 'read-only'
       ? resolveChromeMcpLaunchSpec({
-        dataDir, isolatedHomeDir, env, browserPath, browserUrl: env.AGY_HUB_BROWSER_URL?.trim(), runId,
+        dataDir,
+        isolatedHomeDir,
+        env,
+        browserPath,
+        browserUrl: env.AGY_HUB_BROWSER_URL?.trim(),
+        runId,
+        injectInstructions: true,
+        visionCapable: true,
       }) : null;
-    const isolation = { isolatedHomeDir, env, secrets, chromeMcp, browserEnabled: chromeMcp !== null };
+    const isolation = {
+      isolatedHomeDir,
+      env,
+      secrets,
+      chromeMcp,
+      browserEnabled: chromeMcp !== null,
+      subagentEnabled: subagent !== false,
+    };
 
     if (gateway.protocol === 'native-oauth') {
       const accountPath = relative(getCodexAccountsHomesDir(dataDir), isolatedHomeDir);
@@ -303,7 +317,18 @@ export const codexAdapter: BackendAdapter = {
   },
 
   buildCommand(input: AdapterExecutionInput, prepared: CodexIsolation): { args: string[]; stdinText: string } {
-    const args: string[] = ['exec'];
+    const args: string[] = [
+      'exec',
+      '-c', 'features.browser_use=false',
+      '-c', 'features.browser_use_external=false',
+      '-c', 'features.in_app_browser=false',
+    ];
+    if (prepared.subagentEnabled === false) {
+      args.push(
+        '-c', 'features.multi_agent=false',
+        '-c', 'features.multi_agent_v2=false',
+      );
+    }
     let stdinText = input.prompt;
     if (prepared.gatewayProvider) {
       // Runs share the sessions directory. Bind the URL and the header names to this process's keys.
@@ -323,7 +348,6 @@ export const codexAdapter: BackendAdapter = {
         '-c', 'mcp_servers.chrome.startup_timeout_sec=30',
         '-c', 'mcp_servers.chrome.tool_timeout_sec=86400',
         '-c', 'mcp_servers.chrome.required=true');
-      stdinText += '\n\nUse the native Chrome MCP tools (mcp__chrome__*) for browser navigation, screenshots, snapshots, and page evaluation.';
     }
     if (input.yolo) {
       args.push('--dangerously-bypass-approvals-and-sandbox');

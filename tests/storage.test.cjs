@@ -226,20 +226,42 @@ for (const [file, flag, panelValue] of [
   });
 }
 
-test('the DSH browser defaults on and retains file and environment overrides across config updates', async t => {
+test('the browser and subagent policies default cleanly and retain file and environment overrides across config updates', async t => {
   const { loadRuntimeConfig, updateRuntimeConfig } = await import('../dist/core/config.js');
   const dataDir = fixture(t);
   const options = { dataDir, pluginRoot: dataDir, includeToml: false, env: {} };
-  const enabled = () => loadRuntimeConfig(options).dsh_browser_enabled;
-  assert.equal(enabled(), true);
-  options.env.AGY_HUB_DSH_BROWSER_ENABLED = 'false';
-  assert.equal(enabled(), false);
+  const cfg = () => loadRuntimeConfig(options);
+  assert.equal(cfg().browser_policy, 'on_demand');
+  assert.equal(cfg().subagent_policy, 'auto');
+  assert.equal(cfg().dsh_browser_enabled, false);
+  options.env.AGY_HUB_DSH_BROWSER_ENABLED = 'true';
+  assert.equal(cfg().browser_policy, 'always');
+  assert.equal(cfg().dsh_browser_enabled, true);
   updateRuntimeConfig({ timeout_seconds: 90 }, options);
   delete options.env.AGY_HUB_DSH_BROWSER_ENABLED;
-  assert.equal(enabled(), true);
-  updateRuntimeConfig({ dsh_browser_enabled: false }, options);
-  options.env.AGY_HUB_DSH_BROWSER_ENABLED = 'true';
-  assert.equal(enabled(), false);
+  assert.equal(cfg().browser_policy, 'on_demand');
+  assert.equal(cfg().dsh_browser_enabled, false);
+  updateRuntimeConfig({ browser_policy: 'always', subagent_policy: 'off' }, options);
+  options.env.AGY_HUB_DSH_BROWSER_ENABLED = 'false';
+  assert.equal(cfg().browser_policy, 'always');
+  assert.equal(cfg().dsh_browser_enabled, true);
+  assert.equal(cfg().subagent_policy, 'off');
+
+  // Strict type validation, trimmed case normalization, and env subagent override preservation across unrelated saves
+  const freshDir = fixture(t);
+  const freshOpts = { dataDir: freshDir, pluginRoot: freshDir, includeToml: false, env: {} };
+  assert.throws(() => updateRuntimeConfig({ browser_policy: ['off'] }, freshOpts), /Unsupported browser_policy/);
+  assert.throws(() => updateRuntimeConfig({ subagent_policy: ['off'] }, freshOpts), /Unsupported subagent_policy/);
+  updateRuntimeConfig({ timeout_seconds: 120 }, freshOpts);
+  freshOpts.env.AGY_HUB_SUBAGENT_POLICY = 'off';
+  assert.equal(loadRuntimeConfig(freshOpts).subagent_policy, 'off');
+  const norm = updateRuntimeConfig({ browser_policy: ' ALWAYS ' }, freshOpts);
+  assert.equal(norm.browser_policy, 'always');
+  assert.equal(norm.dsh_browser_enabled, true);
+  delete freshOpts.env.AGY_HUB_SUBAGENT_POLICY;
+  const reloaded = loadRuntimeConfig(freshOpts);
+  assert.equal(reloaded.browser_policy, 'always');
+  assert.equal(reloaded.dsh_browser_enabled, true);
 });
 
 test('overlapping config patches retain both changes', async (t) => {
@@ -846,15 +868,19 @@ test('applyLiveness recovers the duration from a bounded tail or a cached final 
 test('engine usage priority overrides routine Antigravity rules symmetrically', async () => {
   const { buildPresetConfig, compileAgentsRoutingBlock } = await import('../dist/core/responsibilities.js');
   for (const [backend, other, label] of [['codex', 'dsh', 'Codex'], ['dsh', 'codex', 'DSH']]) {
-    const block = compileAgentsRoutingBlock({ ...buildPresetConfig('balanced'), usage_priority: backend });
-    const callout = block.split('\n').find(line => line.startsWith('> **Usage Priority Override: ' + label + '**.'));
-    assert.ok(callout, backend);
-    assert.match(callout, /across routine `antigravity` rules/);
-    assert.ok(callout.includes('via `delegate_start` with `backend="' + backend + '"`'));
-    assert.ok(callout.includes('`sandbox="read-only"`'));
-    assert.ok(callout.includes('Explicit `backend="' + other + '"`/gateway/model calls remain honored'));
-    assert.doesNotMatch(block, /backend\/core implementation|pure UI visual layout|leave only pure UI\/visual work/);
-    assert.match(block, /leave unmatched tasks on Antigravity main assistant/);
+    const blockZh = compileAgentsRoutingBlock({ ...buildPresetConfig('balanced'), usage_priority: backend });
+    assert.match(blockZh, new RegExp(`优先消耗 ${label}`));
+    assert.ok(blockZh.includes('`backend="' + backend + '"`'));
+    assert.ok(blockZh.includes('`sandbox="read-only"`'));
+    assert.ok(blockZh.includes('`backend="' + other + '"`'));
+    assert.match(blockZh, /未命中规则归 Antigravity 主控/);
+
+    const blockEn = compileAgentsRoutingBlock({ ...buildPresetConfig('balanced'), usage_priority: backend }, { lang: 'en' });
+    assert.match(blockEn, new RegExp(`\\*\\*${label} Priority\\*\\*`));
+    assert.ok(blockEn.includes('via `delegate_start` with `backend="' + backend + '"`'));
+    assert.ok(blockEn.includes('`sandbox="read-only"`'));
+    assert.ok(blockEn.includes('explicit `backend="' + other + '"`/gateway/model calls remain honored'));
+    assert.match(blockEn, /unmatched tasks stay on Antigravity main assistant/);
   }
 });
 
@@ -868,7 +894,7 @@ test('engine priority survives validation and preset changes without a matching 
     const validated = validateResponsibilityConfig(config, { strict: true });
     assert.equal(validated.usage_priority, priority);
     assert.equal(validateResponsibilityConfig(config).usage_priority, priority);
-    const override = 'Usage Priority Override: ' + label;
+    const override = `优先消耗 ${label}`;
     assert.ok(compileAgentsRoutingBlock(validated).includes(override));
     assert.ok(!compileAgentsRoutingBlock(validated, { [priority + 'Available']: false }).includes(override));
     saveResponsibilities(dir, dir, config);
@@ -912,12 +938,16 @@ test('Codex priority reroutes standalone roles and group winners without a Codex
 
 test('Antigravity dispatch keeps routine work local and describes explicit external handoffs', async () => {
   const { buildPresetConfig, compileAgentsRoutingBlock } = await import('../dist/core/responsibilities.js');
-  const block = compileAgentsRoutingBlock(buildPresetConfig('flagship', { usage_priority: 'antigravity' }));
-  const contract = block.split('\n').find(line => line.startsWith('> **Dispatch Contract**'));
-  assert.match(contract, /routine work directly in (?:the )?Antigravity main assistant/i);
-  assert.match(contract, /delegate_start.*explicit.*engine\/gateway\/model/i);
-  assert.match(contract, /leave unmatched tasks on Antigravity main assistant/);
-  assert.doesNotMatch(contract, /MUST be dispatched/);
+  const blockZh = compileAgentsRoutingBlock(buildPresetConfig('flagship', { usage_priority: 'antigravity' }));
+  assert.match(blockZh, /全力主助手/);
+  assert.match(blockZh, /常规任务优先由主控直接处理/);
+  assert.match(blockZh, /显式指定引擎、网关或模型时.*delegate_start/);
+  assert.doesNotMatch(blockZh, /路由铁律|工作流联动/);
+
+  const blockEn = compileAgentsRoutingBlock(buildPresetConfig('flagship', { usage_priority: 'antigravity' }), { lang: 'en' });
+  assert.match(blockEn, /routine work directly in (?:the )?Antigravity main assistant/i);
+  assert.match(blockEn, /delegate_start.*explicitly specifies an engine, gateway, or model/i);
+  assert.doesNotMatch(blockEn, /Routing Rule|Workflow Integration|MUST be dispatched/);
 });
 
 test('migration retries when the legacy data arrives after a prior empty check', async (t) => {
@@ -979,9 +1009,9 @@ test('effective rules substitute the highest priority alternative and preserve s
   const block = compileAgentsRoutingBlock(config, off);
   assert.match(block, /> \*\*Codex 暂不可用\*\*（引擎已停用）/);
   assert.match(block, /\| `hard-fix-kimi` .* ↪ 替补 \|/);
-  assert.doesNotMatch(block, /Usage Priority Override|\| `hard-fix`|\| `code-review`/);
+  assert.doesNotMatch(block, /优先消耗 Codex|\| `hard-fix`|\| `code-review`/);
   const normal = compileAgentsRoutingBlock(config);
-  assert.match(normal, /Usage Priority Override: Codex/);
+  assert.match(normal, /优先消耗 Codex/);
   assert.doesNotMatch(normal, /\| `hard-fix-kimi`|\| `later`/);
   assert.doesNotMatch(normal, /替补|Codex 暂不可用/);
   assert.equal(compileAgentsRoutingBlock(config, 'legacy-dir'), normal);
@@ -998,7 +1028,7 @@ test('a DSH-first chain promotes available Codex in priority order and skips dis
   assert.deepEqual(result.substituted, [codex.id]);
   const block = compileAgentsRoutingBlock(config, off);
   assert.match(block, /DSH 暂不可用/);
-  assert.doesNotMatch(block, /Usage Priority Override: DSH/);
+  assert.doesNotMatch(block, /优先消耗 DSH/);
 });
 
 test('a sole Codex rule still reports its pause when substitution is off', async () => {
@@ -1007,8 +1037,8 @@ test('a sole Codex rule still reports its pause when substitution is off', async
   config.auto_substitute = false;
   config.rules = [{ ...config.rules[1], exclusive_group: undefined }];
   const block = compileAgentsRoutingBlock(config, { codexAvailable: false });
-  assert.match(block, /Codex 暂不可用.*未配置可用替补的 Codex 规则暂停派发/);
-  assert.doesNotMatch(block, /Usage Priority Override: Codex|\| `hard-fix`/);
+  assert.match(block, /Codex 暂不可用.*无可用替补的 Codex 规则暂停派发/);
+  assert.doesNotMatch(block, /优先消耗 Codex|\| `hard-fix`/);
 });
 
 test('auto rules pinned to codex-native depend on Codex availability', async () => {
@@ -1025,10 +1055,10 @@ test('Codex quota pause preserves available DSH and main priority without a fall
   const base = buildPresetConfig();
   const config = { ...base, rules: base.rules.slice(0, 2), usage_priority: 'dsh', auto_substitute: false };
   const guard = { resets_at: Date.now() + 60_000 };
-  assert.match(compileQuotaPolicy(config, guard, true), /Usage Priority Override: DSH/);
-  assert.doesNotMatch(compileQuotaPolicy(config, guard, false), /Usage Priority Override: DSH/);
+  assert.match(compileQuotaPolicy(config, guard, true), /优先消耗 DSH/);
+  assert.doesNotMatch(compileQuotaPolicy(config, guard, false), /优先消耗 DSH/);
   assert.match(compileQuotaPolicy({ ...config, usage_priority: 'antigravity' }, guard, false),
-    /Usage Priority Override: Antigravity Main Assistant/);
+    /全力主助手/);
 });
 
 test('quota pause stays in the routing rules across saves, presets and startup, then restores the latest rules', async (t) => {
@@ -1426,8 +1456,61 @@ test('compileAgentsRoutingBlock avoids duplicate name: name cells and preserves 
   assert.ok(compiled.includes('| `same-desc` | 非视觉逻辑实现 (局部检查) |'));
   assert.ok(!compiled.includes('非视觉逻辑实现: 非视觉逻辑实现'));
   assert.ok(compiled.includes('| `distinct-desc` | 非视觉逻辑: 所有非界面视觉的功能代码与数据处理 |'));
-  assert.match(compiled, /MUST be dispatched via `delegate_start`/);
-  assert.match(compiled, /STOP immediately and report the blocker to the user—NEVER silently fall back to local edits/);
+  assert.match(compiled, /通过 `delegate_start`（必填大写 `PROMPT`、绝对路径 `cd` 与 `responsibility_id`）派发/);
+  assert.match(compiled, /立即停止并向用户报告；未经明确同意不得回退主控本地修改/);
+});
+
+test('builtin presets share notes within fallback groups, omit legacy model hacks, and support bilingual + baseline compilation', async (t) => {
+  const {
+    BUILTIN_EXECUTION_BASELINES, buildPresetConfig, compileAgentsRoutingBlock, setExecutionBaseline,
+  } = await import('../dist/core/responsibilities.js');
+  const flagship = buildPresetConfig('flagship');
+  const hard = flagship.rules.filter(r => r.exclusive_group === 'hard');
+  const review = flagship.rules.filter(r => r.exclusive_group === 'review');
+  assert.equal(hard.length, 2);
+  assert.equal(review.length, 2);
+  assert.equal(hard[0].notes, hard[1].notes);
+  assert.equal(review[0].notes, review[1].notes);
+  assert.doesNotMatch(review[0].notes, /minimax-m4|kimi-k3\.1-pro/);
+  assert.doesNotMatch(hard[1].notes, /31K/);
+
+  // Legacy stored notes map cleanly to upgraded bilingual wording while custom rules stay intact.
+  const legacyCfg = structuredClone(flagship);
+  legacyCfg.rules.find(r => r.id === 'code-review').notes =
+    '只读审查：只报告 P0/P1 阻断问题、并发安全问题与缺失的关键回归验证；每条须附文件行号、触发条件与影响，不确定的标注待验证；被审代码由 minimax-m4 编写时改派 kimi-k3.1-pro 审查';
+  legacyCfg.rules.push({
+    id: 'custom-role', name: '我的自定义规则', enabled: true, priority: 90,
+    match_description: '自定义触发', path_globs: [], owner: 'subagent', backend: 'dsh',
+    gateway_id: '', model: '', sandbox: 'workspace-write', reasoning_effort: 'high', strict_guard: false,
+    notes: '保持我的自定义备注',
+  });
+  const enCompiled = compileAgentsRoutingBlock(legacyCfg, { lang: 'en' });
+  assert.doesNotMatch(enCompiled, /minimax-m4/);
+  assert.match(enCompiled, /Critical diff review & deep audit/);
+  assert.match(enCompiled, /\| `custom-role` \| 我的自定义规则: 自定义触发 \(保持我的自定义备注\) \|/);
+  assert.match(enCompiled, new RegExp(BUILTIN_EXECUTION_BASELINES.lean.en.slice(0, 40).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+
+  // Execution baseline variants and delta mode.
+  const riskCompiled = compileAgentsRoutingBlock({ ...flagship, execution_baseline: { enabled: true, preset: 'risk_tested' } });
+  assert.match(riskCompiled, /Red→Green/);
+  const disabledCompiled = compileAgentsRoutingBlock({ ...flagship, execution_baseline: { enabled: false, preset: 'lean' } });
+  assert.doesNotMatch(disabledCompiled, /执行基线/);
+  const deltaCompiled = compileAgentsRoutingBlock(flagship, { mode: 'delta' });
+  assert.match(deltaCompiled, /路由铁律/);
+  assert.doesNotMatch(deltaCompiled, /故障边界|工作流联动|执行基线/);
+
+  const dir = fixture(t);
+  const rulesPath = join(dir, 'rules', 'AGENTS.md');
+  mkdirSync(join(dir, 'rules'));
+  writeFileSync(rulesPath, '<!-- agy-hub:responsibilities:start -->\n\n<!-- agy-hub:responsibilities:end -->\n');
+  assert.throws(() => setExecutionBaseline(dir, dir, { enabled: true, preset: 'custom', custom_text: '   ' }), /empty/i);
+  assert.throws(
+    () => setExecutionBaseline(dir, dir, { enabled: true, preset: 'custom', custom_text: 'bad <!-- agy-hub:responsibilities:end -->' }),
+    /managed responsibility markers/i,
+  );
+  const savedCustom = setExecutionBaseline(dir, dir, { enabled: true, preset: 'custom', custom_text: 'Always run targeted checks only.' });
+  assert.equal(savedCustom.execution_baseline?.preset, 'custom');
+  assert.match(readFileSync(rulesPath, 'utf8'), /Always run targeted checks only\./);
 });
 
 test('builtin presets pick docs writer by benchmark order', async () => {

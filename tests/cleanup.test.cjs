@@ -237,3 +237,43 @@ test('cleanup prunes aged orphaned history rows safely and invalidates readHisto
   assert.deepEqual(historyRunIds(dir), ['{not-valid-json', 'recent-orphan', 'active-orphan', 'recent-a', 'recent-b']);
   assert.deepEqual(readHistoryRuns(dir).map(r => r.run_id), ['recent-orphan', 'active-orphan', 'recent-a', 'recent-b']);
 });
+
+test('cleanup removes orphaned approval directories and stale DSH patch files while keeping active runs', async t => {
+  const { cleanupStaleDataDir } = await import('../dist/core/cleanup.js');
+  const dir = tempDir(t);
+  writeMarker(dir, 'live-run', { pid: process.pid }, 0);
+
+  const staleAppDir = join(dir, 'approvals', 'crashed-run');
+  const liveAppDir = join(dir, 'approvals', 'live-run');
+  const freshAppDir = join(dir, 'approvals', 'fresh-orphan');
+  mkdirSync(staleAppDir, { recursive: true });
+  mkdirSync(liveAppDir, { recursive: true });
+  mkdirSync(freshAppDir, { recursive: true });
+  writeFileSync(join(staleAppDir, 'a1.request.json'), '{}');
+  writeFileSync(join(liveAppDir, 'a2.request.json'), '{}');
+  const staleAt = new Date(now - 2 * 60 * 60_000);
+  const freshAt = new Date(now - 30_000);
+  utimesSync(staleAppDir, staleAt, staleAt);
+  utimesSync(liveAppDir, staleAt, staleAt);
+  utimesSync(freshAppDir, freshAt, freshAt);
+
+  const dshHome = join(dir, 'homes', 'dsh', 'chat');
+  mkdirSync(dshHome, { recursive: true });
+  const stalePatch = join(dshHome, 'agy-hub-1234-abcd.patch.yml');
+  const freshPatch = join(dshHome, 'agy-hub-5678-ef01.patch.yml');
+  const keepFile = join(dshHome, 'settings.json');
+  writeFileSync(stalePatch, 'patch');
+  writeFileSync(freshPatch, 'patch');
+  writeFileSync(keepFile, '{}');
+  utimesSync(stalePatch, staleAt, staleAt);
+  utimesSync(freshPatch, freshAt, freshAt);
+  utimesSync(keepFile, staleAt, staleAt);
+
+  await cleanupStaleDataDir(dir, { now });
+  assert.equal(existsSync(staleAppDir), false);
+  assert.equal(existsSync(liveAppDir), true);
+  assert.equal(existsSync(freshAppDir), true);
+  assert.equal(existsSync(stalePatch), false);
+  assert.equal(existsSync(freshPatch), true);
+  assert.equal(existsSync(keepFile), true);
+});

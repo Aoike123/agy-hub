@@ -9,7 +9,7 @@ import { dshImageError } from '../backends/dsh.js';
 import { ensureChromeMcpInstalled } from '../backends/chrome-mcp.js';
 import { approvalTimeoutMs, cleanupRunApprovals, listPendingApprovals } from './approvals.js';
 import { BrowserSessionOwnershipError } from './browser-types.js';
-import { isDshImageModel } from './model-pool.js';
+import { dshImageModels, isDshImageModel } from './model-pool.js';
 import {
   bindSessionToCodexAccount, loadCodexAccountsStore, markCodexAccountAuthInvalid, markCodexAccountCooldown, selectCodexAccount,
 } from './codex-accounts.js';
@@ -144,6 +144,7 @@ export interface ExecuteRequest {
   response_mode?: ResponseMode;
   image?: string[];
   browser?: boolean;
+  subagent?: boolean;
   browser_session_id?: string;
   browser_source_run_id?: string;
   approval_policy?: ApprovalPolicy;
@@ -453,6 +454,27 @@ export function prepareRunSetup(
     }
   }
 
+  const effectiveBrowser = (route.backend === 'dsh' || route.backend === 'codex')
+    && effectiveSandbox !== 'read-only'
+    && config.browser_policy !== 'off'
+    && (req.browser !== undefined
+      ? Boolean(req.browser)
+      : effectiveResponsibility?.browser !== undefined
+        ? Boolean(effectiveResponsibility.browser)
+        : config.browser_policy === 'always');
+
+  const effectiveSubagent = config.subagent_policy === 'off'
+    ? false
+    : (route.backend === 'dsh' && effectiveDshSessionMode === 'compact')
+      ? false
+      : req.subagent !== undefined
+        ? Boolean(req.subagent)
+        : effectiveResponsibility?.subagent !== undefined
+          ? Boolean(effectiveResponsibility.subagent)
+          : config.subagent_policy === 'always'
+            ? true
+            : effectiveSandbox !== 'read-only';
+
   return {
     env,
     dataDir,
@@ -461,8 +483,8 @@ export function prepareRunSetup(
     responsibility,
     pinnedAccountId: req.codex_account_id || scope.codex_account_id,
     backend: route.backend,
-    browserEnabled: (route.backend === 'dsh' || route.backend === 'codex') && effectiveSandbox !== 'read-only'
-      && Boolean(req.browser ?? effectiveResponsibility?.browser ?? config.dsh_browser_enabled ?? true),
+    browserEnabled: effectiveBrowser,
+    subagentEnabled: effectiveSubagent,
     approvalPolicy: route.backend === 'dsh'
       ? req.approval_policy ?? effectiveResponsibility?.approval_policy ?? config.dsh_approval_policy ?? 'never'
       : 'never' as const,
@@ -644,6 +666,7 @@ async function prepareBackendProcess(req: ExecuteRequest, setup: ReturnType<type
     baseEnv,
     codexHomeOverride,
     browser: setup.browserEnabled,
+    subagent: setup.subagentEnabled,
     browserPath: setup.config.browser_path,
     approvalPolicy: setup.approvalPolicy,
     runId: req.run_id,
@@ -700,6 +723,7 @@ async function launchDetachedWorker(
   const payload = JSON.stringify({
     ...req,
     browser: setup.browserEnabled,
+    subagent: setup.subagentEnabled,
     approval_policy: setup.approvalPolicy,
     backend: setup.backend,
     gateway_id: setup.gateway.id,
@@ -1094,7 +1118,7 @@ async function runProcessExecution(
 
     if (setup.backend === 'dsh' && setup.gateway.protocol !== 'native-oauth') {
       if (req.image?.length && !isDshImageModel(dataDir, setup.gateway.id, setup.effectiveModel)) {
-        return makeFailure(dshImageError(setup.effectiveModel));
+        return makeFailure(dshImageError(setup.effectiveModel, dshImageModels(dataDir, setup.gateway.id)));
       }
       if (dshExposedModels.length > 0 && setup.effectiveModel && !dshExposedModels.includes(setup.effectiveModel)) {
         const defaultHint = setup.gateway.default_model || dshExposedModels[0];

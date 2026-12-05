@@ -15,6 +15,15 @@ export type ReasoningSummary = 'auto' | 'concise' | 'detailed' | 'none';
 export type WaitMode = 'native_wait' | 'mcp_wait';
 export type DelegationModel = 'flash_lite' | 'flash' | 'inherit';
 export type UsagePriority = 'matrix' | 'antigravity' | 'codex' | 'dsh';
+export type PromptLang = 'zh' | 'en';
+export type ExecutionBaselinePreset = 'lean' | 'risk_tested' | 'custom';
+
+export interface ExecutionBaselineConfig {
+  enabled: boolean;
+  preset: ExecutionBaselinePreset;
+  custom_text?: string;
+}
+
 export type ResponsibilityPreset =
   | 'flagship'
   | 'balanced'
@@ -30,6 +39,8 @@ export type RunStatus = 'running' | 'completed' | 'error' | 'timeout' | 'cancell
 export type ResponseMode = 'summary' | 'full';
 export type HostMode = 'windows' | 'posix';
 export type DshSessionMode = 'compact' | 'standard' | 'ptc';
+export type BrowserPolicy = 'on_demand' | 'always' | 'off';
+export type SubagentPolicy = 'auto' | 'always' | 'off';
 export type ApprovalPolicy = 'never' | 'ask';
 export type ApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable';
 
@@ -48,6 +59,8 @@ export interface PendingApproval {
 
 export const BACKEND_IDS: readonly BackendId[] = ['dsh', 'codex'] as const;
 export const DSH_SESSION_MODES: readonly DshSessionMode[] = ['compact', 'standard', 'ptc'] as const;
+export const BROWSER_POLICIES: readonly BrowserPolicy[] = ['on_demand', 'always', 'off'] as const;
+export const SUBAGENT_POLICIES: readonly SubagentPolicy[] = ['auto', 'always', 'off'] as const;
 export const GATEWAY_PROTOCOLS: readonly GatewayProtocol[] = [
   'native-oauth',
   'openai-responses',
@@ -102,6 +115,7 @@ export interface GatewaysStore {
 
 export interface ResponsibilityRule {
   browser?: boolean;
+  subagent?: boolean;
   approval_policy?: ApprovalPolicy;
   id: string;
   exclusive_group?: string;
@@ -138,6 +152,7 @@ export interface ResponsibilityConfig {
   active_template_id?: string;
   custom_templates?: CustomResponsibilityTemplate[];
   usage_priority?: UsagePriority;
+  execution_baseline?: ExecutionBaselineConfig;
   default_delegation_model: DelegationModel;
   default_wait_mode: WaitMode;
   fallback_owner: ResponsibilityOwner;
@@ -194,6 +209,8 @@ export interface ModelParamConfig {
 }
 
 export interface RuntimeConfig {
+  browser_policy: BrowserPolicy;
+  subagent_policy: SubagentPolicy;
   dsh_browser_enabled: boolean;
   dsh_approval_policy?: ApprovalPolicy;
   browser_path?: string;
@@ -215,10 +232,13 @@ export interface RuntimeConfig {
   engine_enabled: Record<BackendId, boolean>;
   dsh_session_mode: DshSessionMode;
   model_params: Record<string, ModelParamConfig>;
+  prompt_lang?: PromptLang;
   updated_at: string;
 }
 
 export interface ConfigPatch {
+  browser_policy?: BrowserPolicy;
+  subagent_policy?: SubagentPolicy;
   dsh_browser_enabled?: boolean;
   dsh_approval_policy?: ApprovalPolicy;
   browser_path?: string;
@@ -241,6 +261,7 @@ export interface ConfigPatch {
   engine_enabled?: Partial<Record<BackendId, boolean>>;
   dsh_session_mode?: DshSessionMode;
   model_params?: Record<string, ModelParamConfig | null>;
+  prompt_lang?: PromptLang;
 }
 
 export interface UsageTotals {
@@ -377,6 +398,7 @@ export interface HistoryRecord {
 export interface DirectRequest {
   image?: string[];
   browser?: boolean;
+  subagent?: boolean;
   approval_policy?: ApprovalPolicy;
   codex_account_id?: string;
   run_id: string;
@@ -515,10 +537,13 @@ export interface DoctorReport {
     auto_update_engines?: boolean;
     engine_enabled?: Record<BackendId, boolean>;
     dsh_session_mode?: DshSessionMode;
+    browser_policy?: BrowserPolicy;
+    subagent_policy?: SubagentPolicy;
     dsh_browser_enabled?: boolean;
     dsh_approval_policy?: ApprovalPolicy;
     browser_path?: string;
     model_params?: Record<string, ModelParamConfig>;
+    prompt_lang?: PromptLang;
   };
   hook: {
     name: string;

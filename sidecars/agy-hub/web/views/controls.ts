@@ -14,7 +14,9 @@ import {
   SEARCH_SVG,
 } from '../icons.js';
 import {
+  BROWSER_POLICIES,
   SCOPE_FILTERS,
+  SUBAGENT_POLICIES,
   TIMEOUT_PRESETS,
   type AppState,
 } from '../types.js';
@@ -100,6 +102,8 @@ export function renderConfigPane(state: AppState, t: Translator): string {
 
   const currentTimeout = doc?.defaults?.timeout_seconds ?? 600;
   const autoUpdateEngines = doc?.defaults?.auto_update_engines !== false;
+  const currentBrowserPolicy = doc?.defaults?.browser_policy || (doc?.defaults?.dsh_browser_enabled ? 'always' : 'on_demand');
+  const currentSubagentPolicy = doc?.defaults?.subagent_policy || 'auto';
   const isTimeoutPreset = TIMEOUT_PRESETS.includes(currentTimeout);
   const timeoutCustomVal = state.settingsTimeoutDraft !== null ? state.settingsTimeoutDraft : String(currentTimeout);
 
@@ -149,6 +153,24 @@ export function renderConfigPane(state: AppState, t: Translator): string {
     `<button type="button" class="seg-btn" data-action="toggle-custom-timeout" data-testid="timeout-custom-btn" aria-selected="${state.settingsTimeoutCustomOpen || !isTimeoutPreset}"${disabledAttr}>${esc(t('customOption'))}</button>`,
   ].join('');
 
+  const browserPolicyLabels: Record<string, string> = {
+    on_demand: t('browserPolicyOnDemand'),
+    always: t('browserPolicyAlways'),
+    off: t('browserPolicyOff'),
+  };
+  const browserPolicyBtns = BROWSER_POLICIES.map((pol) => (
+    `<button type="button" class="seg-btn" data-control-browser-policy="${pol}" data-testid="browser-policy-${pol}" aria-selected="${currentBrowserPolicy === pol}"${disabledAttr}>${esc(browserPolicyLabels[pol] || pol)}</button>`
+  )).join('');
+
+  const subagentPolicyLabels: Record<string, string> = {
+    auto: t('subagentPolicyAuto'),
+    always: t('subagentPolicyAlways'),
+    off: t('subagentPolicyOff'),
+  };
+  const subagentPolicyBtns = SUBAGENT_POLICIES.map((pol) => (
+    `<button type="button" class="seg-btn" data-control-subagent-policy="${pol}" data-testid="subagent-policy-${pol}" aria-selected="${currentSubagentPolicy === pol}"${disabledAttr}>${esc(subagentPolicyLabels[pol] || pol)}</button>`
+  )).join('');
+
   return [
     renderRolesPane(state, t),
     '  <section class="pane-sec" data-testid="param-priority-sec">',
@@ -165,6 +187,15 @@ export function renderConfigPane(state: AppState, t: Translator): string {
           '        </div>',
         ].join('\n')
       : '',
+    '      </div>',
+    '      <div class="ctrl-stack">',
+    `        <span class="ctrl-lbl">${esc(t('browserPolicyLbl'))}</span>`,
+    `        <div class="seg seg-3" role="group" data-testid="browser-policy-group">${browserPolicyBtns}</div>`,
+    '      </div>',
+    '      <div class="ctrl-stack">',
+    `        <span class="ctrl-lbl">${esc(t('subagentPolicyLbl'))}</span>`,
+    `        <div class="seg seg-3" role="group" data-testid="subagent-policy-group">${subagentPolicyBtns}</div>`,
+    `        <p class="ctrl-hint">${esc(t('subagentPolicyAutoHint'))}</p>`,
     '      </div>',
     '      <div class="ctrl-row">',
     `        <span class="ctrl-lbl">${esc(t('autoUpdateEnginesLbl'))}</span>`,

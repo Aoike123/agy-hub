@@ -146,16 +146,20 @@ test('MCP rejects incomplete tasks before recording them and refuses new work on
   }
   const call = (name, args) => rpc('tools/call', { name, arguments: args });
   const { tools } = await rpc('tools/list', {});
-  const delegateFields = ['PROMPT', 'cd', 'backend', 'gateway', 'responsibility_id', 'sandbox', 'SESSION_ID',
-    'model', 'reasoning_effort', 'response_mode', 'timeout_seconds', 'source', 'conversation_id', 'title',
+  const delegateFields = ['PROMPT', 'cd', 'backend', 'browser', 'gateway', 'responsibility_id', 'sandbox', 'SESSION_ID',
+    'model', 'reasoning_effort', 'response_mode', 'subagent', 'timeout_seconds', 'source', 'conversation_id', 'title',
     'return_all_messages', 'image'].sort();
   for (const name of ['delegate', 'delegate_start']) {
     const tool = tools.find(tool => tool.name === name);
     assert.deepEqual(Object.keys(tool.inputSchema.properties).sort(), delegateFields, name);
     assert.equal(tool.inputSchema.additionalProperties, false);
-    for (const field of ['codex_account_id', 'skip_git_repo_check', 'yolo', 'browser', 'approval_policy']) {
+    for (const field of ['codex_account_id', 'skip_git_repo_check', 'yolo', 'approval_policy']) {
       const result = await call(name, { PROMPT: 'inspect', cd: root, [field]: true });
       assert.equal(result.structuredContent.error_code, 'invalid_arguments', field);
+    }
+    for (const boolField of ['browser', 'subagent']) {
+      const bad = await call(name, { PROMPT: 'inspect', cd: root, [boolField]: 'yes' });
+      assert.equal(bad.structuredContent.error_code, 'invalid_arguments', boolField);
     }
   }
   for (const args of [{ cd: root, title: 'only a title' }, { PROMPT: ' \n ', cd: root },
@@ -263,16 +267,33 @@ test('CLI worker validates and forwards native browser and approval settings fro
       encoding: 'utf8', timeout: 10000, windowsHide: true,
     });
   }
-  for (const [field, value] of [['browser', 'false'], ['approval_policy', 'always']]) {
+  for (const [field, value] of [['browser', 'false'], ['subagent', 'false'], ['approval_policy', 'always']]) {
     const invalid = worker({ [field]: value });
     assert.equal(invalid.status, 1);
     assert.match(invalid.stderr, new RegExp(field));
   }
   const valid = worker({ browser: true, approval_policy: 'ask' });
   assert.equal(valid.status, 0, valid.stderr);
-  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ dsh_approval_policy: 'ask' }));
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ dsh_approval_policy: 'ask', browser_policy: 'always' }));
   const defaults = worker({ run_id: 'worker-defaults' });
   assert.equal(defaults.status, 0, defaults.stderr);
+
+  // Detached worker with subagent=false must disable DSH subagent plugins even under writable standard mode
+  fs.writeFileSync(path.join(pkg, 'dsh.cjs'), `
+    const patch = require('node:fs').readFileSync(process.argv[process.argv.indexOf('--patch') + 1], 'utf8');
+    if (!/- id: tool-subagent\\r?\\n\\s+disabled: true/.test(patch)) process.exit(4);
+    console.log(JSON.stringify({ type: 'final', text: 'subagent-disabled-ok' }));
+  `);
+  const noSub = worker({ run_id: 'worker-no-subagent', browser: false, subagent: false, approval_policy: 'never', sandbox: 'workspace-write' });
+  assert.equal(noSub.status, 0, noSub.stderr);
+
+  // Restore fake dsh.cjs requiring mcp-chrome for conflict followup check
+  fs.writeFileSync(path.join(pkg, 'dsh.cjs'), `
+    const patch = require('node:fs').readFileSync(process.argv[process.argv.indexOf('--patch') + 1], 'utf8');
+    if (process.argv[process.argv.indexOf('--approval-policy') + 1] !== 'ask' ||
+        !patch.includes('id: mcp-chrome') || !patch.includes('id: agy-hub-approval-bridge')) process.exit(2);
+    console.log(JSON.stringify({ type: 'final', text: 'done' }));
+  `);
 
   fs.writeFileSync(path.join(dir, 'browser-bridge.json'), JSON.stringify({
     pid: process.pid, url: 'http://127.0.0.1:8401', token: 'a'.repeat(32),

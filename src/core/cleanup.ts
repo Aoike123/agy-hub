@@ -147,6 +147,50 @@ async function removeOrphanProfiles(
   }
 }
 
+async function removeOrphanApprovals(
+  dataDir: string,
+  protectedIds: Set<string>,
+  cutoff: number,
+): Promise<void> {
+  const approvalsRoot = join(dataDir, 'approvals');
+  for (const entry of await readDirectory(approvalsRoot) ?? []) {
+    if (!entry.isDirectory() || protectedIds.has(entry.name)) continue;
+    const dirPath = join(approvalsRoot, entry.name);
+    try {
+      const stats = await lstat(dirPath);
+      if (!stats.isDirectory() || !(stats.mtimeMs < cutoff)) continue;
+      if (protectedIds.has(entry.name)) continue;
+      await rm(dirPath, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup of orphan approval directories.
+    }
+  }
+}
+
+async function removeOrphanDshPatches(
+  dataDir: string,
+  cutoff: number,
+): Promise<void> {
+  const dshHomesDir = join(dataDir, 'homes', 'dsh');
+  const patchRe = /^agy-hub-[a-f0-9-]+\.patch\.yml$/i;
+  for (const gwDir of await readDirectory(dshHomesDir) ?? []) {
+    if (!gwDir.isDirectory()) continue;
+    const gwPath = join(dshHomesDir, gwDir.name);
+    for (const file of await readDirectory(gwPath) ?? []) {
+      if (!file.isFile() || !patchRe.test(file.name)) continue;
+      const filePath = join(gwPath, file.name);
+      try {
+        const stats = await lstat(filePath);
+        if (stats.isFile() && stats.mtimeMs < cutoff) {
+          await unlink(filePath);
+        }
+      } catch {
+        // Ignore concurrent removal or read errors.
+      }
+    }
+  }
+}
+
 interface ArtifactFile {
   path: string;
   stats: Stats;
@@ -467,6 +511,8 @@ export async function cleanupStaleDataDir(dataDir: string, options?: CleanupOpti
       now - (activeGraceMs ?? 10 * 60_000),
       result,
     );
+    await removeOrphanApprovals(dataDir, protectedIds, now - (activeGraceMs ?? 10 * 60_000));
+    await removeOrphanDshPatches(dataDir, now - Math.max(activeGraceMs ?? 10 * 60_000, 60 * 60_000));
 
     if (pending) {
       const eventCutoff = now - runRetentionDays * 24 * 60 * 60_000;

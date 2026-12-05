@@ -116,12 +116,19 @@ test('scoped DSH priority can use an available standby and resets when DSH is di
   const resolve = () => resolveEffectiveScope({ dataDir });
   assert.equal(resolve().usage_priority, 'dsh');
   const online = compileScopedInjectionMessage(resolve(), dataDir).text;
-  assert.match(online, /Usage Priority Override: DSH/);
+  assert.match(online, /优先消耗 DSH/);
   assert.match(online, /\| `hard-fix-kimi`/);
   assert.doesNotMatch(online, /\| `hard-fix` \|/);
+  assert.match(online, /路由铁律/);
+  assert.doesNotMatch(online, /故障边界|工作流联动|执行基线/);
   writeFileSync(join(dataDir, 'config.json'), JSON.stringify({ engine_enabled: { dsh: false } }));
   assert.equal(resolve().usage_priority, 'matrix');
   assert.match(compileScopedInjectionMessage(resolve(), dataDir).text, /DSH 暂不可用/);
+  writeFileSync(join(dataDir, 'config.json'), JSON.stringify({ prompt_lang: 'en' }));
+  const onlineEn = compileScopedInjectionMessage(resolve(), dataDir).text;
+  assert.match(onlineEn, /DSH Priority/);
+  assert.match(onlineEn, /Routing Rule/);
+  assert.doesNotMatch(onlineEn, /Failure Boundary|Workflow Integration|Execution Baseline/);
 });
 
 test('PreInvocation injects changed overrides once and restores global routing once', async t => {
@@ -136,14 +143,16 @@ test('PreInvocation injects changed overrides once and restores global routing o
   importCodexAuthJson(dataDir, '{"tokens":{"account_id":"test","access_token":"fixture-token"}}', 'Work account');
   saveScopeBinding(dataDir, { ...workspace, template_id: 'budget', codex_account_id: 'test' });
   const first = evaluate();
-  assert.match(message(first), /current workspace/);
+  assert.match(message(first), /当前工作区/);
   assert.match(message(first), /Work account \(test\)/);
+  assert.match(message(first), /路由铁律/);
+  assert.doesNotMatch(message(first), /故障边界|工作流联动|执行基线/);
   assert.equal(first.terminationBehavior, '');
   assert.deepEqual(evaluate(), {});
   assert.deepEqual(evaluate('other'), first);
   const session = { scope_type: 'session', key: 'chat' };
   saveScopeBinding(dataDir, { ...session, template_id: 'balanced' });
-  assert.match(message(evaluate()), /Balanced.*current session/);
+  assert.match(message(evaluate()), /当前会话.*Balanced/);
   assert.deepEqual(evaluate(), {});
   writeFileSync(join(dataDir, 'quota-guard.json'), JSON.stringify({ paused: true, resets_at: Date.now() + 60_000 }));
   const paused = message(evaluate());
@@ -198,11 +207,26 @@ test('priority-only override injects once and clearing restores once', async t =
   const scope = { scope_type: 'workspace', key: '/project' };
   const evaluate = () => evaluateScopeContextPayload({ conversationId: 'chat', cwd: scope.key }, { dataDir });
   saveScopeBinding(dataDir, { ...scope, usage_priority: 'codex' });
-  assert.match(evaluate().injectSteps[0].systemMessage.systemMessage, /usage priority.*codex.*current workspace/i);
+  const injected = evaluate().injectSteps[0].systemMessage.systemMessage;
+  assert.match(injected, /当前工作区.*算力模式.*codex/i);
+  assert.doesNotMatch(injected, /执行基线/);
   assert.deepEqual(evaluate(), {});
+  writeFileSync(join(dataDir, 'config.json'), JSON.stringify({ prompt_lang: 'en' }));
+  assert.match(evaluate().injectSteps[0].systemMessage.systemMessage, /usage priority.*codex.*current workspace/i);
   assert.deepEqual(clearScopeBinding(dataDir, scope).workspaces, {});
   assert.match(evaluate().injectSteps[0].systemMessage.systemMessage, /Scope Restored/);
   assert.deepEqual(evaluate(), {});
+});
+
+test('scoped matrix override includes mandatory delegate_start rule when global priority is antigravity', async t => {
+  const { buildPresetConfig, saveResponsibilities } = await import('../dist/core/responsibilities.js');
+  const { saveScopeBinding, resolveEffectiveScope, compileScopedInjectionMessage } = await import('../dist/core/scopes.js');
+  const dataDir = fixture(t);
+  saveResponsibilities(dataDir, dataDir, buildPresetConfig('flagship', { usage_priority: 'antigravity' }));
+  saveScopeBinding(dataDir, { scope_type: 'workspace', key: '/project', usage_priority: 'matrix' });
+  const text = compileScopedInjectionMessage(resolveEffectiveScope({ dataDir, cd: '/project' }), dataDir).text;
+  assert.match(text, /路由铁律.*delegate_start/);
+  assert.doesNotMatch(text, /执行基线/);
 });
 
 test('template-only saves preserve global routing when editing and deleting the active template', async t => {

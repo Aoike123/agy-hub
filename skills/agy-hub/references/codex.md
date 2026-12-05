@@ -1,10 +1,8 @@
 # Codex Engine Dispatch Guidelines
 
-1. **Capabilities**: OpenAI Codex CLI runs in an isolated plugin home (`homes/codex`), supporting ChatGPT native OAuth (or user-imported host login) and Responses-compatible channels. Ideal for complex algorithms, concurrency race analysis, and heterogeneous code review.
-2. **Parameters**:
-   - Pass `backend="codex"`, `source="codex"`, target `model` (e.g., `gpt-6.2-astra`), `conversation_id`, and a short `title`;
-   - Write `PROMPT` in concise English using precise engineering terms (`concurrency race`, `state consistency`, `resource lifecycle`, `error handling`, plus `Reply in Chinese.` for Chinese conversations);
-   - Use `sandbox="read-only"` for inspection/review and `sandbox="workspace-write"` for edits;
-   - Always pass `SESSION_ID` for follow-ups/rework.
-3. **Quota & Policy**: When Codex execution is blocked (`stale_mcp`, quota pause, or auth/config errors), STOP and report the blocker to the user while keeping explicit engine/role assignments—never silently fall back to local edits without explicit user approval. If a benign local engineering task is declined by an upstream policy filter, clarify technical scope and narrow target files (at most 2 attempts); pause and report if still declined (read-only tasks may fall back locally to the main assistant).
-4. **Diagnostics & Waiting**: Check health with `delegate_doctor` and usage with `delegate_stats(backend="codex")`. Call `delegate_start` from the main assistant and run `wait_command` once in background.
+1. **Capabilities & isolation**: OpenAI Codex CLI runs in an isolated plugin home (`homes/codex` or managed multi-account homes), supporting ChatGPT native OAuth (`codex-native`) and Responses-compatible channels. Ideal for complex algorithms, concurrency analysis, and deep code review.
+2. **Codex-specific parameters**:
+   - Pass `backend="codex"`, `source="codex"`, target `model` (check `delegate_doctor` `models_catalog`), and an optional short `title` (`<=40` chars); `conversation_id` is auto-injected by the `PreToolUse` hook when omitted.
+   - Use `sandbox="read-only"` for inspection/review and `sandbox="workspace-write"` for edits.
+   - Pass `SESSION_ID` for follow-ups/rework to reuse context cache.
+3. **Usage & health checks**: Inspect Codex readiness and accounts with `delegate_doctor`, and check Codex run history with `delegate_stats(backend="codex")`. Follow `SKILL.md` for waiting, prompt style, and quota/blocker handling.

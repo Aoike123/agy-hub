@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { loadCodexAccountsStore } from './codex-accounts.js';
+import { loadRuntimeConfig } from './config.js';
 import { atomicWriteJson, readJsonSafe, withFileLock } from './fs-atomic.js';
 import { collectAvailableModelPool } from './model-pool.js';
 import { getScopesFilePath, resolveDataDir } from './paths.js';
@@ -168,9 +169,10 @@ export function listAvailableScopeTemplates(dataDir: string, pool?: AvailableMod
 export function resolveTemplateToConfig(templateId: string, globalResp: ResponsibilityConfig, pool?: AvailableModelPool, dataDir = resolveDataDir()): ResponsibilityConfig | null {
   const preset = canonicalPresetId(templateId);
   if (preset) {
-    const { default_delegation_model, default_wait_mode } = globalResp;
+    const { default_delegation_model, default_wait_mode, execution_baseline } = globalResp;
+    const lang = loadRuntimeConfig({ dataDir }).prompt_lang || 'zh';
     return {
-      ...buildPresetConfig(preset, { default_delegation_model, default_wait_mode }, pool ?? collectAvailableModelPool(dataDir)),
+      ...buildPresetConfig(preset, { default_delegation_model, default_wait_mode, execution_baseline }, pool ?? collectAvailableModelPool(dataDir), lang),
       auto_substitute: globalResp.auto_substitute !== false,
     };
   }
@@ -227,20 +229,28 @@ export function resolveEffectiveScope(opts: {
 
 export function compileScopedInjectionMessage(resolved: ResolvedScope, dataDir: string): { text: string; hash: string } {
   const guard = readQuotaGuard(dataDir);
+  const lang = loadRuntimeConfig({ dataDir }).prompt_lang || 'zh';
+  const scopeNameZh = (src: ScopeType) => (src === 'session' ? '会话' : '工作区');
   const lines = ['[Agy Hub Scope Override]'];
   if (resolved.template_source !== 'global') {
-    lines.push(`The scoped Responsibility Matrix “${resolved.template_name}” (\`${resolved.template_id}\`) overrides global \`rules/AGENTS.md\` for the current ${resolved.template_source}.`);
+    lines.push(lang === 'en'
+      ? `The scoped Responsibility Matrix “${resolved.template_name}” (\`${resolved.template_id}\`) overrides global \`rules/AGENTS.md\` for the current ${resolved.template_source}.`
+      : `当前${scopeNameZh(resolved.template_source)}已启用局部职责方案「${resolved.template_name}」（\`${resolved.template_id}\`），覆盖全局 \`rules/AGENTS.md\` 路由矩阵。`);
   }
   if (resolved.usage_priority_source !== 'global') {
-    lines.push(`The effective usage priority is \`${resolved.usage_priority}\` for the current ${resolved.usage_priority_source}.`);
+    lines.push(lang === 'en'
+      ? `The effective usage priority is \`${resolved.usage_priority}\` for the current ${resolved.usage_priority_source}.`
+      : `当前${scopeNameZh(resolved.usage_priority_source)}已覆盖算力模式为 \`${resolved.usage_priority}\`。`);
   }
   const dshAvailable = isDshAvailable(dataDir);
-  lines.push(guard ? compileQuotaPolicy(resolved.responsibilities, guard, dshAvailable)
-    : compileAgentsRoutingBlock(resolved.responsibilities, { codexAvailable: isCodexAvailable(dataDir), dshAvailable }));
+  lines.push(guard
+    ? compileQuotaPolicy(resolved.responsibilities, guard, dshAvailable, { lang, mode: 'delta' })
+    : compileAgentsRoutingBlock(resolved.responsibilities, { codexAvailable: isCodexAvailable(dataDir), dshAvailable, lang, mode: 'delta' }));
   if (resolved.codex_account_id) {
     const id = resolved.codex_account_id;
     const account = loadCodexAccountsStore(dataDir).accounts.find(a => a.id === id);
-    lines.push(`Pinned Codex account: ${account?.label && account.label !== id ? account.label + ' (' + id + ')' : id}.`);
+    const label = account?.label && account.label !== id ? `${account.label} (${id})` : id;
+    lines.push(lang === 'en' ? `Pinned Codex account: ${label}.` : `已锁定 Codex 账号：${label}。`);
   }
   const text = lines.join('\n\n');
   return { text, hash: createHash('sha256').update(text).digest('hex') };

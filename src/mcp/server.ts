@@ -55,7 +55,7 @@ const DELEGATE_INPUT_SCHEMA = {
     },
     reasoning_effort: {
       type: 'string',
-      enum: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+      enum: ['', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
       description: 'Optional reasoning effort override. Omit to inherit from matching responsibility rule or panel default. Overridden if the matched responsibility rule specifies an effort.',
     },
     response_mode: {
@@ -69,9 +69,66 @@ const DELEGATE_INPUT_SCHEMA = {
     title: { type: 'string', description: 'Short task title (<=40 chars).' },
     return_all_messages: { type: 'boolean', description: 'Include full intermediate message array.' },
     image: { type: 'array', items: { type: 'string' }, description: 'Optional image paths.' },
+    browser: { type: 'boolean', description: 'Optional: enable managed Chrome MCP tools for writable browser verification when browser policy is on_demand.' },
+    subagent: { type: 'boolean', description: 'Optional: enable or disable engine built-in subagent tools (overrides auto/rule default unless policy is off).' },
   },
   required: ['PROMPT', 'cd'],
 };
+
+const DELEGATE_WAIT_SCHEMA = {
+  type: 'object',
+  properties: {
+    run_id: { type: 'string', minLength: 1, description: 'Run ID from delegate_start.' },
+    wait_seconds: { type: 'number', minimum: 1, maximum: 1800, description: 'Max wait seconds (default 120).' },
+    response_mode: { type: 'string', enum: ['summary', 'full'] },
+  },
+  required: ['run_id'],
+};
+
+const DELEGATE_DOCTOR_SCHEMA = {
+  type: 'object',
+  properties: {
+    refresh: { type: 'boolean', description: 'Force refresh upstream version check.' },
+  },
+};
+
+const DELEGATE_STATS_SCHEMA = {
+  type: 'object',
+  properties: {
+    limit: { type: 'number', minimum: 1, maximum: 500, description: 'Max recent runs (default 20).' },
+    source: { type: 'string', description: 'Filter by source.' },
+    backend: { type: 'string', enum: ['codex', 'dsh'], description: 'Filter by backend (codex | dsh).' },
+    gateway: { type: 'string', description: 'Filter by gateway_id.' },
+  },
+};
+
+export const MCP_TOOL_DEFINITIONS = [
+  {
+    name: 'delegate',
+    description: 'Run a synchronous subagent task on Codex or DSH. Required: PROMPT, cd. Optional: responsibility_id, backend, gateway, model, reasoning_effort, sandbox, response_mode, SESSION_ID, timeout_seconds, source, title, image, browser, subagent.',
+    inputSchema: DELEGATE_INPUT_SCHEMA,
+  },
+  {
+    name: 'delegate_start',
+    description: 'Start a background subagent run on Codex or DSH. Required: PROMPT, cd. Optional: responsibility_id, backend, gateway, model, reasoning_effort, sandbox, response_mode, SESSION_ID, timeout_seconds, source, title, image, browser, subagent. Execute returned wait_command once in host background and read final_output_path on completion.',
+    inputSchema: DELEGATE_INPUT_SCHEMA,
+  },
+  {
+    name: 'delegate_wait',
+    description: 'Wait on an existing run when the host cannot execute its wait_command. A running response keeps the same run_id. Inline output inherits the response_mode set at start.',
+    inputSchema: DELEGATE_WAIT_SCHEMA,
+  },
+  {
+    name: 'delegate_doctor',
+    description: 'Inspect engine readiness, exposed models, enabled gateways, and installed versions when configuring or diagnosing routing.',
+    inputSchema: DELEGATE_DOCTOR_SCHEMA,
+  },
+  {
+    name: 'delegate_stats',
+    description: 'Inspect invocation audit stats and recent failures. Optional filters: limit (1-500), source, backend (codex|dsh), gateway.',
+    inputSchema: DELEGATE_STATS_SCHEMA,
+  },
+] as const;
 
 function parseAndValidateDelegateArgs(
   args: Record<string, unknown>,
@@ -142,6 +199,12 @@ function parseAndValidateDelegateArgs(
   if (args.return_all_messages !== undefined && typeof args.return_all_messages !== 'boolean') {
     return { ok: false, error: 'Invalid arguments: "return_all_messages" must be a boolean.' };
   }
+  if (args.browser !== undefined && typeof args.browser !== 'boolean') {
+    return { ok: false, error: 'Invalid arguments: "browser" must be a boolean.' };
+  }
+  if (args.subagent !== undefined && typeof args.subagent !== 'boolean') {
+    return { ok: false, error: 'Invalid arguments: "subagent" must be a boolean.' };
+  }
   return {
     ok: true,
     request: {
@@ -156,6 +219,8 @@ function parseAndValidateDelegateArgs(
       return_all_messages: args.return_all_messages === true,
       response_mode: responseMode,
       image,
+      ...(args.browser !== undefined ? { browser: args.browser } : {}),
+      ...(args.subagent !== undefined ? { subagent: args.subagent } : {}),
       model: typeof args.model === 'string' ? args.model : '',
       reasoning_effort: reasoningEffort,
       timeout_seconds: timeoutSeconds,
@@ -207,38 +272,12 @@ export function createAgyHubMcpServer(options?: {
     };
   }
 
-  server.registerTool(
-    {
-      name: 'delegate',
-      description: 'Run a synchronous subagent task on Codex or DSH. Required: PROMPT, cd. Optional: responsibility_id, backend, model, reasoning_effort, sandbox, SESSION_ID, timeout_seconds.',
-      inputSchema: DELEGATE_INPUT_SCHEMA,
-    },
-    delegateHandler(false),
-  );
+  server.registerTool(MCP_TOOL_DEFINITIONS[0], delegateHandler(false));
+
+  server.registerTool(MCP_TOOL_DEFINITIONS[1], delegateHandler(true));
 
   server.registerTool(
-    {
-      name: 'delegate_start',
-      description: 'Directly start one background run for each task. Execute its returned wait_command once in the host background and await its exit notification. Read the complete original answer from final_output_path when finished. Report a provider refusal to the caller.',
-      inputSchema: DELEGATE_INPUT_SCHEMA,
-    },
-    delegateHandler(true),
-  );
-
-  server.registerTool(
-    {
-      name: 'delegate_wait',
-      description: 'Wait on an existing run when the host cannot execute its wait_command. A running response keeps the same run_id. Inline output inherits the response_mode set at start.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          run_id: { type: 'string', minLength: 1, description: 'Run ID from delegate_start.' },
-          wait_seconds: { type: 'number', minimum: 1, maximum: 1800, description: 'Max wait seconds (default 120).' },
-          response_mode: { type: 'string', enum: ['summary', 'full'] },
-        },
-        required: ['run_id'],
-      },
-    },
+    MCP_TOOL_DEFINITIONS[2],
     async (args, signal) => {
       const runId = typeof args.run_id === 'string' ? args.run_id.trim() : '';
       if (!runId) {
@@ -263,16 +302,7 @@ export function createAgyHubMcpServer(options?: {
   );
 
   server.registerTool(
-    {
-      name: 'delegate_doctor',
-      description: 'Inspect engine readiness, exposed models, enabled gateways, and installed versions when configuring or diagnosing routing.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          refresh: { type: 'boolean', description: 'Force refresh upstream version check.' },
-        },
-      },
-    },
+    MCP_TOOL_DEFINITIONS[3],
     async (args) => {
       const report = await runDoctor({ forceRefresh: Boolean(args.refresh) });
       const diskVersion = readPackageVersion();
@@ -290,19 +320,7 @@ export function createAgyHubMcpServer(options?: {
   );
 
   server.registerTool(
-    {
-      name: 'delegate_stats',
-      description: 'Inspect invocation audit stats and recent failures. Optional filters: limit (1-500), source, backend (codex|dsh), gateway.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          limit: { type: 'number', minimum: 1, maximum: 500, description: 'Max recent runs (default 20).' },
-          source: { type: 'string', description: 'Filter by source.' },
-          backend: { type: 'string', enum: ['codex', 'dsh'], description: 'Filter by backend (codex | dsh).' },
-          gateway: { type: 'string', description: 'Filter by gateway_id.' },
-        },
-      },
-    },
+    MCP_TOOL_DEFINITIONS[4],
     async (args) => {
       const dataDir = resolveDataDir();
       return computeStats(dataDir, {

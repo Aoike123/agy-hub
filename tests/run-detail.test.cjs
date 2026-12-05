@@ -1044,7 +1044,7 @@ test('engines progress omits raw fetch counts and renders completion state witho
 
 test('dual scope capsules enforce template rule guard and roles workbench separates draft from global', async () => {
   const { renderSessionTree } = await import('../sidecars/agy-hub/dist/web/views/run-tree.js');
-  const { renderRolesPane } = await import('../sidecars/agy-hub/dist/web/views/responsibilities.js');
+  const { renderRolesPane, areRulesEqual } = await import('../sidecars/agy-hub/dist/web/views/responsibilities.js');
   const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
   const t = createTranslator('zh');
 
@@ -1698,7 +1698,7 @@ test('DSH UI surfaces: engine-neutral composers/config/rules, browser stream & a
   const { computeWorkedBlocks } = await import('../sidecars/agy-hub/dist/web/worked-blocks.js');
   const { renderSessionTree } = await import('../sidecars/agy-hub/dist/web/views/run-tree.js');
   const { renderStatusStrip } = await import('../sidecars/agy-hub/dist/web/views/status-strip.js');
-  const { renderRolesPane } = await import('../sidecars/agy-hub/dist/web/views/responsibilities.js');
+  const { renderRolesPane, areRulesEqual } = await import('../sidecars/agy-hub/dist/web/views/responsibilities.js');
   const { renderConfigPane } = await import('../sidecars/agy-hub/dist/web/views/controls.js');
   const { compareModelSlugs, visibleModelCount } = await import('../sidecars/agy-hub/dist/web/api.js');
   const { REFRESH_SVG } = await import('../sidecars/agy-hub/dist/web/icons.js');
@@ -2786,4 +2786,173 @@ test('buildDetailStreamItems renders large streaming reasoning as plain text and
   const finalHtml = buildDetailStreamItems(state, t).items.map((i) => i.html).join('\n');
   assert.doesNotMatch(finalHtml, /style="white-space:pre-wrap;"/);
   assert.match(finalHtml, /<strong>bold<\/strong>/);
+});
+
+test('renderRolesPane renders prompt preview panel and dynamic execution baseline controls', async () => {
+  const { renderRolesPane, areRulesEqual } = await import('../sidecars/agy-hub/dist/web/views/responsibilities.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+  const t = createTranslator('zh');
+  const baseState = {
+    lang: 'zh',
+    gateways: [],
+    doctor: null,
+    enginesOverview: null,
+    respBuiltinPresets: {},
+    respViewingKey: '',
+    respDraftRulesByKey: {},
+    respDraftPriorityByKey: {},
+    respPreview: '当前模式：**按分工矩阵路由**',
+    respPreviewOpen: true,
+    respSaving: false,
+    respEditingRule: null,
+    respEditingRole: null,
+    respIsNewRule: false,
+    respQuickAddTarget: '',
+    respTemplateCreating: false,
+    respTemplateRenamingId: '',
+    copiedKey: '',
+    responsibilities: {
+      schema_version: 1,
+      preset: 'flagship',
+      usage_priority: 'matrix',
+      execution_baseline: { enabled: true, preset: 'risk_tested' },
+      default_delegation_model: 'flash_lite',
+      default_wait_mode: 'native_wait',
+      fallback_owner: 'antigravity',
+      rules: [
+        {
+          id: 'main-daily', name: '主助手', enabled: true, priority: 10,
+          match_description: '日常', path_globs: [], owner: 'antigravity',
+          backend: '', gateway_id: '', model: '', sandbox: 'workspace-write',
+          reasoning_effort: '', strict_guard: false, notes: '',
+        },
+      ],
+      updated_at: '',
+    },
+  };
+
+  const html = renderRolesPane(baseState, t);
+  assert.match(html, /data-testid="resp-preview-btn"/);
+  assert.match(html, /data-testid="resp-preview-panel"/);
+  assert.match(html, /当前模式：\*\*按分工矩阵路由\*\*/);
+  assert.match(html, /data-testid="resp-baseline-box"/);
+  assert.match(html, /data-testid="resp-baseline-risk_tested"[^>]*aria-selected="true"/);
+
+  const customHtml = renderRolesPane({
+    ...baseState,
+    respPreviewOpen: false,
+    responsibilities: {
+      ...baseState.responsibilities,
+      execution_baseline: { enabled: true, preset: 'custom', custom_text: 'My custom rule' },
+    },
+  }, t);
+  assert.doesNotMatch(customHtml, /data-testid="resp-preview-panel"/);
+  assert.match(customHtml, /data-testid="resp-baseline-textarea"[^>]*>My custom rule<\/textarea>/);
+
+  const offHtml = renderRolesPane({
+    ...baseState,
+    responsibilities: {
+      ...baseState.responsibilities,
+      execution_baseline: { enabled: false, preset: 'lean' },
+    },
+  }, t);
+  assert.match(offHtml, /aria-checked="false"[^>]*data-testid="resp-baseline-toggle"/);
+  assert.doesNotMatch(offHtml, /data-testid="resp-baseline-lean"/);
+});
+
+test('Stats pane renders 3-engine Context Budget section while Config pane renders browser/subagent policies and Engines stays clean', async () => {
+  const { renderStatsPane } = await import('../sidecars/agy-hub/dist/web/views/stats.js');
+  const { renderConfigPane } = await import('../sidecars/agy-hub/dist/web/views/controls.js');
+  const { renderEnginesPane } = await import('../sidecars/agy-hub/dist/web/views/engines.js');
+  const { areRulesEqual } = await import('../sidecars/agy-hub/dist/web/views/responsibilities.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+
+  const t = createTranslator('zh');
+  const sampleBudget = {
+    generated_at: '2026-12-06T00:00:00Z',
+    sandbox: 'workspace-write',
+    browser_policy: 'on_demand',
+    subagent_policy: 'auto',
+    antigravity: {
+      engine: 'antigravity', injected_tokens: 1850, injected_chars: 4200,
+      exposed_tools_count: 5, total_tools_count: 5, stdin_injected_tokens: 0,
+      browser_enabled: false, subagent_enabled: true, projection_label: 'AGENTS.md + MCP',
+      segments: [{ id: 'rules', tokens: 1200, chars: 2000, count: 1 }, { id: 'mcp_tools', tokens: 650, chars: 2200, count: 5 }],
+      on_demand_items: [{ name: 'skills/agy-hub/SKILL.md', chars: 3500, tokens: 920 }],
+    },
+    codex: {
+      engine: 'codex', injected_tokens: 0, injected_chars: 0,
+      exposed_tools_count: 3, total_tools_count: 23, stdin_injected_tokens: 0,
+      browser_enabled: false, subagent_enabled: true, model: 'gpt-6.2-astra',
+      projection_label: 'CLI --disable + MCP initialize',
+      segments: [{ id: 'native_tools', tokens: 0, count: 2 }, { id: 'subagent_tools', tokens: 0, count: 1 }],
+      tools: [{ tool: 'exec_command', category: 'shell', status: 'available', reason: 'ok' }],
+    },
+    dsh: {
+      engine: 'dsh', injected_tokens: 0, injected_chars: 0, tool_surface_tokens: 2400,
+      exposed_tools_count: 18, total_tools_count: 42, stdin_injected_tokens: 0,
+      browser_enabled: false, subagent_enabled: true, model: 'deepseek-v4.1-flash', mode: 'standard',
+      projection_label: 'Cordis Patch + MCP initialize',
+      segments: [{ id: 'native_tools', tokens: 1700, count: 13 }, { id: 'subagent_tools', tokens: 700, count: 5 }],
+      tools: [{ tool: 'read', category: 'filesystem', status: 'available', reason: 'ok' }],
+    },
+  };
+
+  const state = {
+    lang: 'zh',
+    activeTab: 'stats',
+    statsEngine: 'all',
+    statsWindow: '7d',
+    scopeFilter: 'all',
+    contextBudgetSandbox: 'workspace-write',
+    contextBudgetExpanded: 'antigravity',
+    contextBudget: sampleBudget,
+    doctor: {
+      mode: 'windows',
+      codex_cli: { found: true, version: '0.174.0' },
+      dsh_cli: { found: true, version: '1.0.0' },
+      auth: { authenticated: true, status_text: 'ok' },
+      defaults: { timeout_seconds: 600, browser_policy: 'on_demand', subagent_policy: 'auto' },
+      issues: [],
+    },
+    gateways: [],
+    codexAccounts: [],
+    responsibilities: { schema_version: 1, preset: 'flagship', fallback_owner: 'antigravity', rules: [], updated_at: '' },
+    respBuiltinPresets: {},
+    respDraftRulesByKey: {},
+    respDraftPriorityByKey: {},
+    respViewingKey: 'preset:flagship',
+    respPreviewOpen: false,
+    respPreview: '',
+  };
+
+  const statsAllHtml = renderStatsPane(state, t);
+  assert.match(statsAllHtml, /data-testid="stats-context-budget"/);
+  assert.match(statsAllHtml, /data-testid="ctx-card-antigravity"/);
+  assert.match(statsAllHtml, /data-testid="ctx-card-codex"/);
+  assert.match(statsAllHtml, /data-testid="ctx-card-dsh"/);
+  assert.match(statsAllHtml, /data-testid="ctx-detail-antigravity"/);
+  assert.match(statsAllHtml, /skills\/agy-hub\/SKILL\.md/);
+
+  const statsDshHtml = renderStatsPane({ ...state, statsEngine: 'dsh', contextBudgetExpanded: 'dsh' }, t);
+  assert.doesNotMatch(statsDshHtml, /data-testid="ctx-card-codex"/);
+  assert.match(statsDshHtml, /data-testid="ctx-card-dsh"/);
+
+  const configHtml = renderConfigPane(state, t);
+  assert.match(configHtml, /data-testid="browser-policy-on_demand"[^>]*aria-selected="true"/);
+  assert.match(configHtml, /data-testid="subagent-policy-auto"[^>]*aria-selected="true"/);
+
+  const enginesHtml = renderEnginesPane(state, t);
+  assert.doesNotMatch(enginesHtml, /data-testid="stats-context-budget"/);
+
+  // Mismatched-sandbox snapshot must never be rendered under the newly clicked sandbox pill
+  const mismatchedHtml = renderStatsPane({ ...state, contextBudgetSandbox: 'read-only' }, t);
+  assert.doesNotMatch(mismatchedHtml, /data-testid="ctx-card-antigravity"/);
+  assert.match(mismatchedHtml, /data-testid="ctx-sandbox-readonly"[^>]*aria-selected="true"/);
+
+  // areRulesEqual detects subagent-only edits
+  const r1 = [{ id: 'a', name: 'A', enabled: true, priority: 10, match_description: 'd', path_globs: [], owner: 'subagent', backend: 'codex', gateway_id: '', model: '', sandbox: 'workspace-write', reasoning_effort: 'high', strict_guard: false, browser: true, subagent: true, notes: '' }];
+  const r2 = [{ ...r1[0], subagent: false }];
+  assert.equal(areRulesEqual(r1, r2), false);
+  assert.equal(areRulesEqual(r1, [...r1]), true);
 });

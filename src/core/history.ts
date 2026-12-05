@@ -716,6 +716,25 @@ function summaryPreview(summary: string): string {
 export function buildSessionTree(runs: HistoryRecord[], limit: number = 100, lite = false): SessionTreeNode[] {
   const maxSessions = clampLimit(limit, 100, 500);
   const runOrder = new Map(runs.map((run, index) => [run.run_id, index]));
+  const parsedTs = new Map<string, number>();
+  const parseCachedTs = (ts: string): number => {
+    let val = parsedTs.get(ts);
+    if (val === undefined) {
+      val = ts ? Date.parse(ts) : NaN;
+      parsedTs.set(ts, val);
+    }
+    return val;
+  };
+  const compareCachedTsAsc = (a: string, b: string): number => {
+    if (a === b) return 0;
+    if (!a) return -1;
+    if (!b) return 1;
+    const da = parseCachedTs(a);
+    const db = parseCachedTs(b);
+    if (Number.isFinite(da) && Number.isFinite(db)) return da - db;
+    return a < b ? -1 : 1;
+  };
+
   const parentMap = new Map<string, string>();
   for (const run of runs) {
     if (run.session_id && run.parent_session_id && run.parent_session_id !== run.session_id) {
@@ -725,15 +744,26 @@ export function buildSessionTree(runs: HistoryRecord[], limit: number = 100, lit
     }
   }
 
+  const rootMemo = new Map<string, string>();
   const resolveRootSessionId = (sessionId: string): string => {
+    const memo = rootMemo.get(sessionId);
+    if (memo !== undefined) return memo;
     let cur = sessionId;
+    const chain: string[] = [cur];
     const visited = new Set<string>([cur]);
     while (parentMap.has(cur)) {
       const parent = parentMap.get(cur)!;
+      const parentMemo = rootMemo.get(parent);
+      if (parentMemo !== undefined) {
+        cur = parentMemo;
+        break;
+      }
       if (!parent || visited.has(parent)) break;
       visited.add(parent);
+      chain.push(parent);
       cur = parent;
     }
+    for (const id of chain) rootMemo.set(id, cur);
     return cur;
   };
 
@@ -758,7 +788,7 @@ export function buildSessionTree(runs: HistoryRecord[], limit: number = 100, lit
 
   const nodes: SessionTreeNode[] = [];
   for (const [sessionKey, grp] of groups.entries()) {
-    const sortedTurns = [...grp.runs].sort((a, b) => compareTimestampAsc(a.timestamp, b.timestamp));
+    const sortedTurns = [...grp.runs].sort((a, b) => compareCachedTsAsc(a.timestamp, b.timestamp));
 
     const turns: SessionTurnNode[] = sortedTurns.map((r, idx) => ({
       run_id: r.run_id,
@@ -805,7 +835,7 @@ export function buildSessionTree(runs: HistoryRecord[], limit: number = 100, lit
     for (const t of turns) {
       totalDurationMs += t.duration_ms || 0;
       const activityTs = t.finished_at || t.timestamp;
-      if (compareTimestampAsc(latestTimestamp, activityTs) < 0) {
+      if (compareCachedTsAsc(latestTimestamp, activityTs) < 0) {
         latestTimestamp = activityTs;
       }
     }
@@ -835,7 +865,7 @@ export function buildSessionTree(runs: HistoryRecord[], limit: number = 100, lit
   }
 
   nodes.sort((a, b) => {
-    const cmp = compareTimestampAsc(b.latest_timestamp, a.latest_timestamp);
+    const cmp = compareCachedTsAsc(b.latest_timestamp, a.latest_timestamp);
     if (cmp !== 0) return cmp;
     return runOrder.get(b.latest_run_id)! - runOrder.get(a.latest_run_id)!;
   });

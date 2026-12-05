@@ -13,10 +13,12 @@ import type {
   CodexQuota,
   ConfigApiResponse,
   ConfigPatch,
+  ContextBudgetReport,
   CustomResponsibilityTemplate,
   DoctorReport,
   DshSessionMode,
   EnginesOverviewPayload,
+  ExecutionBaselineConfig,
   FollowupAction,
   FollowupResponse,
   Lang,
@@ -416,6 +418,8 @@ export interface ResponsibilitiesApiResponse {
   ok: boolean;
   config: ResponsibilityConfig;
   compiled_preview: string;
+  prompt_lang?: Lang;
+  baseline_presets?: Record<'lean' | 'risk_tested', Record<Lang, string>>;
   builtin_presets?: Partial<Record<BuiltinPresetId, ResponsibilityRule[]>>;
   dsh_model_efforts?: Record<string, readonly string[]>;
   codex_available?: boolean;
@@ -443,6 +447,10 @@ export function saveCustomTemplatesApi(custom_templates: CustomResponsibilityTem
 
 export function setAutoSubstituteApi(auto_substitute: boolean): Promise<ResponsibilitiesApiResponse> {
   return postJson<ResponsibilitiesApiResponse>('/api/responsibilities/auto-substitute', { auto_substitute });
+}
+
+export function setExecutionBaselineApi(baseline: ExecutionBaselineConfig): Promise<ResponsibilitiesApiResponse> {
+  return postJson<ResponsibilitiesApiResponse>('/api/responsibilities/baseline', baseline);
 }
 
 export function applyResponsibilityPresetApi(preset: Exclude<ResponsibilityPreset, 'custom'>): Promise<ResponsibilitiesApiResponse> {
@@ -672,6 +680,7 @@ export function fetchToolSurfaceApi(params: {
   session_mode?: DshSessionMode;
   sandbox?: SandboxMode;
   browser?: boolean;
+  subagent?: boolean;
   approval_policy?: ApprovalPolicy;
 } = {}): Promise<{ ok: boolean; tools?: ToolSurfaceItem[]; error?: string; message?: string }> {
   return getJson('/api/tool-surface', {
@@ -681,7 +690,16 @@ export function fetchToolSurfaceApi(params: {
     session_mode: params.session_mode,
     sandbox: params.sandbox,
     browser: params.browser !== undefined ? String(params.browser) : undefined,
+    subagent: params.subagent !== undefined ? String(params.subagent) : undefined,
     approval_policy: params.approval_policy,
+  });
+}
+
+export function fetchContextBudgetApi(params: {
+  sandbox?: SandboxMode;
+} = {}): Promise<{ ok: boolean; budget?: ContextBudgetReport; error?: string; message?: string }> {
+  return getJson('/api/context-budget', {
+    sandbox: params.sandbox,
   });
 }
 

@@ -1,7 +1,9 @@
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
-import { consumeApprovalOutcome, listPendingApprovals, readApprovalOutcome } from '../core/approvals.js';
+import { approvalDirForRun, consumeApprovalOutcome, listPendingApprovals, readApprovalOutcome } from '../core/approvals.js';
 import { assertSafeRunId } from '../core/paths.js';
 
 interface TrackedCall {
@@ -15,6 +17,17 @@ interface TrackedCall {
 const POLL_MS = 300;
 const OUTCOME_GRACE_MS = 3000;
 const BROWSER_APPROVAL_TOOLS = new Set(['browser_navigation', 'browser_download']);
+const READ_ONLY_CHROME_TOOLS = new Set([
+  'list_pages',
+  'select_page',
+  'close_page',
+  'list_console_messages',
+  'get_console_message',
+  'take_snapshot',
+  'take_screenshot',
+  'wait_for',
+  'hover',
+]);
 
 function isBrowserApprovalTool(name: string): boolean {
   return BROWSER_APPROVAL_TOOLS.has(name);
@@ -65,16 +78,26 @@ function main(): void {
 
   const dataDir = (process.env.AGY_HUB_DATA_DIR || '').trim();
   const rawRunId = (process.env.AGY_HUB_RUN_ID || '').trim();
+  const chromeInstructions = (process.env.AGY_HUB_CHROME_INSTRUCTIONS || '').trim();
+  const disabledTools = new Set(
+    (process.env.AGY_HUB_CHROME_DISABLED_TOOLS || '')
+      .split(',')
+      .map(name => name.trim())
+      .filter(Boolean),
+  );
   let runId = '';
+  let approvalDir = '';
   let gateEnabled = false;
   if (dataDir && rawRunId) {
     try {
       runId = assertSafeRunId(rawRunId);
+      approvalDir = approvalDirForRun(dataDir, runId);
       gateEnabled = true;
     } catch {
       gateEnabled = false;
     }
   }
+  const proxyEnabled = gateEnabled || Boolean(chromeInstructions) || disabledTools.size > 0;
 
   const child = spawn(childCommand, childArgs, {
     stdio: ['pipe', 'pipe', 'inherit'],
@@ -86,6 +109,9 @@ function main(): void {
 
   let childExited = false;
   const inFlight = new Map<string, TrackedCall>();
+  const pendingInitIds = new Set<string>();
+  const pendingToolsListIds = new Set<string>();
+  const internalPrefix = `agy-gate-${randomUUID()}-`;
   const internalCalls = new Map<string, (msg: Record<string, unknown>) => void>();
   let internalSeq = 0;
   let poller: NodeJS.Timeout | undefined;
@@ -99,7 +125,7 @@ function main(): void {
   };
 
   const pollPending = () => {
-    if (!gateEnabled) return [];
+    if (!gateEnabled || !approvalDir || !existsSync(approvalDir)) return [];
     try {
       const pending = listPendingApprovals(dataDir, runId).filter(ap => isBrowserApprovalTool(ap.tool_name));
       for (const ap of pending) {
@@ -124,7 +150,7 @@ function main(): void {
 
   const reissueCall = (call: TrackedCall): Promise<Record<string, unknown> | null> => {
     if (childExited || !child.stdin || child.stdin.writableEnded) return Promise.resolve(null);
-    const internalId = 'agy-gate-' + (++internalSeq);
+    const internalId = internalPrefix + (++internalSeq);
     return new Promise(resolve => {
       const onExit = () => {
         internalCalls.delete(internalId);
@@ -160,11 +186,13 @@ function main(): void {
       }
 
       const deadline = Date.now() + OUTCOME_GRACE_MS;
-      while (!childExited && Date.now() < deadline && [...call.seen].some(id => {
-        try { return !readApprovalOutcome(dataDir, runId, id); }
-        catch { return false; }
-      })) {
-        await delay(50);
+      let unresolved = [...call.seen];
+      while (!childExited && Date.now() < deadline && unresolved.length > 0) {
+        unresolved = unresolved.filter((id) => {
+          try { return !readApprovalOutcome(dataDir, runId, id); }
+          catch { return false; }
+        });
+        if (unresolved.length > 0) await delay(100);
       }
 
       inFlight.delete(call.key);
@@ -225,7 +253,13 @@ function main(): void {
   if (child.stdout) {
     const childLines = createInterface({ input: child.stdout, crlfDelay: Infinity });
     childLines.on('line', line => {
-      if (!gateEnabled) {
+      // Zero-parse fast-path avoids JSON.parse overhead on large read-only/screenshot MCP responses when nothing awaits tracking.
+      if (!proxyEnabled || (
+        pendingInitIds.size === 0
+        && pendingToolsListIds.size === 0
+        && internalCalls.size === 0
+        && inFlight.size === 0
+      )) {
         writeParent(line);
         return;
       }
@@ -234,13 +268,49 @@ function main(): void {
         writeParent(line);
         return;
       }
-      if (typeof msg.id === 'string' && internalCalls.has(msg.id)) {
+      if (gateEnabled && typeof msg.id === 'string' && internalCalls.has(msg.id)) {
         const resolve = internalCalls.get(msg.id)!;
         internalCalls.delete(msg.id);
         resolve(msg);
         return;
       }
       const key = idKey(msg.id);
+      if (pendingInitIds.delete(key)) {
+        if (msg.error === undefined && chromeInstructions) {
+          const resultObj = msg.result && typeof msg.result === 'object' && !Array.isArray(msg.result)
+            ? (msg.result as Record<string, unknown>)
+            : {};
+          const existing = typeof resultObj.instructions === 'string' ? resultObj.instructions.trim() : '';
+          const combined = existing ? `${existing}\n\n${chromeInstructions}` : chromeInstructions;
+          writeParent(JSON.stringify({ ...msg, result: { ...resultObj, instructions: combined } }));
+          return;
+        }
+        writeParent(line);
+        return;
+      }
+      if (pendingToolsListIds.delete(key)) {
+        if (msg.error === undefined && disabledTools.size > 0) {
+          const resultObj = msg.result && typeof msg.result === 'object' && !Array.isArray(msg.result)
+            ? (msg.result as Record<string, unknown>)
+            : null;
+          if (resultObj && Array.isArray(resultObj.tools)) {
+            const tools = resultObj.tools.filter((tool) => {
+              const name = tool && typeof tool === 'object' && !Array.isArray(tool)
+                ? String((tool as Record<string, unknown>).name || '')
+                : '';
+              return !disabledTools.has(name);
+            });
+            writeParent(JSON.stringify({ ...msg, result: { ...resultObj, tools } }));
+            return;
+          }
+        }
+        writeParent(line);
+        return;
+      }
+      if (!gateEnabled) {
+        writeParent(line);
+        return;
+      }
       const tracked = inFlight.get(key);
       if (!tracked) {
         writeParent(line);
@@ -252,23 +322,44 @@ function main(): void {
 
   const parentLines = createInterface({ input: process.stdin, crlfDelay: Infinity });
   parentLines.on('line', line => {
-    if (gateEnabled) {
+    if (proxyEnabled) {
       const msg = parseJsonObject(line);
-      if (msg && msg.method === 'tools/call' && msg.id !== undefined && msg.id !== null) {
-        const params = msg.params && typeof msg.params === 'object' && !Array.isArray(msg.params)
-          ? (msg.params as Record<string, unknown>)
-          : {};
-        const name = typeof params.name === 'string' ? params.name : '';
+      if (msg && msg.id !== undefined && msg.id !== null) {
         const key = idKey(msg.id);
-        inFlight.set(key, {
-          id: msg.id as string | number,
-          key,
-          name,
-          params: msg.params,
-          seen: new Set<string>(),
-        });
-        pollPending();
-        syncPoller();
+        if (msg.method === 'initialize' && chromeInstructions) {
+          pendingInitIds.add(key);
+        } else if (msg.method === 'tools/list' && disabledTools.size > 0) {
+          pendingToolsListIds.add(key);
+        } else if (msg.method === 'tools/call') {
+          const params = msg.params && typeof msg.params === 'object' && !Array.isArray(msg.params)
+            ? (msg.params as Record<string, unknown>)
+            : {};
+          const name = typeof params.name === 'string' ? params.name : '';
+          if (disabledTools.has(name)) {
+            writeParent(JSON.stringify({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                content: [buildTextItem(
+                  `Tool "${name}" is disabled for this run (unsupported by the selected model or policy).`,
+                )],
+                isError: true,
+              },
+            }));
+            return;
+          }
+          if (gateEnabled && !READ_ONLY_CHROME_TOOLS.has(name)) {
+            inFlight.set(key, {
+              id: msg.id as string | number,
+              key,
+              name,
+              params: msg.params,
+              seen: new Set<string>(),
+            });
+            pollPending();
+            syncPoller();
+          }
+        }
       }
     }
     writeChild(line);
