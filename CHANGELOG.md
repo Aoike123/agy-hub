@@ -4,6 +4,11 @@
 
 ---
 
+## [v1.6.2] - 2026-12-05
+
+- **实时 AI 鼠标可视化与无侵入 CDP 采集**：`BrowserSessionManager` 通过 `Runtime.addBinding('__agyHubCursor')` 与捕获阶段监听器无侵入采集 `click` / `move` / `type` / `scroll` 坐标、视口缩放及目标短标签（零 DOM 注入、零截图/快照污染），具备 `600ms` 点击保护窗与 `2.2s` 闲置自动回归思考状态机；前端采用 `patchBrowserCursor` 原位更新，提供 `0.22s` 平滑滑行、点击扩散波纹环及 `点击 <目标>` / `输入 <目标>` / `滚动页面` 本地化胶囊。
+- **活跃浏览器视口自动居中偏上定位**：当对话流存在未折叠的运行中浏览器卡片时，`.detail-stream.has-live-browser` 预留底部缓冲并自动平滑滚动将其放到中偏上视野；用户滚轮/触摸/拖拽滚动立即让位，重新展开或点击「回到底部」即刻恢复聚焦。
+
 ## [v1.6.1] - 2026-12-05
 
 - **浏览器并发实例隔离与空闲进程零残留**：`/api/browser/ensure` 按 `runId` 隔离自有 Chrome 实例与临时 profile，创建受管页后清理未纳管启动页 `about:blank` 并在 `targetInfoChanged` 时接管导航页，彻底消除并发串页、黑屏挂页与 `detached frame` 报错；`closeRunSessions(runId)` 在空闲时自动关闭 Chrome 并删除临时 profile。
