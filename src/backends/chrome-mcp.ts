@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, isAbsolute, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { withFileLock } from '../core/fs-atomic.js';
 import { resolveModernNodeAndNpm } from '../core/runtimes.js';
 
@@ -59,8 +60,9 @@ export function resolveChromeMcpLaunchSpec(options: {
   env: NodeJS.ProcessEnv;
   browserPath?: string;
   browserUrl?: string;
+  runId?: string;
 }): { command: string; args: string[]; env: Record<string, string> } | null {
-  const { dataDir, isolatedHomeDir, env, browserPath, browserUrl } = options;
+  const { dataDir, isolatedHomeDir, env, browserPath, browserUrl, runId } = options;
   const node = process.versions.electron ? resolveModernNodeAndNpm(undefined, dataDir).nodeBin : process.execPath;
   if (!isAbsolute(node) || !existsSync(node) || (process.versions.electron && node === process.execPath)) return null;
   const nodeDir = dirname(node);
@@ -78,12 +80,22 @@ export function resolveChromeMcpLaunchSpec(options: {
     if (!npx) return null;
     launcher = [npx, '-y', chromePackage];
   }
+  const mcpArgs = [...launcher,
+    ...(browserUrl ? ['--browserUrl', browserUrl] : ['--headless', '--isolated']),
+    '--no-category-emulation', '--no-category-performance', '--no-category-network',
+    ...(!browserUrl && browserPath ? ['--executablePath', browserPath] : [])];
+  const baseEnv = chromeEnv(node, realpathSync(isolatedHomeDir), env);
+  if (runId?.trim()) {
+    const gateScriptPath = fileURLToPath(new URL('./chrome-mcp-gate.js', import.meta.url));
+    return {
+      command: node,
+      args: [gateScriptPath, node, ...mcpArgs],
+      env: { ...baseEnv, AGY_HUB_DATA_DIR: dataDir, AGY_HUB_RUN_ID: runId.trim() },
+    };
+  }
   return {
     command: node,
-    args: [...launcher,
-      ...(browserUrl ? ['--browserUrl', browserUrl] : ['--headless', '--isolated']),
-      '--no-category-emulation', '--no-category-performance', '--no-category-network',
-      ...(!browserUrl && browserPath ? ['--executablePath', browserPath] : [])],
-    env: chromeEnv(node, realpathSync(isolatedHomeDir), env),
+    args: mcpArgs,
+    env: baseEnv,
   };
 }

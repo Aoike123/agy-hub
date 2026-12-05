@@ -696,7 +696,7 @@ const DICT = {
     browserApprovalAllowOnce: 'Allow access',
     browserApprovalAwait: 'Waiting for you',
     browserApprovalVeil: 'Paused · waiting for access approval',
-    browserApprovalHint: 'Code Write mode asks before opening this; Full Access allows it automatically.',
+    browserApprovalHint: 'Code Write mode: the AI is paused until you decide. Full Access allows this automatically.',
     browserApprovalDeciding: 'Continuing…',
     browserApprovalReason_file: 'Requests a local file',
     browserApprovalReason_loopback: 'Requests a local service',
@@ -706,6 +706,11 @@ const DICT = {
     browserApprovalReason_download: 'Requests a risky file download',
     browserApprovalReason_other: 'Requests a restricted address',
     approvalReject: 'Reject',
+    approvalWaited: (sec: number) => {
+      const s = Math.max(0, Math.floor(sec));
+      const m = Math.floor(s / 60);
+      return m > 0 ? `Waiting ${m}m ${s % 60}s` : `Waiting ${s}s`;
+    },
     approvalTimeLeft: (s: number) => `${s}s left`,
     approvalExpired: 'Expired',
     imageCleaned: 'Cleaned up',
@@ -1423,7 +1428,7 @@ const DICT = {
     browserApprovalAllowOnce: '允许访问',
     browserApprovalAwait: '等待你确认',
     browserApprovalVeil: '已暂停 · 等待确认访问',
-    browserApprovalHint: '当前为「可修改代码」权限，访问前需要你确认；「完全权限」下将自动放行。',
+    browserApprovalHint: '当前为「可修改代码」权限，AI 已暂停等待你的决定；「完全权限」下将自动放行。',
     browserApprovalDeciding: '正在继续…',
     browserApprovalReason_file: '请求访问本地文件',
     browserApprovalReason_loopback: '请求访问本机服务',
@@ -1433,6 +1438,11 @@ const DICT = {
     browserApprovalReason_download: '请求下载可执行文件',
     browserApprovalReason_other: '请求访问受限地址',
     approvalReject: '拒绝',
+    approvalWaited: (sec: number) => {
+      const s = Math.max(0, Math.floor(sec));
+      const m = Math.floor(s / 60);
+      return m > 0 ? `已等待 ${m}分${s % 60}秒` : `已等待 ${s}秒`;
+    },
     approvalTimeLeft: (s: number) => `剩余 ${s} 秒`,
     approvalExpired: '已超时',
     imageCleaned: '图片已清理',

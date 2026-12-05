@@ -1453,26 +1453,16 @@ async function boot(): Promise<void> {
         el.textContent = nextText;
       }
     }
-    const ttlEls = document.querySelectorAll('[data-approval-expires]');
-    for (let i = 0; i < ttlEls.length; i += 1) {
-      const el = ttlEls[i] as HTMLElement;
-      const expIso = el.getAttribute('data-approval-expires') || '';
-      const expTs = Date.parse(expIso);
-      const remSec = Number.isFinite(expTs) ? Math.max(0, Math.ceil((expTs - now) / 1000)) : 0;
-      const nextText = remSec > 0 ? t('approvalTimeLeft', remSec) : t('approvalExpired');
+    const sinceEls = document.querySelectorAll('[data-approval-since]');
+    for (let i = 0; i < sinceEls.length; i += 1) {
+      const el = sinceEls[i] as HTMLElement;
+      const createdIso = el.getAttribute('data-approval-since') || '';
+      const createdTs = Date.parse(createdIso);
+      const elapsedSec = Number.isFinite(createdTs) ? Math.max(0, Math.floor((now - createdTs) / 1000)) : 0;
+      const nextText = t('approvalWaited', elapsedSec);
       if (el.textContent !== nextText) {
         el.textContent = nextText;
       }
-    }
-    const barEls = document.querySelectorAll('[data-approval-bar]');
-    for (let i = 0; i < barEls.length; i += 1) {
-      const el = barEls[i] as HTMLElement;
-      const created = Date.parse(el.getAttribute('data-approval-created') || '');
-      const expires = Date.parse(el.getAttribute('data-approval-expires-at') || '');
-      const frac = Number.isFinite(created) && Number.isFinite(expires) && expires > created
-        ? Math.max(0, Math.min(1, (expires - now) / (expires - created)))
-        : 0;
-      el.style.setProperty('--ttl', String(frac));
     }
   }
 

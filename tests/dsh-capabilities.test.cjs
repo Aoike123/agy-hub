@@ -146,7 +146,8 @@ test('Codex starts the pinned Chrome MCP directly with approval and a required h
       '--no-category-emulation', '--no-category-performance', '--no-category-network',
       ...(browserUrl ? [] : ['--executablePath', browserPath])])));
     for (const setting of ['approval_policy="never"', 'mcp_servers.chrome.default_tools_approval_mode="approve"',
-      'mcp_servers.chrome.startup_timeout_sec=30', 'mcp_servers.chrome.required=true']) assert.ok(config.includes(setting), setting);
+      'mcp_servers.chrome.startup_timeout_sec=30', 'mcp_servers.chrome.tool_timeout_sec=86400',
+      'mcp_servers.chrome.required=true']) assert.ok(config.includes(setting), setting);
   }
 });
 

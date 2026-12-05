@@ -235,7 +235,7 @@ export const codexAdapter: BackendAdapter = {
   id: 'codex',
   supportedProtocols: new Set<GatewayProtocol>(['native-oauth', 'openai-responses']),
 
-  prepareIsolation({ dataDir, gateway, secret, model, baseEnv, codexHomeOverride, browser, browserPath, sandbox }): CodexIsolation {
+  prepareIsolation({ dataDir, gateway, secret, model, baseEnv, codexHomeOverride, browser, browserPath, sandbox, runId }): CodexIsolation {
     const env: NodeJS.ProcessEnv = { ...baseEnv };
     const secrets: string[] = [];
     const isolatedHomeDir = gateway.protocol === 'native-oauth'
@@ -245,7 +245,7 @@ export const codexAdapter: BackendAdapter = {
     env.CODEX_HOME = isolatedHomeDir;
     const chromeMcp = browser === true && sandbox !== 'read-only'
       ? resolveChromeMcpLaunchSpec({
-        dataDir, isolatedHomeDir, env, browserPath, browserUrl: env.AGY_HUB_BROWSER_URL?.trim(),
+        dataDir, isolatedHomeDir, env, browserPath, browserUrl: env.AGY_HUB_BROWSER_URL?.trim(), runId,
       }) : null;
     const isolation = { isolatedHomeDir, env, secrets, chromeMcp, browserEnabled: chromeMcp !== null };
 
@@ -321,6 +321,7 @@ export const codexAdapter: BackendAdapter = {
         '-c', 'mcp_servers.chrome.env={ ' + envEntries.join(', ') + ' }',
         '-c', 'mcp_servers.chrome.default_tools_approval_mode="approve"',
         '-c', 'mcp_servers.chrome.startup_timeout_sec=30',
+        '-c', 'mcp_servers.chrome.tool_timeout_sec=86400',
         '-c', 'mcp_servers.chrome.required=true');
       stdinText += '\n\nUse the native Chrome MCP tools (mcp__chrome__*) for browser navigation, screenshots, snapshots, and page evaluation.';
     }

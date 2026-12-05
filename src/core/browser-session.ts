@@ -349,6 +349,7 @@ interface Tab {
   mainFrame: string;
   committedUrl: string;
   grantedScopes: Set<string>;
+  deniedScopes: Set<string>;
   pendingApprovals: Map<string, { promise: Promise<boolean>; abort: AbortController }>;
   navigationRevision: number;
   controlRevision: number;
@@ -697,7 +698,7 @@ export class BrowserSessionManager implements BrowserSessionController {
     const tab: Tab = {
       cdpId: sessionId, browser, connection, sandbox, interceptionEnabled: shouldIntercept,
       fetchReady, managed: false, humanInteraction: false, mainFrame: info.targetId, committedUrl: url,
-      grantedScopes: new Set(), pendingApprovals: new Map(), listeners: new Set(),
+      grantedScopes: new Set(), deniedScopes: new Set(), pendingApprovals: new Map(), listeners: new Set(),
       navigationRevision: 0, controlRevision: 0, pendingReplacements: 0,
       lastFrameMs: -Infinity, lastCursorMs: -Infinity, cursorHoldUntil: 0,
       state: { session_id: randomUUID(), target_id: info.targetId, run_id: runId, url,
@@ -990,6 +991,7 @@ export class BrowserSessionManager implements BrowserSessionController {
     target: string;
   }): Promise<boolean> {
     if (tab.sandbox === 'danger-full-access' || tab.grantedScopes.has(req.grantKey)) return Promise.resolve(true);
+    if (tab.deniedScopes.has(req.grantKey)) return Promise.resolve(false);
     const existing = tab.pendingApprovals.get(req.grantKey);
     if (existing) return existing.promise;
     const runId = tab.state.run_id;
@@ -1018,11 +1020,16 @@ export class BrowserSessionManager implements BrowserSessionController {
             reason: req.reason,
             reasonCode: req.reasonCode,
             command: req.target,
+            timeoutMs: 0,
             signal: abort.signal,
           });
         if (outcome === 'allowed-once' || tab.sandbox === 'danger-full-access') {
+          tab.deniedScopes.delete(req.grantKey);
           tab.grantedScopes.add(req.grantKey);
           return true;
+        }
+        if (outcome === 'rejected') {
+          tab.deniedScopes.add(req.grantKey);
         }
         return false;
       } catch {
@@ -1062,7 +1069,10 @@ export class BrowserSessionManager implements BrowserSessionController {
       if (actor === 'human') {
         tab.humanInteraction = true;
         const grantKey = browserApprovalGrantKey(url);
-        if (grantKey) tab.grantedScopes.add(grantKey);
+        if (grantKey) {
+          tab.deniedScopes.delete(grantKey);
+          tab.grantedScopes.add(grantKey);
+        }
       } else if (tab.sandbox !== 'danger-full-access' && !(url === 'about:blank' && payload.action !== 'goto')) {
         const decision = evaluateBrowserNavigation(url, { grantedScopes: tab.grantedScopes });
         if (decision.action === 'sign_in_handoff') {

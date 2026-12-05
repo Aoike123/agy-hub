@@ -55,7 +55,8 @@ function readPending(dir: string, runId: string, id: string): PendingApproval | 
   if (!lstatSync(path, { throwIfNoEntry: false })?.isFile()) return null;
   const req = readJsonSafe<PendingApproval>(path);
   return req && req.id === id && req.run_id === runId && typeof req.tool_name === 'string' &&
-    Date.parse(req.expires_at) > Date.now() && !existsSync(join(dir, id + '.decision.json')) ? req : null;
+    (req.expires_at === undefined || Date.parse(req.expires_at) > Date.now()) &&
+    !existsSync(join(dir, id + '.decision.json')) ? req : null;
 }
 
 export function listPendingApprovals(dataDir: string, runId?: string): PendingApproval[] {
@@ -112,6 +113,31 @@ export function cleanupRunApprovals(dataDir: string, runId: string): void {
   rmSync(dir, { recursive: true, force: true });
 }
 
+export interface ApprovalOutcomeRecord {
+  id: string;
+  tool_name: string;
+  command?: string;
+  reason_code?: string;
+  outcome: ApprovalOutcome;
+  decided_at: string;
+}
+
+export function readApprovalOutcome(dataDir: string, runId: string, id: string): ApprovalOutcomeRecord | undefined {
+  const dir = approvalDirForRun(dataDir, runId);
+  const path = join(dir, assertApprovalId(id) + '.outcome.json');
+  if (!lstatSync(path, { throwIfNoEntry: false })?.isFile()) return undefined;
+  const record = readJsonSafe<ApprovalOutcomeRecord>(path);
+  return record && record.id === id && typeof record.outcome === 'string' ? record : undefined;
+}
+
+export function consumeApprovalOutcome(dataDir: string, runId: string, id: string): ApprovalOutcomeRecord | undefined {
+  const dir = approvalDirForRun(dataDir, runId);
+  const path = join(dir, assertApprovalId(id) + '.outcome.json');
+  const record = readApprovalOutcome(dataDir, runId, id);
+  if (record) try { rmSync(path, { force: true }); } catch { /* Best-effort cleanup. */ }
+  return record;
+}
+
 export interface RunApprovalRequest {
   dataDir: string;
   runId: string;
@@ -133,7 +159,8 @@ export async function requestRunApproval(req: RunApprovalRequest): Promise<Appro
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const id = assertApprovalId(randomUUID());
     const now = Date.now();
-    const expires = now + (req.timeoutMs ?? approvalTimeoutMs(process.env));
+    const noExpiry = req.timeoutMs === 0;
+    const expires = noExpiry ? undefined : now + (req.timeoutMs ?? approvalTimeoutMs(process.env));
     const pending: PendingApproval = {
       id,
       run_id: req.runId,
@@ -143,10 +170,11 @@ export async function requestRunApproval(req: RunApprovalRequest): Promise<Appro
       ...(req.reasonCode ? { reason_code: req.reasonCode } : {}),
       command: req.command,
       created_at: new Date(now).toISOString(),
-      expires_at: new Date(expires).toISOString(),
+      ...(expires !== undefined ? { expires_at: new Date(expires).toISOString() } : {}),
     };
     requestFile = join(dir, id + '.request.json');
     decisionFile = join(dir, id + '.decision.json');
+    const outcomeFile = join(dir, id + '.outcome.json');
     atomicWriteText(requestFile, JSON.stringify(pending) + '\n', 0o600);
     return await new Promise<ApprovalOutcome>(resolve => {
       let settled = false;
@@ -161,12 +189,23 @@ export async function requestRunApproval(req: RunApprovalRequest): Promise<Appro
         clearInterval(poll);
         clearTimeout(timer);
         req.signal?.removeEventListener('abort', cancel);
+        try {
+          const record: ApprovalOutcomeRecord = {
+            id,
+            tool_name: req.toolName,
+            ...(req.command !== undefined ? { command: req.command } : {}),
+            ...(req.reasonCode ? { reason_code: req.reasonCode } : {}),
+            outcome,
+            decided_at: new Date().toISOString(),
+          };
+          atomicWriteText(outcomeFile, JSON.stringify(record) + '\n', 0o600);
+        } catch { /* Best-effort outcome persistence. */ }
         resolve(outcome);
       }
       const check = () => {
         try {
           if (req.signal?.aborted) return cancel();
-          if (Date.now() >= expires) return finish('rejected');
+          if (expires !== undefined && Date.now() >= expires) return finish('rejected');
           const outcome = readApprovalDecision(decisionFile!);
           if (outcome) finish(outcome);
         } catch {
@@ -179,7 +218,9 @@ export async function requestRunApproval(req: RunApprovalRequest): Promise<Appro
         });
         watcher.on('error', () => finish('unavailable'));
         poll = setInterval(check, 250).unref();
-        timer = setTimeout(() => finish('rejected'), Math.max(0, expires - Date.now())).unref();
+        if (expires !== undefined) {
+          timer = setTimeout(() => finish('rejected'), Math.max(0, expires - Date.now())).unref();
+        }
         req.signal?.addEventListener('abort', cancel, { once: true });
         check();
       } catch {

@@ -535,6 +535,8 @@ test('workspace-write stops and asks for file://, loopback, private IP, payment,
 
   // Rejected private IP / internal DNS / payment / dangerous download fail ONLY after user rejection.
   await pauseReq('priv-ip', 'http://192.168.0.1/', 'failRequest');
+  // Subsequent request to already-rejected scope fails immediately without prompting again.
+  await pauseReq('priv-ip-repeat', 'http://192.168.0.1/again', 'failRequest');
   await pauseReq('priv-dns', 'https://internal.test/', 'failRequest');
   await pauseReq('pay', 'https://checkout.stripe.com/', 'failRequest');
   await pauseReq('dl-reject', 'https://example.org/export', 'failRequest', {
@@ -560,7 +562,7 @@ test('workspace-write stops and asks for file://, loopback, private IP, payment,
 
 test('workspace-write file-based approval integrates with listPendingApprovals and writeApprovalDecision', async t => {
   const f = await fixture(t);
-  const { listPendingApprovals, writeApprovalDecision } = await import('../dist/core/approvals.js');
+  const { listPendingApprovals, readApprovalOutcome, writeApprovalDecision } = await import('../dist/core/approvals.js');
   const tab = await f.manager.ensureTab({ runId: 'live-approval', url: 'https://example.org/', sandbox: 'workspace-write' });
   const session = f.targets.get(tab.target_id);
 
@@ -576,11 +578,15 @@ test('workspace-write file-based approval integrates with listPendingApprovals a
   assert.equal(pending.length, 1);
   assert.equal(pending[0].tool_name, 'browser_navigation');
   assert.equal(pending[0].reason_code, 'file');
+  assert.equal(pending[0].expires_at, undefined);
   assert.equal(pending[0].command, 'file:///D:/cosmos/index.html');
 
   writeApprovalDecision(f.root, 'live-approval', pending[0].id, 'allowed-once');
   await f.waitCommand('Fetch.continueRequest', c => c.sessionId === session && c.params.requestId === 'file-req');
   assert.deepEqual(listPendingApprovals(f.root, 'live-approval'), []);
+  const outcome = readApprovalOutcome(f.root, 'live-approval', pending[0].id);
+  assert.equal(outcome?.outcome, 'allowed-once');
+  assert.equal(outcome?.command, 'file:///D:/cosmos/index.html');
 });
 
 test('closing a tab aborts pending browser approvals and switching sandbox toggles Fetch interception', async t => {

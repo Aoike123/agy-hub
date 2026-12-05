@@ -7504,7 +7504,7 @@ select, option {
   flex-direction: column;
   gap: 8px;
   margin: 8px 0;
-  padding: 10px 12px 12px;
+  padding: 10px 12px;
   border-radius: 10px;
   border: 1px solid color-mix(in srgb, var(--fg) 8%, transparent);
   background: color-mix(in srgb, var(--fg) 3.5%, transparent);
@@ -7580,7 +7580,7 @@ select, option {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 8px 10px 10px;
+  padding: 8px 10px;
   border-bottom: 1px solid var(--line);
   background: color-mix(in srgb, var(--accent) 4%, var(--surface));
   animation: browserApprovalIn .22s var(--ease);
@@ -7638,16 +7638,6 @@ select, option {
 }
 .browser-approval-deciding {
   font-size: var(--fs-micro);
-}
-.approval-ttl-bar {
-  position: absolute;
-  left: 0;
-  bottom: 0;
-  height: 2px;
-  width: calc(var(--ttl, 1) * 100%);
-  background: color-mix(in srgb, var(--accent) 60%, transparent);
-  transition: width 1s linear;
-  pointer-events: none;
 }
 
 /* Lightweight Browser Media Frame & Borderless Subagent Fold */

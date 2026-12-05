@@ -43,7 +43,7 @@ export interface PendingApproval {
   reason_code?: string;
   command?: string;
   created_at: string;
-  expires_at: string;
+  expires_at?: string;
 }
 
 export const BACKEND_IDS: readonly BackendId[] = ['dsh', 'codex'] as const;

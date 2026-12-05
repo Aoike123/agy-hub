@@ -298,19 +298,23 @@ test('Codex injects Chrome MCP launch overrides and browser instructions only in
   };
   const active = await run('workspace-write');
   const overrides = active.args.filter((arg, i) => active.args[i - 1] === '-c' && arg.startsWith('mcp_servers.chrome.'));
-  assert.equal(overrides.length, 6);
+  assert.equal(overrides.length, 7);
   const setting = name => {
     const prefix = 'mcp_servers.chrome.' + name + '=';
     return overrides.find(arg => arg.startsWith(prefix)).slice(prefix.length);
   };
   assert.equal(JSON.parse(setting('default_tools_approval_mode')), 'approve');
   assert.equal(Number(setting('startup_timeout_sec')), 30);
+  assert.equal(Number(setting('tool_timeout_sec')), 86400);
   assert.equal(setting('required'), 'true');
   assert.ok(path.isAbsolute(JSON.parse(setting('command'))));
-  const [npx, ...args] = JSON.parse(setting('args'));
+  const [gate, nodeBin, npx, ...args] = JSON.parse(setting('args'));
+  assert.equal(path.basename(gate), 'chrome-mcp-gate.js');
+  assert.ok(path.isAbsolute(nodeBin));
   assert.equal(path.basename(npx), 'npx-cli.js');
   assert.deepEqual(args, ['-y', 'chrome-devtools-mcp@0.12.0', '--headless', '--isolated', '--no-category-emulation',
     '--no-category-performance', '--no-category-network', '--executablePath', browserPath]);
+  assert.match(setting('env'), /"AGY_HUB_RUN_ID" = /);
   assert.match(setting('env'), /"npm_lifecycle_script" = ""/);
   assert.match(setting('env'), /"NODE_PATH" = ""/);
   assert.ok(setting('env').includes('"INIT_CWD" = ' + JSON.stringify(fs.realpathSync(options.env.CODEX_HOME))));

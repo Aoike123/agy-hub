@@ -33,6 +33,11 @@ test('Chrome MCP selects either a browser endpoint or a local executable without
   const remote = resolveChromeMcpLaunchSpec({ ...options, browserUrl });
   assert.equal(remote.args[remote.args.indexOf('--browserUrl') + 1], browserUrl);
   assert.ok(!remote.args.includes('--executablePath') && !remote.args.includes(options.browserPath));
+  const gated = resolveChromeMcpLaunchSpec({ ...options, runId: 'run-gate-1' });
+  assert.equal(path.basename(gated.args[0]), 'chrome-mcp-gate.js');
+  assert.equal(gated.args[1], gated.command);
+  assert.equal(gated.env.AGY_HUB_RUN_ID, 'run-gate-1');
+  assert.equal(gated.env.AGY_HUB_DATA_DIR, dataDir);
 });
 
 test('Codex snapshots gateway URLs and header credentials across overlapping preparations and resume', async t => {

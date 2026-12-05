@@ -2050,6 +2050,9 @@ test('DSH UI surfaces: engine-neutral composers/config/rules, browser stream & a
   }, t).items.map((i) => i.html).join('\n');
   assert.match(browserApprovalStreamHtml, /data-testid="browser-approval-strip-apr-b1"/);
   assert.match(browserApprovalStreamHtml, /请求访问本地文件/);
+  assert.match(browserApprovalStreamHtml, /data-approval-since=/);
+  assert.match(browserApprovalStreamHtml, /已等待/);
+  assert.doesNotMatch(browserApprovalStreamHtml, /approval-ttl-bar|剩余/);
   assert.match(browserApprovalStreamHtml, /browser-status-await/);
   assert.match(browserApprovalStreamHtml, /browser-await-veil/);
   assert.match(browserApprovalStreamHtml, /data-testid="approval-allow-apr-b1"/);

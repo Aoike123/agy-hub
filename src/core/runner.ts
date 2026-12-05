@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { createAdapterStreamState, getBackendAdapter } from '../backends/index.js';
 import { dshImageError } from '../backends/dsh.js';
 import { ensureChromeMcpInstalled } from '../backends/chrome-mcp.js';
-import { approvalTimeoutMs, cleanupRunApprovals } from './approvals.js';
+import { approvalTimeoutMs, cleanupRunApprovals, listPendingApprovals } from './approvals.js';
 import { BrowserSessionOwnershipError } from './browser-types.js';
 import { isDshImageModel } from './model-pool.js';
 import {
@@ -1089,9 +1089,19 @@ async function runProcessExecution(
       const approvalDeadlines = new Map<string, number>();
       let approvalKeepaliveUntil = 0;
       const awaitingApproval = () => Date.now() < approvalKeepaliveUntil;
+      let lastPendingCheckMs = 0;
+      let lastPendingCached = false;
+      const runApprovalsPending = () => {
+        const now = Date.now();
+        if (now - lastPendingCheckMs < 1000) return lastPendingCached;
+        lastPendingCheckMs = now;
+        try { lastPendingCached = listPendingApprovals(dataDir, runId).length > 0; }
+        catch { lastPendingCached = false; }
+        return lastPendingCached;
+      };
       const timeoutChild = () => {
         if (cancelled || timedOut || child.exitCode !== null || child.signalCode !== null) return;
-        if (awaitingApproval()) return touchActivity();
+        if (awaitingApproval() || runApprovalsPending()) return touchActivity();
         timedOut = true;
         timeoutElapsedMs = Math.max(timeoutMs, Date.now() - lastActivityMs);
         killProcessTree(child.pid);
@@ -1112,7 +1122,7 @@ async function runProcessExecution(
       armIdleTimer();
       const cancelWatcher = setInterval(() => {
         if (isRunCancelled(dataDir, recorder.runId)) cancelChild();
-        else if (awaitingApproval()) touchActivity();
+        else if (awaitingApproval() || runApprovalsPending()) touchActivity();
         else if (timeoutMs > 0 && Date.now() - lastActivityMs >= timeoutMs) timeoutChild();
       }, 250);
       cancelWatcher.unref();
@@ -1440,9 +1450,9 @@ async function runProcessExecution(
   }).finally(async () => {
     await bridge?.release();
     if (launch?.prepared.patchFilePath) removeRunFile(launch.prepared.patchFilePath);
-    if (setup.backend === 'dsh' && setup.approvalPolicy === 'ask') {
+    if (setup.browserEnabled || (setup.backend === 'dsh' && setup.approvalPolicy === 'ask')) {
       try { cleanupRunApprovals(dataDir, runId); }
-      catch (err) { console.error('Failed to clean up DSH approvals:', (err as Error).message); }
+      catch (err) { console.error('Failed to clean up run approvals:', (err as Error).message); }
     }
   });
 

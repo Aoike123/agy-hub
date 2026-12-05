@@ -910,17 +910,14 @@ export function browserApprovalLabel(ap: Pick<PendingApproval, 'reason_code'>, t
   return t(key);
 }
 
-function approvalTtlFrac(ap: PendingApproval): string {
+function approvalElapsedSec(ap: Pick<PendingApproval, 'created_at'>): number {
   const created = Date.parse(ap.created_at);
-  const expires = Date.parse(ap.expires_at);
-  if (!Number.isFinite(created) || !Number.isFinite(expires) || expires <= created) return '0';
-  return Math.max(0, Math.min(1, (expires - Date.now()) / (expires - created))).toFixed(4);
+  return Number.isFinite(created) ? Math.max(0, Math.floor((Date.now() - created) / 1000)) : 0;
 }
 
 function renderBrowserApprovalStrip(ap: PendingApproval, state: AppState, t: Translator): string {
   const deciding = Boolean(state.approvalsDecidingIds?.has(ap.id));
-  const remSec = Math.max(0, Math.ceil((Date.parse(ap.expires_at) - Date.now()) / 1000));
-  const ttlText = remSec > 0 ? t('approvalTimeLeft', remSec) : t('approvalExpired');
+  const waitedText = t('approvalWaited', approvalElapsedSec(ap));
   const label = browserApprovalLabel(ap, t);
   const actsHtml = deciding
     ? `<span class="browser-approval-deciding shimmer-text">${esc(t('browserApprovalDeciding'))}</span>`
@@ -933,10 +930,9 @@ function renderBrowserApprovalStrip(ap: PendingApproval, state: AppState, t: Tra
     `  <span class="browser-approval-ico" aria-hidden="true">${SHIELD_SVG}</span>`,
     '  <div class="browser-approval-body">',
     `    <div class="browser-approval-title"><span class="shimmer-text">${esc(label)}</span>${ap.command ? `<code class="inline-pill ellipsis" title="${esc(ap.command)}">${esc(ap.command)}</code>` : ''}</div>`,
-    `    <div class="browser-approval-sub dim">${esc(t('browserApprovalHint'))} · <span class="num" data-approval-expires="${esc(ap.expires_at)}">${esc(ttlText)}</span></div>`,
+    `    <div class="browser-approval-sub dim">${esc(t('browserApprovalHint'))} · <span class="num" data-approval-since="${esc(ap.created_at)}">${esc(waitedText)}</span></div>`,
     '  </div>',
     `  <div class="browser-approval-acts">${actsHtml}</div>`,
-    `  <span class="approval-ttl-bar" data-approval-bar data-approval-created="${esc(ap.created_at)}" data-approval-expires-at="${esc(ap.expires_at)}" style="--ttl:${approvalTtlFrac(ap)}" aria-hidden="true"></span>`,
     '</div>',
   ].join('\n');
 }
@@ -1023,10 +1019,9 @@ function renderTurnBrowserAnchorItem(
     '</div>',
   ].join('\n');
 
-  const approvalSig = browserApprovals.map((ap) => {
-    const remSec = Math.max(0, Math.ceil((Date.parse(ap.expires_at) - Date.now()) / 1000));
-    return `${ap.id}:${state.approvalsDecidingIds?.has(ap.id) ? '1' : '0'}:${Math.floor(remSec / 5)}`;
-  }).join(',');
+  const approvalSig = browserApprovals
+    .map((ap) => `${ap.id}:${state.approvalsDecidingIds?.has(ap.id) ? '1' : '0'}`)
+    .join(',');
 
   const sig = [
     liveSession.session_id,
@@ -2411,8 +2406,7 @@ export function renderDetailFooter(state: AppState, t: Translator): string {
 
 function renderPendingApprovalCard(ap: PendingApproval, state: AppState, t: Translator): ReconcileItem {
   const deciding = Boolean(state.approvalsDecidingIds?.has(ap.id));
-  const remSec = Math.max(0, Math.ceil((Date.parse(ap.expires_at) - Date.now()) / 1000));
-  const ttlText = remSec > 0 ? t('approvalTimeLeft', remSec) : t('approvalExpired');
+  const waitedText = t('approvalWaited', approvalElapsedSec(ap));
   const isBrowser = isBrowserApproval(ap);
   const titleText = isBrowser ? browserApprovalLabel(ap, t) : t('approvalPendingTitle');
   const allowText = t(isBrowser ? 'browserApprovalAllowOnce' : 'approvalAllowOnce');
@@ -2427,7 +2421,7 @@ function renderPendingApprovalCard(ap: PendingApproval, state: AppState, t: Tran
     `<div class="approval-card" data-testid="approval-card-${esc(ap.id)}" data-approval-id="${esc(ap.id)}">`,
     '  <div class="approval-card-head">',
     `    <span class="approval-card-title">${SHIELD_SVG}<span class="shimmer-text">${esc(titleText)}</span>${isBrowser ? '' : `<code class="mono">${esc(ap.tool_name)}</code>`}</span>`,
-    `    <span class="approval-card-ttl num" data-approval-expires="${esc(ap.expires_at)}">${esc(ttlText)}</span>`,
+    `    <span class="approval-card-ttl num" data-approval-since="${esc(ap.created_at)}">${esc(waitedText)}</span>`,
     '  </div>',
     isBrowser
       ? `  <div class="approval-card-reason dim">${esc(t('browserApprovalHint'))}</div>`
@@ -2436,12 +2430,11 @@ function renderPendingApprovalCard(ap: PendingApproval, state: AppState, t: Tran
     '  <div class="approval-card-acts">',
     actsHtml,
     '  </div>',
-    `  <span class="approval-ttl-bar" data-approval-bar data-approval-created="${esc(ap.created_at)}" data-approval-expires-at="${esc(ap.expires_at)}" style="--ttl:${approvalTtlFrac(ap)}" aria-hidden="true"></span>`,
     '</div>',
   ].filter(Boolean).join('\n');
   return {
     key: `approval:${ap.run_id}:${ap.id}`,
-    sig: `${ap.id}:${ap.command || ''}:${ap.reason || ''}:${deciding ? '1' : '0'}:${Math.floor(remSec / 5)}:${state.lang}`,
+    sig: `${ap.id}:${ap.command || ''}:${ap.reason || ''}:${deciding ? '1' : '0'}:${state.lang}`,
     html,
   };
 }

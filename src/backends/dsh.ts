@@ -343,9 +343,9 @@ function yamlQuote(val: string): string {
   return JSON.stringify(String(val ?? ''));
 }
 
-function chromeStdio(dataDir: string, isolatedHomeDir: string, env: NodeJS.ProcessEnv, browserPath?: string) {
+function chromeStdio(dataDir: string, isolatedHomeDir: string, env: NodeJS.ProcessEnv, browserPath?: string, runId?: string) {
   const chrome = resolveChromeMcpLaunchSpec({
-    dataDir, isolatedHomeDir, env, browserPath, browserUrl: env.AGY_HUB_BROWSER_URL?.trim(),
+    dataDir, isolatedHomeDir, env, browserPath, browserUrl: env.AGY_HUB_BROWSER_URL?.trim(), runId,
   });
   if (!chrome) {
     throw new Error('Chrome MCP requires a managed Node.js runtime with npm installed.');
@@ -361,6 +361,7 @@ function chromeStdio(dataDir: string, isolatedHomeDir: string, env: NodeJS.Proce
     '        command: ' + yamlQuote(chrome.command),
     '        args: ' + JSON.stringify(chrome.args),
     '        env: ' + JSON.stringify(chrome.env),
+    '        toolCallTimeoutMs: 86400000',
     '        failOnStartupError: true',
   ];
 }
@@ -582,7 +583,7 @@ export const dshAdapter = {
         '    apiKeyEnv: "AGY_HUB_DEEPSEEK_SEARCH_KEY"',
         `    baseURL: ${yamlQuote(search.baseURL)}`,
       ] : []),
-      ...(browser === true && sandbox !== 'read-only' ? chromeStdio(dataDir, isolatedHomeDir, env, browserPath) : []),
+      ...(browser === true && sandbox !== 'read-only' ? chromeStdio(dataDir, isolatedHomeDir, env, browserPath, runId) : []),
       ...(env.AGY_HUB_APPROVAL_DIR ? [
         '- insert:',
         '    - id: agy-hub-approval-bridge',
