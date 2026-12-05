@@ -1,7 +1,15 @@
 import { esc } from '../api.js';
 import type { Translator } from '../i18n.js';
-import { ARROW_UP_RIGHT_SVG, CHEV_LEFT_SVG, CHEV_RIGHT_SVG, IMAGE_SVG } from '../icons.js';
+import { ARROW_UP_RIGHT_SVG, CHEV_LEFT_SVG, CHEV_RIGHT_SVG, IMAGE_SVG, REFRESH_SVG } from '../icons.js';
 import type { AppState, BrowserTabSnapshot } from '../types.js';
+
+export function isBlankBrowserUrl(url: string): boolean {
+  return !url || url === 'about:blank';
+}
+
+export function browserFrameSrc(frame: BrowserTabSnapshot['latest_frame']): string {
+  return frame?.data_base64 ? `data:${frame.mime || 'image/jpeg'};base64,${frame.data_base64}` : '';
+}
 
 export function findLiveBrowserSession(
   state: AppState,
@@ -57,7 +65,8 @@ export function renderLiveBrowserViewportHtml(options: {
   const isHandoff = session.mode === 'paused_handoff';
   const showControls = interactive || !isAgent;
   const frame = session.latest_frame;
-  const frameSrc = frame?.data_base64 ? `data:${frame.mime || 'image/jpeg'};base64,${frame.data_base64}` : '';
+  const waitingForPage = isAgent && isBlankBrowserUrl(session.url);
+  const frameSrc = waitingForPage ? '' : browserFrameSrc(frame);
   const urlValue = urlDraft !== undefined ? urlDraft : (session.url || '');
 
   const bannerHtml = isHandoff
@@ -82,7 +91,7 @@ export function renderLiveBrowserViewportHtml(options: {
         '  <div class="browser-toolbar-nav">',
         `    <button type="button" class="icon-btn browser-nav-btn" data-action="browser-nav" data-nav-action="back" data-browser-session-id="${esc(sid)}" title="${esc(t('browserBack'))}" aria-label="${esc(t('browserBack'))}">${CHEV_LEFT_SVG}</button>`,
         `    <button type="button" class="icon-btn browser-nav-btn" data-action="browser-nav" data-nav-action="forward" data-browser-session-id="${esc(sid)}" title="${esc(t('browserForward'))}" aria-label="${esc(t('browserForward'))}">${CHEV_RIGHT_SVG}</button>`,
-        `    <button type="button" class="icon-btn browser-nav-btn" data-action="browser-nav" data-nav-action="reload" data-browser-session-id="${esc(sid)}" title="${esc(t('browserReload'))}" aria-label="${esc(t('browserReload'))}">↻</button>`,
+        `    <button type="button" class="icon-btn browser-nav-btn" data-action="browser-nav" data-nav-action="reload" data-browser-session-id="${esc(sid)}" title="${esc(t('browserReload'))}" aria-label="${esc(t('browserReload'))}">${REFRESH_SVG}</button>`,
         '  </div>',
         `  <input type="text" class="browser-nav-input mono" data-browser-url-input="${esc(sid)}" value="${esc(urlValue)}" placeholder="https://..." aria-label="URL">`,
         '  <div class="browser-toolbar-acts">',
@@ -99,11 +108,12 @@ export function renderLiveBrowserViewportHtml(options: {
 
   const frameW = frame?.width || 1280;
   const frameH = frame?.height || 800;
+  const aspectRatio = waitingForPage ? '' : ` style="aspect-ratio:${frameW} / ${frameH};"`;
   const stageHtml = [
-    `<div class="browser-live-stage${showControls ? ' is-interactive' : ''}" data-browser-canvas="${esc(sid)}" data-frame-w="${frameW}" data-frame-h="${frameH}" style="aspect-ratio:${frameW} / ${frameH};"${showControls ? ' tabindex="0"' : ''}>`,
+    `<div class="browser-live-stage${waitingForPage ? ' is-waiting' : ''}${showControls ? ' is-interactive' : ''}" data-browser-canvas="${esc(sid)}" data-frame-w="${frameW}" data-frame-h="${frameH}"${aspectRatio}${showControls ? ' tabindex="0"' : ''}>`,
     frameSrc
       ? `  <img class="browser-live-frame" src="${esc(frameSrc)}" alt="${esc(session.title || session.url || 'Browser live view')}" draggable="false">`
-      : `  <div class="browser-vp-skel">${esc(t('browserLiveWaiting'))}</div>`,
+      : `  <div class="browser-vp-skel"><span class="browser-thinking-dots" aria-hidden="true"><span></span><span></span><span></span></span><span>${esc(t('browserLiveWaiting'))}</span></div>`,
     renderLiveCursorHtml(session, t),
     controlFoot ? `  <div class="browser-live-foot">${controlFoot}</div>` : '',
     '</div>',

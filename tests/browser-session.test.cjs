@@ -429,32 +429,42 @@ test('MCP-created pages follow the blank managed session and release closes only
   await f.manager.closeRunSessions('active');
 });
 
+function mockChrome(t, endpointForLaunch) {
+  const spawn = t.mock.method(childProcess, 'spawn', (command, args, options) => {
+    const child = new EventEmitter();
+    const host = endpointForLaunch(command, args, options, child);
+    child.stderr = new PassThrough();
+    child.exitCode = child.signalCode = null;
+    child.kill = () => {
+      child.signalCode = 'SIGTERM';
+      setImmediate(() => { child.stderr.end(); child.emit('close'); });
+      return true;
+    };
+    setImmediate(() => {
+      child.stderr.write('Starting Chrome\nDevTools liste');
+      child.stderr.write('ning on ws://' + host + '/devtools/browser/owned\r\n');
+    });
+    return child;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { spawn.mock.restore(); syncBuiltinESMExports(); });
+  return spawn;
+}
+
 test('owned Chrome launches once, reads its debug endpoint from stderr and exits on shutdown', async t => {
   const f = await fixture(t);
   const { BrowserSessionManager } = await import('../dist/core/browser-session.js');
   const env = { ...process.env, CHROME_PATH: 'fixture-chrome' };
   let exited = false;
-  const spawn = t.mock.method(childProcess, 'spawn', (command, args, options) => {
+  const spawn = mockChrome(t, (command, args, options, child) => {
     assert.equal(command, env.CHROME_PATH);
     assert.equal(options.env, env);
     assert.equal(options.windowsHide, true);
     for (const flag of ['--headless=new', '--window-size=1280,800', '--remote-debugging-port=0', '--user-data-dir=' + path.join(f.root, 'browser-profile'),
       '--no-first-run', '--no-default-browser-check']) assert.ok(args.includes(flag), flag);
-    const child = new EventEmitter();
-    child.stderr = new PassThrough();
-    child.exitCode = child.signalCode = null;
-    child.kill = () => {
-      child.signalCode = 'SIGTERM';
-      setImmediate(() => { exited = true; child.stderr.end(); child.emit('close'); });
-      return true;
-    };
-    setImmediate(() => {
-      child.stderr.write('Starting Chrome\nDevTools liste');
-      child.stderr.write('ning on ws://' + f.host + '/devtools/browser/owned\r\n');
-    });
-    return child;
+    child.once('close', () => { exited = true; });
+    return f.host;
   });
-  syncBuiltinESMExports();
   const manager = new BrowserSessionManager({ dataDir: f.root, env });
   try {
     assert.equal(spawn.mock.callCount(), 0);
@@ -468,7 +478,100 @@ test('owned Chrome launches once, reads its debug endpoint from stderr and exits
     assert.equal(f.commands.filter(c => c.method === 'Browser.close').length, 1);
   } finally {
     await manager.closeAll();
-    spawn.mock.restore();
-    syncBuiltinESMExports();
   }
+});
+
+test('concurrent owned runs isolate Chrome endpoints and release their processes and profiles independently', async t => {
+  const a = await fixture(t);
+  const b = await fixture(t);
+  const { BrowserSessionManager } = await import('../dist/core/browser-session.js');
+  const persistent = path.join(a.root, 'browser-profile');
+  const profiles = [];
+  const exited = [];
+  const spawn = mockChrome(t, (_command, args, _options, child) => {
+    const profile = args.find(arg => arg.startsWith('--user-data-dir=')).slice('--user-data-dir='.length);
+    profiles.push(profile);
+    child.once('close', () => exited.push(profile));
+    return profile === persistent ? a.host : b.host;
+  });
+  const manager = new BrowserSessionManager({ dataDir: a.root });
+  const runB = 'feature/second:run';
+  try {
+    const [urlA, urlB, tabA, tabB] = await Promise.all([
+      manager.getBrowserUrl('first'), manager.getBrowserUrl(runB),
+      manager.ensureTab({ runId: 'first' }), manager.ensureTab({ runId: runB }),
+    ]);
+    assert.deepEqual([urlA, urlB], ['http://' + a.host, 'http://' + b.host]);
+    assert.equal(spawn.mock.callCount(), 2);
+    assert.deepEqual([...a.targets.keys()], [tabA.target_id]);
+    assert.deepEqual([...b.targets.keys()], [tabB.target_id]);
+    const temp = profiles.find(profile => profile !== persistent);
+    assert.equal(path.dirname(temp), path.join(a.root, 'browser-profiles'));
+    assert.match(path.basename(temp), /^feature[\w.-]*-[\da-f-]{36}$/i);
+    for (const profile of profiles) {
+      await fs.writeFile(path.join(profile, 'Preferences'), 'saved');
+    }
+    await manager.closeRunSessions('first');
+    assert.deepEqual(exited, [persistent]);
+    assert.equal(a.targets.size, 0);
+    assert.equal(a.commands.filter(c => c.method === 'Browser.close').length, 1);
+    assert.equal(b.commands.some(c => c.method === 'Browser.close'), false);
+    assert.deepEqual(manager.listSessions().map(tab => tab.session_id), [tabB.session_id]);
+    const cdp = b.targets.get(tabB.target_id);
+    b.publish('Page.screencastFrame', { sessionId: 1, data: jpeg, metadata: { deviceWidth: 8, deviceHeight: 6 } }, cdp);
+    await b.waitCommand('Page.screencastFrameAck', c => c.sessionId === cdp);
+    assert.equal(manager.getSession(tabB.session_id).latest_frame.data_base64, jpeg);
+    assert.equal(await fs.readFile(path.join(temp, 'Preferences'), 'utf8'), 'saved');
+
+    await Promise.all([manager.ensureTab({ runId: 'next' }), manager.closeRunSessions('next')]);
+    assert.equal(profiles[2], persistent);
+    await manager.closeRunSessions(runB);
+    assert.deepEqual(exited, [persistent, persistent, temp]);
+    assert.equal(b.commands.filter(c => c.method === 'Browser.close').length, 1);
+    assert.equal(b.targets.size, 0);
+    assert.deepEqual(manager.listSessions(), []);
+    await assert.rejects(fs.stat(temp), { code: 'ENOENT' });
+    assert.equal(await fs.readFile(path.join(persistent, 'Preferences'), 'utf8'), 'saved');
+  } finally { await manager.closeAll(); }
+});
+
+test('owned Chrome removes startup blank pages and follows a navigated target on the published session', async t => {
+  const f = await fixture(t);
+  const { BrowserSessionManager } = await import('../dist/core/browser-session.js');
+  mockChrome(t, () => f.host);
+  f.overrides.set('Target.setDiscoverTargets', (_cmd, reply) => {
+    for (const targetId of ['startup-1', 'startup-2']) {
+      f.targets.set(targetId, 'cdp-' + targetId);
+      f.publish('Target.targetCreated', { targetInfo: { targetId, type: 'page', url: 'about:blank' } });
+    }
+    reply({});
+  });
+  const manager = new BrowserSessionManager({ dataDir: f.root });
+  try {
+    const session = await manager.ensureTab({ runId: 'owned' });
+    assert.deepEqual([...f.targets.keys()], [session.target_id]);
+    const cast = await f.waitCommand('Page.startScreencast', c => c.sessionId === f.targets.get(session.target_id));
+    assert.ok(f.commands.findIndex(c => c.method === 'Target.closeTarget') > f.commands.indexOf(cast));
+    const observed = [];
+    manager.subscribe(session.session_id, event => observed.push(event));
+    const targetId = 'mcp-page';
+    const cdp = 'cdp-' + targetId;
+    f.targets.set(targetId, cdp);
+    const targetInfo = { targetId, type: 'page', url: 'https://example.org/managed', title: 'Managed' };
+    await manager.takeOver(session.session_id);
+    f.publish('Target.targetCreated', { targetInfo: { ...targetInfo, url: 'about:blank' } });
+    await manager.dispatchInput(session.session_id, { type: 'mouseMove' }, 'human');
+    await manager.resumeAgent(session.session_id);
+    assert.equal(f.commands.some(c => c.method === 'Target.attachToTarget' && c.params.targetId === targetId), false);
+    f.publish('Target.targetInfoChanged', { targetInfo });
+    f.publish('Target.targetInfoChanged', { targetInfo });
+    await f.waitCommand('Page.startScreencast', c => c.sessionId === cdp);
+    f.publish('Page.screencastFrame', { sessionId: 1, data: jpeg, metadata: { deviceWidth: 8, deviceHeight: 6 } }, cdp);
+    await f.waitCommand('Page.screencastFrameAck', c => c.sessionId === cdp);
+    const current = manager.getSession(session.session_id);
+    assert.deepEqual([current.target_id, current.url, current.run_id], [targetId, targetInfo.url, 'owned']);
+    assert.ok(observed.some(e => e.type === 'state' && e.data.target_id === targetId));
+    assert.equal(observed.at(-1).data.data_base64, jpeg);
+    assert.equal(f.commands.filter(c => c.method === 'Target.attachToTarget' && c.params.targetId === targetId).length, 1);
+  } finally { await manager.closeAll(); }
 });

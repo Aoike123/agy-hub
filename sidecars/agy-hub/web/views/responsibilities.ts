@@ -1449,8 +1449,6 @@ function renderRoleUnitGroupSubRow(
   });
 
   const rankNum = chain?.rank || (opts.groupIndex + 1);
-  const isFirst = opts.groupIndex === 0;
-  const isLast = opts.groupIndex >= Math.max(0, opts.groupLen - 1);
   const engLabel = backendShortLabel(rule.backend, t);
   const isLit = rule.enabled && (chain?.state === 'active' || chain?.state === 'priority' || chain?.state === 'promoted');
   const rankCell = rule.enabled
@@ -1466,12 +1464,6 @@ function renderRoleUnitGroupSubRow(
     chain?.state === 'priority' ? 'is-priority-hit' : '',
   ].filter(Boolean).join(' ');
 
-  const moveBtns = opts.groupLen > 1
-    ? [
-        `<button type="button" class="quiet-btn fb-move-btn" data-action="resp-move-in-group" data-rule-id="${esc(rule.id)}" data-dir="-1" aria-label="${esc(t('respMoveUpAria'))}" title="${esc(t('respMoveUpAria'))}"${isFirst || state.respSaving ? ' disabled' : ''}>↑</button>`,
-        `<button type="button" class="quiet-btn fb-move-btn" data-action="resp-move-in-group" data-rule-id="${esc(rule.id)}" data-dir="1" aria-label="${esc(t('respMoveDownAria'))}" title="${esc(t('respMoveDownAria'))}"${isLast || state.respSaving ? ' disabled' : ''}>↓</button>`,
-      ].join('')
-    : '';
   const delBtn = `<button type="button" class="row-del-btn lane-del-btn" data-action="resp-delete-rule" data-rule-id="${esc(rule.id)}" aria-label="${esc(t('rolesDeleteRule'))}" title="${esc(t('rolesDeleteRule'))}"${state.respSaving ? ' disabled' : ''}>${CROSS_SVG}</button>`;
 
   const switchHtml = renderRoleSwitchHtml({
@@ -1493,7 +1485,7 @@ function renderRoleUnitGroupSubRow(
     '  </div>',
     '  <div class="role-sub-trail">',
     chainBadgeHtml ? `    ${chainBadgeHtml}` : '',
-    `    <div class="role-hover-acts">${moveBtns}${delBtn}</div>`,
+    `    <div class="role-hover-acts">${delBtn}</div>`,
     `    ${switchHtml}`,
     '  </div>',
     '</div>',

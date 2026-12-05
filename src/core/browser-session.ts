@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
+import { mkdir, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { evaluateBrowserNavigation, isBlockedBrowserDownload, isSameLoopbackPort, sanitizeBrowserLogText } from './browser-guardrails.js';
@@ -14,10 +15,12 @@ type Options = { dataDir: string; browserPath?: string; cdpEndpoint?: string; en
 type Listener = Parameters<BrowserSessionController['subscribe']>[1];
 type Frame = { id: string; parentId?: string; url: string };
 type TargetInfo = { targetId: string; url?: string; title?: string; openerId?: string };
+type DiscoveredTarget = TargetInfo & { type: string };
 type CdpEvents = {
-  'Target.targetCreated': { targetInfo: TargetInfo & { type: string } };
+  'Target.targetCreated': { targetInfo: DiscoveredTarget };
+  'Target.targetDestroyed': { targetId: string };
   'Target.detachedFromTarget': { sessionId: string };
-  'Target.targetInfoChanged': { targetInfo: { targetId: string; title: string } };
+  'Target.targetInfoChanged': { targetInfo: DiscoveredTarget };
   'Browser.downloadWillBegin': { frameId: string; guid: string; suggestedFilename: string; url: string };
   'Page.frameNavigated': { frame: Frame };
   'Page.frameAttached': { frameId: string; parentFrameId: string };
@@ -46,8 +49,11 @@ class Connection {
   readonly ready: Promise<void>;
   readonly closed: Promise<void>;
   readonly socket: WebSocket;
+  readonly browserUrl: string;
 
   constructor(endpoint: string, event: (event: CdpEvent) => void) {
+    const url = new URL(endpoint);
+    this.browserUrl = (url.protocol === 'wss:' ? 'https://' : 'http://') + url.host;
     const socket = this.socket = new WebSocket(endpoint);
     this.ready = new Promise((ok, fail) => {
       const timeout = setTimeout(() => socket.close(), timeoutMs);
@@ -102,6 +108,7 @@ function chromePath(env: NodeJS.ProcessEnv): string {
 interface Tab {
   state: BrowserTabSnapshot;
   cdpId: string;
+  browser: BrowserInstance;
   connection: Connection;
   mainFrame: string;
   frameUrls: Map<string, string>;
@@ -112,26 +119,32 @@ interface Tab {
   listeners: Set<Listener>;
 }
 
-export class BrowserSessionManager implements BrowserSessionController {
-  private readonly tabs = new Map<string, Tab>();
-  private readonly attached = new Map<string, Tab>();
-  private readonly creating = new Map<string, Promise<BrowserTabSnapshot>>();
-  private readonly requestedTargets = new Set<Promise<{ targetId: string }>>();
-  private readonly discovered = new Map<string, Promise<void>>();
-  private starting?: Promise<Connection>;
+type Profile = { dir: string; temporary: boolean };
+
+class BrowserInstance {
+  readonly attached = new Map<string, Tab>();
+  readonly creating = new Map<string, Promise<BrowserTabSnapshot>>();
+  readonly requestedTargets = new Set<Promise<{ targetId: string }>>();
+  readonly discovered = new Map<string, Promise<void>>();
+  readonly startupBlanks = new Set<string>();
+  readonly ready: Promise<Connection>;
+  startupCleanup?: Promise<void>;
+  closing?: Promise<void>;
   private connection?: Connection;
   private process?: ChildProcess;
   private processClosed?: Promise<void>;
-  private browserUrl?: string;
-  private closing?: Promise<void>;
 
-  constructor(private readonly options: Options) {}
+  constructor(private readonly options: Options, readonly key: string | undefined, readonly profile: Profile | undefined,
+    onEvent: (browser: BrowserInstance, event: CdpEvent) => void) {
+    this.ready = this.open(event => onEvent(this, event));
+  }
 
-  private launch(): Promise<string> {
+  private async launch(profile: Profile): Promise<string> {
+    await mkdir(profile.dir, { recursive: true });
     const env = this.options.env ?? process.env;
     const child = this.process = spawn(this.options.browserPath ?? chromePath(env), [
       '--headless=new', '--window-size=1280,800', '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1',
-      '--user-data-dir=' + resolve(this.options.dataDir, 'browser-profile'),
+      '--user-data-dir=' + profile.dir,
       '--no-first-run', '--no-default-browser-check', 'about:blank',
     ], { env, stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
     this.processClosed = new Promise(done => child.once('close', () => done()));
@@ -147,33 +160,85 @@ export class BrowserSessionManager implements BrowserSessionController {
     });
   }
 
-  private connect(): Promise<Connection> {
-    if (this.closing) return Promise.reject(new Error('Browser is closing.'));
-    return this.starting ??= this.open().catch(async error => {
-      this.connection?.socket.close();
-      await this.stopProcess();
-      this.connection = undefined;
-      this.starting = undefined;
-      throw error;
-    });
-  }
-
-  private async open(): Promise<Connection> {
-    const endpoint = this.options.cdpEndpoint ?? await this.launch();
-    const url = new URL(endpoint);
-    const connection = this.connection = new Connection(endpoint, event => this.onEvent(event));
+  private async open(onEvent: (event: CdpEvent) => void): Promise<Connection> {
+    const endpoint = this.options.cdpEndpoint ?? await this.launch(this.profile!);
+    const connection = this.connection = new Connection(endpoint, onEvent);
     await connection.ready;
     await connection.send('Target.setDiscoverTargets', { discover: true });
     await connection.send('Browser.setDownloadBehavior', { behavior: 'default', eventsEnabled: true });
-    this.browserUrl = (url.protocol === 'wss:' ? 'https://' : 'http://') + url.host;
-    void connection.closed.then(() => {
-      if (this.connection === connection && !this.closing) void this.closeAll();
-    });
     return connection;
   }
 
-  async getBrowserUrl(): Promise<string | null> {
-    try { await this.connect(); return this.browserUrl ?? null; } catch { return null; }
+  async closeStartupPages(connection: Connection) {
+    // A managed target can be announced before its createTarget reply, including
+    // another concurrent anonymous tab on the same browser.
+    const requests = await Promise.allSettled(this.requestedTargets);
+    for (const result of requests) {
+      if (result.status === 'fulfilled') this.startupBlanks.delete(result.value.targetId);
+    }
+    for (const tab of this.attached.values()) this.startupBlanks.delete(tab.state.target_id);
+    await Promise.all([...this.startupBlanks].map(async targetId => {
+      try { await connection.send('Target.closeTarget', { targetId }); }
+      catch (error) { if (this.startupBlanks.has(targetId)) throw error; }
+    }));
+    this.startupBlanks.clear();
+  }
+
+  async stop() {
+    const connection = this.connection;
+    if (connection) {
+      if (this.process) await connection.send('Browser.close').catch(() => {});
+      connection.socket.close();
+    }
+    const child = this.process;
+    if (child) {
+      // Let Browser.close flush the profile. A stuck Chrome must also exit if
+      // it never completes the WebSocket close handshake.
+      const terminate = setTimeout(() => child.kill(), 500);
+      const force = setTimeout(() => child.kill('SIGKILL'), 2000);
+      try { await this.processClosed; } finally { clearTimeout(terminate); clearTimeout(force); }
+    }
+    if (this.profile?.temporary) await rm(this.profile.dir, { recursive: true, force: true, maxRetries: 5 });
+    if (connection) await connection.ready.then(() => connection.closed, () => {});
+  }
+}
+
+export class BrowserSessionManager implements BrowserSessionController {
+  private readonly tabs = new Map<string, Tab>();
+  private readonly browsers = new Map<string | undefined, BrowserInstance>();
+  private closing?: Promise<void>;
+
+  constructor(private readonly options: Options) {}
+
+  private browserKey(runId?: string) { return this.options.cdpEndpoint === undefined ? runId : undefined; }
+
+  private browserFor(runId?: string) {
+    const key = this.browserKey(runId);
+    const existing = this.browsers.get(key);
+    if (existing) return existing;
+    let profile: Profile | undefined;
+    if (this.options.cdpEndpoint === undefined) {
+      const persistent = resolve(this.options.dataDir, 'browser-profile');
+      if ([...this.browsers.values()].some(browser => browser.profile?.dir === persistent)) {
+        const safeRunId = runId?.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'anonymous';
+        profile = { dir: resolve(this.options.dataDir, 'browser-profiles', safeRunId + '-' + randomUUID()), temporary: true };
+      } else {
+        profile = { dir: persistent, temporary: false };
+      }
+    }
+    const browser = new BrowserInstance(this.options, key, profile, (source, event) => this.onEvent(source, event));
+    this.browsers.set(key, browser);
+    const disconnected = () => this.closeBrowser(browser);
+    void browser.ready.then(connection => connection.closed).then(disconnected, disconnected).catch(() => {});
+    return browser;
+  }
+
+  async getBrowserUrl(runId?: string): Promise<string | null> {
+    if (this.closing) return null;
+    const browser = this.browserFor(runId);
+    if (browser.closing) { await browser.closing; return this.getBrowserUrl(runId); }
+    try { return (await browser.ready).browserUrl; }
+    catch { await this.closeBrowser(browser); return null; }
   }
 
   listSessions() { return Array.from(this.tabs.values(), tab => structuredClone(tab.state)); }
@@ -184,51 +249,59 @@ export class BrowserSessionManager implements BrowserSessionController {
 
   async ensureTab(options: { runId?: string; url?: string }): Promise<BrowserTabSnapshot> {
     if (this.closing) throw new Error('Browser is closing.');
+    const browser = this.browserFor(options.runId);
+    if (browser.closing) { await browser.closing; return this.ensureTab(options); }
     const key = options.runId ?? randomUUID();
-    const pending = this.creating.get(key);
+    const pending = browser.creating.get(key);
     if (pending) return structuredClone(await pending);
-    const existing = options.runId && [...this.tabs.values()].find(tab => tab.state.run_id === options.runId);
+    const existing = options.runId !== undefined && [...this.tabs.values()].find(tab => tab.state.run_id === options.runId);
     if (existing) return structuredClone(existing.state);
-    const work = this.createTab(options).finally(() => this.creating.delete(key));
-    this.creating.set(key, work);
-    return work;
+    const work = this.createTab(browser, options).finally(() => browser.creating.delete(key));
+    browser.creating.set(key, work);
+    try { return await work; } catch (error) {
+      if (browser.profile && !browser.attached.size && !browser.creating.size) await this.closeBrowser(browser);
+      throw error;
+    }
   }
 
-  private async createTab({ runId, url }: { runId?: string; url?: string }) {
-    const connection = await this.connect();
+  private async createTab(browser: BrowserInstance, { runId, url }: { runId?: string; url?: string }) {
+    const connection = await browser.ready;
     const request = connection.send<{ targetId: string }>('Target.createTarget', {
       url: 'about:blank', newWindow: true, background: false, width: 1280, height: 800,
     });
-    this.requestedTargets.add(request);
+    browser.requestedTargets.add(request);
     let tab: Tab;
     try {
       const target = await request;
-      tab = await this.attachTab(connection, target, runId);
-    } finally { this.requestedTargets.delete(request); }
-    if (url && url !== 'about:blank') {
-      const result = await this.navigate(tab.state.session_id, { action: 'goto', url });
-      if (!result.ok && result.decision?.action !== 'sign_in_handoff') {
-        await this.closeTab(tab);
-        throw new Error(result.error);
+      tab = await this.attachTab(browser, connection, target, runId);
+    } finally { browser.requestedTargets.delete(request); }
+    try {
+      if (browser.profile) await (browser.startupCleanup ??= browser.closeStartupPages(connection));
+      if (url && url !== 'about:blank') {
+        const result = await this.navigate(tab.state.session_id, { action: 'goto', url });
+        if (!result.ok && result.decision?.action !== 'sign_in_handoff') throw new Error(result.error);
       }
+      return structuredClone(tab.state);
+    } catch (error) {
+      await this.closeTab(tab);
+      throw error;
     }
-    return structuredClone(tab.state);
   }
 
-  private async attachTab(connection: Connection, info: TargetInfo, runId?: string, canGrantLoopback = true) {
+  private async attachTab(browser: BrowserInstance, connection: Connection, info: TargetInfo, runId?: string, canGrantLoopback = true) {
     const { targetId } = info;
     const url = info.url || 'about:blank';
     let tab: Tab | undefined;
     try {
       const { sessionId } = await connection.send<{ sessionId: string }>('Target.attachToTarget', { targetId, flatten: true });
       tab = {
-        cdpId: sessionId, connection, mainFrame: targetId, frameUrls: new Map(), listeners: new Set(),
+        cdpId: sessionId, browser, connection, mainFrame: targetId, frameUrls: new Map(), listeners: new Set(),
         canGrantLoopback: canGrantLoopback && !info.openerId && url === 'about:blank',
         navigationRevision: 0, controlRevision: 0,
         state: { session_id: randomUUID(), target_id: targetId, run_id: runId, url, title: sanitizeBrowserLogText(info.title || ''),
           mode: 'agent', updated_at: new Date().toISOString() },
       };
-      this.attached.set(sessionId, tab);
+      browser.attached.set(sessionId, tab);
       this.tabs.set(tab.state.session_id, tab);
       if (url !== 'about:blank') {
         const decision = this.check(tab, url);
@@ -241,7 +314,7 @@ export class BrowserSessionManager implements BrowserSessionController {
       await connection.send('Network.enable', {}, sessionId);
       await connection.send('Network.setBypassServiceWorker', { bypass: true }, sessionId);
       await connection.send('Page.startScreencast', { format: 'jpeg', quality: 75 }, sessionId);
-      if (!this.attached.has(sessionId)) throw new Error('Browser target closed during setup.');
+      if (!browser.attached.has(sessionId)) throw new Error('Browser target closed during setup.');
       return tab;
     } catch (error) {
       await connection.send('Target.closeTarget', { targetId }).catch(() => {});
@@ -250,22 +323,19 @@ export class BrowserSessionManager implements BrowserSessionController {
     }
   }
 
-  private async trackPage(info: TargetInfo) {
-    const candidates = [...this.tabs.values()].filter(tab => tab.state.run_id && !this.creating.has(tab.state.run_id)
-      && tab.state.url === 'about:blank' && tab.state.mode === 'agent'
-      && (!info.openerId || info.openerId === tab.state.target_id));
-    const owner = candidates[0];
-    if (!owner || candidates.some(tab => tab.state.run_id !== owner.state.run_id)) return;
+  private async trackPage(owner: Tab, info: TargetInfo) {
+    const browser = owner.browser;
+    const ownerId = owner.state.session_id;
     // CDP may announce our own target before createTarget replies with its ID.
-    if (this.requestedTargets.size) {
-      const requested = await Promise.allSettled(this.requestedTargets);
+    if (browser.requestedTargets.size) {
+      const requested = await Promise.allSettled(browser.requestedTargets);
       if (requested.some(result => result.status === 'fulfilled' && result.value.targetId === info.targetId)) return;
     }
-    if (this.closing || !this.tabs.has(owner.state.session_id)
-      || [...this.tabs.values()].some(tab => tab.state.target_id === info.targetId)) return;
-    const tab = await this.attachTab(owner.connection, info, owner.state.run_id, owner.canGrantLoopback);
+    if (browser.closing || this.tabs.get(ownerId) !== owner
+      || [...browser.attached.values()].some(tab => tab.state.target_id === info.targetId)) return;
+    const tab = await this.attachTab(browser, owner.connection, info, owner.state.run_id, owner.canGrantLoopback);
     if (!this.tabs.has(owner.state.session_id)) { await this.closeTab(tab); return; }
-    if (owner.state.url !== 'about:blank' || owner.state.mode !== 'agent') return;
+    if (this.tabs.get(ownerId) !== owner || owner.state.url !== 'about:blank' || owner.state.mode !== 'agent') return;
     // Keep the published session and its SSE subscribers on the page the agent opened.
     [tab.state.session_id, owner.state.session_id] = [owner.state.session_id, tab.state.session_id];
     [tab.listeners, owner.listeners] = [owner.listeners, tab.listeners];
@@ -273,6 +343,35 @@ export class BrowserSessionManager implements BrowserSessionController {
     this.tabs.set(owner.state.session_id, owner);
     this.emit(tab, 'state');
     if (tab.state.latest_frame) this.emit(tab, 'frame', tab.state.latest_frame);
+  }
+
+  private onTarget(browser: BrowserInstance, info: DiscoveredTarget, created: boolean) {
+    if (info.type !== 'page' || info.url !== 'about:blank') browser.startupBlanks.delete(info.targetId);
+    else if (browser.profile && !browser.startupCleanup) browser.startupBlanks.add(info.targetId);
+
+    const tabs = [...this.tabs.values()].filter(tab => tab.browser === browser);
+    const tab = tabs.find(tab => tab.state.target_id === info.targetId);
+    if (tab) {
+      if (!created && info.title !== undefined && tab.state.title !== info.title) {
+        tab.state.title = sanitizeBrowserLogText(info.title);
+        this.emit(tab, 'state');
+      }
+      return;
+    }
+    if (info.type !== 'page' || browser.closing || browser.discovered.has(info.targetId)) return;
+    if (!created && (!info.url || info.url === 'about:blank')) return;
+
+    const owners = tabs.filter(({ state }) => {
+      if (state.url !== 'about:blank' || state.mode !== 'agent') return false;
+      if (info.openerId && info.openerId !== state.target_id) return false;
+      if (state.run_id !== undefined) return !browser.creating.has(state.run_id);
+      return !browser.creating.size && (!created || browser.profile !== undefined);
+    });
+    const owner = owners[0];
+    if (!owner || owners.some(tab => tab.state.run_id !== owner.state.run_id)) return;
+    if (owners.length > 1 && (!created || owner.state.run_id === undefined)) return;
+    const work = this.trackPage(owner, info).catch(() => {}).finally(() => browser.discovered.delete(info.targetId));
+    browser.discovered.set(info.targetId, work);
   }
 
   subscribe(id: string, listener: Listener) {
@@ -291,7 +390,7 @@ export class BrowserSessionManager implements BrowserSessionController {
   }
 
   private forget(tab: Tab) {
-    this.attached.delete(tab.cdpId);
+    tab.browser.attached.delete(tab.cdpId);
     if (!this.tabs.delete(tab.state.session_id)) return;
     delete tab.state.latest_frame;
     this.emit(tab, 'closed');
@@ -446,34 +545,29 @@ export class BrowserSessionManager implements BrowserSessionController {
       : tab.connection.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }, tab.cdpId);
   }
 
-  private onEvent(event: CdpEvent) {
-    if (event.method === 'Target.targetCreated') {
-      const info = event.params.targetInfo;
-      if (info.type === 'page' && !this.closing && !this.discovered.has(info.targetId)) {
-        this.discovered.set(info.targetId, this.trackPage(info).catch(() => {}).finally(() => this.discovered.delete(info.targetId)));
-      }
+  private onEvent(browser: BrowserInstance, event: CdpEvent) {
+    if (event.method === 'Target.targetDestroyed') {
+      browser.startupBlanks.delete(event.params.targetId);
+      return;
+    }
+    if (event.method === 'Target.targetCreated' || event.method === 'Target.targetInfoChanged') {
+      this.onTarget(browser, event.params.targetInfo, event.method === 'Target.targetCreated');
       return;
     }
     if (event.method === 'Browser.downloadWillBegin') {
       const { frameId, guid, suggestedFilename, url } = event.params;
-      const tab = [...this.tabs.values()].find(tab => tab.mainFrame === frameId || tab.frameUrls.has(frameId));
+      const tab = [...browser.attached.values()].find(tab => tab.mainFrame === frameId || tab.frameUrls.has(frameId));
       if (tab && (isBlockedBrowserDownload(suggestedFilename) || isBlockedBrowserDownload(url))) {
         void tab.connection.send('Browser.cancelDownload', { guid }).catch(() => {});
       }
       return;
     }
-    if (event.method === 'Target.targetInfoChanged') {
-      const info = event.params.targetInfo;
-      const tab = [...this.tabs.values()].find(tab => tab.state.target_id === info.targetId);
-      if (tab && tab.state.title !== info.title) { tab.state.title = sanitizeBrowserLogText(info.title); this.emit(tab, 'state'); }
-      return;
-    }
     if (event.method === 'Target.detachedFromTarget') {
-      const detached = this.attached.get(event.params.sessionId);
+      const detached = browser.attached.get(event.params.sessionId);
       if (detached) this.forget(detached);
       return;
     }
-    const tab = event.sessionId && this.attached.get(event.sessionId);
+    const tab = event.sessionId && browser.attached.get(event.sessionId);
     if (!tab) return;
     switch (event.method) {
       case 'Fetch.requestPaused':
@@ -520,16 +614,9 @@ export class BrowserSessionManager implements BrowserSessionController {
     }
   }
 
-  private async stopProcess() {
-    const child = this.process;
-    if (!child) return;
-    if (child.exitCode === null && child.signalCode === null) child.kill();
-    const timer = setTimeout(() => child.kill('SIGKILL'), 1500);
-    try { await this.processClosed; } finally { clearTimeout(timer); this.process = undefined; }
-  }
-
   closeAll(): Promise<void> {
-    return this.closing ??= this.shutdown().finally(() => { this.closing = undefined; });
+    return this.closing ??= Promise.all([...this.browsers.values()].map(browser => this.closeBrowser(browser)))
+      .then(() => {}).finally(() => { this.closing = undefined; });
   }
 
   private async closeTab(tab: Tab) {
@@ -538,21 +625,21 @@ export class BrowserSessionManager implements BrowserSessionController {
   }
 
   async closeRunSessions(runId: string): Promise<void> {
-    await Promise.allSettled([this.creating.get(runId), ...this.discovered.values()]);
-    await Promise.all([...this.tabs.values()].filter(tab => tab.state.run_id === runId).map(tab => this.closeTab(tab)));
+    const browser = this.browsers.get(this.browserKey(runId));
+    if (!browser) return;
+    // Every tab and pending creation on an owned instance belongs to this run.
+    if (browser.profile || browser.closing) return this.closeBrowser(browser);
+    await Promise.allSettled([browser.creating.get(runId), ...browser.discovered.values()]);
+    await Promise.all([...browser.attached.values()].filter(tab => tab.state.run_id === runId).map(tab => this.closeTab(tab)));
   }
 
-  private async shutdown() {
-    await Promise.allSettled([this.starting, ...this.creating.values(), ...this.discovered.values()]);
-    const connection = this.connection;
-    await Promise.all([...this.tabs.values()].map(tab => this.closeTab(tab)));
-    if (connection) {
-      if (this.process) await connection.send('Browser.close').catch(() => {});
-      connection.socket.close();
-      await connection.closed;
-    }
-    await this.stopProcess();
-    this.connection = this.starting = undefined;
-    this.browserUrl = undefined;
+  private closeBrowser(browser: BrowserInstance) {
+    return browser.closing ??= this.shutdown(browser).finally(() => { this.browsers.delete(browser.key); });
+  }
+
+  private async shutdown(browser: BrowserInstance) {
+    await Promise.allSettled([browser.ready, ...browser.creating.values(), ...browser.discovered.values()]);
+    await Promise.all([...browser.attached.values()].map(tab => this.closeTab(tab)));
+    await browser.stop();
   }
 }

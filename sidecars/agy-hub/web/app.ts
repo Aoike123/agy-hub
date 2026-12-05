@@ -68,7 +68,6 @@ import {
 import { normalizeWorkspaceList, resolveDefaultScope } from './scope.js';
 import {
   ALLOWED_CLIENT_IMAGE_TYPES,
-  getCachedLocalImage,
   hydrateLocalImages,
   MAX_CLIENT_IMAGE_BYTES,
   MAX_CLIENT_IMAGES,
@@ -86,6 +85,7 @@ import {
   type ApprovalPolicy,
   type BackendId,
   type BackendSelection,
+  type BrowserTabSnapshot,
   type BuiltinPresetId,
   type CodexAccountStrategy,
   type ComposerImageAttachment,
@@ -120,6 +120,7 @@ import {
   type WorkedBlock,
 } from './types.js';
 import { CHEV_DOWN_SVG } from './icons.js';
+import { browserFrameSrc, findLiveBrowserSession, isBlankBrowserUrl } from './views/browser-pane.js';
 import {
   hasScopedActiveSessions,
   renderConfigPane,
@@ -175,6 +176,7 @@ import { computeWorkedBlocks } from './worked-blocks.js';
 
 const TREE_POLL_MS = 3000;
 const STREAM_POLL_MS = 280;
+const BROWSER_POLL_MS = 350;
 const DOCTOR_POLL_MS = 60000;
 const STATS_POLL_MS = 30000;
 const UPDATE_POLL_MS = 30 * 60 * 1000;
@@ -444,7 +446,6 @@ async function boot(): Promise<void> {
     directImages: [],
     followupImages: [],
     lightbox: undefined,
-    browserCardFrames: {},
     browserCardCollapsed: new Set<string>(),
     browserSessions: {},
     browserInteractiveKeys: new Set<string>(),
@@ -461,6 +462,11 @@ async function boot(): Promise<void> {
   let stripNoteTimer: ReturnType<typeof setTimeout> | null = null;
   let respToastTimer: ReturnType<typeof setTimeout> | null = null;
   let streamTimer: ReturnType<typeof setTimeout> | null = null;
+  let browserPollTimer: ReturnType<typeof setInterval> | null = null;
+  let browserSessionsRequest: ReturnType<typeof fetchBrowserSessionsApi> | null = null;
+  let browserStreamSource: EventSource | null = null;
+  let browserStreamSessionId = '';
+  let browserStreamConnected = false;
   let liveTickTimer: ReturnType<typeof setInterval> | null = null;
   let updateProgressTimer: ReturnType<typeof setInterval> | null = null;
   let runtimeProgressTimer: ReturnType<typeof setInterval> | null = null;
@@ -1345,7 +1351,7 @@ async function boot(): Promise<void> {
       if (matchedAll && (!preferFiltered || matchedFiltered)) {
         const activeSess = matchedFiltered ?? matchedAll;
         if (activeSess.latest_run_id && activeSess.latest_run_id !== state.selectedRunId) {
-          state.selectedRunId = activeSess.latest_run_id;
+          setSelectedRunId(activeSess.latest_run_id);
           if (isSelectedRunRunning()) state.stickToBottom = true;
         }
         return;
@@ -1359,7 +1365,7 @@ async function boot(): Promise<void> {
     }
     if (nextId !== state.selectedRunId) {
       resetFollowup();
-      state.selectedRunId = nextId;
+      setSelectedRunId(nextId);
       state.stickToBottom = isSelectedRunRunning();
       state.hasNewBelow = false;
     }
@@ -1444,50 +1450,80 @@ async function boot(): Promise<void> {
     return getSelectedRunRecord(state)?.status === 'running';
   }
 
+  function setSelectedRunId(runId: string): void {
+    if (runId === state.selectedRunId) return;
+    state.selectedRunId = runId;
+    state.browserSessions = {};
+    browserSessionsRequest = null;
+    syncBrowserEventStream();
+    syncBrowserPoll();
+    if (runId && !document.hidden) void refreshBrowserSessions(runId);
+  }
+
+  function hasActiveSelectedBrowserSession(mode?: BrowserTabSnapshot['mode']): boolean {
+    return Object.values(state.browserSessions || {}).some((s) =>
+      s.run_id === state.selectedRunId && (!mode || s.mode === mode));
+  }
+
+  function syncBrowserPoll(): void {
+    const shouldPoll = state.selectedRunId && !document.hidden && !browserStreamConnected
+      && (isSelectedRunRunning() || hasActiveSelectedBrowserSession());
+    if (shouldPoll && browserPollTimer === null && typeof setInterval === 'function') {
+      browserPollTimer = setInterval(() => {
+        if (!browserSessionsRequest) void refreshBrowserSessions(state.selectedRunId, true);
+      }, BROWSER_POLL_MS);
+    } else if (!shouldPoll && browserPollTimer !== null) {
+      clearInterval(browserPollTimer);
+      browserPollTimer = null;
+    }
+  }
+
   function scheduleStreamPoll(): void {
     if (streamTimer !== null && typeof clearTimeout === 'function') {
       clearTimeout(streamTimer);
       streamTimer = null;
     }
+    syncBrowserPoll();
     if (typeof setTimeout !== 'function') return;
     if (typeof document !== 'undefined' && document.hidden) return;
-    if (!state.selectedRunId || !isSelectedRunRunning()) return;
-    void refreshBrowserSessions(state.selectedRunId);
+    if (!state.selectedRunId) return;
+    if (!isSelectedRunRunning()) {
+      if (hasActiveSelectedBrowserSession('agent')) void refreshBrowserSessions(state.selectedRunId);
+      return;
+    }
     streamTimer = setTimeout(() => {
       streamTimer = null;
       void loadRunDetail(state.selectedRunId, false);
     }, STREAM_POLL_MS);
   }
 
-  let browserStreamSource: EventSource | null = null;
-  let browserStreamSessionId = '';
-
-  function syncBrowserEventStream(runId: string): void {
-    if (typeof EventSource === 'undefined') return;
-    const active = Object.values(state.browserSessions || {}).find((s) => s.run_id === runId)
-      || Object.values(state.browserSessions || {})[0];
-    const nextSid = active?.session_id || '';
-    if (!nextSid) {
-      if (browserStreamSource) {
-        browserStreamSource.close();
-        browserStreamSource = null;
-        browserStreamSessionId = '';
-      }
-      return;
-    }
-    if (browserStreamSource && browserStreamSessionId === nextSid) return;
-    if (browserStreamSource) {
-      browserStreamSource.close();
-      browserStreamSource = null;
-    }
+  function syncBrowserEventStream(): void {
+    const nextSid = findLiveBrowserSession(state, state.selectedRunId)?.session_id || '';
+    if (browserStreamSessionId === nextSid) return;
+    browserStreamSource?.close();
+    browserStreamSource = null;
+    browserStreamConnected = false;
     browserStreamSessionId = nextSid;
+    if (!nextSid || typeof EventSource === 'undefined') return;
     try {
       const es = new EventSource(`/api/browser/stream?session_id=${encodeURIComponent(nextSid)}`);
       browserStreamSource = es;
-      const updateSnap = (patchFn: (cur: NonNullable<AppState['browserSessions']>[string]) => void) => {
-        state.browserSessions ??= {};
-        const cur = state.browserSessions[nextSid];
-        if (!cur) return;
+      es.addEventListener('open', () => {
+        if (browserStreamSource !== es) return;
+        browserStreamConnected = true;
+        syncBrowserPoll();
+      });
+      es.addEventListener('error', () => {
+        if (browserStreamSource !== es) return;
+        es.close();
+        browserStreamSource = null;
+        browserStreamConnected = false;
+        // Keep the attempted session ID so polling a Webview does not reopen a dead stream every frame.
+        syncBrowserPoll();
+      });
+      const updateSnap = (patchFn: (cur: BrowserTabSnapshot) => void) => {
+        const cur = state.browserSessions?.[nextSid];
+        if (browserStreamSource !== es || !cur) return;
         patchFn(cur);
         render(false);
       };
@@ -1506,9 +1542,7 @@ async function boot(): Promise<void> {
       es.addEventListener('state', (ev) => {
         try {
           const data = JSON.parse((ev as MessageEvent).data);
-          state.browserSessions ??= {};
-          state.browserSessions[nextSid] = { ...state.browserSessions[nextSid], ...data };
-          render(false);
+          updateSnap((cur) => { Object.assign(cur, data); });
         } catch {}
       });
       es.addEventListener('handoff', (ev) => {
@@ -1521,33 +1555,67 @@ async function boot(): Promise<void> {
         } catch {}
       });
       es.addEventListener('closed', () => {
+        if (browserStreamSource !== es) return;
+        browserSessionsRequest = null;
         if (state.browserSessions) delete state.browserSessions[nextSid];
-        es.close();
-        if (browserStreamSource === es) {
-          browserStreamSource = null;
-          browserStreamSessionId = '';
-        }
+        syncBrowserEventStream();
+        syncBrowserPoll();
         render(false);
       });
     } catch {
-      // ignore SSE failures in headless tests
+      // An opaque-origin Webview can reject the stream URL. Session polling stays active.
     }
   }
 
-  async function refreshBrowserSessions(runId: string): Promise<void> {
+  function patchBrowserFrame(session: BrowserTabSnapshot): boolean {
+    if (session.mode === 'agent' && isBlankBrowserUrl(session.url)) return false;
+    const src = browserFrameSrc(session.latest_frame);
+    if (!src) return false;
+    const frames = root!.querySelectorAll<HTMLImageElement>(
+      `[data-browser-canvas="${CSS.escape(session.session_id)}"] .browser-live-frame`,
+    );
+    for (const img of frames) img.src = src;
+    return frames.length > 0;
+  }
+
+  async function refreshBrowserSessions(runId: string, fallbackPoll = false): Promise<void> {
     if (!runId) return;
+    const request = fetchBrowserSessionsApi(runId);
+    browserSessionsRequest = request;
     try {
-      const res = await fetchBrowserSessionsApi(runId);
-      if (!res?.ok || !Array.isArray(res.sessions)) return;
-      state.browserSessions ??= {};
-      const next: typeof state.browserSessions = {};
+      const res = await request;
+      if (request !== browserSessionsRequest || runId !== state.selectedRunId) return;
+      if (!res?.ok || !Array.isArray(res.sessions) || (fallbackPoll && browserStreamConnected)) return;
+      const previous = state.browserSessions || {};
+      const next: Record<string, BrowserTabSnapshot> = {};
       for (const s of res.sessions) {
         if (s?.session_id) next[s.session_id] = s;
       }
       state.browserSessions = next;
-      syncBrowserEventStream(runId);
+      syncBrowserEventStream();
+
+      let needsRender = Object.keys(previous).length !== Object.keys(next).length;
+      for (const session of Object.values(next)) {
+        if (needsRender) break;
+        const prev = previous[session.session_id];
+        const frame = session.latest_frame;
+        const frameChanged = prev?.latest_frame?.ts !== frame?.ts;
+        // A screencast frame also advances updated_at. A separate state or layout change needs the full viewport.
+        needsRender = !prev || prev.url !== session.url || prev.title !== session.title
+          || prev.mode !== session.mode || prev.loading !== session.loading
+          || prev.handoff_reason !== session.handoff_reason || prev.cursor?.ts !== session.cursor?.ts
+          || (prev.updated_at !== session.updated_at && (!frameChanged || session.updated_at !== frame?.ts))
+          || prev.latest_frame?.width !== frame?.width || prev.latest_frame?.height !== frame?.height
+          || (frameChanged && !patchBrowserFrame(session));
+      }
+      if (needsRender) render(false);
     } catch {
       // ignore if browser route disabled
+    } finally {
+      if (request === browserSessionsRequest) {
+        browserSessionsRequest = null;
+        syncBrowserPoll();
+      }
     }
   }
 
@@ -3047,7 +3115,7 @@ async function boot(): Promise<void> {
     const prevSess = findSelectedSession(state);
     const sameSession = Boolean(sess && prevSess && sess.session_key === prevSess.session_key);
     const changed = state.selectedRunId !== targetId;
-    state.selectedRunId = targetId;
+    setSelectedRunId(targetId);
     state.stickToBottom = stickToBottom || isSelectedRunRunning();
     state.hasNewBelow = false;
     state.mobilePane = 'detail';
@@ -3770,35 +3838,6 @@ async function boot(): Promise<void> {
         return;
       }
 
-      const browserFrameBtn = target.closest('[data-action="browser-card-frame"]') as HTMLElement | null;
-      if (browserFrameBtn) {
-        const cardKey = browserFrameBtn.dataset.browserCardKey || '';
-        const count = Number(browserFrameBtn.dataset.frameCount || '0');
-        const dir = Number(browserFrameBtn.dataset.dir || '1');
-        if (cardKey && count > 0) {
-          state.browserCardFrames ??= {};
-          const cur = typeof state.browserCardFrames[cardKey] === 'number'
-            ? state.browserCardFrames[cardKey]
-            : count - 1;
-          state.browserCardFrames[cardKey] = (cur + dir + count) % count;
-          render(true);
-        }
-        return;
-      }
-
-      const browserJumpBtn = target.closest('[data-action="browser-card-jump"]') as HTMLElement | null;
-      if (browserJumpBtn) {
-        const cardKey = browserJumpBtn.dataset.browserCardKey || '';
-        const nextIdx = Number(browserJumpBtn.dataset.frameIndex || '0');
-        if (cardKey && Number.isFinite(nextIdx)) {
-          state.browserCardFrames ??= {};
-          state.browserCardFrames[cardKey] = Math.max(0, nextIdx);
-          state.browserCardCollapsed?.delete(cardKey);
-          render(true);
-        }
-        return;
-      }
-
       const browserToggleBtn = target.closest('[data-action="toggle-browser-viewport"]') as HTMLElement | null;
       if (browserToggleBtn) {
         const cardKey = browserToggleBtn.dataset.browserCardKey || '';
@@ -3806,42 +3845,6 @@ async function boot(): Promise<void> {
           if (!state.browserCardCollapsed) state.browserCardCollapsed = new Set<string>();
           if (state.browserCardCollapsed.has(cardKey)) state.browserCardCollapsed.delete(cardKey);
           else state.browserCardCollapsed.add(cardKey);
-          render(true);
-        }
-        return;
-      }
-
-      const openBrowserLbBtn = target.closest('[data-action="open-browser-lightbox"]') as HTMLElement | null;
-      if (openBrowserLbBtn) {
-        ev.preventDefault();
-        const runId = openBrowserLbBtn.dataset.runId || '';
-        const startIdx = Math.max(0, Number(openBrowserLbBtn.dataset.frameIndex || '0'));
-        let specs: Array<{ path?: string; alt?: string }> = [];
-        try {
-          const parsed = JSON.parse(openBrowserLbBtn.dataset.browserFrames || '[]');
-          if (Array.isArray(parsed)) specs = parsed;
-        } catch {
-          specs = [];
-        }
-        const items: LightboxItem[] = [];
-        let targetIdx = 0;
-        for (let i = 0; i < specs.length; i += 1) {
-          const sp = specs[i];
-          const rawPath = String(sp?.path || '').trim();
-          if (!rawPath) continue;
-          const isInline = /^https?:\/\//i.test(rawPath) || /^data:image\//i.test(rawPath);
-          const cached = !isInline ? getCachedLocalImage(runId, rawPath) : undefined;
-          const src = isInline ? rawPath : (cached?.status === 'loaded' ? (cached.dataUrl || '') : '');
-          if (!src) continue;
-          if (i <= startIdx) targetIdx = items.length;
-          items.push({
-            src,
-            alt: String(sp?.alt || 'screenshot'),
-            path: cached?.path || rawPath,
-          });
-        }
-        if (items.length > 0) {
-          state.lightbox = { items, index: Math.min(targetIdx, items.length - 1) };
           render(true);
         }
         return;
@@ -5597,7 +5600,7 @@ async function boot(): Promise<void> {
         state.directComposerOpen = true;
         state.detailMode = 'new-session';
         state.dshProviderDraft = null;
-        state.selectedRunId = '';
+        setSelectedRunId('');
         state.quickMenu = '';
         ensureDirectDefaults();
         state.directNote = '';
@@ -6846,6 +6849,7 @@ async function boot(): Promise<void> {
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
     document.addEventListener('visibilitychange', onWakeUpdate);
     document.addEventListener('visibilitychange', () => {
+      syncBrowserPoll();
       if (document.hidden) {
         if (streamTimer !== null && typeof clearTimeout === 'function') {
           clearTimeout(streamTimer);
@@ -6864,6 +6868,8 @@ async function boot(): Promise<void> {
       }
       if (state.selectedRunId && isSelectedRunRunning()) {
         void loadRunDetail(state.selectedRunId, false);
+      } else if (state.selectedRunId) {
+        void refreshBrowserSessions(state.selectedRunId);
       }
       updateRelativeTimes();
     });

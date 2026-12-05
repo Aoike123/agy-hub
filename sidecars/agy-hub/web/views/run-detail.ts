@@ -24,7 +24,6 @@ import {
   CROSS_SVG,
   EDIT_SVG,
   ERR_SVG,
-  EXPAND_SVG,
   FILE_SVG,
   FOLDER_SVG,
   GLOBE_SVG,
@@ -57,7 +56,7 @@ import {
   type StreamImageRef,
   type WorkedBlock,
 } from '../types.js';
-import { findLiveBrowserSession, renderLiveBrowserViewportHtml } from './browser-pane.js';
+import { findLiveBrowserSession, isBlankBrowserUrl, renderLiveBrowserViewportHtml } from './browser-pane.js';
 import { resolveConversationDisplay } from './run-tree.js';
 import { collectReadyModelSlots, type TreeSlotOption } from './responsibilities.js';
 import { collectModelOptions } from './status-strip.js';
@@ -806,7 +805,7 @@ function renderCompactToolItem(
   const copyBtn = desc.copyText
     ? `<button type="button" class="mini-copy-btn work-cmd-copy" data-copy-text="${esc(desc.copyText)}" data-copy-key="${esc(copyKey)}" data-copied="${isCopied}" title="${esc(t('copyCmd'))}" aria-label="${esc(t('copyCmd'))}">${COPY_SVG}</button>`
     : '';
-  const toolImagesHtml = item.images.length > 0 && desc.category !== 'browser'
+  const toolImagesHtml = item.images.length > 0
     ? `  <div class="tool-image-strip" data-run-id="${esc(runId)}" data-img-group="tool:${esc(runId)}:${item.seq}" data-testid="tool-image-strip">${item.images.map((img) => renderMediaThumbHtml(runId, img, `tool:${runId}:${item.seq}`, t)).join('')}</div>`
     : '';
   const bodyHtml = item.text
@@ -890,126 +889,53 @@ function renderToolGroup(
   ].join('\n');
 }
 
-function extractBrowserUrl(group: MergedCommandEvent[]): string {
-  for (let i = group.length - 1; i >= 0; i -= 1) {
-    const src = `${group[i].command || ''} ${group[i].text || ''}`;
-    const m = /(https?:\/\/[^\s"'<>)]+|(?:localhost|127\.0\.0\.1):\d+[^\s"'<>)]*)/i.exec(src);
-    if (m) return m[1];
-  }
-  return '';
-}
-
-function renderBrowserViewportImageHtml(
-  runId: string,
-  img: StreamImageRef,
-  altLabel: string,
-  cardKey: string,
-  t: Translator,
-): string {
-  const rawPath = String(img.path || '').trim();
-  const alt = altLabel || img.name || 'screenshot';
-  const group = `browser:${cardKey}`;
-  const isInline = /^https?:\/\//i.test(rawPath) || /^data:image\//i.test(rawPath);
-  if (isInline) {
-    return `<img class="browser-vp-img" src="${esc(rawPath)}" alt="${esc(alt)}" loading="lazy" referrerpolicy="no-referrer" data-action="open-lightbox" data-img-src="${esc(rawPath)}" data-img-alt="${esc(alt)}" data-img-path="${esc(rawPath)}" data-img-group="${esc(group)}">`;
-  }
-  const cached = getCachedLocalImage(runId, rawPath);
-  if (cached?.status === 'loaded' && cached.dataUrl) {
-    return `<img class="browser-vp-img" src="${esc(cached.dataUrl)}" alt="${esc(alt)}" loading="lazy" data-action="open-lightbox" data-img-src="${esc(cached.dataUrl)}" data-img-alt="${esc(alt)}" data-img-path="${esc(cached.path || rawPath)}" data-img-group="${esc(group)}">`;
-  }
-  if (cached?.status === 'cleaned') {
-    return `<div class="media-img-cleaned is-browser" data-img-state="cleaned" data-testid="browser-vp-cleaned">${IMAGE_SVG}<span>${esc(t('screenshotCleaned'))}</span></div>`;
-  }
-  if (cached?.status === 'error') {
-    return `<div class="media-img-err is-browser" data-img-state="error">${esc(t('imageLoadFailed'))}</div>`;
-  }
-  return `<div class="browser-vp-stage" data-run-id="${esc(runId)}" data-local-img-src="${esc(rawPath)}" data-img-alt="${esc(alt)}" data-img-variant="browser" data-img-group="${esc(group)}" data-img-err-label="${esc(t('imageLoadFailed'))}" data-img-cleaned-label="${esc(t('screenshotCleaned'))}"><span class="browser-vp-skel">${IMAGE_SVG}<span>${esc(alt)}</span></span></div>`;
-}
-
 function renderBrowserMediaHtml(
   runId: string,
   group: MergedCommandEvent[],
   state: AppState,
   t: Translator,
   isRunning: boolean,
-  fallbackUrl = '',
-  attachLiveSession = false,
 ): string {
+  const sessionIdHint = group.find((item) => item.browser_session_id)?.browser_session_id;
+  const liveSession = findLiveBrowserSession(state, runId, sessionIdHint);
+  if (!liveSession) return '';
+
   const cardKey = `bc:${runId}:${group[0].seq}`;
-  const sessionIdHint = group.map((i) => i.browser_session_id).find((s) => Boolean(s));
-  const liveSession = attachLiveSession ? findLiveBrowserSession(state, runId, sessionIdHint) : undefined;
-
-  const frames: Array<{ img: StreamImageRef; label: string }> = [];
-  for (const item of group) {
-    const desc = describeToolEvent(item.command, item.title, t, item.tool);
-    for (const img of item.images) {
-      frames.push({ img, label: desc.label });
-    }
-  }
-
-  const hasShots = frames.length > 0;
-  if (!liveSession && !hasShots) {
-    return '';
-  }
-
-  const fullUrl = liveSession?.url || extractBrowserUrl(group) || fallbackUrl;
-  const urlDisplay = fullUrl ? fullUrl.replace(/^https?:\/\//i, '') : t('toolCatBrowser');
-  const isCardActive = Boolean(liveSession?.mode === 'agent' && (isRunning || liveSession?.loading));
-  const isInteractiveOpen = Boolean(
-    liveSession && (state.browserInteractiveKeys?.has(cardKey) || liveSession.mode !== 'agent'),
-  );
-  const storedIdx = state.browserCardFrames?.[cardKey];
-  const frameIdx = hasShots
-    ? Math.max(0, Math.min(typeof storedIdx === 'number' ? storedIdx : frames.length - 1, frames.length - 1))
-    : 0;
+  const fullUrl = liveSession.url;
+  const waitingForPage = isBlankBrowserUrl(fullUrl);
+  const urlDisplay = waitingForPage ? t('browserWaitingPage') : fullUrl.replace(/^https?:\/\//i, '');
+  const isCardActive = liveSession.mode === 'agent' && (isRunning || liveSession.loading);
+  const isInteractiveOpen = liveSession.mode !== 'agent' || Boolean(state.browserInteractiveKeys?.has(cardKey));
   const vpCollapsed = Boolean(state.browserCardCollapsed?.has(cardKey));
 
-  const statusHtml = liveSession
-    ? (liveSession.mode === 'paused_handoff'
-        ? `<span class="browser-status-warn">${esc(t('browserHandoffBanner'))}</span>`
-        : liveSession.mode === 'human_takeover'
-          ? `<span class="browser-status-live">${esc(t('browserResumeAi'))}</span>`
-          : isCardActive
-            ? `<span class="browser-status-live"><span class="tool-run-dot" aria-hidden="true"></span><span>${esc(t('browserActive'))}</span></span>`
-            : '')
-    : '';
+  const statusHtml = liveSession.mode === 'paused_handoff'
+    ? `<span class="browser-status-warn">${esc(t('browserHandoffShort'))}</span>`
+    : liveSession.mode === 'human_takeover'
+      ? `<span class="browser-status-live">${esc(t('browserTakeoverShort'))}</span>`
+      : isCardActive
+        ? `<span class="browser-status-live"><span class="tool-run-dot" aria-hidden="true"></span><span>${esc(t('browserActive'))}</span></span>`
+        : '';
 
-  const copyBtnHtml = fullUrl
+  const copyBtnHtml = !waitingForPage
     ? `<button type="button" class="mini-copy-btn browser-url-copy" data-copy-text="${esc(fullUrl)}" data-copy-key="url:${esc(cardKey)}" data-copied="${state.copiedKey === `url:${cardKey}`}" title="${esc(t('copyCmd'))}" aria-label="${esc(t('copyCmd'))}">${COPY_SVG}</button>`
-    : '';
-
-  const frameSpecs = frames.map((f) => ({ path: f.img.path, alt: f.label }));
-  const liveInteractBtn = liveSession
-    ? `<button type="button" class="quiet-btn browser-mode-btn" data-action="toggle-browser-interactive" data-browser-card-key="${esc(cardKey)}" aria-pressed="${isInteractiveOpen}">${esc(isInteractiveOpen ? t('browserInteractiveClose') : t('browserInteractiveOpen'))}</button>`
-    : '';
-  const pagerHtml = !liveSession && frames.length > 1
-    ? [
-        '<div class="browser-vp-pager num">',
-        `  <button type="button" class="browser-pg-btn" data-action="browser-card-frame" data-browser-card-key="${esc(cardKey)}" data-frame-count="${frames.length}" data-dir="-1" aria-label="${esc(t('lightboxPrev'))}">‹</button>`,
-        `  <span data-testid="browser-card-counter">${frameIdx + 1}/${frames.length}</span>`,
-        `  <button type="button" class="browser-pg-btn" data-action="browser-card-frame" data-browser-card-key="${esc(cardKey)}" data-frame-count="${frames.length}" data-dir="1" aria-label="${esc(t('lightboxNext'))}">›</button>`,
-        '</div>',
-      ].join('')
     : '';
 
   const mediaActsHtml = [
     statusHtml,
-    liveInteractBtn,
-    pagerHtml,
-    hasShots ? `<button type="button" class="icon-btn browser-act-btn" data-action="open-browser-lightbox" data-browser-card-key="${esc(cardKey)}" data-run-id="${esc(runId)}" data-browser-frames="${esc(JSON.stringify(frameSpecs))}" data-frame-index="${frameIdx}" title="${esc(t('expandPrompt'))}" aria-label="${esc(t('expandPrompt'))}">${EXPAND_SVG}</button>` : '',
+    statusHtml ? '<span class="browser-acts-sep" aria-hidden="true"></span>' : '',
+    `<button type="button" class="browser-mode-btn${isInteractiveOpen ? ' is-active' : ''}" data-action="toggle-browser-interactive" data-browser-card-key="${esc(cardKey)}" aria-pressed="${isInteractiveOpen}">${esc(isInteractiveOpen ? t('browserInteractiveClose') : t('browserInteractiveOpen'))}</button>`,
     `<button type="button" class="icon-btn browser-act-btn${vpCollapsed ? ' is-collapsed' : ''}" data-action="toggle-browser-viewport" data-browser-card-key="${esc(cardKey)}" aria-expanded="${!vpCollapsed}" title="${esc(vpCollapsed ? t('browserViewportShow') : t('browserViewportHide'))}" aria-label="${esc(vpCollapsed ? t('browserViewportShow') : t('browserViewportHide'))}">${CHEV_SVG}</button>`,
   ].filter(Boolean).join('');
 
   const topHtml = [
     '<div class="browser-card-top">',
     isCardActive ? '  <div class="browser-card-progress" aria-hidden="true"><div class="browser-card-progress-bar"></div></div>' : '',
-    `  <span class="browser-url-main" title="${esc(fullUrl || urlDisplay)}">${GLOBE_SVG}<span class="mono ellipsis">${esc(urlDisplay)}</span>${copyBtnHtml}</span>`,
+    `  <span class="browser-url-main${waitingForPage ? ' is-waiting' : ''}" title="${esc(waitingForPage ? urlDisplay : fullUrl)}">${GLOBE_SVG}<span class="mono ellipsis">${esc(urlDisplay)}</span>${copyBtnHtml}</span>`,
     `  <div class="browser-card-acts">${mediaActsHtml}</div>`,
     '</div>',
   ].filter(Boolean).join('\n');
 
-  const activeFrame = hasShots ? frames[frameIdx] : undefined;
-  const viewportHtml = liveSession && !vpCollapsed
+  const viewportHtml = !vpCollapsed
     ? [
         `<div class="browser-card-viewport is-live" data-run-id="${esc(runId)}" data-browser-live-slot="${esc(cardKey)}" data-browser-session-id="${esc(liveSession.session_id)}">`,
         renderLiveBrowserViewportHtml({
@@ -1022,16 +948,10 @@ function renderBrowserMediaHtml(
         }),
         '</div>',
       ].join('\n')
-    : (hasShots && !vpCollapsed && activeFrame)
-      ? [
-          `<div class="browser-card-viewport is-static" data-run-id="${esc(runId)}" data-browser-live-slot="${esc(cardKey)}">`,
-          renderBrowserViewportImageHtml(runId, activeFrame.img, activeFrame.label, cardKey, t),
-          '</div>',
-        ].join('\n')
-      : '';
+    : '';
 
   return [
-    `<div class="browser-card${liveSession ? ' is-live' : ' is-static'}" data-testid="browser-card" data-browser-card-key="${esc(cardKey)}" data-run-id="${esc(runId)}">`,
+    `<div class="browser-card is-live" data-testid="browser-card" data-browser-card-key="${esc(cardKey)}" data-run-id="${esc(runId)}">`,
     topHtml,
     viewportHtml,
     '</div>',
@@ -1182,7 +1102,7 @@ function renderSubagentTrackHtml(
 
   const flushSubTools = () => {
     if (pendingTools.length === 0) return;
-    innerChunks.push(renderToolSegments(runId, pendingTools, state, t, isRunning && !track.finished, false));
+    innerChunks.push(renderToolGroup(runId, pendingTools, state, t, isRunning && !track.finished, false));
     pendingTools = [];
   };
 
@@ -1256,28 +1176,6 @@ function renderSubagentTrackHtml(
   ].join('\n');
 }
 
-function renderToolSegments(
-  runId: string,
-  tools: MergedCommandEvent[],
-  state: AppState,
-  t: Translator,
-  isRunning: boolean,
-  autoOpenToolGroup: boolean,
-  fallbackUrl = '',
-  attachLiveSession = false,
-): string {
-  const parts: string[] = [renderToolGroup(runId, tools, state, t, isRunning, autoOpenToolGroup)];
-  const browserItems = tools.filter(
-    (item) => describeToolEvent(item.command, item.title, t, item.tool).category === 'browser',
-  );
-  if (browserItems.length > 0) {
-    const foundUrl = extractBrowserUrl(browserItems) || fallbackUrl;
-    const mediaHtml = renderBrowserMediaHtml(runId, browserItems, state, t, isRunning, foundUrl, attachLiveSession);
-    if (mediaHtml) parts.push(mediaHtml);
-  }
-  return parts.join('\n');
-}
-
 function renderWorkedBlock(
   runId: string,
   block: WorkedBlock,
@@ -1287,7 +1185,7 @@ function renderWorkedBlock(
   latestReasoningSeq = -1,
   activeReasoningSeq = -1,
   autoOpenBlock = isRunning,
-  browserUrlCtx?: { lastUrl: string },
+  allowLiveBrowser = true,
 ): { key: string; sig: string; html: string } | null {
   const displayItems = mergeBlockEvents(block.events || []);
   if (displayItems.length === 0) return null;
@@ -1351,22 +1249,18 @@ function renderWorkedBlock(
   const chunks: string[] = [];
   for (const [segIdx, seg] of segments.entries()) {
     if (seg.type === 'tools') {
-      const segFallbackUrl = browserUrlCtx?.lastUrl || '';
-      chunks.push(renderToolSegments(
+      chunks.push(renderToolGroup(
         runId,
         seg.items,
         state,
         t,
         isRunning,
         autoOpenBlock && segIdx === activeToolGroupIdx,
-        segFallbackUrl,
-        segIdx === lastBrowserSegIdx,
       ));
-      const browserUrlInSeg = extractBrowserUrl(
-        seg.items.filter((item) => describeToolEvent(item.command, item.title, t, item.tool).category === 'browser'),
-      );
-      if (browserUrlInSeg && browserUrlCtx) {
-        browserUrlCtx.lastUrl = browserUrlInSeg;
+      if (allowLiveBrowser && segIdx === lastBrowserSegIdx) {
+        const browserItems = seg.items.filter((item) => describeToolEvent(item.command, item.title, t, item.tool).category === 'browser');
+        const mediaHtml = renderBrowserMediaHtml(runId, browserItems, state, t, isRunning);
+        if (mediaHtml) chunks.push(mediaHtml);
       }
       continue;
     }
@@ -1632,6 +1526,12 @@ function appendTurnStreamItems(
         .filter((b) => b.end_seq > lastResponseSeq && (b.events || []).some((e) => !subagentSeqs.has(e.seq)))
         .at(-1)?.start_seq ?? -1)
     : -1;
+  const lastBrowserBlockStartSeq = workedBlocks
+    .filter((b) => (b.events || []).some((e) =>
+      !subagentSeqs.has(e.seq)
+      && (e.kind === 'command' || e.kind === 'command_output')
+      && describeToolEvent(e.command || '', e.title || '', t, e.tool).category === 'browser'))
+    .at(-1)?.start_seq ?? -1;
 
   const blockByStart = new Map<number, WorkedBlock>();
   for (const b of workedBlocks) {
@@ -1640,7 +1540,6 @@ function appendTurnStreamItems(
 
   let skipUntilSeq = -1;
   let draft: { seq: number; index: number; latest: StreamEvent } | undefined;
-  const turnBrowserUrlCtx = { lastUrl: '' };
   for (const ev of mergedEvents) {
     const block = blockByStart.get(ev.seq);
     if (block) {
@@ -1661,7 +1560,7 @@ function appendTurnStreamItems(
           latestReasoningSeq,
           activeReasoningSeq,
           block.start_seq === activeBlockStartSeq,
-          turnBrowserUrlCtx,
+          block.start_seq === lastBrowserBlockStartSeq,
         );
         if (rendered) {
           items.push(rendered);

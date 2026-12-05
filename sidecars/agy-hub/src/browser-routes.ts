@@ -98,8 +98,12 @@ export async function handleBrowserRoute(
         await controller.closeRunSessions(runId);
         return json(200, { ok: true });
       }
-      const browserUrl = await controller.getBrowserUrl();
-      if (!browserUrl || shutdown?.aborted || res?.destroyed) return fail(503, 'browser_unavailable');
+      const browserUrl = await controller.getBrowserUrl(runId);
+      if (!browserUrl) return fail(503, 'browser_unavailable');
+      if (shutdown?.aborted || res?.destroyed) {
+        await controller.closeRunSessions(runId);
+        return fail(503, 'browser_unavailable');
+      }
       const session = await controller.ensureTab({ runId });
       if (res?.destroyed) { await controller.closeRunSessions(runId); return; }
       return json(200, { ok: true, browser_url: browserUrl, session });

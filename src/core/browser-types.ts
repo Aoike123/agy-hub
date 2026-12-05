@@ -76,7 +76,7 @@ export interface BrowserGuardrailDecision {
 export type BrowserStreamEventType = 'frame' | 'cursor' | 'state' | 'handoff' | 'closed';
 
 export interface BrowserSessionController {
-  getBrowserUrl(): Promise<string | null>;
+  getBrowserUrl(runId?: string): Promise<string | null>;
   listSessions(): BrowserTabSnapshot[];
   getSession(sessionId: string): BrowserTabSnapshot | undefined;
   ensureTab(options: { runId?: string; url?: string }): Promise<BrowserTabSnapshot>;

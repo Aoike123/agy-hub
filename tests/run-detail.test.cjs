@@ -1701,6 +1701,7 @@ test('DSH UI surfaces: engine-neutral composers/config/rules, browser stream & a
   const { renderRolesPane } = await import('../sidecars/agy-hub/dist/web/views/responsibilities.js');
   const { renderConfigPane } = await import('../sidecars/agy-hub/dist/web/views/controls.js');
   const { compareModelSlugs, visibleModelCount } = await import('../sidecars/agy-hub/dist/web/api.js');
+  const { REFRESH_SVG } = await import('../sidecars/agy-hub/dist/web/icons.js');
   const { getEffortChoices } = await import('../sidecars/agy-hub/dist/web/model-efforts.js');
   const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
 
@@ -1809,12 +1810,10 @@ test('DSH UI surfaces: engine-neutral composers/config/rules, browser stream & a
   assert.doesNotMatch(streamHtml, /data-testid="tool-timeline"/);
   assert.doesNotMatch(streamHtml, /data-testid="subagent-tree"/);
   assert.match(streamHtml, /data-testid="tool-group"/);
-  assert.match(streamHtml, /data-testid="browser-card"/);
+  assert.doesNotMatch(streamHtml, /data-testid="browser-card"/);
   assert.match(streamHtml, /example\.com/);
-  assert.match(streamHtml, /data-action="open-browser-lightbox"/);
-  assert.doesNotMatch(streamHtml, /browser-card-counter/, 'single screenshot omits 1/1 pager noise');
-  assert.doesNotMatch(streamHtml, /browser-card-dots|browser-card-drawer/, 'no fake macOS dots or duplicate trajectory drawer');
-  assert.match(streamHtml, /data-img-cleaned-label="临时截图已清理"/);
+  assert.match(streamHtml, /data-testid="tool-image-strip"/);
+  assert.match(streamHtml, /data-img-cleaned-label="图片已清理"/);
   assert.doesNotMatch(streamHtml, /data-testid="subagent-card"/);
 
   const dockHtml = renderDetailDock(baseState, t);
@@ -1822,16 +1821,26 @@ test('DSH UI surfaces: engine-neutral composers/config/rules, browser stream & a
   assert.match(dockHtml, /Inspect child worker logs/);
   assert.match(dockHtml, /data-agent-id="agent-child-1"/);
 
-  // Multi-screenshot browser group shows minimal ‹ 2/2 › pager in header
+  const completedRun = { ...run, status: 'completed' };
   const twoShotEvents = [
     ...events.slice(0, 3),
-    { seq: 35, kind: 'command_output', phase_id: 'p1', tool: 'mcp__chrome__take_screenshot', command: 'Screenshot 2', images: [{ path: 'media/shot-2.png', mime_type: 'image/png' }], exit_code: 0, duration_ms: 85 },
+    { seq: 35, kind: 'command_output', phase_id: 'p1', tool: 'mcp__chrome__evaluate_script', command: 'Inspect canvas', images: [{ path: 'media/shot-2.png', mime_type: 'image/png' }], exit_code: 0, duration_ms: 85 },
   ];
   const twoShotHtml = buildDetailStreamItems({
     ...baseState,
-    detailCache: new Map([['dsh-ui-1', { run, events: twoShotEvents, workedBlocks: computeWorkedBlocks(twoShotEvents) }]]),
+    sessions: [{ ...baseState.sessions[0], status: 'completed', runs: [completedRun] }],
+    detailCache: new Map([['dsh-ui-1', { run: completedRun, events: twoShotEvents, workedBlocks: computeWorkedBlocks(twoShotEvents) }]]),
   }, t).items.map((i) => i.html).join('\n');
-  assert.match(twoShotHtml, /data-testid="browser-card-counter"[^>]*>2\/2</);
+  assert.doesNotMatch(twoShotHtml, /data-testid="browser-card"/);
+  const toolFolds = [...twoShotHtml.matchAll(/<details class="work-cmd\b[^"]*"([^>]*)>([\s\S]*?)<\/details>/g)];
+  for (const [seq, path] of [[3, 'media/shot.png'], [35, 'media/shot-2.png']]) {
+    const fold = toolFolds.find(([, attrs]) => attrs.includes(`data-item-key="${seq}"`));
+    assert.ok(fold);
+    assert.doesNotMatch(fold[1], /\sopen\b/, 'the screenshot tool starts collapsed');
+    const body = fold[2].split('</summary>')[1];
+    assert.match(body, /<div class="tool-image-strip"[^>]*data-testid="tool-image-strip">/);
+    assert.ok(body.includes(`data-local-img-src="${path}"`));
+  }
 
   // Browser command with no screenshots renders purely as native work-cmd without heavy card box
   const noShotEvents = [
@@ -1866,18 +1875,40 @@ test('DSH UI surfaces: engine-neutral composers/config/rules, browser stream & a
     },
   };
   const liveAgentHtml = buildDetailStreamItems(liveAgentState, t).items.map((i) => i.html).join('\n');
+  assert.match(liveAgentHtml, /class="browser-card is-live" data-testid="browser-card"/);
+  assert.match(liveAgentHtml, /class="browser-live-frame" src="data:image\/jpeg;base64,AAAA"/);
+  assert.match(liveAgentHtml, /class="mini-copy-btn browser-url-copy" data-copy-text="https:\/\/example\.com\/login"/);
+  assert.match(liveAgentHtml, /<span class="browser-acts-sep" aria-hidden="true"><\/span><button type="button" class="browser-mode-btn"/);
+  assert.doesNotMatch(liveAgentHtml, /open-browser-lightbox|browser-vp-pager/);
   assert.match(liveAgentHtml, /data-testid="browser-stop-btn"/);
   assert.match(liveAgentHtml, /data-testid="browser-live-cursor"/);
   assert.match(liveAgentHtml, /思考中…/);
 
+  for (const [url, lang, waitingPage] of [['about:blank', 'en', 'Waiting for page…'], ['', 'zh', '等待打开页面…']]) {
+    const translate = createTranslator(lang);
+    const waitingHtml = buildDetailStreamItems({
+      ...liveAgentState,
+      lang,
+      browserSessions: { 'bs-1': { ...liveAgentState.browserSessions['bs-1'], url } },
+    }, translate).items.map((i) => i.html).join('\n');
+    assert.match(waitingHtml, /class="browser-url-main is-waiting"/);
+    assert.ok(waitingHtml.includes(`<span class="mono ellipsis">${waitingPage}</span>`));
+    assert.match(waitingHtml, /class="browser-live-stage is-waiting"[^>]*data-browser-canvas="bs-1"/);
+    assert.ok(waitingHtml.includes(`<div class="browser-vp-skel"><span class="browser-thinking-dots" aria-hidden="true"><span></span><span></span><span></span></span><span>${translate('browserLiveWaiting')}</span></div>`));
+    assert.doesNotMatch(waitingHtml, /browser-url-copy|browser-live-frame|data:image\/jpeg|aspect-ratio:/);
+  }
+
   const takeoverHtml = buildDetailStreamItems({
     ...liveAgentState,
     browserSessions: {
-      'bs-1': { ...liveAgentState.browserSessions['bs-1'], mode: 'human_takeover' },
+      'bs-1': { ...liveAgentState.browserSessions['bs-1'], mode: 'human_takeover', url: 'about:blank' },
     },
   }, t).items.map((i) => i.html).join('\n');
   assert.match(takeoverHtml, /data-testid="browser-takeover-banner"/);
   assert.match(takeoverHtml, /data-testid="browser-toolbar"/);
+  assert.match(takeoverHtml, /class="browser-mode-btn is-active"[^>]*aria-pressed="true"/);
+  assert.match(takeoverHtml, /class="browser-live-frame" src="data:image\/jpeg;base64,AAAA"/);
+  assert.equal(takeoverHtml.match(/data-nav-action="reload"[^>]*>([\s\S]*?)<\/button>/)?.[1], REFRESH_SVG);
   assert.match(takeoverHtml, /data-testid="browser-resume-btn"/);
 
   const handoffHtml = buildDetailStreamItems({
@@ -1886,9 +1917,25 @@ test('DSH UI surfaces: engine-neutral composers/config/rules, browser stream & a
       'bs-1': { ...liveAgentState.browserSessions['bs-1'], mode: 'paused_handoff', handoff_reason: 'Please complete 2FA sign-in' },
     },
   }, t).items.map((i) => i.html).join('\n');
+  assert.match(handoffHtml, /<span class="browser-status-warn">等待验证<\/span>/);
   assert.match(handoffHtml, /data-testid="browser-handoff-banner"/);
   assert.match(handoffHtml, /Please complete 2FA sign-in/);
   assert.match(handoffHtml, /data-testid="browser-resume-btn"/);
+
+  // Two separate worked blocks containing browser calls in the same turn still render at most 1 live browser card
+  const splitBrowserEvents = [
+    { seq: 1, kind: 'prompt', phase_id: '', text: 'Check two steps' },
+    { seq: 2, kind: 'command_output', phase_id: 'p1', tool: 'mcp__chrome__navigate_page', browser_session_id: 'bs-1', command: 'Browse https://example.com/step1', exit_code: 0, duration_ms: 120 },
+    { seq: 3, kind: 'message', phase_id: '', text: 'middle reply between worked blocks' },
+    { seq: 4, kind: 'command_output', phase_id: 'p2', tool: 'mcp__chrome__click', browser_session_id: 'bs-1', command: 'Browser · click #next', exit_code: null, duration_ms: 0 },
+  ];
+  const splitBrowserHtml = buildDetailStreamItems({
+    ...liveAgentState,
+    openKeys: new Set(['wb:dsh-ui-1:2', 'wb:dsh-ui-1:4']),
+    detailCache: new Map([['dsh-ui-1', { run: { ...run, status: 'running' }, events: splitBrowserEvents, workedBlocks: computeWorkedBlocks(splitBrowserEvents) }]]),
+  }, t).items.map((i) => i.html).join('\n');
+  assert.equal((splitBrowserHtml.match(/data-testid="browser-card"/g) || []).length, 1);
+  assert.ok(splitBrowserHtml.lastIndexOf('data-testid="browser-card"') > splitBrowserHtml.indexOf('middle reply between worked blocks'));
 
   const treeHtml = renderSessionTree(baseState, t);
   assert.match(treeHtml, /data-testid="session-approval-badge"/);
@@ -2053,9 +2100,7 @@ test('hydrateLocalImages maps HTTP 404 not_found responses to cleaned state inst
   assert.equal(getCachedLocalImage('run-404', 'temp/expired.png')?.status, 'cleaned');
 });
 
-test('browser tools use native work-cmd errors, lightweight media frames, CSS-gated strip, and deduplicated reasoning', async () => {
-  const { readFileSync } = require('node:fs');
-  const { join } = require('node:path');
+test('completed browser runs keep command errors and screenshots in tool folds across reasoning steps', async () => {
   const { buildDetailStreamItems } = await import('../sidecars/agy-hub/dist/web/views/run-detail.js');
   const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
   const { computeWorkedBlocks } = await import('../dist/core/history.js');
@@ -2124,8 +2169,8 @@ test('browser tools use native work-cmd errors, lightweight media frames, CSS-ga
   };
   const html = buildDetailStreamItems(state, t).items.map((item) => item.html).join('\n');
   assert.match(html, /class="work-cmd is-compact is-failed"[^>]*data-item-key="8"[^>]*>[\s\S]*<pre class="cmd-output">MCP tool call requires approval, but approval policy is never<\/pre>/);
-  const urlMatches = html.match(/127\.0\.0\.1:54959\//g) || [];
-  assert.ok(urlMatches.length >= 2, 'subsequent browser viewport inherits URL across reasoning split');
+  assert.doesNotMatch(html, /data-testid="browser-card"/);
+  assert.match(html, /data-testid="tool-image-strip"[^>]*>[\s\S]*?data-local-img-src="shots\/page.png"/);
   assert.doesNotMatch(html, /browser-card-dots|browser-card-drawer|browser-step-error|browser-card-counter/);
   assert.doesNotMatch(html, /<span class="mono ellipsis">浏览器<\/span>/);
   const reasonCount = (html.match(/data-testid="reasoning-block"/g) || []).length;
