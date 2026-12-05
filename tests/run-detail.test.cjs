@@ -1884,6 +1884,43 @@ test('DSH UI surfaces: engine-neutral composers/config/rules, browser stream & a
   assert.match(liveAgentHtml, /data-testid="browser-live-cursor"/);
   assert.match(liveAgentHtml, /思考中…/);
 
+  // Cursor action variants: click with ripple + localized pill, pure move arrow without empty pill, and type pill
+  const clickCursorHtml = buildDetailStreamItems({
+    ...liveAgentState,
+    browserSessions: {
+      'bs-1': {
+        ...liveAgentState.browserSessions['bs-1'],
+        cursor: { x: 160, y: 120, action: 'click', label: 'Click Me', thinking: false, ts: '2026-12-04T10:00:01Z' },
+      },
+    },
+  }, t).items.map((i) => i.html).join('\n');
+  assert.match(clickCursorHtml, /class="browser-live-cursor is-clicking"/);
+  assert.match(clickCursorHtml, /class="browser-cursor-ripple"/);
+  assert.match(clickCursorHtml, />点击 Click Me</);
+
+  const moveCursorHtml = buildDetailStreamItems({
+    ...liveAgentState,
+    browserSessions: {
+      'bs-1': {
+        ...liveAgentState.browserSessions['bs-1'],
+        cursor: { x: 240, y: 200, action: 'move', label: '', thinking: false, ts: '2026-12-04T10:00:02Z' },
+      },
+    },
+  }, t).items.map((i) => i.html).join('\n');
+  assert.match(moveCursorHtml, /data-testid="browser-live-cursor"/);
+  assert.doesNotMatch(moveCursorHtml, /browser-cursor-pill/);
+
+  const typeCursorHtml = buildDetailStreamItems({
+    ...liveAgentState,
+    browserSessions: {
+      'bs-1': {
+        ...liveAgentState.browserSessions['bs-1'],
+        cursor: { x: 300, y: 260, action: 'type', label: '搜索框', thinking: false, ts: '2026-12-04T10:00:03Z' },
+      },
+    },
+  }, t).items.map((i) => i.html).join('\n');
+  assert.match(typeCursorHtml, />输入 搜索框</);
+
   for (const [url, lang, waitingPage] of [['about:blank', 'en', 'Waiting for page…'], ['', 'zh', '等待打开页面…']]) {
     const translate = createTranslator(lang);
     const waitingHtml = buildDetailStreamItems({

@@ -2803,6 +2803,7 @@ h2 .hint {
   flex-direction: column;
   gap: 16px;
 }
+.detail-stream.has-live-browser { padding-bottom: min(34vh, 260px); }
 .detail-stream.is-following { overflow-anchor: none; }
 @media (prefers-reduced-motion: no-preference) {
   .detail-stream.is-following { scroll-behavior: smooth; }
@@ -7898,13 +7899,35 @@ select, option {
   transform: translate(-3px, -2px);
   display: inline-flex;
   align-items: flex-start;
-  transition: left .16s var(--ease), top .16s var(--ease);
+  transition: left .22s cubic-bezier(0.22, 1, 0.36, 1), top .22s cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: left, top;
+}
+.browser-cursor-ripple {
+  position: absolute;
+  left: 3px;
+  top: 2px;
+  width: 22px;
+  height: 22px;
+  margin: -11px 0 0 -11px;
+  border-radius: 50%;
+  border: 2px solid var(--accent);
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  pointer-events: none;
+  animation: browserClickRipple .58s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+@keyframes browserClickRipple {
+  0% { transform: scale(.25); opacity: .95; }
+  100% { transform: scale(2.35); opacity: 0; }
 }
 .browser-cursor-arrow {
   width: 18px;
   height: 18px;
   flex: none;
   filter: drop-shadow(0 2px 4px rgba(0, 0, 0, .38));
+  transition: transform .12s var(--ease);
+}
+.browser-live-cursor.is-clicking .browser-cursor-arrow {
+  transform: scale(.92);
 }
 .browser-cursor-pill {
   margin: 13px 0 0 -3px;

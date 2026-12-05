@@ -22,6 +22,7 @@ type CdpEvents = {
   'Target.detachedFromTarget': { sessionId: string };
   'Target.targetInfoChanged': { targetInfo: DiscoveredTarget };
   'Browser.downloadWillBegin': { frameId: string; guid: string; suggestedFilename: string; url: string };
+  'Runtime.bindingCalled': { name: string; payload: string };
   'Page.frameNavigated': { frame: Frame };
   'Page.frameAttached': { frameId: string; parentFrameId: string };
   'Page.navigatedWithinDocument': { frameId: string; url: string };
@@ -36,6 +37,61 @@ type CdpEvents = {
 };
 type CdpEvent = { [K in keyof CdpEvents]: { method: K; sessionId?: string; params: CdpEvents[K] } }[keyof CdpEvents];
 const timeoutMs = 10_000;
+const cursorBindingName = '__agyHubCursor';
+
+// CDP evaluates this function in the page, so it must be self-contained.
+function installCursorObserver() {
+  try {
+    const installed = Symbol.for('agyHub.cursorObserver');
+    if (Object.hasOwn(window, installed)) return;
+    Object.defineProperty(window, installed, { value: true });
+    const page = window as typeof window & { __agyHubCursor(payload: string): void };
+    let lastX: number | undefined;
+    let lastY: number | undefined;
+
+    function labelFor(target: Element | null) {
+      if (!target) return '';
+      const control = target.closest<HTMLElement>('button, a, [role="button"], [role="link"]');
+      const label = target.getAttribute('aria-label')?.trim() || control?.getAttribute('aria-label')?.trim()
+        || control?.innerText?.trim() || target.getAttribute('placeholder')?.trim() || target.getAttribute('title')?.trim()
+        || target.getAttribute('alt')?.trim() || (target.id && '#' + target.id);
+      return label.replace(/\s+/g, ' ').trim().slice(0, 28).trimEnd();
+    }
+
+    function listen(action: Exclude<BrowserCursorState['action'], 'thinking'>, events: string[], interval = 0) {
+      let lastReport = -Infinity;
+      function report(event: Event) {
+        try {
+          const now = performance.now();
+          if (now - lastReport < interval) return;
+          const node = event.composedPath()[0];
+          const target = node instanceof Element ? node : null;
+          if (action === 'type' && !target?.matches(':read-write')) return;
+          let x = event instanceof MouseEvent ? event.clientX : lastX ?? innerWidth / 2;
+          let y = event instanceof MouseEvent ? event.clientY : lastY ?? innerHeight / 2;
+          if (target && (action === 'type' || (action === 'click' && x === 0 && y === 0))) {
+            const rect = target.getBoundingClientRect();
+            x = rect.left + rect.width / 2;
+            y = rect.top + rect.height / 2;
+          }
+          lastX = x;
+          lastY = y;
+          lastReport = now;
+          const label = action === 'click' || action === 'type' ? labelFor(target) : '';
+          page.__agyHubCursor(JSON.stringify({ action, x, y, vw: innerWidth, vh: innerHeight, label }));
+        } catch { /* A disappearing binding must not interrupt the page's event. */ }
+      }
+      for (const name of events) window.addEventListener(name, report, { capture: true, passive: true });
+    }
+
+    listen('click', ['pointerdown', 'mousedown', 'click']);
+    listen('move', ['pointermove', 'mousemove'], 80);
+    listen('type', ['focusin', 'input', 'keydown'], 120);
+    listen('scroll', ['wheel', 'scroll'], 150);
+  } catch { /* The document may be replaced during installation. */ }
+}
+
+const cursorObserverScript = `(${installCursorObserver.toString()})()`;
 
 function message(error: unknown): string {
   return sanitizeBrowserLogText(error instanceof Error ? error.message : String(error));
@@ -115,8 +171,29 @@ interface Tab {
   canGrantLoopback: boolean;
   navigationRevision: number;
   controlRevision: number;
+  cursorHoldUntil: number;
+  cursorIdleTimer?: NodeJS.Timeout;
   allowedOrigin?: string;
   listeners: Set<Listener>;
+}
+
+function clearCursorIdleTimer(tab: Tab) {
+  clearTimeout(tab.cursorIdleTimer);
+  tab.cursorIdleTimer = undefined;
+}
+
+function positiveDimension(value: unknown, fallback: number) {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+function cursorFrameSize(tab: Tab) {
+  const frame = tab.state.latest_frame;
+  return { width: positiveDimension(frame?.width, 1280), height: positiveDimension(frame?.height, 800) };
+}
+
+function frameCoordinate(position: number, viewport: unknown, extent: number) {
+  const scaled = Math.round(position / positiveDimension(viewport, extent) * extent);
+  return Math.max(0, Math.min(Math.ceil(extent) - 1, scaled));
 }
 
 type Profile = { dir: string; temporary: boolean };
@@ -297,7 +374,7 @@ export class BrowserSessionManager implements BrowserSessionController {
       tab = {
         cdpId: sessionId, browser, connection, mainFrame: targetId, frameUrls: new Map(), listeners: new Set(),
         canGrantLoopback: canGrantLoopback && !info.openerId && url === 'about:blank',
-        navigationRevision: 0, controlRevision: 0,
+        navigationRevision: 0, controlRevision: 0, cursorHoldUntil: 0,
         state: { session_id: randomUUID(), target_id: targetId, run_id: runId, url, title: sanitizeBrowserLogText(info.title || ''),
           mode: 'agent', updated_at: new Date().toISOString() },
       };
@@ -313,6 +390,11 @@ export class BrowserSessionManager implements BrowserSessionController {
       await connection.send('Page.enable', {}, sessionId);
       await connection.send('Network.enable', {}, sessionId);
       await connection.send('Network.setBypassServiceWorker', { bypass: true }, sessionId);
+      await connection.send('Runtime.enable', {}, sessionId);
+      await connection.send('Runtime.addBinding', { name: cursorBindingName }, sessionId);
+      await connection.send('Page.addScriptToEvaluateOnNewDocument', { source: cursorObserverScript }, sessionId);
+      try { await connection.send('Runtime.evaluate', { expression: cursorObserverScript }, sessionId); }
+      catch { /* A navigation during setup will run the registered new-document script. */ }
       await connection.send('Page.startScreencast', { format: 'jpeg', quality: 75 }, sessionId);
       if (!browser.attached.has(sessionId)) throw new Error('Browser target closed during setup.');
       return tab;
@@ -390,6 +472,7 @@ export class BrowserSessionManager implements BrowserSessionController {
   }
 
   private forget(tab: Tab) {
+    clearCursorIdleTimer(tab);
     tab.browser.attached.delete(tab.cdpId);
     if (!this.tabs.delete(tab.state.session_id)) return;
     delete tab.state.latest_frame;
@@ -401,6 +484,10 @@ export class BrowserSessionManager implements BrowserSessionController {
     const tab = this.tabs.get(id);
     if (!tab) return { ok: false, error: 'Unknown browser session.' };
     ++tab.controlRevision;
+    if (mode !== 'agent') {
+      clearCursorIdleTimer(tab);
+      tab.cursorHoldUntil = 0;
+    }
     tab.state.mode = mode;
     if (reason) tab.state.handoff_reason = sanitizeBrowserLogText(reason);
     else delete tab.state.handoff_reason;
@@ -431,9 +518,36 @@ export class BrowserSessionManager implements BrowserSessionController {
     const tab = this.tabs.get(id);
     const error = this.controlError(tab, 'agent');
     if (!tab || error) return { ok: false, error };
-    tab.state.cursor = { ...cursor, label: sanitizeBrowserLogText(cursor.label), ts: cursor.ts ?? new Date().toISOString() };
+    clearCursorIdleTimer(tab);
+    if (cursor.action !== 'thinking') {
+      const timer = setTimeout(() => {
+        const last = tab.state.cursor;
+        if (tab.cursorIdleTimer === timer && tab.state.mode === 'agent' && last) {
+          this.updateCursor(tab.state.session_id, { x: last.x, y: last.y, action: 'thinking', thinking: true, label: '' });
+        }
+      }, 2200);
+      tab.cursorIdleTimer = timer.unref();
+    }
+    const now = Date.now();
+    if (cursor.action === 'move' && now < tab.cursorHoldUntil) return { ok: true };
+    tab.cursorHoldUntil = cursor.action === 'click' || cursor.action === 'type' ? now + 600 : 0;
+    const label = sanitizeBrowserLogText(cursor.label).replace(/[\s\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 28).trimEnd();
+    tab.state.cursor = { ...cursor, label, ts: cursor.ts ?? new Date(now).toISOString() };
     this.emit(tab, 'cursor', tab.state.cursor);
     return { ok: true };
+  }
+
+  private handleCursorBinding(tab: Tab, { name, payload }: CdpEvents['Runtime.bindingCalled']) {
+    if (name !== cursorBindingName || tab.state.mode !== 'agent') return;
+    let parsed: unknown;
+    try { parsed = JSON.parse(payload); } catch { return; }
+    if (!parsed || typeof parsed !== 'object') return;
+    const { action, x, y, vw, vh, label } = parsed as Record<string, unknown>;
+    if (action !== 'click' && action !== 'move' && action !== 'type' && action !== 'scroll') return;
+    if (typeof x !== 'number' || !Number.isFinite(x) || typeof y !== 'number' || !Number.isFinite(y)) return;
+    const { width, height } = cursorFrameSize(tab);
+    this.updateCursor(tab.state.session_id, { action, x: frameCoordinate(x, vw, width), y: frameCoordinate(y, vh, height),
+      label: typeof label === 'string' ? label : '', thinking: false });
   }
 
   async dispatchInput(id: string, payload: BrowserInputPayload, actor: BrowserActor = 'agent') {
@@ -570,6 +684,9 @@ export class BrowserSessionManager implements BrowserSessionController {
     const tab = event.sessionId && browser.attached.get(event.sessionId);
     if (!tab) return;
     switch (event.method) {
+      case 'Runtime.bindingCalled':
+        this.handleCursorBinding(tab, event.params);
+        break;
       case 'Fetch.requestPaused':
         void this.handleRequest(tab, event.params).catch(() => {
           void tab.connection.send('Target.closeTarget', { targetId: tab.state.target_id }).catch(() => {});
@@ -601,6 +718,11 @@ export class BrowserSessionManager implements BrowserSessionController {
         if (event.params.frameId === tab.mainFrame) {
           tab.state.loading = event.method === 'Page.frameStartedLoading';
           this.emit(tab, 'state');
+          if (!tab.state.loading && tab.state.url !== 'about:blank' && tab.state.mode === 'agent' && !tab.state.cursor) {
+            const { width, height } = cursorFrameSize(tab);
+            this.updateCursor(tab.state.session_id, { x: Math.round(width * 0.5), y: Math.round(height * 0.36),
+              action: 'thinking', thinking: true, label: '' });
+          }
         }
         break;
       case 'Page.screencastFrame': {

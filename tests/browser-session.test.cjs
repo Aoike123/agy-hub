@@ -161,7 +161,14 @@ async function fixture(t) {
       if (matches(command)) return command;
     }
   }
-  return { manager, root, host, targets, commands, overrides, publish, waitCommand,
+  let nextFrame = 0;
+  async function publishFrame(sessionId, width = 800, height = 600) {
+    const frame = ++nextFrame;
+    publish('Page.screencastFrame', { sessionId: frame, data: jpeg, metadata: { deviceWidth: width, deviceHeight: height } }, sessionId);
+    // The ACK also confirms that the manager handled all preceding events on this socket.
+    await waitCommand('Page.screencastFrameAck', cmd => cmd.sessionId === sessionId && cmd.params.sessionId === frame);
+  }
+  return { manager, root, host, targets, commands, overrides, publish, publishFrame, waitCommand,
     connections: () => connections, peer: () => socket };
 }
 
@@ -275,6 +282,101 @@ test('concurrent runs isolate frames, cursor and input, and only explicit captur
   assert.equal(f.targets.size, 0);
   assert.deepEqual(m.listSessions(), []);
   assert.equal(f.commands.some(c => c.method === 'Browser.close'), false);
+});
+
+test('CDP cursor binding scales clicks, protects them from moves and releases timers on takeover and close', async t => {
+  const f = await fixture(t);
+  const { session_id: id, target_id } = await f.manager.ensureTab({});
+  const session = f.targets.get(target_id);
+  const setup = method => f.commands.find(cmd => cmd.sessionId === session && cmd.method === method)?.params;
+  assert.deepEqual(setup('Runtime.addBinding'), { name: '__agyHubCursor' });
+  assert.ok(setup('Runtime.enable'));
+  const source = setup('Page.addScriptToEvaluateOnNewDocument').source;
+  assert.match(source, /__agyHubCursor/);
+  assert.equal(setup('Runtime.evaluate').expression, source);
+
+  const cursors = [];
+  f.manager.subscribe(id, event => { if (event.type === 'cursor') cursors.push(event.data); });
+  const binding = (payload, name = '__agyHubCursor') => f.publish('Runtime.bindingCalled', { name, payload }, session);
+  const click = JSON.stringify({ action: 'click', x: 75, y: 25, vw: 300, vh: 100, label: '  Save  Bearer abc123  ' });
+  const move = JSON.stringify({ action: 'move', x: 18, y: 30, vw: 300, vh: 100, label: '' });
+  f.publish('Page.frameStoppedLoading', { frameId: target_id }, session);
+  binding('{');
+  binding('null');
+  binding(click, 'otherBinding');
+  await f.publishFrame(session);
+  assert.equal(f.manager.getSession(id).cursor, undefined);
+
+  const scheduled = t.mock.method(globalThis, 'setTimeout');
+  const cleared = t.mock.method(globalThis, 'clearTimeout');
+  const idleTimer = () => scheduled.mock.calls.findLast(call => call.arguments[1] === 2200).result;
+  const wasCleared = timer => cleared.mock.calls.some(call => call.arguments[0] === timer);
+  binding(click);
+  binding(move);
+  await f.publishFrame(session);
+  assert.equal(cursors.length, 1);
+  const [cursor] = cursors;
+  assert.deepEqual([cursor.action, cursor.x, cursor.y, cursor.label], ['click', 200, 150, 'Save [REDACTED]']);
+  assert.deepEqual(f.manager.getSession(id).cursor, cursor);
+
+  const beforeTakeover = idleTimer();
+  assert.equal(beforeTakeover.hasRef(), false);
+  assert.equal(wasCleared(beforeTakeover), false);
+  const commandCount = f.commands.length;
+  await f.manager.takeOver(id);
+  assert.ok(wasCleared(beforeTakeover));
+  binding(click);
+  await f.publishFrame(session);
+  assert.deepEqual(f.commands.slice(commandCount).map(cmd => cmd.method), ['Page.screencastFrameAck']);
+  await f.manager.pauseForHandoff(id, 'Sign in');
+  binding(click);
+  await f.publishFrame(session);
+  assert.deepEqual(cursors, [cursor]);
+  assert.deepEqual(f.manager.getSession(id).cursor, cursor);
+
+  await f.manager.resumeAgent(id);
+  binding(JSON.stringify({ action: 'scroll', x: 900, y: 700 }));
+  await f.publishFrame(session);
+  assert.equal(cursors.length, 2);
+  assert.deepEqual([cursors[1].action, cursors[1].x, cursors[1].y], ['scroll', 799, 599]);
+  const beforeClose = idleTimer();
+  assert.equal(wasCleared(beforeClose), false);
+  await f.manager.closeAll();
+  assert.ok(wasCleared(beforeClose));
+});
+
+test('an agent cursor starts thinking on main-frame load and returns to its last position after idle', async t => {
+  const f = await fixture(t);
+  const { session_id: id, target_id } = await f.manager.ensureTab({ url: 'https://example.org' });
+  const session = f.targets.get(target_id);
+  const cursors = [];
+  f.manager.subscribe(id, event => { if (event.type === 'cursor') cursors.push(event.data); });
+  f.publish('Page.frameStoppedLoading', { frameId: 'child' }, session);
+  await f.publishFrame(session, 0, 0);
+  assert.equal(cursors.length, 0);
+  f.publish('Page.frameStoppedLoading', { frameId: target_id }, session);
+  await f.publishFrame(session);
+  assert.equal(cursors.length, 1);
+  assert.deepEqual(cursors[0], { action: 'thinking', x: 640, y: 288, label: '', thinking: true, ts: cursors[0].ts });
+
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const binding = (action, x, y) => f.publish('Runtime.bindingCalled', { name: '__agyHubCursor',
+    payload: JSON.stringify({ action, x, y, vw: 0, vh: 0, label: '' }) }, session);
+  binding('type', 10, 20);
+  await f.publishFrame(session);
+  t.mock.timers.tick(599);
+  binding('move', 15, 30);
+  await f.publishFrame(session);
+  assert.equal(cursors.at(-1).action, 'type');
+  t.mock.timers.tick(1);
+  binding('move', -10, 35);
+  await f.publishFrame(session);
+  const move = cursors.at(-1);
+  assert.deepEqual([move.action, move.x, move.y], ['move', 0, 35]);
+  t.mock.timers.tick(2199);
+  assert.deepEqual(f.manager.getSession(id).cursor, move);
+  t.mock.timers.tick(1);
+  assert.deepEqual(cursors.at(-1), { action: 'thinking', x: 0, y: 35, label: '', thinking: true, ts: cursors.at(-1).ts });
 });
 
 test('Stop locks agent mutations including pending history lookup, human input and resume are tab-local', async t => {

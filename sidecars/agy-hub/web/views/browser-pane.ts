@@ -29,21 +29,57 @@ export function findLiveBrowserSession(
   return undefined;
 }
 
-function renderLiveCursorHtml(session: BrowserTabSnapshot, t: Translator): string {
+export interface FormattedCursorState {
+  leftPct: string;
+  topPct: string;
+  action: string;
+  thinking: boolean;
+  label: string;
+  ts: string;
+}
+
+export function formatCursorState(session: BrowserTabSnapshot, t: Translator): FormattedCursorState | null {
   const cur = session.cursor;
-  if (!cur || session.mode !== 'agent') return '';
+  if (!cur || session.mode !== 'agent') return null;
   const w = session.latest_frame?.width || 1280;
   const h = session.latest_frame?.height || 800;
-  const leftPct = Math.max(2, Math.min(96, (cur.x / Math.max(1, w)) * 100));
-  const topPct = Math.max(2, Math.min(94, (cur.y / Math.max(1, h)) * 100));
-  const label = cur.thinking ? t('browserThinkingCursor') : (cur.label || cur.action);
-  const pillHtml = label
-    ? cur.thinking
-      ? `<span class="browser-cursor-pill is-thinking"><span class="browser-thinking-dots" aria-hidden="true"><span></span><span></span><span></span></span><span class="browser-cursor-text shimmer-text">${esc(label)}</span></span>`
-      : `<span class="browser-cursor-pill"><span class="browser-cursor-text">${esc(label)}</span></span>`
-    : '';
+  const left = Math.max(0.5, Math.min(98.5, (cur.x / Math.max(1, w)) * 100));
+  const top = Math.max(0.5, Math.min(97.5, (cur.y / Math.max(1, h)) * 100));
+  const target = (cur.label || '').trim();
+  const label = cur.thinking
+    ? t('browserThinkingCursor')
+    : cur.action === 'click'
+      ? (target ? `${t('browserCursorClick')} ${target}` : t('browserCursorClick'))
+      : cur.action === 'type'
+        ? (target ? `${t('browserCursorType')} ${target}` : t('browserCursorType'))
+        : cur.action === 'scroll'
+          ? t('browserCursorScroll')
+          : target;
+  return {
+    leftPct: left.toFixed(1),
+    topPct: top.toFixed(1),
+    action: cur.action,
+    thinking: Boolean(cur.thinking),
+    label,
+    ts: cur.ts || '',
+  };
+}
+
+export function renderCursorPillHtml(formatted: FormattedCursorState): string {
+  if (!formatted.label) return '';
+  return formatted.thinking
+    ? `<span class="browser-cursor-pill is-thinking"><span class="browser-thinking-dots" aria-hidden="true"><span></span><span></span><span></span></span><span class="browser-cursor-text shimmer-text">${esc(formatted.label)}</span></span>`
+    : `<span class="browser-cursor-pill"><span class="browser-cursor-text">${esc(formatted.label)}</span></span>`;
+}
+
+function renderLiveCursorHtml(session: BrowserTabSnapshot, t: Translator): string {
+  const formatted = formatCursorState(session, t);
+  if (!formatted) return '';
+  const pillHtml = renderCursorPillHtml(formatted);
+  const clicking = !formatted.thinking && formatted.action === 'click';
   return [
-    `<div class="browser-live-cursor" data-testid="browser-live-cursor" style="left:${leftPct.toFixed(1)}%;top:${topPct.toFixed(1)}%;" aria-hidden="true">`,
+    `<div class="browser-live-cursor${clicking ? ' is-clicking' : ''}" data-testid="browser-live-cursor" data-cursor-ts="${esc(formatted.ts)}" data-cursor-action="${esc(formatted.action)}" style="left:${formatted.leftPct}%;top:${formatted.topPct}%;" aria-hidden="true">`,
+    clicking ? '  <span class="browser-cursor-ripple" aria-hidden="true"></span>' : '',
     '  <svg class="browser-cursor-arrow" width="18" height="18" viewBox="0 0 18 18"><path d="M3 2l11.2 5.9-4.8 1.4-2.2 4.7L3 2z" fill="var(--accent)" stroke="#ffffff" stroke-width="1.35" stroke-linejoin="round"/></svg>',
     pillHtml ? `  ${pillHtml}` : '',
     '</div>',
