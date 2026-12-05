@@ -194,7 +194,7 @@ test('CLI worker validates and forwards native browser and approval settings fro
   }] }));
   function worker(fields) {
     return spawnSync(process.execPath, [path.join(__dirname, '../dist/cli.mjs'), 'worker'], {
-      env: { ...process.env, AGY_HUB_DATA_DIR: dir, AGY_HUB_PLUGIN_ROOT: dir, TEST_KEY: 'test-worker-key', AGY_HUB_DSH_BIN: '', DSH_BIN: '' },
+      env: { ...process.env, AGY_HUB_DATA_DIR: dir, AGY_HUB_PLUGIN_ROOT: dir, TEST_KEY: 'test-worker-key', AGY_HUB_DISABLE_AUTO_PULL: '1', AGY_HUB_DSH_BIN: '', DSH_BIN: '' },
       input: JSON.stringify({ run_id: 'worker-test', cd, prompt: 'inspect', backend: 'dsh', gateway_id: 'local', ...fields }),
       encoding: 'utf8', timeout: 10000, windowsHide: true,
     });
