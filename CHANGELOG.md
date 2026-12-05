@@ -4,6 +4,12 @@
 
 ---
 
+## [v1.6.1] - 2026-12-05
+
+- **浏览器并发实例隔离与空闲进程零残留**：`/api/browser/ensure` 按 `runId` 隔离自有 Chrome 实例与临时 profile，创建受管页后清理未纳管启动页 `about:blank` 并在 `targetInfoChanged` 时接管导航页，彻底消除并发串页、黑屏挂页与 `detached frame` 报错；`closeRunSessions(runId)` 在空闲时自动关闭 Chrome 并删除临时 profile。
+- **关闭即收回、全流单画面互斥与 Webview 兜底**：无 `liveSession` 时立即收回 `.browser-card`，截图缩略图统一收归默认折叠的 `work-cmd` 内，跨思考块全局仅最后一个浏览器块渲染实时视口；`about:blank` 阶段抑制全黑 JPEG 改显脉冲等待占位；补齐 SSE 断连后的 `fetch` 轮询兜底与完成态即刻清理。
+- **交互视口与职责矩阵样式对齐**：统一 `32px/34px` 浏览器顶栏与工具条尺寸、SVG 刷新图标与短状态标签（`等待验证` / `人工接管`），画布改用 `object-fit: contain`；移除职责矩阵子行冗余 `↑/↓` 移动按钮并固定 `22px` 悬停操作槽，消除行尾徽章与开关跳动。
+
 ## [v1.6.0] - 2026-12-05
 
 - **Codex / DSH 浏览器 MCP 与档位 2 跨进程实时托管桥接**：`chrome-mcp.ts` 优先直连预装 `runtimes/chrome-mcp` 并加锁按需安装（消除并发 `npx` 缓存竞态），Codex 自动注入 `default_tools_approval_mode="approve"` 与 `startup_timeout_sec=30`；Sidecar 新增受 32 位 hex Token 保护的 `/api/browser/ensure` 与 `/api/browser/release` 本地桥接端点并发布 `<dataDir>/browser-bridge.json`，打通 `runner.ts`、`cli.ts`、`BrowserSessionManager` 对 `closeRunSessions(runId)`、loopback 首跳授权与 MCP 新建页的全生命周期追踪。
