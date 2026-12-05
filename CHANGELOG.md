@@ -4,6 +4,13 @@
 
 ---
 
+## [v1.8.0] - 2026-12-06
+
+- **动态双语 `AGENTS.md` 编译、执行基线与预览面板**：`compileAgentsRoutingBlock` 全面随语言与状态编译（`full` 与作用域 `delta` 模式均保留强制路由约束与路径边界守卫），内置角色双语自动跟随面板语言切换且不污染自定义内容；配置页新增多预设执行基线（`精炼` / `风险导向` / `自定义` 与开关，含受管标记注入校验与并发保存序列号保护）及 `AGENTS.md` 实时字符/Token 估算预览；同步精简 `SKILL.md` 与 `references/*.md` 重复文案并移除过期模型特判。
+- **浏览器与内置子代理引擎原生投射（零 `stdinText` 拼接）**：新增全局 `browser_policy`（`on_demand` 默认 / `always` / `off`）、`subagent_policy`（`auto` 默认 / `always` / `off`）、角色级覆写开关及 `delegate` / `delegate_start` 可选 `browser` / `subagent` 布尔入参；通过 `chrome-mcp-gate` 拦截 MCP `initialize` 响应注入平台与视觉能力指令，按 `AGY_HUB_CHROME_DISABLED_TOOLS` 过滤非视觉模型的 `take_screenshot` 并隔离并发读工具审批；移除 `dsh.ts` 与 `codex.ts` 的提示词尾部拼接，DSH 通过 `SUBAGENT_PLUGIN_IDS` 独立开关内置子代理，Codex 通过 `-c features.<key>=false` 原生关闭内置浏览器与多代理（兼容新旧版 CLI）。
+- **独立数据统计面板三引擎上下文计量与暴露面可视化**：新增 `computeContextBudget` 与 `GET /api/context-budget`，在侧边栏「数据统计」（`tab-stats`）集中展示 `Antigravity`（常驻规则 + MCP Schema 与按需 Skill/Reference 对比）、`Codex` 与 `DSH` 的桥接注入量、完整工具面占比条及可展开明细（支持「可写 / 只读」视角切换，不占用「引擎」页）；同步升级配置面板策略开关、角色编辑器覆盖开关及 `areRulesEqual` 脏状态比对。
+- **全仓 O(n²)、磁盘残留清理与空闲能耗优化**：`chrome-mcp-gate` 增加空队列零解析透传与审批目录 `existsSync` 短路，`handleTrackedResponse` 收缩未决集合并放宽间隔至 `100ms`；`buildSessionTree` 增加根会话记忆化与时间戳解析缓存，DSH 网关模型去重改用 `Set`；`cleanupStaleDataDir` 新增孤立 `approvals/<runId>` 与过期 DSH `.patch.yml` 自动清理；`context-budget` 启用 `mtimeMs:size` + 策略环境变量指纹缓存与无分配 `charCodeAt` Token 估算，UI 新增同沙箱并发请求合并、未变化预览跳过失效及空闲 30 秒轮询静默。
+
 ## [v1.7.3] - 2026-12-06
 
 - **端到端 `item.delta` 增量流与防爆读盘**：DSH 解析、事件 `.jsonl` 落盘、`/api/runs/detail?after=...&lite=1` 游标轮询与 Webview 合并全链路从 `O(N²)` 改为每次 `O(Δ)`；引入 4 MiB 分块 UTF-8 读取、32 MiB 单行截断、`eventCache`（32 条 / 32 MiB）LRU 预算与尾窗 liveness 探测，修复并发长任务日志暴涨拖死面板及超 512 MiB 字符串上限问题。
