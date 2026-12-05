@@ -156,8 +156,12 @@ async function fixture(t, options = {}) {
   await once(server, 'listening');
   await connectFixture(t, server);
   const host = '127.0.0.1:' + server.address().port;
-  const manager = new BrowserSessionManager({ dataDir: root, cdpEndpoint: 'ws://' + host + '/devtools/browser/mock',
-    lookup: async name => [{ address: name === 'localhost' ? '127.0.0.1' : '203.0.113.1', family: 4 }] });
+  const manager = new BrowserSessionManager({
+    dataDir: root,
+    cdpEndpoint: 'ws://' + host + '/devtools/browser/mock',
+    ...(options.lookup ? { lookup: options.lookup } : {}),
+    ...(options.requestApproval ? { requestApproval: options.requestApproval } : {}),
+  });
   t.after(async () => {
     try { await manager.closeAll(); } finally {
       socket?.destroy();
@@ -187,42 +191,6 @@ async function fixture(t, options = {}) {
     connections: () => connections, peer: () => socket };
 }
 
-test('guardrails distinguish origins, provider hostnames, private addresses and download filenames', async () => {
-  const { evaluateBrowserNavigation: check, isSameLoopbackPort: same, isBlockedBrowserDownload: blocked } =
-    await import('../dist/core/browser-guardrails.js');
-  const local = 'http://localhost:8111';
-  for (const alias of ['127.0.0.1', 'localhost', '[::1]']) {
-    const url = 'http://' + alias + ':8111/page';
-    assert.ok(same(local, url));
-    assert.equal(check(url, { allowedOrigin: local }).allowed, true);
-    for (const origin of [undefined, 'http://localhost:8112', 'https://example.org', 'https://localhost:8111']) {
-      assert.equal(check(url, { allowedOrigin: origin }).action, 'blocked_ssrf');
-    }
-  }
-  assert.equal(same('bad url', local), false);
-  assert.ok(same('http://localhost', 'http://127.0.0.1:80/path'));
-  for (const host of ['accounts.google.com', 'myaccount.google.com', 'login.microsoftonline.com', 'appleid.apple.com',
-    'enterprise.okta.com', 'team.auth0.com']) {
-    assert.equal(check('https://' + host + '/').action, 'sign_in_handoff');
-  }
-  for (const host of ['checkout.stripe.com', 'paypal.com', 'auth.paypal.com.', 'adyen.com', 'braintreepayments.com', 'pay.google.com']) {
-    assert.equal(check('https://' + host).action, 'payment_blocked');
-  }
-  for (const url of ['file:///etc/hosts', 'invalid', 'http://metadata.google.internal.', 'http://169.254.169.254/',
-    'http://10.1.1.1', 'http://192.168.0.9', 'http://172.16.0.1', 'http://172.31.255.255', 'http://[::ffff:192.168.0.1]']) {
-    assert.equal(check(url, { allowedOrigin: url }).action, 'blocked_ssrf', url);
-  }
-  for (const host of ['172.32.0.1', '172.15.0.1', 'accounts.google.com.example.org', 'notpaypal.com', 'notokta.com']) {
-    assert.deepEqual(check('https://' + host), { allowed: true, action: 'allow' });
-  }
-  for (const ext of 'exe msi dmg pkg bat cmd ps1 sh dll so dylib html htm svg xml wasm'.split(' ')) {
-    assert.ok(blocked('https://example.org/file%2E' + ext.toUpperCase() + '?v=1#hash'));
-  }
-  assert.equal(blocked('archive.pdf'), false);
-  assert.equal(blocked('report #1.exe'), true);
-  assert.equal(blocked('https://example.org/report.csv?src=file.exe'), false);
-});
-
 test('credentials are stripped from headers and diagnostic messages', async () => {
   const { sanitizeBrowserHeaders, sanitizeBrowserLogText } = await import('../dist/core/browser-guardrails.js');
   const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig-_';
@@ -232,33 +200,6 @@ test('credentials are stripped from headers and diagnostic messages', async () =
     + 'trace Bearer abc+123= and ' + jwt + '\nresponse 200');
   assert.doesNotMatch(text, /secret|abc\+123|eyJ|Bearer|Cookie|Authorization/i);
   assert.match(text, /response 200/);
-});
-
-test('guardrails work without URL.parse and check every DNS address before allowing navigation', async t => {
-  const { evaluateBrowserNavigation: check, evaluateBrowserNavigationWithDns: resolveUrl,
-    isPrivateIpAddress, isBlockedBrowserDownload } = await import('../dist/core/browser-guardrails.js');
-  const parse = Object.getOwnPropertyDescriptor(URL, 'parse');
-  delete URL.parse;
-  t.after(() => { if (parse) Object.defineProperty(URL, 'parse', parse); });
-  assert.equal(check('invalid').action, 'blocked_ssrf');
-  assert.ok(isBlockedBrowserDownload('https://example.test/file.exe'));
-  const url = 'http://public.example.test:8123/app';
-  for (const address of ['10.1.2.3', '169.254.1.2', '127.0.0.2', '::1', 'fe80::1', 'fd00::1', '::ffff:192.168.1.2']) {
-    assert.ok(isPrivateIpAddress(address), address);
-    const lookup = async (host, options) => {
-      assert.equal(host, 'public.example.test');
-      assert.equal(options.all, true);
-      return [{ address: '93.184.216.34', family: 4 }, { address, family: net.isIP(address) }];
-    };
-    assert.equal((await resolveUrl(url, { allowedOrigin: 'http://localhost:8123', lookup })).action, 'blocked_ssrf');
-  }
-  for (const code of ['ENOTFOUND', 'EAI_AGAIN']) {
-    const lookup = async () => { throw Object.assign(new Error(code), { code }); };
-    assert.equal((await resolveUrl(url, { lookup })).allowed, true);
-  }
-  const local = 'http://localhost:8123';
-  assert.equal((await resolveUrl(local, { allowedOrigin: local,
-    lookup: async () => [{ address: '::1', family: 6 }] })).allowed, true);
 });
 
 test('Node 20 WebSocket fallback exchanges fragmented CDP text, large frames, ping and close', async t => {
@@ -282,29 +223,6 @@ test('Node 20 WebSocket fallback exchanges fragmented CDP text, large frames, pi
   const closed = once(f.peer(), 'close', { signal: AbortSignal.timeout(3000) });
   await f.manager.closeAll();
   await closed;
-});
-
-test('paused handoff requires human interaction before an intercepted sign-in request can continue', async t => {
-  const f = await fixture(t);
-  const tab = await f.manager.ensureTab({ url: 'https://example.org/' });
-  const session = f.targets.get(tab.target_id);
-  async function request(id, action) {
-    f.publish('Fetch.requestPaused', { requestId: id, frameId: tab.target_id, resourceType: 'Document',
-      request: { url: 'https://accounts.google.com/' } }, session);
-    await f.waitCommand('Fetch.' + action, c => c.params.requestId === id);
-  }
-  await request('handoff', 'failRequest');
-  assert.equal(f.manager.getSession(tab.session_id).mode, 'paused_handoff');
-  await request('agent-retry', 'failRequest');
-  await f.manager.dispatchInput(tab.session_id, { type: 'keyDown', key: 'Tab' }, 'human');
-  await request('human', 'continueRequest');
-  assert.ok((await f.manager.resumeAgent(tab.session_id)).ok);
-  await request('new-handoff', 'failRequest');
-  await request('second-agent-retry', 'failRequest');
-  f.publish('Page.frameStartedLoading', { frameId: tab.target_id }, session);
-  f.publish('Page.frameNavigated', { frame: { id: tab.target_id, url: 'about:blank' } }, session);
-  await f.publishFrame(session);
-  assert.equal(f.manager.getSession(tab.session_id).loading, false);
 });
 
 test('concurrent runs isolate frames, cursor and input, and only explicit capture writes an image', async t => {
@@ -470,7 +388,7 @@ test('an agent cursor starts thinking on main-frame load and returns to its last
 test('Stop locks agent mutations including pending history lookup, human input and resume are tab-local', async t => {
   const f = await fixture(t);
   const m = f.manager;
-  const a = await m.ensureTab({ url: 'https://example.org' });
+  const a = await m.ensureTab({ url: 'https://example.org', sandbox: 'danger-full-access' });
   const b = await m.ensureTab({});
   const id = a.session_id;
   let finishHistory;
@@ -503,75 +421,235 @@ test('Stop locks agent mutations including pending history lookup, human input a
   assert.ok((await m.navigate(id, { action: 'reload' })).ok);
   await f.waitCommand('Page.reload');
   history.entries[0].url = 'http://127.0.0.1:8888';
-  assert.equal((await m.navigate(id, { action: 'back' })).decision.action, 'blocked_ssrf');
+  const localBack = await m.navigate(id, { action: 'back' });
+  assert.equal(localBack.ok, true);
+  assert.equal(localBack.decision.action, 'allow');
 });
 
-test('direct navigations, intercepted redirects and attachment responses pass through guardrails', async t => {
-  const f = await fixture(t);
+test('danger-full-access allows file://, data:, loopback and external URLs without Fetch interception', async t => {
+  const approvals = [];
+  const f = await fixture(t, { requestApproval: async req => { approvals.push(req); return 'rejected'; } });
   const m = f.manager;
-  const a = await m.ensureTab({ url: 'http://localhost:8000/' });
-  const session = f.targets.get(a.target_id);
-  const id = a.session_id;
-  const events = [];
-  m.subscribe(id, event => events.push(event));
-  const go = url => m.navigate(id, { action: 'goto', url });
-  assert.ok((await go('http://127.0.0.1:8000/test')).ok);
-  assert.equal((await go('http://localhost:9000')).decision.action, 'blocked_ssrf');
-  assert.equal((await go('https://checkout.stripe.com')).decision.action, 'payment_blocked');
-  assert.equal((await go('https://accounts.google.com')).decision.action, 'sign_in_handoff');
-  assert.equal(m.getSession(id).mode, 'paused_handoff');
-  assert.equal(events.at(-1).type, 'handoff');
-  assert.equal(f.commands.filter(c => c.method === 'Page.navigate').length, 2);
-  await m.resumeAgent(id);
+  const fileTab = await m.ensureTab({ url: 'file:///D:/project/index.html', sandbox: 'danger-full-access' });
+  assert.equal(fileTab.url, 'file:///D:/project/index.html');
+  assert.equal(fileTab.mode, 'agent');
+  assert.equal(fileTab.sandbox, 'danger-full-access');
 
-  async function request(requestId, url, allowed, responseHeaders, headers) {
-    f.publish('Fetch.requestPaused', { requestId, frameId: a.target_id, resourceType: 'Document',
-      request: { url, headers }, responseHeaders }, session);
-    await f.waitCommand(allowed ? 'Fetch.continueRequest' : 'Fetch.failRequest', cmd =>
-      cmd.params.requestId === requestId && cmd.sessionId === session);
+  const external = await m.ensureTab({ url: 'https://example.org/', sandbox: 'danger-full-access' });
+  const id = external.session_id;
+  const session = f.targets.get(external.target_id);
+  for (const url of [
+    'file:///D:/project/cosmos.html',
+    'http://127.0.0.1:8123/app',
+    'http://localhost:9000/other',
+    'data:text/html;charset=utf-8,<h1>ok</h1>',
+    'https://accounts.google.com/',
+    'https://checkout.stripe.com/',
+  ]) {
+    const result = await m.navigate(id, { action: 'goto', url });
+    assert.equal(result.ok, true, url);
+    assert.equal(result.decision.action, 'allow', url);
+    assert.equal(result.session.mode, 'agent', url);
+    assert.equal(result.session.url, url, url);
   }
-  await request('external-referrer', 'http://127.0.0.1:8000/page', false, undefined, { Referer: 'https://example.org' });
-  await request('external', 'https://example.org/', true);
-  await request('redirect', 'http://localhost:8000/private', false);
-  await request('payment', 'https://www.paypal.com/', false);
-  await request('metadata', 'http://169.254.169.254/', false);
-  await request('download', 'https://example.org/export', false, [
-    { name: 'Content-Disposition', value: "attachment; filename*=UTF-8''run%2Ecmd" },
-  ]);
-  await request('html-page', 'https://example.org/page.html', true, [{ name: 'Content-Type', value: 'text/html' }]);
-  await request('binary', 'https://example.org/file.exe', false, [{ name: 'Content-Type', value: 'application/octet-stream' }]);
-  f.publish('Browser.downloadWillBegin', { frameId: a.target_id, guid: 'dl', suggestedFilename: 'active.svg',
-    url: 'blob:https://example.org/id' });
-  await f.waitCommand('Browser.cancelDownload', cmd => cmd.params.guid === 'dl');
-  await request('sso', 'https://company.okta.com/', false);
-  assert.equal(m.getSession(id).mode, 'paused_handoff');
-  assert.equal((await m.dispatchInput(id, { type: 'char', text: 'x' })).ok, false);
-  assert.equal((await m.ensureTab({ url: 'https://appleid.apple.com/' })).mode, 'paused_handoff');
-  await assert.rejects(m.ensureTab({ url: 'file:///private.txt' }), /HTTP/);
-  assert.equal(f.targets.size, 2);
+
+  f.publish('Fetch.requestPaused', { requestId: 'pass', frameId: external.target_id, resourceType: 'Document',
+    request: { url: 'http://192.168.0.1/' } }, session);
+  await f.waitCommand('Fetch.continueRequest', c => c.params.requestId === 'pass');
+
+  const navCount = f.commands.filter(c => c.method === 'Page.navigate').length;
+  assert.equal((await m.navigate(id, { action: 'goto', url: '   ' })).ok, false);
+  assert.equal(f.commands.filter(c => c.method === 'Page.navigate').length, navCount);
+
+  f.publish('Page.frameStartedLoading', { frameId: external.target_id }, session);
+  await f.publishFrame(session);
+  assert.equal(m.getSession(id).loading, true);
+  f.publish('Page.frameNavigated', { frame: { id: external.target_id, url: 'about:blank' } }, session);
+  await f.publishFrame(session);
+  assert.equal(m.getSession(id).loading, false);
+
+  assert.equal(approvals.length, 0);
+  for (const forbidden of ['Fetch.enable', 'Target.setAutoAttach', 'Browser.setDownloadBehavior']) {
+    assert.equal(f.commands.some(c => c.method === forbidden), false, forbidden);
+  }
 });
 
-test('the first direct CDP document can grant one loopback port on a blank managed tab', async t => {
-  const f = await fixture(t);
-  const tab = await f.manager.ensureTab({ runId: 'local' });
+test('workspace-write stops and asks for file://, loopback, private IP, payment, and dangerous downloads without silent blocks', async t => {
+  const seen = [];
+  const nextOutcome = new Map();
+  let holdLoopback;
+  const f = await fixture(t, {
+    lookup: async host => [{ address: host === 'internal.test' ? '192.168.1.3' : '93.184.216.34', family: 4 }],
+    requestApproval: async req => {
+      seen.push(req);
+      if (req.target.includes('8123') && holdLoopback) return await holdLoopback;
+      return nextOutcome.get(req.target) ?? 'rejected';
+    },
+  });
+  const m = f.manager;
+  const tab = await m.ensureTab({ runId: 'ws-run', url: 'https://example.org/', sandbox: 'workspace-write' });
+  const id = tab.session_id;
   const session = f.targets.get(tab.target_id);
-  const local = 'http://127.0.0.1:8123';
-  async function check(id, expected, url = local, fields = {}) {
-    f.publish('Fetch.requestPaused', { requestId: id, frameId: tab.target_id, resourceType: 'Document',
-      request: { url }, ...fields }, session);
-    await f.waitCommand('Fetch.' + expected, c => c.sessionId === session && c.params.requestId === id);
+  assert.ok(f.commands.some(c => c.method === 'Fetch.enable' && c.sessionId === session));
+
+  async function pauseReq(requestId, url, expectedAction, extra = {}) {
+    f.publish('Fetch.requestPaused', { requestId, frameId: tab.target_id, resourceType: 'Document',
+      request: { url }, ...extra }, session);
+    await f.waitCommand('Fetch.' + expectedAction, c => c.sessionId === session && c.params.requestId === requestId);
   }
-  await check('subframe', 'failRequest', local, { frameId: 'iframe' });
-  await check('resource', 'failRequest', local, { resourceType: 'Script' });
-  await check('response', 'failRequest', local, { responseHeaders: [] });
-  await check('redirect-chain', 'failRequest', local, { redirectedRequestId: 'previous' });
-  await check('external-origin', 'failRequest', local, { request: { url: local, headers: { Origin: 'https://example.org' } } });
-  await check('private', 'failRequest', 'http://192.168.0.1');
-  await check('direct', 'continueRequest');
-  await check('same-port', 'continueRequest', 'http://localhost:8123/resource', { resourceType: 'Script' });
-  await check('cross-port', 'failRequest', 'http://localhost:8124');
-  await check('external', 'continueRequest', 'https://example.org');
-  await check('redirect-back', 'failRequest');
+
+  // Public HTTPS and non-document data:/blob: subresources pass without approval.
+  await pauseReq('pub', 'https://example.org/docs', 'continueRequest');
+  await pauseReq('img-data', 'data:image/png;base64,AA==', 'continueRequest', { resourceType: 'Image' });
+  await pauseReq('blob-sub', 'blob:https://example.org/asset', 'continueRequest', { resourceType: 'Script' });
+  assert.equal(seen.length, 0);
+
+  // Visiting https://example.org/ does NOT lock out subsequent localhost/file://; instead it stops and asks.
+  let resolveLoopback;
+  holdLoopback = new Promise(r => { resolveLoopback = r; });
+  f.publish('Fetch.requestPaused', { requestId: 'lb-1', frameId: tab.target_id, resourceType: 'Document',
+    request: { url: 'http://127.0.0.1:8123/index.html' } }, session);
+  f.publish('Fetch.requestPaused', { requestId: 'lb-2', frameId: tab.target_id, resourceType: 'Script',
+    request: { url: 'http://localhost:8123/main.js' } }, session);
+  await new Promise(r => setTimeout(r, 30));
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].toolName, 'browser_navigation');
+  assert.equal(f.commands.some(c => c.method.startsWith('Fetch.') && (c.params?.requestId === 'lb-1' || c.params?.requestId === 'lb-2')), false);
+  resolveLoopback('allowed-once');
+  holdLoopback = undefined;
+  await f.waitCommand('Fetch.continueRequest', c => c.params.requestId === 'lb-1');
+  await f.waitCommand('Fetch.continueRequest', c => c.params.requestId === 'lb-2');
+  // Sibling path on granted loopback port passes without re-asking.
+  await pauseReq('lb-3', 'http://localhost:8123/style.css', 'continueRequest', { resourceType: 'Stylesheet' });
+  assert.equal(seen.length, 1);
+
+  // file:// asks, and approving grants sibling files in the same directory.
+  nextOutcome.set('file:///D:/project/cosmos.html', 'allowed-once');
+  const fileNav = await m.navigate(id, { action: 'goto', url: 'file:///D:/project/cosmos.html' });
+  assert.equal(fileNav.ok, true);
+  assert.equal(seen.length, 2);
+  await pauseReq('file-sibling', 'file:///D:/project/app.js', 'continueRequest', { resourceType: 'Script' });
+  assert.equal(seen.length, 2);
+
+  // Rejected private IP / internal DNS / payment / dangerous download fail ONLY after user rejection.
+  await pauseReq('priv-ip', 'http://192.168.0.1/', 'failRequest');
+  await pauseReq('priv-dns', 'https://internal.test/', 'failRequest');
+  await pauseReq('pay', 'https://checkout.stripe.com/', 'failRequest');
+  await pauseReq('dl-reject', 'https://example.org/export', 'failRequest', {
+    responseHeaders: [{ name: 'Content-Disposition', value: 'attachment; filename=run.exe' }],
+  });
+  assert.equal(seen.length, 6);
+  assert.equal(seen.at(-1).toolName, 'browser_download');
+
+  // Approving dangerous download continues the response.
+  nextOutcome.set('tool.exe', 'allowed-once');
+  await pauseReq('dl-allow', 'https://example.org/export', 'continueRequest', {
+    responseHeaders: [{ name: 'Content-Disposition', value: 'attachment; filename=tool.exe' }],
+  });
+  assert.equal(seen.length, 7);
+
+  // Sign-in host still triggers explicit paused_handoff banner (never silent).
+  const sso = await m.navigate(id, { action: 'goto', url: 'https://accounts.google.com/' });
+  assert.equal(sso.ok, false);
+  assert.equal(sso.decision.action, 'sign_in_handoff');
+  assert.equal(m.getSession(id).mode, 'paused_handoff');
+});
+
+test('workspace-write file-based approval integrates with listPendingApprovals and writeApprovalDecision', async t => {
+  const f = await fixture(t);
+  const { listPendingApprovals, writeApprovalDecision } = await import('../dist/core/approvals.js');
+  const tab = await f.manager.ensureTab({ runId: 'live-approval', url: 'https://example.org/', sandbox: 'workspace-write' });
+  const session = f.targets.get(tab.target_id);
+
+  f.publish('Fetch.requestPaused', { requestId: 'file-req', frameId: tab.target_id, resourceType: 'Document',
+    request: { url: 'file:///D:/cosmos/index.html' } }, session);
+
+  let pending = [];
+  for (let i = 0; i < 40; i++) {
+    pending = listPendingApprovals(f.root, 'live-approval');
+    if (pending.length) break;
+    await new Promise(r => setTimeout(r, 25));
+  }
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].tool_name, 'browser_navigation');
+  assert.equal(pending[0].command, 'file:///D:/cosmos/index.html');
+
+  writeApprovalDecision(f.root, 'live-approval', pending[0].id, 'allowed-once');
+  await f.waitCommand('Fetch.continueRequest', c => c.sessionId === session && c.params.requestId === 'file-req');
+  assert.deepEqual(listPendingApprovals(f.root, 'live-approval'), []);
+});
+
+test('closing a tab aborts pending browser approvals and switching sandbox toggles Fetch interception', async t => {
+  let aborted = false;
+  let startedResolve;
+  const started = new Promise(r => { startedResolve = r; });
+  const f = await fixture(t, {
+    requestApproval: req => new Promise(resolve => {
+      startedResolve();
+      req.signal.addEventListener('abort', () => { aborted = true; resolve('cancelled'); }, { once: true });
+    }),
+  });
+  const tab = await f.manager.ensureTab({ runId: 'abort-run', url: 'https://example.org/', sandbox: 'workspace-write' });
+  const session = f.targets.get(tab.target_id);
+  const navPromise = f.manager.navigate(tab.session_id, { action: 'goto', url: 'file:///D:/blocked.html' });
+  await started;
+  await f.manager.closeRunSessions('abort-run');
+  const navResult = await navPromise;
+  assert.equal(navResult.ok, false);
+  assert.equal(aborted, true);
+
+  const tab2 = await f.manager.ensureTab({ runId: 'switch-1', url: 'https://example.org/', sandbox: 'workspace-write' });
+  const cdp2 = f.targets.get(tab2.target_id);
+  const beforeDisable = f.commands.filter(c => c.method === 'Fetch.disable' && c.sessionId === cdp2).length;
+  const movedFull = await f.manager.transferSessionOwnership(tab2.session_id, 'switch-2', 'switch-1', 'danger-full-access');
+  assert.equal(movedFull.sandbox, 'danger-full-access');
+  assert.equal(f.commands.filter(c => c.method === 'Fetch.disable' && c.sessionId === cdp2).length, beforeDisable + 1);
+
+  const beforeReEnable = f.commands.filter(c => c.method === 'Fetch.enable' && c.sessionId === cdp2).length;
+  const movedWrite = await f.manager.transferSessionOwnership(tab2.session_id, 'switch-3', 'switch-2', 'workspace-write');
+  assert.equal(movedWrite.sandbox, 'workspace-write');
+  assert.equal(f.commands.filter(c => c.method === 'Fetch.enable' && c.sessionId === cdp2).length, beforeReEnable + 1);
+});
+
+test('browser-routes forwards sandbox on /api/browser/ensure and rejects invalid sandbox with 400', async () => {
+  const { handleBrowserRoute } = await importSidecar('browser-routes');
+  const calls = [];
+  const controller = {
+    async getBrowserUrl(runId, sandbox) { calls.push(['getBrowserUrl', runId, sandbox]); return 'http://127.0.0.1:9222'; },
+    async ensureTab(opts) { calls.push(['ensureTab', opts]); return { session_id: 's1', run_id: opts.runId, sandbox: opts.sandbox }; },
+    async transferSessionOwnership(id, runId, expected, sandbox) {
+      calls.push(['transfer', id, runId, expected, sandbox]);
+      return { session_id: id, run_id: runId, sandbox };
+    },
+  };
+  const makeReq = body => {
+    const req = new http.IncomingMessage(new PassThrough());
+    req.method = 'POST';
+    req.headers['x-agy-bridge-token'] = 'tok';
+    req.push(JSON.stringify(body));
+    req.push(null);
+    return req;
+  };
+  const bad = await handleBrowserRoute(makeReq({ run_id: 'r1', sandbox: 'bad-mode' }), null,
+    new URL('http://localhost/api/browser/ensure'), { controller, bridgeToken: 'tok' });
+  assert.equal(bad.status, 400);
+  assert.equal(JSON.parse(bad.body).error, 'invalid_sandbox');
+
+  const ok = await handleBrowserRoute(makeReq({ run_id: 'r1', sandbox: 'danger-full-access' }), null,
+    new URL('http://localhost/api/browser/ensure'), { controller, bridgeToken: 'tok' });
+  assert.equal(ok.status, 200);
+  assert.deepEqual(calls, [
+    ['getBrowserUrl', 'r1', 'danger-full-access'],
+    ['ensureTab', { runId: 'r1', sandbox: 'danger-full-access' }],
+  ]);
+
+  const tx = await handleBrowserRoute(makeReq({ run_id: 'r2', session_id: 's1', expected_run_id: 'r1', sandbox: 'workspace-write' }), null,
+    new URL('http://localhost/api/browser/ensure'), { controller, bridgeToken: 'tok' });
+  assert.equal(tx.status, 200);
+  assert.deepEqual(calls.slice(2), [
+    ['transfer', 's1', 'r2', 'r1', 'workspace-write'],
+    ['getBrowserUrl', 'r2', 'workspace-write'],
+  ]);
 });
 
 test('MCP-created pages follow the blank managed session and release closes only its run', async t => {
@@ -600,7 +678,7 @@ test('MCP-created pages follow the blank managed session and release closes only
   const targetInfo = { targetId, type: 'page', url: 'about:blank', title: '' };
   f.publish('Target.targetCreated', { targetInfo });
   f.publish('Target.targetCreated', { targetInfo });
-  try { await f.waitCommand('Fetch.enable', c => c.sessionId === cdp); }
+  try { await f.waitCommand('Page.enable', c => c.sessionId === cdp); }
   finally { finishNavigation(); }
   const other = await otherTab;
   await f.waitCommand('Page.startScreencast', c => c.sessionId === cdp);
@@ -685,7 +763,6 @@ test('concurrent followups allow only the first to claim the preserved tab, prof
   const { followup } = await importSidecar('actions');
   const { handleBrowserRoute } = await importSidecar('browser-routes');
   const spawn = mockChrome(t, () => f.host);
-  f.overrides.set('Target.setAutoAttach', (_cmd, _reply, fail) => fail({ code: -32601, message: 'Method unavailable' }));
   const manager = new BrowserSessionManager({ dataDir: f.root });
   try {
     const tab = await manager.ensureTab({ runId: 'old', url: 'https://example.org/app' });
@@ -722,80 +799,6 @@ test('concurrent followups allow only the first to claim the preserved tab, prof
     await manager.closeRunSessions(next.run_id);
     assert.equal(events.at(-1).type, 'closed');
     assert.equal(f.targets.size, 0);
-  } finally { await manager.closeAll(); }
-});
-
-test('isolated browser guards an auto-attached page without an opener before resuming it', async t => {
-  const f = await fixture(t);
-  const { BrowserSessionManager } = await import('../dist/core/browser-session.js');
-  mockChrome(t, () => f.host);
-  const lookup = async host => [{ address: host === 'internal.test' ? '192.168.1.3' : '93.184.216.34', family: 4 }];
-  const manager = new BrowserSessionManager({ dataDir: f.root, lookup });
-  try {
-    const tab = await manager.ensureTab({ runId: 'only', url: 'https://example.org/first' });
-    assert.deepEqual(f.commands.find(c => c.method === 'Target.setAutoAttach')?.params,
-      { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
-    const targetInfo = { targetId: 'new', type: 'page', url: 'about:blank' };
-    const session = 'auto-new';
-    f.targets.set(targetInfo.targetId, session);
-    let enable;
-    f.overrides.set('Fetch.enable', (_cmd, reply) => { enable = reply; });
-    f.publish('Target.attachedToTarget', { targetInfo, sessionId: session, waitingForDebugger: true });
-    f.publish('Target.targetCreated', { targetInfo });
-    await f.waitCommand('Fetch.enable', c => c.sessionId === session);
-    assert.ok(!f.commands.some(c => c.method === 'Runtime.runIfWaitingForDebugger' && c.sessionId === session));
-    enable({});
-    await f.waitCommand('Runtime.runIfWaitingForDebugger', c => c.sessionId === session);
-    for (const [id, url, action, redirect] of [
-      ['first', 'https://internal.test', 'failRequest'], ['public', 'https://public.test', 'continueRequest'],
-      ['redirect', 'https://internal.test', 'failRequest', 'public'],
-    ]) {
-      f.publish('Fetch.requestPaused', { requestId: id, frameId: 'new', resourceType: 'Document',
-        request: { url }, redirectedRequestId: redirect }, session);
-      await f.waitCommand('Fetch.' + action, c => c.sessionId === session && c.params.requestId === id);
-    }
-    await f.waitCommand('Page.startScreencast', c => c.sessionId === session);
-    await f.publishFrame(session);
-    assert.equal(manager.getSession(tab.session_id).target_id, 'new');
-    assert.equal(f.commands.filter(c => c.method === 'Fetch.enable' && c.sessionId === session).length, 1);
-    f.overrides.set('Fetch.enable', (_cmd, _reply, fail) => fail({ code: -32000, message: 'Interception unavailable' }));
-    f.targets.set('failed', 'auto-failed');
-    f.publish('Target.attachedToTarget', { targetInfo: { ...targetInfo, targetId: 'failed' },
-      sessionId: 'auto-failed', waitingForDebugger: true });
-    await f.waitCommand('Target.closeTarget', c => c.params.targetId === 'failed');
-    assert.ok(!f.commands.some(c => c.method === 'Runtime.runIfWaitingForDebugger' && c.sessionId === 'auto-failed'));
-  } finally { await manager.closeAll(); }
-});
-
-test('racing explicit and automatic CDP attachments leave one guarded session on the page', async t => {
-  const f = await fixture(t);
-  const { BrowserSessionManager } = await import('../dist/core/browser-session.js');
-  mockChrome(t, () => f.host);
-  const manager = new BrowserSessionManager({ dataDir: f.root });
-  try {
-    const tab = await manager.ensureTab({ runId: 'owned', url: 'https://example.org' });
-    const info = { targetId: 'racing', url: 'about:blank', type: 'page' };
-    f.targets.set(info.targetId, 'automatic');
-    let explicitReply;
-    f.overrides.set('Target.attachToTarget', (_cmd, reply) => { explicitReply = reply; });
-    const detached = new Set();
-    f.overrides.set('Target.detachFromTarget', ({ params }, reply, fail) => {
-      if (detached.has(params.sessionId)) return fail({ code: -32001, message: 'Session already detached' });
-      detached.add(params.sessionId);
-      f.publish('Target.detachedFromTarget', { sessionId: params.sessionId });
-      reply({});
-    });
-    f.publish('Target.targetCreated', { targetInfo: info });
-    await f.waitCommand('Target.attachToTarget', c => c.params.targetId === info.targetId);
-    for (const [sessionId, waitingForDebugger] of [['automatic', true], ['explicit', false]]) {
-      f.publish('Target.attachedToTarget', { targetInfo: info, sessionId, waitingForDebugger });
-    }
-    explicitReply({ sessionId: 'explicit' });
-    await f.waitCommand('Page.startScreencast', c => c.sessionId === 'automatic');
-    await f.publishFrame('automatic');
-    assert.equal(manager.getSession(tab.session_id).target_id, info.targetId);
-    assert.deepEqual([...detached], ['explicit']);
-    assert.equal(f.commands.filter(c => c.method === 'Fetch.enable' && c.sessionId === 'explicit').length, 0);
   } finally { await manager.closeAll(); }
 });
 
@@ -1033,13 +1036,17 @@ test('a detached owner closes its published stream once its replacement fails', 
   const events = new EventEmitter();
   f.manager.subscribe(id, event => events.emit(event.type));
   const closed = once(events, 'closed', { signal: AbortSignal.timeout(3000) });
+  f.overrides.set('Page.startScreencast', ({ sessionId }, reply, fail) => {
+    if (sessionId === 'cdp-failed') return fail({ code: -32000, message: 'Screencast unavailable' });
+    reply({});
+  });
   let attach;
   f.overrides.set('Target.attachToTarget', (_, reply) => { attach = reply; });
-  const blocked = openPage(f, 'blocked', 'https://checkout.stripe.com');
-  await f.waitCommand('Target.attachToTarget', c => c.params.targetId === 'blocked');
+  const failed = openPage(f, 'failed', 'https://example.org/failed');
+  await f.waitCommand('Target.attachToTarget', c => c.params.targetId === 'failed');
   f.publish('Target.detachedFromTarget', { sessionId: f.targets.get(target_id) });
   f.targets.delete(target_id);
-  attach({ sessionId: blocked });
+  attach({ sessionId: failed });
   await closed;
   assert.deepEqual(f.manager.listSessions(), []);
   assert.equal(f.targets.size, 0);
@@ -1061,28 +1068,22 @@ test('a popup inherits its non-blank opener stream even with a blank tab in anot
   assert.deepEqual(f.manager.getSession(other.session_id), other);
 });
 
-test('a paused handoff permits human sign-in and resumes the agent after leaving sign-in', async t => {
+test('a paused handoff permits human control including local URLs and resumes the agent', async t => {
   const f = await fixture(t);
   const { session_id: id, target_id } = await f.manager.ensureTab({ url: 'https://example.org' });
-  const signIn = 'https://accounts.google.com/';
   const go = (url, actor) => f.manager.navigate(id, { action: 'goto', url }, actor);
-  assert.equal((await go(signIn, 'agent')).session.mode, 'paused_handoff');
+  assert.equal((await f.manager.pauseForHandoff(id, 'Sign in')).session.mode, 'paused_handoff');
   const input = { type: 'keyDown', key: 'Tab' };
   assert.equal((await f.manager.dispatchInput(id, input, 'agent')).ok, false);
-  assert.equal((await go(signIn, 'agent')).ok, false);
+  assert.equal((await go('https://example.org/blocked', 'agent')).ok, false);
   assert.ok((await f.manager.dispatchInput(id, input, 'human')).ok);
-  assert.ok((await go(signIn, 'human')).ok);
-  assert.equal((await f.manager.resumeAgent(id)).ok, false);
-  assert.equal((await go('https://checkout.stripe.com', 'human')).decision.action, 'payment_blocked');
-  assert.equal((await go('http://localhost:9000', 'human')).decision.action, 'blocked_ssrf');
-  const cdp = f.targets.get(target_id);
-  f.publish('Fetch.requestPaused', { requestId: 'download', frameId: target_id, resourceType: 'Document',
-    request: { url: signIn }, responseHeaders: [{ name: 'Content-Disposition', value: 'attachment; filename=run.exe' }] }, cdp);
-  await f.waitCommand('Fetch.failRequest', c => c.params.requestId === 'download');
+  for (const url of ['https://accounts.google.com/', 'http://localhost:9000', 'file:///D:/project/index.html']) {
+    assert.ok((await go(url, 'human')).ok, url);
+  }
   const url = 'https://example.org/done';
+  const cdp = f.targets.get(target_id);
   f.overrides.set('Page.navigate', (_, reply) => reply({ frameId: target_id }));
   assert.ok((await go(url, 'human')).ok);
-  assert.equal((await f.manager.resumeAgent(id)).ok, false);
   f.publish('Page.frameNavigated', { frame: { id: target_id, url } }, cdp);
   await f.publishFrame(cdp);
   assert.equal((await f.manager.resumeAgent(id)).session.mode, 'agent');

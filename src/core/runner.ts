@@ -563,14 +563,18 @@ function readSidecarBrowserOwner(dataDir: string) {
 }
 
 async function requestSidecarBrowserBridge(bridge: ReturnType<typeof readSidecarBrowserOwner>, runId: string,
-  action: 'ensure' | 'release', sessionId?: string, expectedRunId?: string) {
+  action: 'ensure' | 'release', sessionId?: string, expectedRunId?: string, sandbox?: SandboxMode) {
   if (!bridge) return null;
   let response: Response;
   try {
     process.kill(bridge.pid, 0);
     response = await fetch(bridge.url + '/api/browser/' + action, {
       method: 'POST', headers: { 'Content-Type': 'application/json', 'x-agy-bridge-token': bridge.token },
-      body: JSON.stringify({ run_id: runId, ...(sessionId ? { session_id: sessionId, expected_run_id: expectedRunId } : {}) }),
+      body: JSON.stringify({
+        run_id: runId,
+        ...(sessionId ? { session_id: sessionId, expected_run_id: expectedRunId } : {}),
+        ...(action === 'ensure' && sandbox ? { sandbox } : {}),
+      }),
       signal: AbortSignal.timeout(action === 'ensure' ? 15_000 : 3000), redirect: 'error',
     });
     if (response.ok) return await response.json() as { ok?: boolean; browser_url?: string; session?: { session_id?: string } } | null;
@@ -579,9 +583,10 @@ async function requestSidecarBrowserBridge(bridge: ReturnType<typeof readSidecar
   return null;
 }
 
-export async function acquireSidecarBrowserBridge(dataDir: string, runId: string, sessionId?: string, expectedRunId?: string) {
+export async function acquireSidecarBrowserBridge(dataDir: string, runId: string, sessionId?: string,
+  expectedRunId?: string, sandbox?: SandboxMode) {
   const owner = readSidecarBrowserOwner(dataDir);
-  const result = await requestSidecarBrowserBridge(owner, runId, 'ensure', sessionId, expectedRunId);
+  const result = await requestSidecarBrowserBridge(owner, runId, 'ensure', sessionId, expectedRunId, sandbox);
   if (result?.ok !== true || typeof result.browser_url !== 'string' || !result.browser_url.trim()
     || typeof result.session?.session_id !== 'string' || !result.session.session_id.trim()) return null;
   return {
@@ -1271,7 +1276,7 @@ async function runProcessExecution(
 
   const execPromise = (async (): Promise<ExecutionResult> => {
     if (setup.browserEnabled && !env.AGY_HUB_BROWSER_URL?.trim()) {
-      bridge = await acquireSidecarBrowserBridge(dataDir, runId, browserSessionId, req.browser_source_run_id);
+      bridge = await acquireSidecarBrowserBridge(dataDir, runId, browserSessionId, req.browser_source_run_id, setup.reportedSandbox);
       if (bridge) {
         browserSessionId = bridge.sessionId;
         setup.env = { ...env, AGY_HUB_BROWSER_URL: bridge.browserUrl, AGY_HUB_BROWSER_SESSION_ID: browserSessionId };

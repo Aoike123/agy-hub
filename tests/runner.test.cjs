@@ -372,7 +372,7 @@ test('browser bridge releases the sidecar that served ensure after its descripto
     browser_session_id: 'tab', browser_source_run_id: 'original' }, options);
   assert.equal(result.status, 'error');
   assert.deepEqual(calls, [
-    [a.url + '/api/browser/ensure', a.token, { run_id: result.run_id, session_id: 'tab', expected_run_id: 'original' }],
+    [a.url + '/api/browser/ensure', a.token, { run_id: result.run_id, session_id: 'tab', expected_run_id: 'original', sandbox: 'workspace-write' }],
     [a.url + '/api/browser/release', a.token, { run_id: result.run_id }],
   ]);
 });

@@ -280,7 +280,12 @@ test('CLI worker validates and forwards native browser and approval settings fro
   `;
   const followup = worker({ run_id: 'followup', browser: true, sandbox: 'workspace-write',
     browser_session_id: 'tab', browser_source_run_id: 'original' }, ['--import', 'data:text/javascript,' + encodeURIComponent(conflict)]);
-  assert.deepEqual(JSON.parse(followup.stdout), { run_id: 'followup', session_id: 'tab', expected_run_id: 'original' });
+  assert.deepEqual(JSON.parse(followup.stdout), {
+    run_id: 'followup',
+    session_id: 'tab',
+    expected_run_id: 'original',
+    sandbox: 'workspace-write',
+  });
   assert.equal(followup.status, 1);
   const last = JSON.parse(fs.readFileSync(path.join(dir, 'history.jsonl'), 'utf8').trimEnd().split('\n').at(-1));
   assert.equal(last.run_id, 'followup');

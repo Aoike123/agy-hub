@@ -1,3 +1,5 @@
+import type { SandboxMode } from './types.js';
+
 export type BrowserSessionMode = 'agent' | 'human_takeover' | 'paused_handoff';
 export type BrowserActor = 'agent' | 'human';
 
@@ -31,6 +33,7 @@ export interface BrowserTabSnapshot {
   url: string;
   title: string;
   mode: BrowserSessionMode;
+  sandbox?: SandboxMode;
   handoff_reason?: string;
   loading?: boolean;
   cursor?: BrowserCursorState;
@@ -80,11 +83,11 @@ export interface BrowserGuardrailDecision {
 export type BrowserStreamEventType = 'frame' | 'cursor' | 'state' | 'handoff' | 'closed';
 
 export interface BrowserSessionController {
-  getBrowserUrl(runId?: string): Promise<string | null>;
+  getBrowserUrl(runId?: string, sandbox?: SandboxMode): Promise<string | null>;
   listSessions(): BrowserTabSnapshot[];
   getSession(sessionId: string): BrowserTabSnapshot | undefined;
-  ensureTab(options: { runId?: string; url?: string }): Promise<BrowserTabSnapshot>;
-  transferSessionOwnership?(sessionId: string, newRunId: string, expectedRunId?: string): Promise<BrowserTabSnapshot>;
+  ensureTab(options: { runId?: string; url?: string; sandbox?: SandboxMode }): Promise<BrowserTabSnapshot>;
+  transferSessionOwnership?(sessionId: string, newRunId: string, expectedRunId?: string, sandbox?: SandboxMode): Promise<BrowserTabSnapshot>;
   closeRunSessions(runId: string, options?: { preserveHumanTakeover?: boolean }): Promise<void>;
   subscribe(
     sessionId: string,

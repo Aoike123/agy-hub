@@ -7,16 +7,34 @@ import { request as httpsRequest } from 'node:https';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { Duplex } from 'node:stream';
-import { evaluateBrowserNavigation, evaluateBrowserNavigationWithDns, isBlockedBrowserDownload,
-  isSameLoopbackPort, sanitizeBrowserLogText, type BrowserDnsLookup } from './browser-guardrails.js';
+import { requestRunApproval } from './approvals.js';
+import { browserApprovalGrantKey, evaluateBrowserNavigation, evaluateBrowserNavigationWithDns, isBlockedBrowserDownload,
+  sanitizeBrowserLogText, type BrowserDnsLookup } from './browser-guardrails.js';
 import { BrowserSessionOwnershipError } from './browser-types.js';
 import type {
   BrowserActor, BrowserCursorState, BrowserGuardrailDecision, BrowserInputPayload, BrowserNavigatePayload,
   BrowserSessionController, BrowserSessionMode, BrowserStreamEventType, BrowserTabSnapshot,
 } from './browser-types.js';
 import { saveUploadedImage } from './media.js';
+import type { ApprovalOutcome, SandboxMode } from './types.js';
 
-type Options = { dataDir: string; browserPath?: string; cdpEndpoint?: string; env?: NodeJS.ProcessEnv; lookup?: BrowserDnsLookup };
+export type BrowserApprovalHandler = (req: {
+  runId: string;
+  sessionId: string;
+  toolName: string;
+  reason: string;
+  target: string;
+  signal: AbortSignal;
+}) => Promise<ApprovalOutcome>;
+
+type Options = {
+  dataDir: string;
+  browserPath?: string;
+  cdpEndpoint?: string;
+  env?: NodeJS.ProcessEnv;
+  lookup?: BrowserDnsLookup;
+  requestApproval?: BrowserApprovalHandler;
+};
 type Listener = Parameters<BrowserSessionController['subscribe']>[1];
 type Frame = { id: string; parentId?: string; url: string };
 type TargetInfo = { targetId: string; url?: string; title?: string; openerId?: string };
@@ -27,12 +45,9 @@ type CdpEvents = {
   'Target.targetDestroyed': { targetId: string };
   'Target.detachedFromTarget': { sessionId: string };
   'Target.targetInfoChanged': { targetInfo: DiscoveredTarget };
-  'Browser.downloadWillBegin': { frameId: string; guid: string; suggestedFilename: string; url: string };
   'Runtime.bindingCalled': { name: string; payload: string };
   'Page.frameNavigated': { frame: Frame };
-  'Page.frameAttached': { frameId: string; parentFrameId: string };
   'Page.navigatedWithinDocument': { frameId: string; url: string };
-  'Page.frameDetached': { frameId: string };
   'Page.frameStartedLoading': { frameId: string };
   'Page.frameStoppedLoading': { frameId: string };
   'Page.screencastFrame': { data: string; metadata: { deviceWidth: number; deviceHeight: number }; sessionId: number };
@@ -315,13 +330,15 @@ interface Tab {
   cdpId: string;
   browser: BrowserInstance;
   connection: Connection;
+  sandbox: SandboxMode;
+  interceptionEnabled: boolean;
   fetchReady: Promise<void>;
   managed: boolean;
   humanInteraction: boolean;
   mainFrame: string;
   committedUrl: string;
-  frameUrls: Map<string, string>;
-  canGrantLoopback: boolean;
+  grantedScopes: Set<string>;
+  pendingApprovals: Map<string, { promise: Promise<boolean>; abort: AbortController }>;
   navigationRevision: number;
   controlRevision: number;
   pendingReplacements: number;
@@ -329,7 +346,6 @@ interface Tab {
   lastCursorMs: number;
   cursorHoldUntil: number;
   cursorIdleTimer?: NodeJS.Timeout;
-  allowedOrigin?: string;
   listeners: Set<Listener>;
 }
 
@@ -379,6 +395,7 @@ class BrowserInstance {
   readonly discovered = new Map<string, Promise<void>>();
   readonly startupBlanks = new Set<string>();
   readonly ready: Promise<Connection>;
+  autoAttachEnabled = false;
   transferredSessionId?: string;
   startupCleanup?: Promise<void>;
   closing?: Promise<void>;
@@ -387,6 +404,7 @@ class BrowserInstance {
   private processClosed?: Promise<void>;
 
   constructor(private readonly options: Options, public key: string | undefined, readonly profile: Profile | undefined,
+    public sandbox: SandboxMode,
     onEvent: (browser: BrowserInstance, event: CdpEvent, connection: Connection) => void) {
     this.ready = this.open((event, connection) => onEvent(this, event, connection));
   }
@@ -423,15 +441,24 @@ class BrowserInstance {
     const endpoint = this.options.cdpEndpoint ?? await this.launch(this.profile!);
     const connection: Connection = this.connection = new Connection(endpoint, event => onEvent(event, connection));
     await connection.ready;
-    await connection.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true })
-      .catch(error => {
-        if (error.code !== -32601 && !/not found|wasn't found|unsupported|not supported|unknown (?:method|command)|not implemented/i.test(message(error))) {
-          throw error;
-        }
-      });
+    if (this.sandbox !== 'danger-full-access') {
+      await connection.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true })
+        .then(() => { this.autoAttachEnabled = true; })
+        .catch(error => {
+          if (error.code !== -32601 && !/not found|wasn't found|unsupported|not supported|unknown (?:method|command)|not implemented/i.test(message(error))) {
+            throw error;
+          }
+        });
+    }
     await connection.send('Target.setDiscoverTargets', { discover: true });
-    await connection.send('Browser.setDownloadBehavior', { behavior: 'default', eventsEnabled: true });
     return connection;
+  }
+
+  async enableAutoAttach(connection: Connection) {
+    if (this.autoAttachEnabled) return;
+    this.autoAttachEnabled = true;
+    await connection.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true })
+      .catch(() => { this.autoAttachEnabled = false; });
   }
 
   async closeStartupPages(connection: Connection) {
@@ -485,7 +512,7 @@ export class BrowserSessionManager implements BrowserSessionController {
 
   private browserKey(runId?: string) { return this.options.cdpEndpoint === undefined ? runId : undefined; }
 
-  private browserFor(runId?: string) {
+  private browserFor(runId?: string, sandbox: SandboxMode = 'workspace-write') {
     const key = this.browserKey(runId);
     const existing = this.browsers.get(key);
     if (existing) return existing;
@@ -499,17 +526,17 @@ export class BrowserSessionManager implements BrowserSessionController {
         profile = { dir: persistent, temporary: false };
       }
     }
-    const browser = new BrowserInstance(this.options, key, profile, (source, event, connection) => this.onEvent(source, event, connection));
+    const browser = new BrowserInstance(this.options, key, profile, sandbox, (source, event, connection) => this.onEvent(source, event, connection));
     this.browsers.set(key, browser);
     const disconnected = () => this.closeBrowser(browser);
     void browser.ready.then(connection => connection.closed).then(disconnected, disconnected).catch(() => {});
     return browser;
   }
 
-  async getBrowserUrl(runId?: string): Promise<string | null> {
+  async getBrowserUrl(runId?: string, sandbox?: SandboxMode): Promise<string | null> {
     if (this.closing) return null;
-    const browser = this.browserFor(runId);
-    if (browser.closing) { await browser.closing; return this.getBrowserUrl(runId); }
+    const browser = this.browserFor(runId, sandbox);
+    if (browser.closing) { await browser.closing; return this.getBrowserUrl(runId, sandbox); }
     try { return (await browser.ready).browserUrl; }
     catch { await this.closeBrowser(browser); return null; }
   }
@@ -520,7 +547,7 @@ export class BrowserSessionManager implements BrowserSessionController {
     return tab && structuredClone(tab.state);
   }
 
-  async transferSessionOwnership(sessionId: string, newRunId: string, expectedRunId?: string): Promise<BrowserTabSnapshot> {
+  async transferSessionOwnership(sessionId: string, newRunId: string, expectedRunId?: string, sandbox?: SandboxMode): Promise<BrowserTabSnapshot> {
     const tab = this.tabs.get(sessionId);
     if (!tab || !newRunId.trim() || this.closing || tab.browser.closing || !tab.browser.attached.has(tab.cdpId)) {
       throw new Error('Browser session is unavailable.');
@@ -542,17 +569,34 @@ export class BrowserSessionManager implements BrowserSessionController {
       this.browsers.set(key, browser);
     }
     if (key !== undefined) browser.transferredSessionId = sessionId;
+    if (sandbox !== undefined) {
+      browser.sandbox = sandbox;
+      if (sandbox !== 'danger-full-access') await browser.enableAutoAttach(tab.connection);
+    }
     // A dedicated profile moves as a unit. A shared endpoint keeps its other owners.
-    const moved = [...browser.attached.values()].filter(owned => (browser.key !== undefined || owned === tab)
-      && owned.state.run_id !== newRunId);
-    for (const owned of moved) owned.state.run_id = newRunId;
-    for (const owned of moved) this.emit(owned, 'state');
+    const ownedTargets = [...browser.attached.values()].filter(owned => browser.key !== undefined || owned === tab);
+    const changed: Tab[] = [];
+    for (const owned of ownedTargets) {
+      let dirty = false;
+      if (owned.state.run_id !== newRunId) {
+        owned.state.run_id = newRunId;
+        dirty = true;
+      }
+      if (sandbox !== undefined && owned.sandbox !== sandbox) {
+        owned.sandbox = owned.state.sandbox = sandbox;
+        await this.syncInterception(owned);
+        dirty = true;
+      }
+      if (dirty) changed.push(owned);
+    }
+    for (const owned of changed) this.emit(owned, 'state');
     return structuredClone(tab.state);
   }
 
-  async ensureTab(options: { runId?: string; url?: string }): Promise<BrowserTabSnapshot> {
+  async ensureTab(options: { runId?: string; url?: string; sandbox?: SandboxMode }): Promise<BrowserTabSnapshot> {
     if (this.closing) throw new Error('Browser is closing.');
-    const browser = this.browserFor(options.runId);
+    const sandbox = options.sandbox ?? 'workspace-write';
+    const browser = this.browserFor(options.runId, sandbox);
     if (browser.closing) { await browser.closing; return this.ensureTab(options); }
     const key = options.runId ?? randomUUID();
     const pending = browser.creating.get(key);
@@ -560,8 +604,16 @@ export class BrowserSessionManager implements BrowserSessionController {
     const transferred = browser.transferredSessionId && this.tabs.get(browser.transferredSessionId);
     const existing = options.runId !== undefined && (transferred && transferred.state.run_id === options.runId
       ? transferred : [...this.tabs.values()].find(tab => tab.browser === browser && tab.state.run_id === options.runId));
-    if (existing) return structuredClone(existing.state);
-    const work = this.createTab(browser, options).finally(() => browser.creating.delete(key));
+    if (existing) {
+      if (options.sandbox !== undefined && existing.sandbox !== options.sandbox) {
+        existing.sandbox = existing.state.sandbox = options.sandbox;
+        if (options.sandbox !== 'danger-full-access') await browser.enableAutoAttach(existing.connection);
+        await this.syncInterception(existing);
+        this.emit(existing, 'state');
+      }
+      return structuredClone(existing.state);
+    }
+    const work = this.createTab(browser, { ...options, sandbox }).finally(() => browser.creating.delete(key));
     browser.creating.set(key, work);
     try { return await work; } catch (error) {
       if (browser.profile && !browser.attached.size && !browser.creating.size) await this.closeBrowser(browser);
@@ -569,8 +621,10 @@ export class BrowserSessionManager implements BrowserSessionController {
     }
   }
 
-  private async createTab(browser: BrowserInstance, { runId, url }: { runId?: string; url?: string }) {
+  private async createTab(browser: BrowserInstance, { runId, url, sandbox }: { runId?: string; url?: string; sandbox: SandboxMode }) {
     const connection = await browser.ready;
+    browser.sandbox = sandbox;
+    if (sandbox !== 'danger-full-access') await browser.enableAutoAttach(connection);
     const request = connection.send<{ targetId: string }>('Target.createTarget', {
       url: 'about:blank', newWindow: true, background: false, width: 1280, height: 800,
     });
@@ -578,7 +632,7 @@ export class BrowserSessionManager implements BrowserSessionController {
     let tab: Tab;
     try {
       const target = await request;
-      tab = await this.attachTab(browser, connection, target, runId);
+      tab = await this.attachTab(browser, connection, target, runId, sandbox);
       this.tabs.set(tab.state.session_id, tab);
     } finally { browser.requestedTargets.delete(request); }
     try {
@@ -594,7 +648,7 @@ export class BrowserSessionManager implements BrowserSessionController {
     }
   }
 
-  private guardedPage(browser: BrowserInstance, targetId: string) {
+  private attachedTab(browser: BrowserInstance, targetId: string) {
     return [...browser.attached.values()].find(tab => tab.state.target_id === targetId);
   }
 
@@ -606,20 +660,37 @@ export class BrowserSessionManager implements BrowserSessionController {
     await connection.send('Network.setBypassServiceWorker', { bypass: true }, sessionId);
   }
 
+  private async syncInterception(tab: Tab) {
+    if (tab.sandbox === 'danger-full-access') {
+      for (const pending of tab.pendingApprovals.values()) pending.abort.abort();
+      if (tab.interceptionEnabled) {
+        tab.interceptionEnabled = false;
+        await tab.connection.send('Fetch.disable', {}, tab.cdpId).catch(() => {});
+      }
+      return;
+    }
+    if (!tab.interceptionEnabled) {
+      tab.interceptionEnabled = true;
+      tab.fetchReady = this.enableInterception(tab.connection, tab.cdpId);
+      await tab.fetchReady;
+    }
+  }
+
   private guardPage(browser: BrowserInstance, connection: Connection, sessionId: string, info: TargetInfo,
-    runId: string | undefined, canGrantLoopback: boolean): Tab {
+    runId: string | undefined, sandbox: SandboxMode = browser.sandbox): Tab {
     const url = info.url || 'about:blank';
-    const initial = url === 'about:blank' ? undefined : evaluateBrowserNavigation(url);
+    const shouldIntercept = sandbox !== 'danger-full-access';
+    const initial = shouldIntercept && url !== 'about:blank' ? evaluateBrowserNavigation(url) : undefined;
     const handoff = initial?.action === 'sign_in_handoff';
-    const fetchReady = initial && !initial.allowed && !handoff ? Promise.reject(new Error(initial.reason))
-      : this.enableInterception(connection, sessionId);
+    const fetchReady = shouldIntercept ? this.enableInterception(connection, sessionId) : Promise.resolve();
     const tab: Tab = {
-      cdpId: sessionId, browser, connection, mainFrame: info.targetId, committedUrl: url, frameUrls: new Map(), listeners: new Set(),
-      fetchReady, managed: false, humanInteraction: false,
-      canGrantLoopback: canGrantLoopback && !info.openerId && url === 'about:blank',
+      cdpId: sessionId, browser, connection, sandbox, interceptionEnabled: shouldIntercept,
+      fetchReady, managed: false, humanInteraction: false, mainFrame: info.targetId, committedUrl: url,
+      grantedScopes: new Set(), pendingApprovals: new Map(), listeners: new Set(),
       navigationRevision: 0, controlRevision: 0, pendingReplacements: 0,
       lastFrameMs: -Infinity, lastCursorMs: -Infinity, cursorHoldUntil: 0,
-      state: { session_id: randomUUID(), target_id: info.targetId, run_id: runId, url, title: sanitizeBrowserLogText(info.title || ''),
+      state: { session_id: randomUUID(), target_id: info.targetId, run_id: runId, url,
+        title: sanitizeBrowserLogText(info.title || ''), sandbox,
         mode: handoff ? 'paused_handoff' : 'agent', ...(handoff ? { handoff_reason: initial.reason } : {}),
         updated_at: new Date().toISOString() },
     };
@@ -627,18 +698,19 @@ export class BrowserSessionManager implements BrowserSessionController {
     return tab;
   }
 
-  private async attachTab(browser: BrowserInstance, connection: Connection, info: TargetInfo, runId?: string, canGrantLoopback = true) {
+  private async attachTab(browser: BrowserInstance, connection: Connection, info: TargetInfo,
+    runId?: string, sandbox: SandboxMode = browser.sandbox) {
     const { targetId } = info;
     let tab: Tab | undefined;
     try {
-      tab = this.guardedPage(browser, targetId);
+      tab = this.attachedTab(browser, targetId);
       if (!tab) {
         const request = connection.send<{ sessionId: string }>('Target.attachToTarget', { targetId, flatten: true });
         browser.requestedAttachments.set(targetId, request);
         try {
           const { sessionId } = await request;
           // Chrome can report its automatic session before the explicit attach replies.
-          tab = this.guardedPage(browser, targetId) ?? this.guardPage(browser, connection, sessionId, info, runId, canGrantLoopback);
+          tab = this.attachedTab(browser, targetId) ?? this.guardPage(browser, connection, sessionId, info, runId, sandbox);
           if (sessionId !== tab.cdpId) {
             await tab.fetchReady;
             await connection.send('Target.detachFromTarget', { sessionId }).catch(() => {});
@@ -647,9 +719,12 @@ export class BrowserSessionManager implements BrowserSessionController {
       }
       tab.managed = true;
       tab.state.run_id = browser.key ?? runId;
-      tab.canGrantLoopback &&= canGrantLoopback;
       const sessionId = tab.cdpId;
       await tab.fetchReady;
+      if (tab.sandbox !== sandbox) {
+        tab.sandbox = tab.state.sandbox = sandbox;
+        await this.syncInterception(tab);
+      }
       await connection.send('Page.enable', {}, sessionId);
       await connection.send('Runtime.enable', {}, sessionId);
       await connection.send('Runtime.addBinding', { name: cursorBindingName }, sessionId);
@@ -674,9 +749,8 @@ export class BrowserSessionManager implements BrowserSessionController {
       const requested = await Promise.allSettled(browser.requestedTargets);
       if (requested.some(result => result.status === 'fulfilled' && result.value.targetId === info.targetId)) return;
     }
-    if (browser.closing || this.tabs.get(ownerId) !== owner
-      || this.guardedPage(browser, info.targetId)?.managed) return;
-    const tab = await this.attachTab(browser, owner.connection, info, owner.state.run_id, owner.canGrantLoopback);
+    if (browser.closing || this.tabs.get(ownerId) !== owner || this.attachedTab(browser, info.targetId)?.managed) return;
+    const tab = await this.attachTab(browser, owner.connection, info, owner.state.run_id, owner.sandbox);
     const ownerAttached = browser.attached.has(owner.cdpId);
     if (this.tabs.get(ownerId) !== owner || (ownerAttached && !canFollowPage(owner, info))) {
       this.tabs.set(tab.state.session_id, tab);
@@ -699,19 +773,13 @@ export class BrowserSessionManager implements BrowserSessionController {
     if (info.type !== 'page' || info.url !== 'about:blank') browser.startupBlanks.delete(info.targetId);
     else if (browser.profile && !browser.startupCleanup) browser.startupBlanks.add(info.targetId);
 
-    const tab = this.guardedPage(browser, info.targetId);
+    const tab = this.attachedTab(browser, info.targetId);
     if (tab && !created) {
       if (info.title !== undefined && tab.state.title !== info.title) {
         tab.state.title = sanitizeBrowserLogText(info.title);
         if (tab.managed) this.emit(tab, 'state');
       }
-      // A guarded page can navigate before a stream follows it and enables Page events.
       if (!tab.managed && info.url && info.url !== tab.committedUrl) {
-        if (info.url !== 'about:blank') {
-          const decision = this.check(tab, evaluateBrowserNavigation(info.url, { allowedOrigin: tab.allowedOrigin }), false);
-          if (!decision.allowed && decision.action !== 'sign_in_handoff') { void this.closeTab(tab); return; }
-          tab.canGrantLoopback = false;
-        }
         tab.committedUrl = tab.state.url = info.url;
       }
     }
@@ -757,15 +825,15 @@ export class BrowserSessionManager implements BrowserSessionController {
     const request = browser.requestedAttachments.get(info.targetId);
     if (request && !waitingForDebugger && (await request).sessionId === sessionId) return;
     const owner = this.pageOwner(browser, info, true);
-    let tab = this.guardedPage(browser, info.targetId);
+    let tab = this.attachedTab(browser, info.targetId);
     if (!tab && !browser.profile && !owner && !browser.discovered.has(info.targetId)) {
       // Leave unrelated pages on a shared CDP endpoint under their existing owner's control.
       const requested = await Promise.allSettled(browser.requestedTargets);
       if (!requested.some(r => r.status === 'fulfilled' && r.value.targetId === info.targetId)) return releaseUnmanaged();
-      tab = this.guardedPage(browser, info.targetId);
+      tab = this.attachedTab(browser, info.targetId);
     }
     tab ??= this.guardPage(browser, connection, sessionId, info, browser.key ?? owner?.state.run_id,
-      owner?.canGrantLoopback ?? browser.requestedTargets.size > 0);
+      owner?.sandbox ?? browser.sandbox);
     this.onTarget(browser, info, true);
     try {
       await tab.fetchReady;
@@ -793,6 +861,8 @@ export class BrowserSessionManager implements BrowserSessionController {
 
   private forget(tab: Tab) {
     clearCursorIdleTimer(tab);
+    for (const pending of tab.pendingApprovals.values()) pending.abort.abort();
+    tab.pendingApprovals.clear();
     tab.browser.attached.delete(tab.cdpId);
     if (tab.pendingReplacements === 0) this.unpublish(tab);
   }
@@ -823,9 +893,9 @@ export class BrowserSessionManager implements BrowserSessionController {
   async takeOver(id: string) { return this.setMode(this.tabs.get(id), 'human_takeover'); }
   async resumeAgent(id: string) {
     const tab = this.tabs.get(id);
-    if (tab) {
+    if (tab && tab.sandbox !== 'danger-full-access') {
       for (const url of [tab.state.url, tab.committedUrl]) {
-        const decision = evaluateBrowserNavigation(url);
+        const decision = evaluateBrowserNavigation(url, { grantedScopes: tab.grantedScopes });
         if (decision.action === 'sign_in_handoff') {
           return { ...this.setMode(tab, 'paused_handoff', decision.reason), ok: false, error: decision.reason };
         }
@@ -901,12 +971,56 @@ export class BrowserSessionManager implements BrowserSessionController {
     } catch (error) { return { ok: false, error: message(error) }; }
   }
 
-  private check(tab: Tab, decision: BrowserGuardrailDecision, human: boolean): BrowserGuardrailDecision {
-    if (decision.action === 'sign_in_handoff') {
-      if (human && hasHumanControl(tab)) return { allowed: true, action: 'allow' };
-      if (tab.state.mode === 'agent') this.setMode(tab, 'paused_handoff', decision.reason);
+  private confirmBrowserAccess(tab: Tab, req: {
+    grantKey: string;
+    toolName: 'browser_navigation' | 'browser_download';
+    reason: string;
+    target: string;
+  }): Promise<boolean> {
+    if (tab.sandbox === 'danger-full-access' || tab.grantedScopes.has(req.grantKey)) return Promise.resolve(true);
+    const existing = tab.pendingApprovals.get(req.grantKey);
+    if (existing) return existing.promise;
+    const runId = tab.state.run_id;
+    if (!runId && !this.options.requestApproval) {
+      if (tab.state.mode === 'agent') this.setMode(tab, 'paused_handoff', req.reason);
+      return Promise.resolve(false);
     }
-    return decision;
+    const abort = new AbortController();
+    const promise = (async () => {
+      try {
+        const outcome = this.options.requestApproval
+          ? await this.options.requestApproval({
+            runId: runId ?? '',
+            sessionId: tab.state.session_id,
+            toolName: req.toolName,
+            reason: req.reason,
+            target: req.target,
+            signal: abort.signal,
+          })
+          : await requestRunApproval({
+            dataDir: this.options.dataDir,
+            runId: runId!,
+            sessionId: tab.state.session_id,
+            toolName: req.toolName,
+            reason: req.reason,
+            command: req.target,
+            signal: abort.signal,
+          });
+        if (outcome === 'allowed-once' || tab.sandbox === 'danger-full-access') {
+          tab.grantedScopes.add(req.grantKey);
+          return true;
+        }
+        return false;
+      } catch {
+        return false;
+      } finally {
+        if (tab.pendingApprovals.get(req.grantKey)?.abort === abort) {
+          tab.pendingApprovals.delete(req.grantKey);
+        }
+      }
+    })();
+    tab.pendingApprovals.set(req.grantKey, { promise, abort });
+    return promise;
   }
 
   async navigate(id: string, payload: BrowserNavigatePayload, actor: BrowserActor = 'agent') {
@@ -916,6 +1030,9 @@ export class BrowserSessionManager implements BrowserSessionController {
     const send = tab.connection.send.bind(tab.connection);
     try {
       let url = payload.action === 'goto' ? payload.url ?? '' : tab.state.url;
+      if (payload.action === 'goto' && !url.trim()) {
+        return { ok: false, error: 'Navigation requires a URL.' };
+      }
       let entryId: number | undefined;
       if (payload.action === 'back' || payload.action === 'forward') {
         const controlRevision = tab.controlRevision;
@@ -928,14 +1045,31 @@ export class BrowserSessionManager implements BrowserSessionController {
         if (changed) return { ok: false, error: changed };
         if (controlRevision !== tab.controlRevision) return { ok: false, error: 'Browser control changed during navigation.' };
       }
-      // Only an explicit first address can grant a local port. Redirects never create a grant.
-      const origin = tab.canGrantLoopback && payload.action === 'goto' ? url : tab.allowedOrigin;
-      const decision: BrowserGuardrailDecision = url === 'about:blank' && payload.action !== 'goto'
-        ? { allowed: true, action: 'allow' } : this.check(tab, evaluateBrowserNavigation(url, { allowedOrigin: origin }), actor === 'human');
-      if (!decision.allowed) return { ok: false, decision, error: decision.reason, session: structuredClone(tab.state) };
-      if (actor === 'human') tab.humanInteraction = true;
-      tab.allowedOrigin = origin && isSameLoopbackPort(url, origin) ? origin : undefined;
-      tab.canGrantLoopback = false;
+      if (actor === 'human') {
+        tab.humanInteraction = true;
+        const grantKey = browserApprovalGrantKey(url);
+        if (grantKey) tab.grantedScopes.add(grantKey);
+      } else if (tab.sandbox !== 'danger-full-access' && !(url === 'about:blank' && payload.action !== 'goto')) {
+        const decision = evaluateBrowserNavigation(url, { grantedScopes: tab.grantedScopes });
+        if (decision.action === 'sign_in_handoff') {
+          this.setMode(tab, 'paused_handoff', decision.reason);
+          return { ok: false, decision, error: decision.reason, session: structuredClone(tab.state) };
+        }
+        if (!decision.allowed) {
+          const grantKey = browserApprovalGrantKey(url) ?? ('url:' + url.slice(0, 128));
+          const approved = await this.confirmBrowserAccess(tab, {
+            grantKey,
+            toolName: 'browser_navigation',
+            reason: decision.reason || 'Browser navigation requires confirmation.',
+            target: sanitizeBrowserLogText(url),
+          });
+          const changed = this.controlError(tab, actor);
+          if (changed) return { ok: false, error: changed };
+          if (!approved) {
+            return { ok: false, decision, error: decision.reason, session: structuredClone(tab.state) };
+          }
+        }
+      }
       const revision = ++tab.navigationRevision;
       if (entryId !== undefined) await send('Page.navigateToHistoryEntry', { entryId }, tab.cdpId);
       else if (payload.action === 'reload') await send('Page.reload', {}, tab.cdpId);
@@ -947,7 +1081,7 @@ export class BrowserSessionManager implements BrowserSessionController {
         tab.state.url = url;
         this.emit(tab, 'state');
       }
-      return { ok: true, decision, session: structuredClone(tab.state) };
+      return { ok: true, decision: { allowed: true, action: 'allow' } as BrowserGuardrailDecision, session: structuredClone(tab.state) };
     } catch (error) { return { ok: false, error: message(error) }; }
   }
 
@@ -960,47 +1094,71 @@ export class BrowserSessionManager implements BrowserSessionController {
     } catch (error) { return { ok: false, error: message(error) }; }
   }
 
-  private requestOrigin(tab: Tab, request: CdpEvents['Fetch.requestPaused']) {
-    const { frameId, resourceType, responseHeaders } = request;
-    const url = request.request.url;
-    const frameUrl = tab.frameUrls.get(frameId);
-    const localOrigin = tab.allowedOrigin ?? '';
-    const frameIsLocal = isSameLoopbackPort(frameUrl ?? '', localOrigin)
-      || (frameId === tab.mainFrame && (!frameUrl || frameUrl === 'about:blank'));
-    const externalInitiator = Object.entries(request.request.headers ?? {}).some(([key, value]) =>
-      /^(origin|referer)$/i.test(key) && !isSameLoopbackPort(value, localOrigin));
-    if (resourceType === 'Document' && !responseHeaders && !request.redirectedRequestId && frameId === tab.mainFrame
-      && tab.canGrantLoopback && !externalInitiator && isSameLoopbackPort(url, url)) return url;
-    return frameIsLocal && !externalInitiator ? tab.allowedOrigin : undefined;
-  }
-
   private async handleRequest(tab: Tab, request: CdpEvents['Fetch.requestPaused']) {
-    const { requestId, frameId, resourceType, responseHeaders } = request;
+    const { requestId, resourceType, responseHeaders } = request;
     const url = request.request.url;
-    const allowedOrigin = this.requestOrigin(tab, request);
+    const finishRequest = async (allow: boolean) => {
+      try {
+        await (allow
+          ? tab.connection.send('Fetch.continueRequest', { requestId }, tab.cdpId)
+          : tab.connection.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }, tab.cdpId));
+      } catch (error) {
+        if (tab.interceptionEnabled) throw error;
+      }
+    };
+    if (tab.sandbox === 'danger-full-access') return finishRequest(true);
     const controlRevision = tab.controlRevision;
     const human = tab.humanInteraction;
-    let resolved = await evaluateBrowserNavigationWithDns(url, { allowedOrigin, lookup: this.options.lookup });
+    const resolved = await evaluateBrowserNavigationWithDns(url, {
+      grantedScopes: tab.grantedScopes,
+      resourceType,
+      lookup: this.options.lookup,
+    });
     if (!tab.browser.attached.has(tab.cdpId) || tab.browser.closing) return;
-    const origin = this.requestOrigin(tab, request);
-    if (resolved.allowed && origin !== allowedOrigin) resolved = evaluateBrowserNavigation(url, { allowedOrigin: origin });
-    const decision = this.check(tab, resolved, human && controlRevision === tab.controlRevision);
+    if ((tab.sandbox as SandboxMode) === 'danger-full-access') return finishRequest(true);
+
     const disposition = responseHeaders?.find(header => header.name.toLowerCase() === 'content-disposition')?.value ?? '';
-    const filenames = [...disposition.matchAll(/(?:^|;)\s*filename\*?\s*=\s*(?:"([^"]*)"|([^;]*))/gi)];
+    const filenames = [...disposition.matchAll(/(?:^|;)\s*filename\*?\s*=\s*(?:"([^"]*)"|([^;]*))/gi)]
+      .map(match => (match[1] ?? match[2]).trim());
     const contentType = responseHeaders?.find(header => header.name.toLowerCase() === 'content-type')?.value;
     const isDownload = /^attachment\b/i.test(disposition) || /^application\/octet-stream\b/i.test(contentType ?? '');
-    const blockedDownload = filenames.some(match => isBlockedBrowserDownload(match[1] ?? match[2]))
-      || (isDownload && isBlockedBrowserDownload(url));
-    if (resourceType === 'Document' && decision.allowed && !responseHeaders) {
-      tab.frameUrls.set(frameId, url);
-      if (frameId === tab.mainFrame) {
-        tab.canGrantLoopback = false;
-        tab.allowedOrigin = origin && isSameLoopbackPort(url, origin) ? origin : undefined;
+    const dangerousName = filenames.find(name => isBlockedBrowserDownload(name));
+    const blockedDownload = Boolean(dangerousName) || (isDownload && isBlockedBrowserDownload(url));
+    const downloadTarget = dangerousName || url;
+    const downloadGrantKey = 'download:' + downloadTarget.toLowerCase();
+
+    if (resolved.action === 'sign_in_handoff') {
+      if (human && controlRevision === tab.controlRevision && hasHumanControl(tab)) {
+        return finishRequest(true);
       }
+      if (tab.state.mode === 'agent') this.setMode(tab, 'paused_handoff', resolved.reason);
+      return finishRequest(false);
     }
-    return decision.allowed && !blockedDownload
-      ? tab.connection.send('Fetch.continueRequest', { requestId }, tab.cdpId)
-      : tab.connection.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }, tab.cdpId);
+
+    if (!resolved.allowed) {
+      const grantKey = browserApprovalGrantKey(url) ?? ('url:' + url.slice(0, 128));
+      const approved = await this.confirmBrowserAccess(tab, {
+        grantKey,
+        toolName: 'browser_navigation',
+        reason: resolved.reason || 'Browser navigation requires confirmation.',
+        target: sanitizeBrowserLogText(url),
+      });
+      if (!tab.browser.attached.has(tab.cdpId) || tab.browser.closing) return;
+      return finishRequest(approved);
+    }
+
+    if (blockedDownload && !tab.grantedScopes.has(downloadGrantKey)) {
+      const approved = await this.confirmBrowserAccess(tab, {
+        grantKey: downloadGrantKey,
+        toolName: 'browser_download',
+        reason: 'Potentially dangerous file download requires confirmation.',
+        target: sanitizeBrowserLogText(downloadTarget),
+      });
+      if (!tab.browser.attached.has(tab.cdpId) || tab.browser.closing) return;
+      return finishRequest(approved);
+    }
+
+    return finishRequest(true);
   }
 
   private onEvent(browser: BrowserInstance, event: CdpEvent, connection: Connection) {
@@ -1010,20 +1168,12 @@ export class BrowserSessionManager implements BrowserSessionController {
     }
     if (event.method === 'Target.targetDestroyed') {
       browser.startupBlanks.delete(event.params.targetId);
-      const tab = this.guardedPage(browser, event.params.targetId);
+      const tab = this.attachedTab(browser, event.params.targetId);
       if (tab) this.forget(tab);
       return;
     }
     if (event.method === 'Target.targetCreated' || event.method === 'Target.targetInfoChanged') {
       this.onTarget(browser, event.params.targetInfo, event.method === 'Target.targetCreated');
-      return;
-    }
-    if (event.method === 'Browser.downloadWillBegin') {
-      const { frameId, guid, suggestedFilename, url } = event.params;
-      const tab = [...browser.attached.values()].find(tab => tab.mainFrame === frameId || tab.frameUrls.has(frameId));
-      if (tab && (isBlockedBrowserDownload(suggestedFilename) || isBlockedBrowserDownload(url))) {
-        void tab.connection.send('Browser.cancelDownload', { guid }).catch(() => {});
-      }
       return;
     }
     if (event.method === 'Target.detachedFromTarget') {
@@ -1042,11 +1192,9 @@ export class BrowserSessionManager implements BrowserSessionController {
         break;
       case 'Page.frameNavigated': {
         const { id, parentId, url } = event.params.frame;
-        if (!parentId || url !== 'about:blank') tab.frameUrls.set(id, url);
         if (!parentId) {
           ++tab.navigationRevision;
-          if (url !== 'about:blank') tab.canGrantLoopback = false;
-          else tab.state.loading = false;
+          if (url === 'about:blank') tab.state.loading = false;
           if (tab.committedUrl !== url) {
             tab.state.latest_frame = undefined;
             delete tab.state.cursor;
@@ -1056,17 +1204,11 @@ export class BrowserSessionManager implements BrowserSessionController {
           tab.committedUrl = url;
           tab.mainFrame = id;
           tab.state.url = url;
-          if (!isSameLoopbackPort(url, tab.allowedOrigin ?? '')) tab.allowedOrigin = undefined;
           this.emit(tab, 'state');
         }
         break;
       }
-      case 'Page.frameAttached':
-        tab.frameUrls.set(event.params.frameId, tab.frameUrls.get(event.params.parentFrameId) ?? '');
-        break;
-      case 'Page.frameDetached': tab.frameUrls.delete(event.params.frameId); break;
       case 'Page.navigatedWithinDocument':
-        tab.frameUrls.set(event.params.frameId, event.params.url);
         if (event.params.frameId === tab.mainFrame) {
           ++tab.navigationRevision;
           tab.committedUrl = event.params.url;

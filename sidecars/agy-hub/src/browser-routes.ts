@@ -4,6 +4,7 @@ import { BrowserSessionOwnershipError } from '../../../dist/core/browser-types.j
 import type {
   BrowserSessionController, BrowserInputPayload, BrowserNavigatePayload,
 } from '../../../dist/core/browser-types.js';
+import type { SandboxMode } from '../../../dist/core/types.js';
 
 const MAX_BRIDGE_BODY_BYTES = 64 * 1024;
 const MAX_STREAM_BUFFER_BYTES = 4 * 1024 * 1024;
@@ -121,11 +122,20 @@ export async function handleBrowserRoute(
       const sessionId = typeof body.session_id === 'string' && body.session_id.trim();
       const expectedRunId = body.expected_run_id;
       if (expectedRunId !== undefined && typeof expectedRunId !== 'string') return fail(400, 'invalid_expected_run_id');
+      let sandbox: SandboxMode | undefined;
+      if (body.sandbox !== undefined) {
+        if (body.sandbox !== 'read-only' && body.sandbox !== 'workspace-write' && body.sandbox !== 'danger-full-access') {
+          return fail(400, 'invalid_sandbox');
+        }
+        sandbox = body.sandbox;
+      }
       let transferredSession: Record<string, unknown> | undefined;
       let transferredUrl: string | undefined;
       if (sessionId && controller.transferSessionOwnership) {
         try {
-          const result: unknown = await controller.transferSessionOwnership(sessionId, runId, expectedRunId);
+          const result: unknown = sandbox !== undefined
+            ? await controller.transferSessionOwnership(sessionId, runId, expectedRunId, sandbox)
+            : await controller.transferSessionOwnership(sessionId, runId, expectedRunId);
           if (isObject(result) && result.ok !== false) {
             if (isObject(result.session)) {
               transferredSession = result.session;
@@ -140,14 +150,14 @@ export async function handleBrowserRoute(
           // A closed session can be replaced with a fresh tab.
         }
       }
-      const browserUrl = transferredUrl || await controller.getBrowserUrl(runId);
+      const browserUrl = transferredUrl || await (sandbox !== undefined ? controller.getBrowserUrl(runId, sandbox) : controller.getBrowserUrl(runId));
       if (!browserUrl) return fail(503, 'browser_unavailable');
       const releaseInterrupted = async () => {
         await controller.closeRunSessions(runId);
         if (!res?.destroyed) return fail(503, 'browser_unavailable');
       };
       if (shutdown?.aborted || res?.destroyed) return await releaseInterrupted();
-      const session = transferredSession ?? await controller.ensureTab({ runId });
+      const session = transferredSession ?? await controller.ensureTab(sandbox !== undefined ? { runId, sandbox } : { runId });
       if (shutdown?.aborted || res?.destroyed) return await releaseInterrupted();
       return json(200, { ok: true, browser_url: browserUrl, session });
     }

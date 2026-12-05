@@ -1,4 +1,5 @@
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, watch, type FSWatcher } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { atomicWriteText, readJsonSafe, withFileLock } from './fs-atomic.js';
 import { assertSafeRunId } from './paths.js';
@@ -109,4 +110,85 @@ export function readApprovalDecision(path: string): ApprovalOutcome | undefined 
 export function cleanupRunApprovals(dataDir: string, runId: string): void {
   const dir = approvalDirForRun(dataDir, runId);
   rmSync(dir, { recursive: true, force: true });
+}
+
+export interface RunApprovalRequest {
+  dataDir: string;
+  runId: string;
+  sessionId: string;
+  toolName: string;
+  reason?: string;
+  command?: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export async function requestRunApproval(req: RunApprovalRequest): Promise<ApprovalOutcome> {
+  if (req.signal?.aborted) return 'cancelled';
+  let requestFile: string | undefined;
+  let decisionFile: string | undefined;
+  try {
+    const dir = approvalDirForRun(req.dataDir, req.runId);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const id = assertApprovalId(randomUUID());
+    const now = Date.now();
+    const expires = now + (req.timeoutMs ?? approvalTimeoutMs(process.env));
+    const pending: PendingApproval = {
+      id,
+      run_id: req.runId,
+      session_id: req.sessionId,
+      tool_name: req.toolName,
+      reason: req.reason,
+      command: req.command,
+      created_at: new Date(now).toISOString(),
+      expires_at: new Date(expires).toISOString(),
+    };
+    requestFile = join(dir, id + '.request.json');
+    decisionFile = join(dir, id + '.decision.json');
+    atomicWriteText(requestFile, JSON.stringify(pending) + '\n', 0o600);
+    return await new Promise<ApprovalOutcome>(resolve => {
+      let settled = false;
+      let watcher: FSWatcher | undefined;
+      let poll: NodeJS.Timeout | undefined;
+      let timer: NodeJS.Timeout | undefined;
+      const cancel = () => finish('cancelled');
+      function finish(outcome: ApprovalOutcome) {
+        if (settled) return;
+        settled = true;
+        watcher?.close();
+        clearInterval(poll);
+        clearTimeout(timer);
+        req.signal?.removeEventListener('abort', cancel);
+        resolve(outcome);
+      }
+      const check = () => {
+        try {
+          if (req.signal?.aborted) return cancel();
+          if (Date.now() >= expires) return finish('rejected');
+          const outcome = readApprovalDecision(decisionFile!);
+          if (outcome) finish(outcome);
+        } catch {
+          finish('unavailable');
+        }
+      };
+      try {
+        watcher = watch(dir, (_event, file) => {
+          if (!file || file === id + '.decision.json') check();
+        });
+        watcher.on('error', () => finish('unavailable'));
+        poll = setInterval(check, 250).unref();
+        timer = setTimeout(() => finish('rejected'), Math.max(0, expires - Date.now())).unref();
+        req.signal?.addEventListener('abort', cancel, { once: true });
+        check();
+      } catch {
+        finish('unavailable');
+      }
+    });
+  } catch {
+    return 'unavailable';
+  } finally {
+    for (const file of [requestFile, decisionFile]) {
+      if (file) try { rmSync(file, { force: true }); } catch { /* Cleanup is best-effort. */ }
+    }
+  }
 }

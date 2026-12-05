@@ -50,25 +50,70 @@ export function isPrivateIpAddress(ip: string): boolean {
   return host === '[::]' || host === '[::1]' || /^\[(?:f[cd][\da-f]{2}|fe[89ab][\da-f]):/.test(host);
 }
 
-function blockedAddress(): BrowserGuardrailDecision {
-  return { allowed: false, action: 'blocked_ssrf', reason: 'This local or private network destination is outside the authorized origin.' };
+export function browserApprovalGrantKey(rawUrl: string): string | null {
+  const url = parseUrl(rawUrl);
+  if (!url) return rawUrl.trim() ? 'url:' + rawUrl.trim().slice(0, 128) : null;
+  if (url.protocol === 'blob:') {
+    if (/^https?:\/\//i.test(url.pathname)) return browserApprovalGrantKey(url.pathname);
+    return 'blob:document';
+  }
+  if (url.protocol === 'file:') {
+    const idx = url.pathname.lastIndexOf('/');
+    const dir = idx >= 0 ? url.pathname.slice(0, idx + 1) : '/';
+    return 'file:' + dir.toLowerCase();
+  }
+  if (/^https?:$/.test(url.protocol) && isLoopback(hostname(url))) {
+    const port = url.port || (url.protocol === 'https:' ? '443' : '80');
+    return 'loopback:' + url.protocol + port;
+  }
+  if (/^https?:$/.test(url.protocol)) {
+    return 'origin:' + url.origin.toLowerCase();
+  }
+  if (url.protocol === 'data:') return 'data:document';
+  return 'url:' + rawUrl.slice(0, 128);
 }
 
-export function evaluateBrowserNavigation(rawUrl: string, options: { allowedOrigin?: string } = {}): BrowserGuardrailDecision {
+export function evaluateBrowserNavigation(rawUrl: string, options: {
+  grantedScopes?: ReadonlySet<string>;
+  resourceType?: string;
+} = {}): BrowserGuardrailDecision {
+  if (rawUrl === 'about:blank') return { allowed: true, action: 'allow' };
   const url = parseUrl(rawUrl);
-  if (!url || !/^https?:$/.test(url.protocol)) {
-    return { allowed: false, action: 'blocked_ssrf', reason: 'Navigation requires an HTTP or HTTPS URL.' };
+  if (!url) {
+    return { allowed: false, action: 'blocked_ssrf', reason: 'Invalid navigation URL requires confirmation.' };
+  }
+  if (options.resourceType && options.resourceType !== 'Document' && (url.protocol === 'data:' || url.protocol === 'blob:')) {
+    return { allowed: true, action: 'allow' };
+  }
+  if (url.protocol === 'blob:') {
+    if (/^https?:\/\//i.test(url.pathname)) return evaluateBrowserNavigation(url.pathname, options);
+    if (options.resourceType && options.resourceType !== 'Document') return { allowed: true, action: 'allow' };
+    const grantKey = browserApprovalGrantKey(rawUrl);
+    if (grantKey && options.grantedScopes?.has(grantKey)) return { allowed: true, action: 'allow' };
+    return { allowed: false, action: 'blocked_ssrf', reason: 'Blob document navigation requires confirmation.' };
+  }
+  const grantKey = browserApprovalGrantKey(rawUrl);
+  if (grantKey && options.grantedScopes?.has(grantKey)) {
+    return { allowed: true, action: 'allow' };
+  }
+  if (url.protocol === 'file:') {
+    return { allowed: false, action: 'blocked_ssrf', reason: 'Local file access (file://) requires confirmation.' };
+  }
+  if (!/^https?:$/.test(url.protocol)) {
+    return { allowed: false, action: 'blocked_ssrf', reason: 'Non-HTTP navigation requires confirmation.' };
   }
   const host = hostname(url);
   if (signInHosts.has(host) || within(host, 'okta.com') || within(host, 'auth0.com')) {
     return { allowed: false, action: 'sign_in_handoff', reason: 'Sign-in requires human control.' };
   }
   if (paymentHosts.has(host) || within(host, 'paypal.com')) {
-    return { allowed: false, action: 'payment_blocked', reason: 'Payment navigation is blocked.' };
+    return { allowed: false, action: 'payment_blocked', reason: 'Payment page access requires confirmation.' };
   }
-  if (host === 'metadata.google.internal' || host.endsWith('.localhost')
-    || (isLoopback(host) ? !isSameLoopbackPort(rawUrl, options.allowedOrigin ?? '') : isPrivateIpAddress(host))) {
-    return blockedAddress();
+  if (isLoopback(host) || host.endsWith('.localhost')) {
+    return { allowed: false, action: 'blocked_ssrf', reason: 'Localhost / loopback access requires confirmation.' };
+  }
+  if (host === 'metadata.google.internal' || isPrivateIpAddress(host)) {
+    return { allowed: false, action: 'blocked_ssrf', reason: 'Private or internal network access requires confirmation.' };
   }
   return { allowed: true, action: 'allow' };
 }
@@ -76,23 +121,30 @@ export function evaluateBrowserNavigation(rawUrl: string, options: { allowedOrig
 export type BrowserDnsLookup = (host: string, options: { all: true }) => Promise<LookupAddress[]>;
 
 export async function evaluateBrowserNavigationWithDns(rawUrl: string, options: {
-  allowedOrigin?: string; lookup?: BrowserDnsLookup;
+  grantedScopes?: ReadonlySet<string>;
+  resourceType?: string;
+  lookup?: BrowserDnsLookup;
 } = {}): Promise<BrowserGuardrailDecision> {
   const decision = evaluateBrowserNavigation(rawUrl, options);
   if (!decision.allowed && decision.action !== 'sign_in_handoff') return decision;
-  const host = hostname(new URL(rawUrl));
+  const url = parseUrl(rawUrl);
+  if (!url || !/^https?:$/.test(url.protocol)) return decision;
+  const grantKey = browserApprovalGrantKey(rawUrl);
+  if (grantKey && options.grantedScopes?.has(grantKey)) return decision;
+  const host = hostname(url);
   if (isIP(host.replace(/^\[|\]$/g, ''))) return decision;
   try {
     const lookup: BrowserDnsLookup = options.lookup ?? dns.lookup;
     const addresses = await lookup(host, { all: true });
-    const local = isSameLoopbackPort(rawUrl, options.allowedOrigin ?? '');
     for (const { address } of addresses) {
-      if (isPrivateIpAddress(address) && !(local && isLoopback(canonicalIp(address)))) return blockedAddress();
+      if (isPrivateIpAddress(address)) {
+        return { allowed: false, action: 'blocked_ssrf', reason: 'Private or internal network address requires confirmation.' };
+      }
     }
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code !== 'ENOTFOUND' && code !== 'EAI_AGAIN') {
-      return { allowed: false, action: 'blocked_ssrf', reason: 'The destination address could not be verified.' };
+      return { allowed: false, action: 'blocked_ssrf', reason: 'Destination address could not be verified and requires confirmation.' };
     }
   }
   return decision;

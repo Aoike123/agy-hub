@@ -2345,16 +2345,19 @@ function renderPendingApprovalCard(ap: PendingApproval, state: AppState, t: Tran
   const deciding = Boolean(state.approvalsDecidingIds?.has(ap.id));
   const remSec = Math.max(0, Math.ceil((Date.parse(ap.expires_at) - Date.now()) / 1000));
   const ttlText = remSec > 0 ? t('approvalTimeLeft', remSec) : t('approvalExpired');
+  const isBrowser = ap.tool_name === 'browser_navigation' || ap.tool_name === 'browser_download';
+  const titleText = t(isBrowser ? 'browserApprovalPendingTitle' : 'approvalPendingTitle');
+  const allowText = t(isBrowser ? 'browserApprovalAllowOnce' : 'approvalAllowOnce');
   const html = [
     `<div class="approval-card" data-testid="approval-card-${esc(ap.id)}" data-approval-id="${esc(ap.id)}">`,
     '  <div class="approval-card-head">',
-    `    <span class="approval-card-title">${SHIELD_SVG}<span>${esc(t('approvalPendingTitle'))}</span><code class="mono">${esc(ap.tool_name)}</code></span>`,
+    `    <span class="approval-card-title">${SHIELD_SVG}<span>${esc(titleText)}</span><code class="mono">${esc(ap.tool_name)}</code></span>`,
     `    <span class="approval-card-ttl num" data-approval-expires="${esc(ap.expires_at)}">${esc(ttlText)}</span>`,
     '  </div>',
     ap.reason ? `  <div class="approval-card-reason">${esc(ap.reason)}</div>` : '',
     ap.command ? `  <pre class="approval-card-cmd mono">${esc(ap.command)}</pre>` : '',
     '  <div class="approval-card-acts">',
-    `    <button type="button" class="btn-xs btn-primary" data-action="decide-approval" data-decision="allowed-once" data-run-id="${esc(ap.run_id)}" data-approval-id="${esc(ap.id)}" data-testid="approval-allow-${esc(ap.id)}"${deciding ? ' disabled' : ''}>${esc(t('approvalAllowOnce'))}</button>`,
+    `    <button type="button" class="btn-xs btn-primary" data-action="decide-approval" data-decision="allowed-once" data-run-id="${esc(ap.run_id)}" data-approval-id="${esc(ap.id)}" data-testid="approval-allow-${esc(ap.id)}"${deciding ? ' disabled' : ''}>${esc(allowText)}</button>`,
     `    <button type="button" class="quiet-btn danger-text" data-action="decide-approval" data-decision="rejected" data-run-id="${esc(ap.run_id)}" data-approval-id="${esc(ap.id)}" data-testid="approval-reject-${esc(ap.id)}"${deciding ? ' disabled' : ''}>${esc(t('approvalReject'))}</button>`,
     '  </div>',
     '</div>',
