@@ -95,10 +95,12 @@ export function writeSecretsMap(dataDir: string, secrets: Record<string, string>
   setOwnerOnlyPermissions(filePath);
 }
 
-export function redactSecrets(text: string, dataDir?: string, extraSecrets: string[] = []): string {
-  let out = String(text ?? '');
-  if (!out) return out;
-  const secrets = new Set<string>(extraSecrets.filter((s) => typeof s === 'string' && s.trim()));
+export function collectRedactionSecrets(dataDir?: string, extraSecrets: string[] = []): string[] {
+  const secrets = new Set<string>();
+  for (const value of extraSecrets) {
+    const trimmed = typeof value === 'string' ? value.trim() : '';
+    if (trimmed) secrets.add(trimmed);
+  }
   if (dataDir) {
     for (const val of Object.values(readSecretsMap(dataDir))) {
       if (val.length >= 6) secrets.add(val);
@@ -107,12 +109,23 @@ export function redactSecrets(text: string, dataDir?: string, extraSecrets: stri
       for (const [, value] of sensitiveHeaders(gateway.extra_headers)) secrets.add(value);
     }
   }
-  for (const secret of [...secrets].sort((a, b) => b.length - a.length)) {
-    if (out.includes(secret)) {
+  return [...secrets].sort((a, b) => b.length - a.length);
+}
+
+export function redactWithSecrets(text: string, sortedSecrets: string[]): string {
+  let out = String(text ?? '');
+  if (!out) return out;
+  for (const secret of sortedSecrets) {
+    if (secret && out.includes(secret)) {
       out = out.split(secret).join(maskSecretValue(secret));
     }
   }
   return out;
+}
+
+export function redactSecrets(text: string, dataDir?: string, extraSecrets: string[] = []): string {
+  const value = String(text ?? '');
+  return value && redactWithSecrets(value, collectRedactionSecrets(dataDir, extraSecrets));
 }
 
 function normalizeGatewayProfile(raw: unknown): GatewayProfile {

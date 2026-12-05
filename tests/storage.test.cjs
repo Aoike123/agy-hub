@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const { spawn, spawnSync } = require('node:child_process');
-const { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } = require('node:fs');
+const { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } = require('node:fs');
+const { syncBuiltinESMExports } = require('node:module');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { once } = require('node:events');
@@ -10,6 +11,13 @@ function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'agy-storage-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
+}
+
+function spyOnFs(t, name) {
+  const spy = t.mock.method(require('node:fs'), name);
+  syncBuiltinESMExports();
+  t.after(() => { spy.mock.restore(); syncBuiltinESMExports(); });
+  return spy.mock;
 }
 
 test('sensitive gateway headers are masked in doctor and round-trip through a masked edit', async t => {
@@ -115,6 +123,34 @@ function writeRuntimeFixture(runtimeDir, version) {
   writeFileSync(join(pkg, 'package.json'), JSON.stringify({ version, bin: 'cli.cjs' }));
   writeFileSync(join(pkg, 'cli.cjs'), '');
 }
+
+test('overlapping runtime checks share each execution and prefer an in-flight refresh', async t => {
+  const { checkAllRuntimesStatus } = await import('../dist/core/runtime-updater.js');
+  const dir = fixture(t);
+  const options = { dataDir: dir, pluginRoot: dir, env: { npm_config_registry: 'https://registry.invalid' } };
+  const fetches = t.mock.method(globalThis, 'fetch', async () => Response.json({ latest: '1.0.0' }));
+  const check = force => checkAllRuntimesStatus({ ...options, force });
+  const [ordinary, alsoOrdinary, forced, alsoForced, follower] = await Promise.all([
+    check(false), check(false), check(true), check(true), check(false),
+  ]);
+  assert.ok(ordinary === alsoOrdinary && forced === alsoForced && forced === follower);
+  assert.notEqual(ordinary, forced);
+  const urls = fetches.mock.calls.map(call => call.arguments[0]);
+  assert.ok(urls.length > 0);
+  for (const url of new Set(urls)) assert.equal(urls.filter(value => value === url).length, 2);
+});
+
+test('overlapping doctor checks share the report even during a forced refresh of a warm cache', async t => {
+  const { runDoctor } = await import('../dist/core/doctor.js');
+  const dir = fixture(t);
+  const options = { dataDir: dir, pluginRoot: dir, skipAuthProbe: true };
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ latest: '1.0.0' }));
+  const [first, duplicate] = await Promise.all([runDoctor(options), runDoctor({ ...options, env: process.env })]);
+  assert.ok(first === duplicate);
+  const forced = { ...options, forceRefresh: true };
+  const [fresh, alsoFresh, follower] = await Promise.all([runDoctor(forced), runDoctor(forced), runDoctor(options)]);
+  assert.ok(fresh === alsoFresh && fresh === follower && fresh !== first);
+});
 
 test('concurrent runtime installs preserve the newer published version when the older one finishes last', async t => {
   const { installOrUpgradeBackend, readManagedPackageVersion } = await import('../dist/core/runtimes.js');
@@ -283,6 +319,39 @@ test('history keeps append order for same-second turns and sorts mixed timestamp
   assert.deepEqual(computeStats(runs).recent_runs.map(turn => turn.run_id), ids.slice().reverse());
 });
 
+test('history reads appended bytes, preserves split UTF-8 and resets after truncation', async t => {
+  const { readHistorySnapshot } = await import('../dist/core/history.js');
+  const dir = fixture(t);
+  const path = join(dir, 'history.jsonl');
+  const start = JSON.stringify({ run_id: 'first', event: 'run.started', padding: 'x'.repeat(4 * 1024 * 1024) }) + '\n';
+  writeFileSync(path, start);
+  const reads = spyOnFs(t, 'readSync');
+  const original = readHistorySnapshot(dir);
+  assert.equal(original.runs[0].status, 'running');
+  assert.ok(reads.callCount() >= 2 && reads.calls.every(c => c.arguments[3] <= 4 * 1024 * 1024));
+  const count = reads.callCount();
+  readHistorySnapshot(dir).runs.pop();
+  assert.equal(reads.callCount(), count);
+
+  const second = Buffer.from(JSON.stringify({ run_id: 'second', summary: '報告' }) + '\n');
+  const split = second.indexOf(Buffer.from('報')) + 1;
+  appendFileSync(path, second.subarray(0, split));
+  assert.deepEqual(readHistorySnapshot(dir).runs.map(r => r.run_id), ['first']);
+  assert.equal(reads.calls.at(-1).arguments[4], Buffer.byteLength(start));
+  const finish = JSON.stringify({ run_id: 'first', event: 'run.finished', summary: 'done' });
+  appendFileSync(path, Buffer.concat([second.subarray(split), Buffer.from(finish)]));
+  const updated = readHistorySnapshot(dir);
+  assert.equal(reads.calls.at(-1).arguments[4], Buffer.byteLength(start) + split);
+  assert.deepEqual(updated.runs.map(r => [r.run_id, r.summary]), [['first', 'done'], ['second', '報告']]);
+  assert.equal(original.runs[0].status, 'running');
+  appendFileSync(path, '\n');
+  assert.deepEqual(readHistorySnapshot(dir).runs, updated.runs);
+
+  writeFileSync(path, '{"run_id":"replacement"}\n');
+  assert.deepEqual(readHistorySnapshot(dir).runs.map(r => r.run_id), ['replacement']);
+  assert.equal(reads.calls.at(-1).arguments[4], 0);
+});
+
 test('media distinguishes upload and display formats, checks byte limits and resolves cited files', async t => {
   const { readAllowedImageAsDataUrl, saveUploadedImage, MAX_UPLOAD_IMAGE_BYTES, validateAttachmentImagePaths,
     extractLocalMarkdownImagePaths } = await import('../dist/core/media.js');
@@ -390,8 +459,270 @@ test('image references round-trip through prompt and tool history alongside lega
   assert.ok(events.slice(2).every(ev => !Object.hasOwn(ev, 'images')));
 });
 
+test('stream updates store linear deltas and poll from the requested sequence', async t => {
+  const { RunStreamRecorder, getRunDetail, readRunEvents } = await import('../dist/core/history.js');
+  const dir = fixture(t);
+  const recorder = new RunStreamRecorder({ dataDir: dir, runId: 'stream' });
+  t.after(() => recorder.close());
+  recorder.start({ prompt: 'stream', cd: dir });
+  const update = (title, text) => recorder.emitEvent({ kind: 'step', title, text, raw_type: 'item.updated' });
+  const chunk = '字'.repeat(256);
+  update('Reasoning', chunk);
+  const firstPoll = getRunDetail(dir, recorder.runId);
+  const child = recorder.emitEvent({ kind: 'step', title: 'Reasoning', text: 'child', agent_id: 'sub', raw_type: 'item.updated' });
+  for (let i = 2; i <= 64; i++) update('Reasoning', chunk.repeat(i));
+  const seq = recorder.seq;
+  const duplicate = update('Reasoning', chunk.repeat(64));
+  assert.equal(duplicate.seq, seq);
+  assert.equal(duplicate.text, chunk.repeat(64));
+  const poll = getRunDetail(dir, recorder.runId, firstPoll.next_seq);
+  assert.deepEqual(poll.events.map(e => [e.seq, e.raw_type, e.text]), [
+    [child.seq, 'item.updated', 'child'], [seq, 'item.delta', chunk.repeat(63)],
+  ]);
+  const full = getRunDetail(dir, recorder.runId, 0).events.filter(e => !e.agent_id && e.title === 'Reasoning');
+  assert.deepEqual(full.map(e => [e.raw_type, e.text]), [['item.updated', chunk.repeat(64)]]);
+  const lastChunk = getRunDetail(dir, recorder.runId, seq - 1);
+  assert.deepEqual(lastChunk.events.map(e => [e.raw_type, e.text]), [['item.delta', chunk]]);
+  assert.ok(Buffer.byteLength(JSON.stringify(lastChunk)) < 4 * Buffer.byteLength(chunk));
+  const withBlocks = getRunDetail(dir, recorder.runId, seq - 1, { lite: false });
+  assert.equal(withBlocks.worked_blocks.at(-1).events.at(-1).text, chunk.repeat(64));
+  assert.equal(firstPoll.events.at(-1).text, chunk);
+  assert.equal(firstPoll.worked_blocks.at(-1).events.at(-1).text, chunk);
+
+  const reset = update('Reasoning', 'new plan');
+  assert.deepEqual(getRunDetail(dir, recorder.runId, firstPoll.next_seq).events.at(-1), reset);
+  update('Drafting response', 'draft');
+  const reasoning = recorder.emitEvent({ kind: 'reasoning', raw_type: 'thinking' });
+  const draft = update('Drafting response', 'draft answer');
+  assert.deepEqual([draft.raw_type, draft.text], ['item.updated', 'draft answer']);
+  const folded = getRunDetail(dir, recorder.runId, poll.next_seq);
+  assert.deepEqual(folded.events.map(e => [e.seq, e.text]), [[reasoning.seq, 'new plan'], [draft.seq, 'draft answer']]);
+  recorder.emitEvent({ kind: 'message', text: 'final answer', raw_type: 'final' });
+  assert.deepEqual(readRunEvents(dir, recorder.runId).map(e => e.text), ['stream', 'child', 'new plan', 'final answer']);
+
+  const log = readFileSync(recorder.eventsPath, 'utf8');
+  assert.ok(Buffer.byteLength(log) < 64 * Buffer.byteLength(chunk) + 32 * 1024);
+  const records = log.trimEnd().split('\n').map(line => JSON.parse(line)).filter(e => e.seq);
+  assert.deepEqual(records.map(e => e.seq), Array.from({ length: recorder.seq }, (_, i) => i + 1));
+  assert.equal(reset.seq, seq + 1);
+  const onDisk = n => records.find(e => e.seq === n);
+  assert.equal(onDisk(firstPoll.next_seq).raw_type, 'item.updated');
+  assert.deepEqual([onDisk(child.seq + 1).raw_type, onDisk(child.seq + 1).text], ['item.delta', chunk]);
+  assert.deepEqual([onDisk(reset.seq).raw_type, onDisk(reset.seq).text], ['item.updated', 'new plan']);
+  assert.deepEqual([onDisk(draft.seq).raw_type, onDisk(draft.seq).text], ['item.delta', ' answer']);
+});
+
+test('warnings preserve both stream slots and finalized reasoning preserves the draft cursor', async t => {
+  const { RunStreamRecorder, getRunDetail, readRunEvents } = await import('../dist/core/history.js');
+  const dir = fixture(t);
+  const recorder = new RunStreamRecorder({ dataDir: dir, runId: 'warnings' });
+  t.after(() => recorder.close());
+  const step = (title, text, raw_type = 'item.updated') => recorder.emitEvent({ kind: 'step', title, text, raw_type });
+  step('Reasoning', 'plan');
+  const draft = step('Drafting response', 'draft');
+  getRunDetail(dir, recorder.runId);
+  recorder.emitEvent({ kind: 'warning', text: 'notice' });
+  step('Reasoning', 'plan A');
+  const longer = step('Drafting response', 'draft one');
+  const poll = after => getRunDetail(dir, recorder.runId, after).events.map(e => [e.raw_type, e.text]);
+  assert.deepEqual(poll(draft.seq), [['warning', 'notice'], ['item.delta', ' A'], ['item.delta', ' one']]);
+  const disk = readFileSync(recorder.eventsPath, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(disk.slice(-2).map(e => [e.raw_type, e.text]), [['item.delta', ' A'], ['item.delta', ' one']]);
+  step('Reasoning', '', 'thinking');
+  step('Drafting response', ' two', 'item.delta');
+  assert.deepEqual(poll(longer.seq), [['thinking', 'plan A'], ['item.delta', ' two']]);
+  assert.deepEqual(readRunEvents(dir, recorder.runId).map(e => e.text), ['notice', 'plan A', 'draft one two']);
+});
+
+test('a late tool event resets stale cursors and preserves reasoning on both sides', async t => {
+  const { getRunDetail, readRunEvents } = await import('../dist/core/history.js');
+  const dir = fixture(t);
+  mkdirSync(join(dir, 'runs'));
+  const step = (seq, text, raw_type = 'item.updated') => JSON.stringify({ seq, kind: 'step', title: 'Reasoning', raw_type, text }) + '\n';
+  for (const id of ['cold', 'polled']) {
+    const path = join(dir, 'runs', id + '.jsonl');
+    writeFileSync(path, step(1, 'plan') + step(3, 'plan B'));
+    if (id === 'polled') {
+      const first = getRunDetail(dir, id, 0);
+      assert.equal(first.events_rev, 0);
+      assert.equal(first.next_seq, 3);
+      assert.deepEqual(first.events.map(e => e.seq), [3]);
+    }
+    appendFileSync(path, '{"seq":2,"kind":"command","title":"Tool"}\n');
+    const replay = getRunDetail(dir, id, 3, { eventsRev: 0 });
+    assert.equal(replay.reset, true);
+    assert.ok(replay.events_rev >= 1);
+    assert.equal(replay.next_seq, 3);
+    assert.deepEqual(replay.events.map(e => [e.seq, e.kind, e.title, e.text]), [
+      [1, 'step', 'Reasoning', 'plan'], [2, 'command', 'Tool', ''], [3, 'step', 'Reasoning', 'plan B'],
+    ]);
+    assert.deepEqual(getRunDetail(dir, id, 3), replay);
+    assert.deepEqual(readRunEvents(dir, id), replay.events);
+
+    const synced = { eventsRev: replay.events_rev };
+    const next = getRunDetail(dir, id, 3, synced);
+    assert.ok(!next.reset);
+    assert.equal(next.events_rev, replay.events_rev);
+    assert.deepEqual(next.events, []);
+    const afterTool = getRunDetail(dir, id, 2, synced).events;
+    assert.deepEqual(afterTool.map(e => [e.raw_type, e.text]), [['item.updated', 'plan B']]);
+    appendFileSync(path, step(4, ' works', 'item.delta'));
+    assert.deepEqual(getRunDetail(dir, id, 3, synced).events.map(e => [e.raw_type, e.text]), [['item.delta', ' works']]);
+  }
+});
+
+test('replay revisions track the lowest late sequence across reads', async t => {
+  const { getRunDetail } = await import('../dist/core/history.js');
+  const dir = fixture(t);
+  const id = 'late-batch';
+  mkdirSync(join(dir, 'runs'));
+  const path = join(dir, 'runs', id + '.jsonl');
+  const command = seq => JSON.stringify({ seq, kind: 'command' }) + '\n';
+  writeFileSync(path, [1, 8, 5, 3].map(command).join(''));
+
+  const before = getRunDetail(dir, id, 2);
+  assert.ok(!before.reset);
+  assert.deepEqual(before.events.map(e => e.seq), [3, 5, 8]);
+  const first = getRunDetail(dir, id, 3);
+  assert.equal(first.reset, true);
+  appendFileSync(path, command(7));
+  const second = getRunDetail(dir, id, 3, { eventsRev: first.events_rev });
+  assert.equal(second.reset, true);
+  assert.equal(second.events_rev, first.events_rev + 1);
+  assert.deepEqual(second.events.map(e => e.seq), [1, 3, 5, 7, 8]);
+
+  // Evict eventCache by scanning >32 distinct streams, then trigger another late event
+  for (let i = 0; i < 40; i++) {
+    const dummyId = `evict-${i}`;
+    writeFileSync(join(dir, 'runs', `${dummyId}.jsonl`), command(1));
+    getRunDetail(dir, dummyId, 0);
+  }
+  appendFileSync(path, command(9));
+  appendFileSync(path, command(6));
+  const afterEvict = getRunDetail(dir, id, 9, { eventsRev: second.events_rev });
+  assert.equal(afterEvict.reset, true);
+  assert.ok(afterEvict.events_rev > second.events_rev);
+  assert.deepEqual(afterEvict.events.map(e => e.seq), [1, 3, 5, 6, 7, 8, 9]);
+
+  // Approval events do not split active Drafting response / Reasoning continuity
+  const approvalId = 'approval-continuity';
+  writeFileSync(join(dir, 'runs', `${approvalId}.jsonl`), [
+    JSON.stringify({ seq: 1, kind: 'step', title: 'Drafting response', raw_type: 'item.updated', text: 'part1' }),
+    JSON.stringify({ seq: 2, kind: 'approval_requested', title: 'Approve', raw_type: 'approval_requested', tool: 'bash' }),
+    JSON.stringify({ seq: 3, kind: 'approval_decided', title: 'Approved', raw_type: 'approval_decided', tool: 'bash' }),
+    JSON.stringify({ seq: 4, kind: 'step', title: 'Drafting response', raw_type: 'item.delta', text: ' + part2' }),
+  ].join('\n') + '\n');
+  const folded = getRunDetail(dir, approvalId, 0);
+  assert.equal(folded.events.find(e => e.title === 'Drafting response')?.text, 'part1 + part2');
+});
+
+test('native deltas, cumulative updates and subagent events replay the same cursor after cache eviction', async t => {
+  const { RunStreamRecorder, getRunDetail, readRunEvents } = await import('../dist/core/history.js');
+  const dir = fixture(t);
+  const recorder = new RunStreamRecorder({ dataDir: dir, runId: 'native' });
+  t.after(() => recorder.close());
+  const emit = (title, raw_type, text) => recorder.emitEvent({ kind: 'step', title, raw_type, text });
+  emit('Reasoning', 'item.updated', 'plan');
+  const base = emit('Drafting response', 'item.updated', '初');
+  const empty = emit('Drafting response', 'item.delta', '');
+  assert.equal(empty.seq, base.seq);
+  const first = emit('Drafting response', 'item.delta', '🚀');
+  const child = recorder.emitEvent({ kind: 'step', title: 'Drafting response', agent_id: 'child', text: 'child', raw_type: 'item.updated' });
+  const reasoning = emit('Reasoning', 'item.updated', 'plan!');
+  emit('Drafting response', 'item.delta', '🚀');
+  const cumulative = emit('Drafting response', 'item.updated', '初🚀🚀 twice');
+  const last = emit('Drafting response', 'item.delta', '.');
+
+  const records = readFileSync(recorder.eventsPath, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(records.map(e => [e.raw_type, e.text]), [
+    ['item.updated', 'plan'], ['item.updated', '初'], ['item.delta', '🚀'], ['item.updated', 'child'],
+    ['item.delta', '!'], ['item.delta', '🚀'], ['item.updated', '初🚀🚀 twice'], ['item.delta', '.'],
+  ]);
+  const detail = after => getRunDetail(dir, recorder.runId, after, { lite: true }).events.map(e => [e.seq, e.raw_type, e.text]);
+  assert.deepEqual(detail(0), [
+    [child.seq, 'item.updated', 'child'], [reasoning.seq, 'item.updated', 'plan!'], [last.seq, 'item.updated', '初🚀🚀 twice.'],
+  ]);
+  assert.deepEqual(readRunEvents(dir, recorder.runId).map(e => [e.seq, e.raw_type, e.text]), detail(0));
+  const expected = [[child.seq, 'item.updated', 'child'], [reasoning.seq, 'item.delta', '!'], [last.seq, 'item.delta', '🚀 twice.']];
+  assert.deepEqual(detail(first.seq), expected);
+  assert.deepEqual(detail(child.seq), expected.slice(1));
+  assert.deepEqual(detail(cumulative.seq), [[last.seq, 'item.delta', '.']]);
+  assert.deepEqual(detail(last.seq), []);
+
+  for (let i = 0; i < 32; i++) {
+    const id = 'evict-' + i;
+    writeFileSync(join(dir, 'runs', id + '.jsonl'), '');
+    readRunEvents(dir, id);
+  }
+  const opens = spyOnFs(t, 'openSync');
+  assert.deepEqual(detail(first.seq), expected);
+  assert.ok(opens.calls.some(call => call.arguments[0] === recorder.eventsPath && call.arguments[1] === 'r'));
+});
+
+test('legacy cumulative stream lines compact across bounded UTF-8 reads', async t => {
+  const { getRunDetail, readRunEvents } = await import('../dist/core/history.js');
+  const dir = fixture(t);
+  mkdirSync(join(dir, 'runs'));
+  const update = { kind: 'step', title: 'Drafting response', raw_type: 'item.updated', phase_id: 'p' };
+  const prefix = '語'.repeat(750_000);
+  const text = prefix + '。';
+  const lines = [{ ...update, seq: 1, text: prefix }, { ...update, seq: 2, text }];
+  writeFileSync(join(dir, 'runs', 'legacy.jsonl'), lines.map(e => JSON.stringify(e) + '\n').join(''));
+  const reads = spyOnFs(t, 'readSync');
+  const events = readRunEvents(dir, 'legacy');
+  assert.deepEqual(events.map(e => e.seq), [2]);
+  assert.ok(events[0].text === text);
+  assert.deepEqual(getRunDetail(dir, 'legacy', 1).events.map(e => [e.raw_type, e.text]), [['item.delta', '。']]);
+  assert.ok(reads.calls.length >= 2 && reads.calls.every(c => c.arguments[3] <= 4 * 1024 * 1024));
+});
+
+test('oversized lines break active streams across polls and the next orphan delta is readable', async t => {
+  const { readRunEvents, getRunDetail } = await import('../dist/core/history.js');
+  const dir = fixture(t);
+  mkdirSync(join(dir, 'runs'));
+  const path = join(dir, 'runs', 'oversized.jsonl');
+  const before = { seq: 1, kind: 'step', title: 'Reasoning', raw_type: 'item.updated', text: 'before' };
+  writeFileSync(path, JSON.stringify(before) + '\n');
+  appendFileSync(path, Buffer.alloc(32 * 1024 * 1024 + 1, 0x20));
+  assert.deepEqual(readRunEvents(dir, 'oversized').map(e => e.text), ['before']);
+  const orphan = { ...before, seq: 3, raw_type: 'item.delta', text: 'tail' };
+  appendFileSync(path, '{"seq":2,"kind":"message"}\n' + JSON.stringify(orphan) + '\n');
+  assert.deepEqual(readRunEvents(dir, 'oversized').map(e => e.text), ['before', 'tail']);
+  assert.deepEqual(getRunDetail(dir, 'oversized', 1).events.map(e => [e.seq, e.raw_type, e.text]), [[3, 'item.updated', 'tail']]);
+});
+
+test('legacy final-message recovery leaves active stream checkpoints intact', async t => {
+  const { ensureRunFinalOutput, getRunDetail, readRunEvents } = await import('../dist/core/history.js');
+  const dir = fixture(t);
+  mkdirSync(join(dir, 'runs'));
+  const path = join(dir, 'runs', 'partial.jsonl');
+  const start = { kind: 'step', title: 'Reasoning', seq: 1, raw_type: 'item.updated', text: 'a' };
+  const delta = { ...start, seq: 2, raw_type: 'item.delta', text: 'b' };
+  writeFileSync(path, JSON.stringify(start) + '\n' + JSON.stringify(delta));
+  ensureRunFinalOutput(dir, { run_id: 'partial', status: 'error', summary: '' });
+  assert.deepEqual(readRunEvents(dir, 'partial').map(e => e.text), ['a']);
+  appendFileSync(path, '\n');
+  assert.deepEqual(getRunDetail(dir, 'partial', 1).events.map(e => [e.raw_type, e.text]), [['item.delta', 'b']]);
+  assert.deepEqual(readRunEvents(dir, 'partial').map(e => e.text), ['ab']);
+});
+
+test('finalization selects recorded messages without reopening the active event log', async t => {
+  const { RunStreamRecorder } = await import('../dist/core/history.js');
+  const dir = fixture(t);
+  const recorder = new RunStreamRecorder({ dataDir: dir, runId: 'messages' });
+  t.after(() => recorder.close());
+  recorder.start({ prompt: 'fixture', cd: dir });
+  recorder.emitEvent({ kind: 'message', is_final_message: false, text: 'progress' });
+  recorder.emitEvent({ kind: 'message', raw_type: 'result', text: 'first' });
+  recorder.emitEvent({ kind: 'message', is_final_message: true, text: '  second\n' });
+  const opens = spyOnFs(t, 'openSync');
+  recorder.finish({ status: 'completed', summary: '' });
+  assert.equal(readFileSync(join(dir, 'runs', 'messages.final.md'), 'utf8'), 'first\n\n  second\n');
+  assert.ok(opens.calls.every(call => call.arguments[0] !== recorder.eventsPath));
+});
+
 test('finalization publishes the exact Markdown before terminal history, including on retry', async (t) => {
-  const { RunStreamRecorder, readHistoryRuns } = await import('../dist/core/history.js');
+  const { RunStreamRecorder, ensureRunFinalOutput, getRunDetail, readHistoryRuns, readHistorySnapshot } = await import('../dist/core/history.js');
   const { getRunFinalOutputPath } = await import('../dist/core/paths.js');
   const dir = fixture(t);
   const recorder = new RunStreamRecorder({ dataDir: dir, runId: 'artifact' });
@@ -408,18 +739,47 @@ test('finalization publishes the exact Markdown before terminal history, includi
     recorder.finish(result);
     assert.equal(path, join(dir, 'runs', 'artifact.final.md'));
     assert.deepEqual(readFileSync(path), Buffer.from(output));
+    for (const log of [recorder.historyPath, recorder.eventsPath]) {
+      const last = JSON.parse(readFileSync(log, 'utf8').trimEnd().split('\n').at(-1));
+      assert.equal(last.summary, output.slice(0, 4096));
+      assert.equal(last.summary_truncated, true);
+    }
+    const [inline] = readHistorySnapshot(dir).runs;
+    assert.equal(inline.summary_truncated, true);
+    const detail = getRunDetail(dir, recorder.runId);
+    assert.equal(detail.run.summary, output);
+    assert.equal(detail.run.summary_truncated, undefined);
+    assert.equal(inline.summary, output.slice(0, 4096));
     const [record] = readHistoryRuns(dir);
     assert.equal(record.response_mode, 'full');
     assert.equal(record.status, 'completed');
     assert.equal(record.summary, output);
+    rmSync(path);
+    assert.deepEqual(getRunDetail(dir, recorder.runId).run, inline);
+    assert.throws(() => ensureRunFinalOutput(dir, inline), /full final output/i);
+    assert.equal(existsSync(path), false);
     assert.throws(() => getRunFinalOutputPath(dir, '../outside'), /Invalid run_id/);
   } finally {
     recorder.close();
   }
 });
 
+test('a summary of exactly 4096 characters stays inline without a truncation flag', async t => {
+  const { RunStreamRecorder, getRunDetail } = await import('../dist/core/history.js');
+  const dir = fixture(t);
+  const recorder = new RunStreamRecorder({ dataDir: dir, runId: 'exact' });
+  t.after(() => recorder.close());
+  const summary = '界'.repeat(4096);
+  recorder.finish({ status: 'completed', finalOutput: summary });
+  const saved = JSON.parse(readFileSync(recorder.historyPath, 'utf8'));
+  assert.equal(saved.summary, summary);
+  assert.equal(Object.hasOwn(saved, 'summary_truncated'), false);
+  rmSync(join(dir, 'runs', 'exact.final.md'));
+  assert.equal(getRunDetail(dir, recorder.runId).run.summary, summary);
+});
+
 test('old terminal runs restore saved summaries or assistant messages and empty failures', async (t) => {
-  const { ensureRunFinalOutput } = await import('../dist/core/history.js');
+  const { ensureRunFinalOutput, readHistoryRuns } = await import('../dist/core/history.js');
   const dir = fixture(t);
   const archived = { run_id: 'archived', status: 'completed', summary: '\n  Archived Ω\r\n\n' };
   const saved = ensureRunFinalOutput(dir, archived);
@@ -435,31 +795,48 @@ test('old terminal runs restore saved summaries or assistant messages and empty 
   writeFileSync(join(dir, 'runs', 'streamed.jsonl'), events.map(event => JSON.stringify(event)).join('\n'));
   const partial = ensureRunFinalOutput(dir, { run_id: 'streamed', status: 'timeout', summary: '' });
   assert.equal(readFileSync(partial, 'utf8'), '  最终答复\n\n');
+  const full = 'r'.repeat(4096) + ' restored\n';
+  writeFileSync(join(dir, 'history.jsonl'), JSON.stringify({
+    run_id: 'restore-long', status: 'completed', summary: full.slice(0, 4096), summary_truncated: true,
+  }) + '\n');
+  writeFileSync(join(dir, 'runs', 'restore-long.jsonl'), JSON.stringify({ kind: 'message', text: full, is_final_message: true }) + '\n');
+  const [recoverable] = readHistoryRuns(dir);
+  assert.equal(recoverable.summary, full);
+  assert.equal(readFileSync(ensureRunFinalOutput(dir, recoverable), 'utf8'), full);
   const empty = ensureRunFinalOutput(dir, { run_id: 'failed', status: 'error', summary: '' });
   assert.equal(readFileSync(empty).length, 0);
   assert.throws(() => ensureRunFinalOutput(dir, { run_id: 'live', status: 'running', summary: '' }), /finishes/);
   assert.equal(existsSync(join(dir, 'runs', 'live.final.md')), false);
 });
 
-test('applyLiveness recovers the duration of a worker that stopped between events', async (t) => {
-  const { applyLiveness } = await import('../dist/core/history.js');
+test('applyLiveness recovers the duration from a bounded tail or a cached final line', async (t) => {
+  const { applyLiveness, readRunEvents } = await import('../dist/core/history.js');
   const dir = fixture(t);
   const start = Math.floor(Date.now() / 1000) * 1000 - 3_600_000;
   const finished = new Date(start + 12_345).toISOString();
   const run = { event: 'run.started', run_id: 'interrupted', status: 'running',
     timestamp: new Date(start).toISOString(), finished_at: '', duration_ms: 0, events_file: 'runs/interrupted.jsonl' };
   mkdirSync(join(dir, 'runs'));
-  writeFileSync(join(dir, run.events_file), [
-    JSON.stringify({ ts: run.timestamp, kind: 'prompt' }),
+  const eventsPath = join(dir, run.events_file);
+  writeFileSync(eventsPath, [
+    JSON.stringify({ ts: run.timestamp, kind: 'prompt', text: 'x'.repeat(3 * 1024 * 1024) }),
     JSON.stringify({ ts: finished, kind: 'message' }),
-    '{"ts":',
+    '{"text":"' + 'x'.repeat(70 * 1024),
   ].join('\n'));
+  const reads = spyOnFs(t, 'readSync');
   const [result] = applyLiveness([run], dir, 60);
   assert.equal(result.status, 'error');
   assert.equal(result.duration_ms, 12_345);
   assert.equal(result.finished_at, finished);
+  const bytes = reads.calls.reduce((sum, call) => sum + call.result, 0);
+  assert.ok(bytes > 0 && bytes <= (64 + 256) * 1024, `read ${bytes} bytes`);
 
-  const eventsPath = join(dir, run.events_file);
+  appendFileSync(eventsPath, '","ts":"' + new Date(start + 20_000).toISOString() + '"}');
+  readRunEvents(dir, run.run_id);
+  const calls = reads.callCount();
+  assert.equal(applyLiveness([run], dir, 60)[0].duration_ms, 20_000);
+  assert.equal(reads.callCount(), calls);
+
   writeFileSync(eventsPath, '{"kind":"status"}\n');
   const modified = new Date(start + 8_000);
   utimesSync(eventsPath, modified, modified);

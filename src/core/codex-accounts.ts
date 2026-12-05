@@ -123,13 +123,20 @@ function save(dataDir: string, store: AccountStore) {
   atomicWriteJson(getCodexAccountsFilePath(dataDir), store, 0o600);
 }
 
-function loadOrMigrate(dataDir: string): AccountStore {
-  const file = getCodexAccountsFilePath(dataDir);
-  if (existsSync(file)) return JSON.parse(readFileSync(file, 'utf8')) as AccountStore;
-  const store: AccountStore = {
+function emptyAccountStore(): AccountStore {
+  return {
     schema_version: 1, strategy: 'sequential', active_account_id: '', accounts: [],
     session_bindings: {}, updated_at: new Date().toISOString(),
   };
+}
+
+function loadOrMigrate(dataDir: string): AccountStore {
+  try {
+    return JSON.parse(readFileSync(getCodexAccountsFilePath(dataDir), 'utf8')) as AccountStore;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+  const store = emptyAccountStore();
   const source = getBackendHomeDir(dataDir, 'codex');
   if (existsSync(join(source, 'auth.json'))) {
     const raw = readFileSync(join(source, 'auth.json'), 'utf8');
@@ -143,7 +150,18 @@ function loadOrMigrate(dataDir: string): AccountStore {
 }
 
 export function ensureCodexAccountsMigrated(dataDir: string): AccountStore {
-  return withFileLock(getCodexAccountsFilePath(dataDir), () => loadOrMigrate(dataDir));
+  const file = getCodexAccountsFilePath(dataDir);
+  try {
+    return JSON.parse(readFileSync(file, 'utf8')) as AccountStore;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') {
+      if (!existsSync(join(getBackendHomeDir(dataDir, 'codex'), 'auth.json'))) return emptyAccountStore();
+    } else if (!(err instanceof SyntaxError) && code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES') {
+      throw err;
+    }
+  }
+  return withFileLock(file, () => loadOrMigrate(dataDir));
 }
 
 export const loadCodexAccountsStore = ensureCodexAccountsMigrated;

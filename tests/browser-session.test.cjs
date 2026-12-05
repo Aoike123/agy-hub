@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const childProcess = require('node:child_process');
 const { createHash } = require('node:crypto');
+const dns = require('node:dns').promises;
 const { EventEmitter, once } = require('node:events');
 const fs = require('node:fs/promises');
 const http = require('node:http');
@@ -200,6 +201,25 @@ test('credentials are stripped from headers and diagnostic messages', async () =
     + 'trace Bearer abc+123= and ' + jwt + '\nresponse 200');
   assert.doesNotMatch(text, /secret|abc\+123|eyJ|Bearer|Cookie|Authorization/i);
   assert.match(text, /response 200/);
+});
+
+test('screencast throttles frames and subresources re-check DNS rebinding', async t => {
+  const f = await fixture(t);
+  const tab = await f.manager.ensureTab({ runId: 'browser-perf' });
+  const cast = await f.waitCommand('Page.startScreencast', c => c.sessionId === f.targets.get(tab.target_id));
+  assert.deepEqual(cast.params, { format: 'jpeg', quality: 70, maxWidth: 1280, maxHeight: 800, everyNthFrame: 2 });
+
+  const { evaluateBrowserNavigationWithDns } = await import('../dist/core/browser-guardrails.js');
+  let address = '93.184.216.34';
+  const lookup = t.mock.method(dns, 'lookup', async () => [{ address, family: 4 }]);
+  const check = resourceType => evaluateBrowserNavigationWithDns('https://assets.example.test/', { resourceType });
+
+  assert.equal((await check('Script')).action, 'allow');
+  address = '192.168.1.3';
+  assert.equal((await check('Image')).action, 'blocked_ssrf');
+  assert.equal((await check('Script')).action, 'blocked_ssrf');
+  assert.equal((await check('Document')).action, 'blocked_ssrf');
+  assert.equal(lookup.mock.callCount(), 4);
 });
 
 test('Node 20 WebSocket fallback exchanges fragmented CDP text, large frames, ping and close', async t => {

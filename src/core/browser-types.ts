@@ -84,7 +84,8 @@ export type BrowserStreamEventType = 'frame' | 'cursor' | 'state' | 'handoff' | 
 
 export interface BrowserSessionController {
   getBrowserUrl(runId?: string, sandbox?: SandboxMode): Promise<string | null>;
-  listSessions(): BrowserTabSnapshot[];
+  listSessions(runId?: string): BrowserTabSnapshot[];
+  listActiveProfileDirs?(): string[];
   getSession(sessionId: string): BrowserTabSnapshot | undefined;
   ensureTab(options: { runId?: string; url?: string; sandbox?: SandboxMode }): Promise<BrowserTabSnapshot>;
   transferSessionOwnership?(sessionId: string, newRunId: string, expectedRunId?: string, sandbox?: SandboxMode): Promise<BrowserTabSnapshot>;

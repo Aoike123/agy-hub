@@ -14,7 +14,7 @@ import {
 } from './paths.js';
 import { readQuotaGuard } from './quota-guard.js';
 import { collectStrictGuardPatterns, loadResponsibilities } from './responsibilities.js';
-import { checkAllRuntimesStatus } from './runtime-updater.js';
+import { checkAllRuntimesStatus, invalidateRuntimeCheckInFlight, shareInFlightCheck } from './runtime-updater.js';
 import { buildBackendSpawnSpec } from './runtimes.js';
 import { runSubprocess } from './subprocess.js';
 import type {
@@ -27,11 +27,14 @@ import type {
 } from './types.js';
 
 const DOCTOR_CACHE_TTL_MS = 10_000;
+const doctorInFlight = new Map<string, Promise<DoctorReport>>();
 let cachedDoctor: { key: string; codexHome: string; at: number; report: DoctorReport } | null = null;
 let doctorCacheEpoch = 0;
 
 export function invalidateDoctorCache(): void {
   doctorCacheEpoch += 1;
+  doctorInFlight.clear();
+  invalidateRuntimeCheckInFlight();
   cachedDoctor = null;
 }
 
@@ -41,6 +44,7 @@ export function patchCachedDoctor(
   patch: { config?: RuntimeConfig; responsibilities?: ResponsibilityConfig },
 ): DoctorReport | null {
   doctorCacheEpoch += 1;
+  doctorInFlight.clear();
   const key = `${dataDir}|${pluginRoot}`;
   if (!cachedDoctor || cachedDoctor.key !== key) return null;
   let report = cachedDoctor.report;
@@ -241,18 +245,34 @@ function cleanAuthText(stdout: string, stderr: string, exitCode: number | null):
   return exitCode === 0 ? 'Logged in' : 'Not logged in';
 }
 
-export async function runDoctor(options: {
+interface DoctorOptions {
   dataDir?: string;
   pluginRoot?: string;
   env?: NodeJS.ProcessEnv;
   forceRefresh?: boolean;
   skipAuthProbe?: boolean;
-} = {}): Promise<DoctorReport> {
+}
+
+export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorReport> {
   const env = options.env || process.env;
   const dataDir = options.dataDir || resolveDataDir(env);
   const pluginRoot = options.pluginRoot || resolvePluginRoot(env);
   const cacheKey = `${dataDir}|${pluginRoot}`;
+  const check = () => collectDoctorReport({ ...options, env, dataDir, pluginRoot }, cacheKey);
+  if (options.env !== undefined && options.env !== process.env) return check();
+  const flightBase = JSON.stringify([
+    dataDir, pluginRoot, env.CODEX_HOME?.trim() ?? '', options.skipAuthProbe ? '1' : '0',
+    env.PATH || env.Path || '', env.AGY_HUB_CODEX_BIN ?? '', env.CODEX_BIN ?? '',
+    env.AGY_HUB_DSH_BIN ?? '', env.DSH_BIN ?? '',
+  ]);
+  return shareInFlightCheck(doctorInFlight, flightBase, options.forceRefresh, check);
+}
 
+async function collectDoctorReport(
+  options: DoctorOptions & { dataDir: string; pluginRoot: string; env: NodeJS.ProcessEnv },
+  cacheKey: string,
+): Promise<DoctorReport> {
+  const { dataDir, pluginRoot, env } = options;
   if (
     !options.forceRefresh
     && cachedDoctor

@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
-import { atomicWriteJson, readJsonSafe } from './fs-atomic.js';
+import { join, resolve } from 'node:path';
+import { atomicWriteJson, readJsonSafe, withFileLock } from './fs-atomic.js';
 import { getRuntimeUpdateCacheFilePath, resolveDataDir, resolvePluginRoot } from './paths.js';
 import {
   compareSemver,
@@ -72,28 +72,83 @@ interface RuntimeUpdateCacheFile {
   schema_version: 1;
   checked_at: number;
   registry: string;
+  forced?: boolean;
   packages: Record<string, { latest: string | null; error?: string }>;
 }
 
-export async function checkAllRuntimesStatus(options: {
+interface RuntimeCheckOptions {
   dataDir?: string;
   pluginRoot?: string;
   env?: NodeJS.ProcessEnv;
   force?: boolean;
   fetchFn?: typeof fetch;
   now?: number;
-} = {}): Promise<{
+}
+
+interface RuntimeCheckResult {
   checked_at: string;
   registry: string;
   disabled: boolean;
   backends: Record<BackendId, RuntimeBackendInfo>;
-}> {
+}
+
+const runtimeCheckInFlight = new Map<string, Promise<RuntimeCheckResult>>();
+let runtimeCheckEpoch = 0;
+let runtimeCheckSeq = 0;
+const lastCacheWriteByPath = new Map<string, {
+  seq: number;
+  checkedAt: number;
+  registry: string;
+  force: boolean;
+  hasSuccess: boolean;
+}>();
+
+export function invalidateRuntimeCheckInFlight(): void {
+  runtimeCheckEpoch += 1;
+  runtimeCheckInFlight.clear();
+}
+
+export function shareInFlightCheck<T>(
+  flights: Map<string, Promise<T>>, baseKey: string, force: boolean | undefined, check: () => Promise<T>,
+): Promise<T> {
+  const forceKey = baseKey + '|force';
+  const key = force ? forceKey : baseKey + '|cached';
+  const existing = flights.get(forceKey) ?? (force ? undefined : flights.get(key));
+  if (existing) return existing;
+  const p = check().finally(() => {
+    if (flights.get(key) === p) flights.delete(key);
+  });
+  flights.set(key, p);
+  return p;
+}
+
+export function checkAllRuntimesStatus(options: RuntimeCheckOptions = {}): Promise<RuntimeCheckResult> {
   const env = options.env || process.env;
   const dataDir = options.dataDir || resolveDataDir(env);
   const pluginRoot = options.pluginRoot || resolvePluginRoot(env);
-  const now = options.now ?? Date.now();
   const disabled = /^(1|true|yes)$/i.test(String(env.AGY_HUB_DISABLE_UPSTREAM_CHECK || ''));
   const registry = resolveNpmRegistry(env);
+  const check = () => collectRuntimeStatus({ ...options, dataDir, pluginRoot, env }, registry, disabled);
+  if (options.fetchFn || options.now !== undefined) return check();
+  const baseKey = JSON.stringify([
+    resolve(dataDir), resolve(pluginRoot), registry, disabled ? '1' : '0',
+    Boolean((env.npm_config_registry || env.NPM_CONFIG_REGISTRY || '').trim()),
+    env.PATH || env.Path || '', env.PATHEXT ?? '', env.ComSpec ?? '',
+    env.AGY_HUB_CODEX_BIN ?? '', env.CODEX_BIN ?? '',
+    env.AGY_HUB_DSH_BIN ?? '', env.DSH_BIN ?? '', env.AGY_HUB_NODE_BIN ?? '',
+  ]);
+  return shareInFlightCheck(runtimeCheckInFlight, baseKey, options.force, check);
+}
+
+async function collectRuntimeStatus(
+  options: RuntimeCheckOptions & { dataDir: string; pluginRoot: string; env: NodeJS.ProcessEnv },
+  registry: string,
+  disabled: boolean,
+): Promise<RuntimeCheckResult> {
+  const startSeq = ++runtimeCheckSeq;
+  const startEpoch = runtimeCheckEpoch;
+  const { dataDir, pluginRoot, env } = options;
+  const now = options.now ?? Date.now();
   const manifest = loadBackendsManifest(pluginRoot);
   const cachePath = getRuntimeUpdateCacheFilePath(dataDir);
 
@@ -136,16 +191,59 @@ export async function checkAllRuntimesStatus(options: {
         };
       }),
     );
-    cache = {
+    let nextCache: RuntimeUpdateCacheFile = {
       schema_version: 1,
       checked_at: now,
       registry,
+      ...(options.force ? { forced: true } : {}),
       packages: pkgResults,
     };
+    cache = nextCache;
+    const hasAnySuccess = Object.values(pkgResults).some((p) => Boolean(p.latest));
+    const allFailed = allPkgs.size > 0 && !hasAnySuccess;
     try {
-      atomicWriteJson(cachePath, cache);
+      withFileLock(cachePath, () => {
+        // Another process may have published a result during the registry requests.
+        const diskCache = readJsonSafe<RuntimeUpdateCacheFile>(cachePath);
+        const diskSameRegistry = Boolean(diskCache && diskCache.registry === registry && typeof diskCache.checked_at === 'number');
+        const diskHasSuccess = diskSameRegistry && Object.values(diskCache!.packages ?? {}).some((p) => Boolean(p?.latest));
+        const resolvedPath = resolve(cachePath);
+        const prevWrite = lastCacheWriteByPath.get(resolvedPath);
+        const prevWriteActive = diskSameRegistry && prevWrite?.registry === registry && prevWrite.checkedAt === diskCache!.checked_at;
+        const staleByTime = diskSameRegistry && diskCache!.checked_at > now;
+        const staleBySeq = prevWriteActive && prevWrite.seq > startSeq && prevWrite.checkedAt >= now;
+        const staleByForce = !options.force && prevWriteActive && prevWrite.force && prevWrite.checkedAt >= now;
+        const ordinaryAtSameMs = !options.force && diskSameRegistry && diskCache!.checked_at === now;
+        const staleByDiskForce = ordinaryAtSameMs && Boolean(diskCache!.forced);
+        const staleByDiskSameMsSuccess = ordinaryAtSameMs && diskHasSuccess;
+        const staleByEpoch = startEpoch !== runtimeCheckEpoch && !options.force;
+        const wouldClobberSuccessWithFailure = allFailed && diskHasSuccess;
+
+        if (staleByTime || staleBySeq || staleByForce || staleByDiskForce || staleByDiskSameMsSuccess) {
+          if (!options.force) cache = diskCache;
+          return;
+        }
+        if (staleByEpoch || wouldClobberSuccessWithFailure) return;
+        if (options.force && diskSameRegistry && diskCache!.checked_at === now && diskHasSuccess) {
+          const mergedPackages = { ...nextCache.packages };
+          for (const [pkgName, diskPkg] of Object.entries(diskCache!.packages ?? {})) {
+            const diskLatest = diskPkg?.latest;
+            if (!diskPkg || !diskLatest) continue;
+            const curLatest = mergedPackages[pkgName]?.latest ?? null;
+            if (!curLatest || (compareSemver(diskLatest, curLatest) ?? 0) > 0) {
+              mergedPackages[pkgName] = { latest: diskLatest, ...(diskPkg.error ? { error: diskPkg.error } : {}) };
+            }
+          }
+          nextCache = { ...nextCache, packages: mergedPackages };
+          cache = nextCache;
+        }
+        atomicWriteJson(cachePath, nextCache);
+        lastCacheWriteByPath.set(resolvedPath, {
+          seq: startSeq, checkedAt: now, registry, force: Boolean(options.force), hasSuccess: hasAnySuccess,
+        });
+      });
     } catch {
-      // non-fatal if cache write fails
+      // Cache lock and write failures are non-fatal.
     }
   }
 

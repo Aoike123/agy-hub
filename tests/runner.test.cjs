@@ -164,7 +164,7 @@ test('an OAuth failure from a running legacy account leaves re-imported credenti
 test('a full assignment keeps its unabridged final report across processes and separates commentary', async t => {
   const { options, request } = fixture(t);
   const { startRunBackground, waitForRun } = await runner;
-  const message = '  ' + '最终报告。\n'.repeat(500) + '\n';
+  const message = '  ' + '最终报告。\n'.repeat(800) + '\n';
   const commentary = '检查进行中';
   const started = await startRunBackground({ ...request({ message, commentary, phase: 'final_answer' }),
     response_mode: 'full', return_all_messages: true }, options);
@@ -1094,7 +1094,9 @@ test('DSH stream tap emits live thinking_delta and text_delta and dshAdapter map
   const d1 = dshAdapter.parseStreamLine(JSON.stringify({ type: 'thinking_delta', text: 'Analyze ' }), state);
   const d2 = dshAdapter.parseStreamLine(JSON.stringify({ type: 'thinking_delta', text: 'shaders' }), state);
   assert.equal(d1.events[0].raw_type, 'item.updated');
-  assert.equal(d2.events[0].text, 'Analyze shaders');
+  assert.equal(d1.events[0].text, 'Analyze ');
+  assert.equal(d2.events[0].raw_type, 'item.delta');
+  assert.equal(d2.events[0].text, 'shaders');
 
   const globCall = dshAdapter.parseStreamLine(JSON.stringify({
     type: 'tool_call', callId: 'c1', tool: 'glob', input: { pattern: '**/*.ts', path: 'd:/repo/src/core' },
@@ -1140,6 +1142,51 @@ test('DSH stream tap emits live thinking_delta and text_delta and dshAdapter map
   }), codexState);
   assert.equal(codexMsgDelta.events[0].title, 'Drafting response');
   assert.equal(codexMsgDelta.events[0].raw_type, 'item.updated');
+});
+
+test('DSH deduplicates trimmed final messages using fixed-size SHA-256 IDs', async () => {
+  const { createHash } = require('node:crypto');
+  const { dshAdapter } = await import('../dist/backends/dsh.js');
+  const { createAdapterStreamState } = await import('../dist/backends/base.js');
+  const state = createAdapterStreamState();
+  const text = '長文🙂'.repeat(3000);
+  const parse = (type, value) => dshAdapter.parseStreamLine(JSON.stringify({ type, text: value }), state);
+  assert.equal(parse('text', '  ' + text + '\n').events.length, 1);
+  assert.deepEqual([...state.seenMessageIds], ['dsh-text:' + createHash('sha256').update(text).digest('hex')]);
+  const duplicate = parse('final', text);
+  assert.deepEqual(duplicate.events, []);
+  assert.deepEqual(duplicate.finalMessages, [text]);
+  assert.equal(parse('final', text + '!').events[0].text, text + '!');
+});
+
+test('DSH keeps leading whitespace and resets each stream at its own boundaries', async () => {
+  const { dshAdapter } = await import('../dist/backends/dsh.js');
+  const { createAdapterStreamState } = await import('../dist/backends/base.js');
+  const state = createAdapterStreamState();
+  const parse = (type, text, extra) => dshAdapter.parseStreamLine(JSON.stringify({ type, text, ...extra }), state)
+    .events.map(e => [e.raw_type, e.text]);
+  assert.deepEqual(parse('thinking_delta', ' \n'), []);
+  assert.deepEqual(parse('text_delta', '\t'), []);
+  assert.deepEqual(parse('thinking_delta', 'plan'), [['item.updated', ' \nplan']]);
+  assert.deepEqual(parse('text_delta', 'answer'), [['item.updated', '\tanswer']]);
+  parse('subagent_tool_call', '', { agent_id: 'child', tool: 'glob' });
+  assert.deepEqual(parse('text_delta', ' '), [['item.delta', ' ']]);
+  parse('thinking', 'plan');
+  assert.deepEqual(parse('thinking_delta', 'again'), [['item.updated', 'again']]);
+  assert.deepEqual(parse('text_delta', 'more'), [['item.delta', 'more']]);
+  parse('text', 'answer more');
+  assert.deepEqual(parse('text_delta', 'next'), [['item.updated', 'next']]);
+  assert.deepEqual(parse('thinking_delta', ' step'), [['item.delta', ' step']]);
+  for (const [type, extra] of [['stream_reset'], ['status', { phase: 'step_start' }], ['status', { phase: 'turn_start' }],
+    ['tool_call', { tool: 'glob' }], ['final']]) {
+    parse(type, '', extra);
+    assert.deepEqual(parse('thinking_delta', 'R'), [['item.updated', 'R']]);
+    assert.deepEqual(parse('text_delta', 'T'), [['item.updated', 'T']]);
+  }
+  parse('stream_reset');
+  assert.deepEqual(parse('thinking_delta', '  '), []);
+  parse('stream_reset');
+  assert.deepEqual(parse('thinking_delta', 'R'), [['item.updated', 'R']]);
 });
 
 test('dsh_session_mode persists in config and locks continuations to original session mode', async t => {

@@ -15,7 +15,10 @@ import {
 } from './codex-accounts.js';
 import { ALLOWED_DSH_SESSION_MODES, loadRuntimeConfig } from './config.js';
 import { atomicWriteJson, atomicWriteText, readJsonSafe } from './fs-atomic.js';
-import { exposedGatewayModels, readGatewayModelsCache, redactSecrets, resolveGatewaySecret, resolveRoute } from './gateways.js';
+import {
+  collectRedactionSecrets, exposedGatewayModels, maskSecretValue, readGatewayModelsCache,
+  redactSecrets, redactWithSecrets, resolveGatewaySecret, resolveRoute,
+} from './gateways.js';
 import { clampDshEffort } from './model-efforts.js';
 import { captureGitSnapshot, diffGitSnapshots } from './git.js';
 import {
@@ -734,6 +737,113 @@ async function launchDetachedWorker(
   }).finally(() => child.unref());
 }
 
+type StreamEvent = ReturnType<ReturnType<typeof getBackendAdapter>['parseStreamLine']>['events'][number];
+
+export function createStreamDeltaRedactor(sortedSecrets: string[]) {
+  type Slot = { pendingRaw: string; emittedAny: boolean; template: Omit<StreamEvent, 'text'> };
+  const slots = new Map<string, Slot>();
+  const firstChars = new Set(sortedSecrets.map((s) => s[0]));
+  const phaseBreakingKinds = new Set(['command', 'command_output', 'tool']);
+  const nonBreakingKinds = new Set(['warning', 'approval_requested', 'approval_decided']);
+
+  function scan(combined: string) {
+    let emit = '';
+    let plainStart = 0;
+    for (let pos = 0; pos < combined.length; pos++) {
+      if (!firstChars.has(combined[pos])) continue;
+      for (const secret of sortedSecrets) {
+        if (secret[0] !== combined[pos]) continue;
+        if (combined.length - pos < secret.length) {
+          const suffix = combined.slice(pos);
+          // A longer credential can still win even if a shorter one already matches.
+          if (secret.startsWith(suffix)) return { emit: emit + combined.slice(plainStart, pos), pendingRaw: suffix };
+        } else if (combined.startsWith(secret, pos)) {
+          emit += combined.slice(plainStart, pos) + maskSecretValue(secret);
+          plainStart = pos + secret.length;
+          pos = plainStart - 1;
+          break;
+        }
+      }
+    }
+    return { emit: emit + combined.slice(plainStart), pendingRaw: '' };
+  }
+
+  function chunk(slot: Slot, text: string): StreamEvent {
+    const raw_type = slot.emittedAny ? 'item.delta' : 'item.updated';
+    slot.emittedAny = true;
+    return { ...slot.template, text, raw_type };
+  }
+
+  function flushSlots(matches: (key: string, slot: Slot) => boolean): StreamEvent[] {
+    const events: StreamEvent[] = [];
+    for (const [key, slot] of slots) {
+      if (!matches(key, slot)) continue;
+      if (slot.pendingRaw) events.push(chunk(slot, redactWithSecrets(slot.pendingRaw, sortedSecrets)));
+      slots.delete(key);
+    }
+    return events;
+  }
+
+  function discardSlots(agentId: string, matches: (template: Slot['template']) => boolean): void {
+    for (const [key, { template }] of slots) {
+      if ((template.agent_id || '') === agentId && matches(template)) slots.delete(key);
+    }
+  }
+
+  function isReasoning({ kind, title }: { kind: string; title?: string }): boolean {
+    return kind === 'reasoning' || title === 'Reasoning';
+  }
+
+  function push(ev: StreamEvent): { flushed: StreamEvent[]; event: StreamEvent | null } {
+    if (sortedSecrets.length === 0) return { flushed: [], event: ev };
+    const agentId = ev.agent_id || '';
+    const key = `${agentId}|${ev.kind}|${ev.title || ''}`;
+    const updated = ev.raw_type === 'item.updated';
+    const delta = ev.raw_type === 'item.delta';
+    const streaming = updated || delta;
+    if (updated) slots.delete(key);
+
+    let flushed: StreamEvent[] = [];
+    if (!nonBreakingKinds.has(ev.kind)) {
+      const completed = ev.raw_type?.startsWith('item.completed');
+      const phaseBreak = ev.advance_phase || ev.tool || phaseBreakingKinds.has(ev.kind)
+        || (completed && ev.kind === 'message') || ev.raw_type === 'item.completed:file_change';
+      // Any final message replaces both draft and reasoning streams; discarding prevents raw prefix leaks at EOF.
+      if (!streaming && (ev.kind === 'message' || ev.is_final_message)) {
+        const endsTurn = ev.is_final_message !== false;
+        discardSlots(agentId, (template) => template.title === 'Drafting response' || (endsTurn && isReasoning(template)));
+      }
+      if (!streaming && isReasoning(ev)) {
+        discardSlots(agentId, isReasoning);
+      } else if (phaseBreak) {
+        flushed = flushSlots((otherKey, slot) => (slot.template.agent_id || '') === agentId
+          && !(delta && otherKey === key));
+      } else if (completed) {
+        flushed = flushSlots((otherKey) => otherKey === key);
+      }
+    }
+
+    if (!streaming) {
+      return { flushed, event: ev.text ? { ...ev, text: redactWithSecrets(ev.text, sortedSecrets) } : ev };
+    }
+    const { text, ...template } = ev;
+    const slot = slots.get(key) ?? { pendingRaw: '', emittedAny: false, template };
+    const { emit, pendingRaw } = scan(slot.pendingRaw + (text ?? ''));
+    slot.pendingRaw = pendingRaw;
+    slot.template = template;
+    slots.set(key, slot);
+    return { flushed, event: emit === '' && pendingRaw !== '' ? null : chunk(slot, emit) };
+  }
+
+  return {
+    push,
+    discardCompleted: (agentId = '') => {
+      discardSlots(agentId, (template) => template.title === 'Drafting response' || isReasoning(template));
+    },
+    flush: () => flushSlots(() => true),
+  };
+}
+
 async function runProcessExecution(
   req: ExecuteRequest,
   options: { dataDir?: string; pluginRoot?: string; env?: NodeJS.ProcessEnv; background?: boolean; signal?: AbortSignal; parentOverrides?: string[] } = {},
@@ -1025,7 +1135,9 @@ async function runProcessExecution(
   let bridge: Awaited<ReturnType<typeof acquireSidecarBrowserBridge>> = null;
   async function runAttempt() {
     const { adapter, prepared, stdinText, spec } = launch;
-    const redact = (value: string) => redactSecrets(value, dataDir, prepared.secrets);
+    const sortedSecrets = collectRedactionSecrets(dataDir, prepared.secrets);
+    const redact = (value: string) => redactWithSecrets(value, sortedSecrets);
+    const deltaRedactor = createStreamDeltaRedactor(sortedSecrets);
     let timedOut = false;
     let cancelled = false;
     let timeoutElapsedMs = 0;
@@ -1151,6 +1263,31 @@ async function runProcessExecution(
       const rlOut = createInterface({ input: child.stdout!, crlfDelay: Infinity });
       const rlErr = createInterface({ input: child.stderr!, crlfDelay: Infinity });
 
+      function emitStreamEvent(ev: StreamEvent) {
+        const text = ev.text || '';
+        if (req.return_all_messages && ev.kind === 'message' && text) allMessages.push(text);
+        const eventBrowserSessionId = ev.browser_session_id ?? (ev.tool?.startsWith('mcp__chrome__') ? browserSessionId : undefined);
+        recorder.emitEvent({
+          kind: ev.kind,
+          title: redact(ev.title || ''),
+          text: ev.kind === 'command_output' && text.length > 8000 ? text.slice(0, 8000) + '\n... [truncated]' : text,
+          command: redact(ev.command || ''),
+          images: ev.images?.map(image => ({
+            ...image, path: redact(image.path), name: image.name && redact(image.name),
+          })),
+          tool: ev.tool && redact(ev.tool),
+          agent_id: ev.agent_id && redact(ev.agent_id),
+          parent_agent_id: ev.parent_agent_id && redact(ev.parent_agent_id),
+          agent_title: ev.agent_title && redact(ev.agent_title),
+          browser_session_id: eventBrowserSessionId && redact(eventBrowserSessionId),
+          approval_id: ev.approval_id && redact(ev.approval_id),
+          exit_code: ev.exit_code ?? null,
+          duration_ms: ev.duration_ms ?? 0,
+          raw_type: redact(ev.raw_type ?? ev.kind),
+          is_final_message: ev.is_final_message,
+        });
+      }
+
       rlOut.on('line', (rawLine) => {
         if (rawLine.trim()) touchActivity();
         const parsed = adapter.parseStreamLine(rawLine, streamState, prepared.isolatedHomeDir);
@@ -1186,31 +1323,15 @@ async function runProcessExecution(
             (ev.kind === 'command' || ev.kind === 'command_output' || ev.raw_type === 'item.completed:file_change')) {
             hadAttemptSideEffects = true;
           }
-          if (req.return_all_messages && ev.kind === 'message' && ev.text) allMessages.push(ev.text);
+          const { flushed, event } = deltaRedactor.push(ev);
+          for (const prior of flushed) emitStreamEvent(prior);
           if (ev.advance_phase) {
             recorder.advancePhase();
           }
-          const text = redact(ev.text || '');
-          const eventBrowserSessionId = ev.browser_session_id ?? (ev.tool?.startsWith('mcp__chrome__') ? browserSessionId : undefined);
-          recorder.emitEvent({
-            kind: ev.kind,
-            title: redact(ev.title || ''),
-            text: ev.kind === 'command_output' && text.length > 8000 ? text.slice(0, 8000) + '\n... [truncated]' : text,
-            command: redact(ev.command || ''),
-            images: ev.images?.map(image => ({
-              ...image, path: redact(image.path), name: image.name && redact(image.name),
-            })),
-            tool: ev.tool && redact(ev.tool),
-            agent_id: ev.agent_id && redact(ev.agent_id),
-            parent_agent_id: ev.parent_agent_id && redact(ev.parent_agent_id),
-            agent_title: ev.agent_title && redact(ev.agent_title),
-            browser_session_id: eventBrowserSessionId && redact(eventBrowserSessionId),
-            approval_id: ev.approval_id && redact(ev.approval_id),
-            exit_code: ev.exit_code ?? null,
-            duration_ms: ev.duration_ms ?? 0,
-            raw_type: redact(ev.raw_type ?? ev.kind),
-            is_final_message: ev.is_final_message,
-          });
+          if (event) emitStreamEvent(event);
+        }
+        if (parsed.completed || parsed.finalOutput !== undefined) {
+          deltaRedactor.discardCompleted('');
         }
       });
 
@@ -1228,6 +1349,8 @@ async function runProcessExecution(
         settled = true;
         stopWatching();
         rlOut.close();
+        if (completedTurn || explicitFinalOutput !== undefined) deltaRedactor.discardCompleted('');
+        for (const pendingEvent of deltaRedactor.flush()) emitStreamEvent(pendingEvent);
         rlErr.close();
         exitCode = code;
         resolveChild();
@@ -1281,7 +1404,7 @@ async function runProcessExecution(
     }
 
     if (completedTurn || success) confirmSession(resolvedSessionId);
-    return { status, success, errorMsg, timedOut, cancelled, resolvedSessionId, hadAttemptSideEffects, combinedMessages, allMessages };
+    return { status, success, errorMsg, timedOut, cancelled, resolvedSessionId, hadAttemptSideEffects, combinedMessages, allMessages, redact };
   }
 
   const execPromise = (async (): Promise<ExecutionResult> => {
@@ -1340,7 +1463,6 @@ async function runProcessExecution(
       outcome = await runAttempt();
     }
     const { status, success, errorMsg, timedOut, cancelled, resolvedSessionId, combinedMessages, allMessages } = outcome;
-    const { prepared } = launch;
     const quotaExtras = {
       ...(poolReset || stoppedAfterSideEffects === 'quota' ? { quota_exhausted: true } : {}),
       ...(poolReset ? { resets_at: new Date(poolReset).toISOString() } : {}),
@@ -1369,8 +1491,8 @@ async function runProcessExecution(
       }, pluginRoot);
     }
 
-    const safeAgentMsg = redactSecrets(combinedMessages, dataDir, prepared.secrets);
-    const safeErrorMsg = redactSecrets(errorMsg, dataDir, prepared.secrets);
+    const safeAgentMsg = outcome.redact(combinedMessages);
+    const safeErrorMsg = outcome.redact(errorMsg);
     const hintInfo = stoppedAfterSideEffects ? {
       retryable: true,
       recovery_hint: (stoppedAfterSideEffects === 'auth' ? 'The account needs to sign in again.' : 'The account was marked in cooldown.')
@@ -1388,7 +1510,7 @@ async function runProcessExecution(
 
     const extras: Record<string, unknown> = { ...recorder.accountRouting, ...quotaExtras };
     if (req.return_all_messages) {
-      extras.all_messages = allMessages.map((m) => redactSecrets(m, dataDir, prepared.secrets));
+      extras.all_messages = allMessages;
     }
     if (setup.overridesApplied.length) {
       extras.overrides_applied = setup.overridesApplied;

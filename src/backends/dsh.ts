@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -31,8 +31,10 @@ interface ActiveDshCall {
 
 interface DshStreamTracker {
   rootId?: string;
-  reasoningBuffer: string;
-  textBuffer: string;
+  reasoningStarted: boolean;
+  reasoningPendingWs: string;
+  textStarted: boolean;
+  textPendingWs: string;
   activeCalls: Map<string, ActiveDshCall>;
   agentTitles: Map<string, string>;
   rootMedia: Map<string, { tool?: string; images: StreamImageRef[] }>;
@@ -44,8 +46,10 @@ function getTracker(state: AdapterStreamState): DshStreamTracker {
   let tracker = dshTrackers.get(state);
   if (!tracker) {
     tracker = {
-      reasoningBuffer: '',
-      textBuffer: '',
+      reasoningStarted: false,
+      reasoningPendingWs: '',
+      textStarted: false,
+      textPendingWs: '',
       activeCalls: new Map<string, ActiveDshCall>(),
       agentTitles: new Map(),
       rootMedia: new Map(),
@@ -53,6 +57,20 @@ function getTracker(state: AdapterStreamState): DshStreamTracker {
     dshTrackers.set(state, tracker);
   }
   return tracker;
+}
+
+function resetReasoning(tracker: DshStreamTracker): void {
+  tracker.reasoningStarted = false;
+  tracker.reasoningPendingWs = '';
+}
+
+function resetText(tracker: DshStreamTracker): void {
+  tracker.textStarted = false;
+  tracker.textPendingWs = '';
+}
+
+function messageId(text: string): string {
+  return `dsh-text:${createHash('sha256').update(text).digest('hex')}`;
 }
 
 function parseInputObject(rawInput: unknown): Record<string, unknown> | null {
@@ -732,44 +750,34 @@ export const dshAdapter = {
     }
     const tool = strField(payload, ['tool', 'name']) || undefined;
     const rawText = String(payload.text ?? payload.content ?? payload.message ?? payload.output ?? '');
-    const textVal = rawText.trim();
 
     if (evType === 'stream_reset') {
-      tracker.reasoningBuffer = '';
-      tracker.textBuffer = '';
+      resetReasoning(tracker);
+      resetText(tracker);
       return out;
     }
 
-    if (evType === 'thinking_delta') {
-      if (rawText) {
-        tracker.reasoningBuffer += rawText;
-        if (tracker.reasoningBuffer.trim()) {
-          out.events.push({
-            kind: 'step',
-            title: 'Reasoning',
-            text: tracker.reasoningBuffer,
-            raw_type: 'item.updated',
-          });
-        }
+    if (evType === 'thinking_delta' || evType === 'text_delta') {
+      if (!rawText) return out;
+      const reasoning = evType === 'thinking_delta';
+      const started = reasoning ? 'reasoningStarted' : 'textStarted';
+      const pendingWs = reasoning ? 'reasoningPendingWs' : 'textPendingWs';
+      const first = !tracker[started];
+      let text = rawText;
+      if (first) {
+        tracker[pendingWs] += rawText;
+        // All earlier pending chunks were whitespace. Only inspect the new chunk.
+        if (!rawText.trim()) return out;
+        tracker[started] = true;
+        text = tracker[pendingWs];
+        tracker[pendingWs] = '';
       }
+      out.events.push({ kind: 'step', title: reasoning ? 'Reasoning' : 'Drafting response', text,
+        raw_type: first ? 'item.updated' : 'item.delta' });
       return out;
     }
 
-    if (evType === 'text_delta') {
-      if (rawText) {
-        tracker.textBuffer += rawText;
-        if (tracker.textBuffer.trim()) {
-          out.events.push({
-            kind: 'step',
-            title: 'Drafting response',
-            text: tracker.textBuffer,
-            raw_type: 'item.updated',
-          });
-        }
-      }
-      return out;
-    }
-
+    const textVal = rawText.trim();
     if (evType === 'session' || evType === 'session.started' || evType === 'init') {
       out.events.push({ kind: 'status', title: 'DSH session started', raw_type: evType, advance_phase: true });
       return out;
@@ -779,8 +787,8 @@ export const dshAdapter = {
       const phase = String(payload.phase ?? '').trim().toLowerCase();
       if (phase === 'turn_end') tracker.rootMedia.clear();
       if (phase === 'turn_start' || phase === 'step_start') {
-        tracker.reasoningBuffer = '';
-        tracker.textBuffer = '';
+        resetReasoning(tracker);
+        resetText(tracker);
       }
       if (phase === 'turn_end' && payload.reason && typeof payload.reason === 'object') {
         const reasonObj = payload.reason as Record<string, unknown>;
@@ -801,7 +809,7 @@ export const dshAdapter = {
     }
 
     if (evType === 'thinking' || evType === 'reasoning' || evType === 'thought') {
-      tracker.reasoningBuffer = '';
+      resetReasoning(tracker);
       if (textVal) {
         out.events.push({ kind: 'step', title: 'Reasoning', text: textVal, raw_type: evType });
       }
@@ -809,9 +817,9 @@ export const dshAdapter = {
     }
 
     if (evType === 'text') {
-      tracker.textBuffer = '';
+      resetText(tracker);
       if (textVal) {
-        state.seenMessageIds.add(`dsh-text:${textVal}`);
+        state.seenMessageIds.add(messageId(textVal));
         out.events.push({
           kind: 'message',
           title: 'Assistant',
@@ -825,8 +833,8 @@ export const dshAdapter = {
 
     if (evType === 'tool_call' || evType === 'command' || evType === 'tool.started' || evType === 'subagent_tool_call') {
       if (!childEvent) {
-        tracker.reasoningBuffer = '';
-        tracker.textBuffer = '';
+        resetReasoning(tracker);
+        resetText(tracker);
       }
       const mapped = formatDshToolCall(tool || 'Tool', tool?.toLowerCase() || '', payload);
       const title = agent.agent_id ? `Subagent ${agent.agent_id} · ${mapped.title}` : mapped.title;
@@ -936,8 +944,8 @@ export const dshAdapter = {
     }
 
     if (evType === 'final' || evType === 'assistant' || evType === 'message' || evType === 'result' || evType === 'turn.completed') {
-      tracker.reasoningBuffer = '';
-      tracker.textBuffer = '';
+      resetReasoning(tracker);
+      resetText(tracker);
       out.completed = evType === 'final' || evType === 'result' || evType === 'turn.completed';
       if ((evType === 'final' || evType === 'result') && textVal) out.finalOutput = rawText;
       if (payload.reason && typeof payload.reason === 'object') {
@@ -953,7 +961,7 @@ export const dshAdapter = {
       }
       if (textVal) {
         out.finalMessages.push(rawText);
-        if (!state.seenMessageIds.has(`dsh-text:${textVal}`)) {
+        if (!state.seenMessageIds.has(messageId(textVal))) {
           out.events.push({
             kind: 'message',
             title: 'Assistant',

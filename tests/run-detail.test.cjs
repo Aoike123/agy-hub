@@ -2642,3 +2642,148 @@ test('running untitled subagent keeps short ID title and constrains live step pi
   assert.match(css, /\.subagent-group\.is-turn-level > \.subagent-group-head > \.work-cmd-meta\s*\{[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;/s);
   assert.match(css, /\.subagent-group\.is-turn-level > \.subagent-group-head \.subagent-status-live\s*\{[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;/s);
 });
+
+test('mergeIncomingRunEvents folds streaming updates while preserving initial seq and subagent boundaries', async () => {
+  const { mergeIncomingRunEvents } = await import('../sidecars/agy-hub/dist/web/worked-blocks.js');
+
+  const initial = mergeIncomingRunEvents([], new Set(), [
+    { seq: 1, kind: 'prompt', phase_id: '', text: 'Go' },
+    { seq: 2, kind: 'step', phase_id: 'p1', title: 'Reasoning', raw_type: 'item.updated', text: 'Step A' },
+  ]);
+  assert.equal(initial.changed, true);
+  assert.equal(initial.events.length, 2);
+
+  // Interleaved subagent event + incremental item.delta + interleaved Drafting response + warning/finalized Reasoning fold cleanly
+  const batch2 = mergeIncomingRunEvents(initial.events, initial.seenSeqs, [
+    { seq: 3, kind: 'command', phase_id: 'p1', title: 'Command', command: 'ls', agent_id: 'sub-1' },
+    { seq: 4, kind: 'step', phase_id: 'p1', title: 'Reasoning', raw_type: 'item.delta', text: ' + Step B' },
+    { seq: 5, kind: 'step', phase_id: 'p1', title: 'Drafting response', raw_type: 'item.updated', text: 'Draft 1' },
+    { seq: 6, kind: 'warning', phase_id: 'p1', title: 'Warning', text: 'Transient notice' },
+    { seq: 7, kind: 'step', phase_id: 'p1', title: 'Reasoning', raw_type: 'item.delta', text: ' + Step C' },
+    { seq: 8, kind: 'step', phase_id: 'p1', title: 'Reasoning', raw_type: 'thinking', text: 'Step A + Step B + Step C' },
+    { seq: 9, kind: 'step', phase_id: 'p1', title: 'Drafting response', raw_type: 'item.delta', text: ' + Draft 2' },
+  ]);
+  assert.equal(batch2.events.length, 5);
+  assert.equal(batch2.events[1].seq, 2);
+  assert.equal(batch2.events[1].raw_type, 'thinking');
+  assert.equal(batch2.events[1].text, 'Step A + Step B + Step C');
+  assert.equal(batch2.events[2].agent_id, 'sub-1');
+  assert.equal(batch2.events[3].seq, 5);
+  assert.equal(batch2.events[3].raw_type, 'item.updated');
+  assert.equal(batch2.events[3].text, 'Draft 1 + Draft 2');
+  assert.equal(batch2.events[4].kind, 'warning');
+
+  // Finalized message removes Drafting response at seq 5; subsequent Reasoning & reset work cleanly
+  const batch2Reset = mergeIncomingRunEvents(batch2.events, batch2.seenSeqs, [
+    { seq: 10, kind: 'step', phase_id: 'p1', title: 'Reasoning', raw_type: 'item.updated', text: 'Draft reasoning' },
+    { seq: 11, kind: 'step', phase_id: 'p1', title: 'Reasoning', raw_type: 'item.updated', text: 'Reset reasoning' },
+  ]);
+  assert.equal(batch2Reset.events[5].seq, 10);
+  assert.equal(batch2Reset.events[5].text, 'Reset reasoning');
+
+  // Finalized reasoning replaces streaming slot at seq 10; finalized message removes Drafting response at seq 5
+  const batch3 = mergeIncomingRunEvents(batch2Reset.events, batch2Reset.seenSeqs, [
+    { seq: 12, kind: 'step', phase_id: 'p1', title: 'Reasoning', raw_type: 'thinking', text: 'Step A + Step B final' },
+    { seq: 13, kind: 'message', phase_id: 'p1', title: 'Assistant', raw_type: 'final', text: 'Final answer' },
+  ]);
+  assert.deepEqual(
+    batch3.events.map((e) => ({ seq: e.seq, kind: e.kind, title: e.title, text: e.text, agent_id: e.agent_id })),
+    [
+      { seq: 1, kind: 'prompt', title: undefined, text: 'Go', agent_id: undefined },
+      { seq: 2, kind: 'step', title: 'Reasoning', text: 'Step A + Step B + Step C', agent_id: undefined },
+      { seq: 3, kind: 'command', title: 'Command', text: undefined, agent_id: 'sub-1' },
+      { seq: 6, kind: 'warning', title: 'Warning', text: 'Transient notice', agent_id: undefined },
+      { seq: 10, kind: 'step', title: 'Reasoning', text: 'Step A + Step B final', agent_id: undefined },
+      { seq: 13, kind: 'message', title: 'Assistant', text: 'Final answer', agent_id: undefined },
+    ],
+  );
+
+  // Intervening root command blocks folding across tool boundaries
+  const batch4 = mergeIncomingRunEvents(batch3.events, batch3.seenSeqs, [
+    { seq: 14, kind: 'step', phase_id: 'p1', title: 'Reasoning', raw_type: 'item.updated', text: 'Before tool' },
+    { seq: 15, kind: 'command', phase_id: 'p1', title: 'Command', command: 'echo ok' },
+    { seq: 16, kind: 'step', phase_id: 'p1', title: 'Reasoning', raw_type: 'item.updated', text: 'After tool' },
+  ]);
+  const reasonings = batch4.events.filter((e) => e.title === 'Reasoning');
+  assert.equal(reasonings.length, 4);
+  assert.deepEqual(reasonings.slice(-2).map((e) => e.text), ['Before tool', 'After tool']);
+});
+
+test('getJson rejects promptly on timeout even when window.sidecar.fetch ignores AbortSignal', async (t) => {
+  const { getJson } = await import('../sidecars/agy-hub/dist/web/api.js');
+  const prevWindow = globalThis.window;
+  let capturedSignal;
+  t.after(() => {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  });
+
+  globalThis.window = {
+    sidecar: {
+      fetch: (_url, init) => {
+        capturedSignal = init?.signal;
+        return new Promise(() => {
+          // Intentionally never settles and ignores AbortSignal
+        });
+      },
+    },
+  };
+
+  await assert.rejects(
+    getJson('/api/runs/detail', { id: 'r1' }, 40),
+    /Request timed out after 40ms: \/api\/runs\/detail/,
+  );
+  assert.equal(capturedSignal?.aborted, true);
+});
+
+test('buildDetailStreamItems renders large streaming reasoning as plain text and parses Markdown on completion', async () => {
+  const { buildDetailStreamItems } = await import('../sidecars/agy-hub/dist/web/views/run-detail.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+
+  const t = createTranslator('en');
+  const largeBody = '**Heading**\n' + 'Inspect **bold** token '.repeat(250);
+  const run = {
+    run_id: 'stream-md-1',
+    timestamp: '2026-12-05T10:00:00Z',
+    status: 'running',
+    duration_ms: 0,
+    session_id: '',
+    title: 'Stream test',
+    prompt_preview: 'Stream test',
+  };
+  const state = {
+    lang: 'en',
+    selectedRunId: 'stream-md-1',
+    gateways: [],
+    expandedPrompts: new Set(),
+    openKeys: new Set(),
+    closedKeys: new Set(),
+    sessions: [{ session_key: 'run:stream-md-1', latest_run_id: 'stream-md-1', runs: [run], status: 'running' }],
+    detailCache: new Map([
+      ['stream-md-1', {
+        run,
+        events: [
+          { seq: 1, kind: 'prompt', phase_id: '', text: 'Stream test' },
+          { seq: 2, kind: 'step', phase_id: 'p1', title: 'Reasoning', raw_type: 'item.updated', text: largeBody },
+        ],
+        workedBlocks: [],
+      }],
+    ]),
+  };
+
+  const liveHtml = buildDetailStreamItems(state, t).items.map((i) => i.html).join('\n');
+  assert.match(liveHtml, /style="white-space:pre-wrap;"/);
+  assert.doesNotMatch(liveHtml, /<strong>bold<\/strong>/);
+
+  state.detailCache.set('stream-md-1', {
+    run: { ...run, status: 'completed' },
+    events: [
+      { seq: 1, kind: 'prompt', phase_id: '', text: 'Stream test' },
+      { seq: 2, kind: 'step', phase_id: 'p1', title: 'Reasoning', raw_type: 'thinking', text: largeBody },
+    ],
+    workedBlocks: [],
+  });
+  const finalHtml = buildDetailStreamItems(state, t).items.map((i) => i.html).join('\n');
+  assert.doesNotMatch(finalHtml, /style="white-space:pre-wrap;"/);
+  assert.match(finalHtml, /<strong>bold<\/strong>/);
+});

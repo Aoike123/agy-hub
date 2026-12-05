@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
-const { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync } = require('node:fs');
+const { existsSync, mkdirSync, mkdtempSync, rmdirSync, rmSync, writeFileSync, readFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const test = require('node:test');
@@ -10,6 +10,19 @@ function fixture(t) {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
+
+test('empty and initialized scope stores can be read without creating a lock directory', async t => {
+  const { loadScopesStore, saveScopeBinding } = await import('../dist/core/scopes.js');
+  const dataDir = fixture(t);
+  const lockDir = join(dataDir, 'scopes.json.lock.d');
+  assert.deepEqual(loadScopesStore(dataDir).workspaces, {});
+  assert.equal(existsSync(lockDir), false);
+
+  const saved = saveScopeBinding(dataDir, { scope_type: 'workspace', key: '/project', template_id: 'balanced' });
+  rmdirSync(lockDir);
+  assert.deepEqual(loadScopesStore(dataDir), saved);
+  assert.equal(existsSync(lockDir), false);
+});
 
 test('session and longest workspace prefix resolve each field independently', async t => {
   const { normalizeScopeWorkspacePath, resolveEffectiveScope, saveScopeBinding, clearScopeBinding } = await import('../dist/core/scopes.js');

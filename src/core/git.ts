@@ -1,11 +1,12 @@
-import { open, realpath, stat } from 'node:fs/promises';
-import { existsSync, lstatSync } from 'node:fs';
+import { lstat, open, realpath, stat } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep, win32 } from 'node:path';
 import { runSubprocess } from './subprocess.js';
 import type { HistoryRecord } from './types.js';
 
 const DIFF_LIMIT = 200 * 1024;
 const MAX_CHANGED_FILES = 200;
+const MAX_CONCURRENT_LSTATS = 32;
 
 export type GitSnapshot = Map<string, { status: string; stat: string | null }>;
 type Entry = { status: string; path: string };
@@ -56,15 +57,22 @@ export async function captureGitSnapshot(cd: string): Promise<GitSnapshot | null
     if (/[RC]/.test(status)) i += 1; // The source follows the destination in porcelain -z.
     if (!repoPath.startsWith(workspacePrefix)) continue;
     const cleanPath = repoPath.slice(workspacePrefix.length);
-    let fileStamp: string | null = null;
-    try {
-      const st = lstatSync(join(cd, cleanPath));
-      fileStamp = `${st.size}:${st.mtimeMs}`;
-    } catch {
-      fileStamp = null;
-    }
-    snap.set(cleanPath, { status, stat: fileStamp });
+    snap.set(cleanPath, { status, stat: null });
   }
+
+  // Workers share the iterator and fill stamps in place, preserving Git's entry order.
+  const entries = snap.entries();
+  const workerCount = Math.min(snap.size, MAX_CONCURRENT_LSTATS);
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    for (const [path, info] of entries) {
+      try {
+        const st = await lstat(join(cd, path));
+        info.stat = `${st.size}:${st.mtimeMs}`;
+      } catch {
+        // Missing or inaccessible paths keep their null stamp.
+      }
+    }
+  }));
   return snap;
 }
 

@@ -79,7 +79,13 @@ function readScopesStore(path: string): ScopesStore {
 
 export function loadScopesStore(dataDir: string): ScopesStore {
   const path = getScopesFilePath(dataDir);
-  return withFileLock(path, () => readScopesStore(path));
+  try {
+    return readScopesStore(path);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES') throw err;
+    return withFileLock(path, () => readScopesStore(path));
+  }
 }
 
 type BindingKey = { scope_type: ScopeType; key: string };

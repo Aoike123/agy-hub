@@ -26,7 +26,7 @@ import type {
   BackendId,
   DshSessionMode,
   GatewayProtocol,
-  HistoryRecord,
+  HistoryRecord as BaseHistoryRecord,
   ResponseMode,
   RunStatus,
   StreamEvent,
@@ -36,6 +36,10 @@ import type {
 
 const WORK_EVENT_KINDS = new Set(['step', 'reasoning', 'command', 'command_output', 'status']);
 const OVERFLOW_FILE_RE = /^\.\.\.\s+\(\+(\d+)\s+more\)$/;
+const READ_CHUNK_BYTES = 4 * 1024 * 1024;
+const MAX_HISTORY_SUMMARY_CHARS = 4096;
+
+type HistoryRecord = BaseHistoryRecord & { summary_truncated?: boolean };
 
 export interface WorkedBlock {
   id: string;
@@ -144,6 +148,8 @@ export interface RunDetailResponse {
   run?: HistoryRecord;
   events: StreamEvent[];
   next_seq: number;
+  events_rev?: number;
+  reset?: boolean;
   worked_blocks: WorkedBlock[];
   worked_blocks_omitted?: boolean;
   error?: string;
@@ -361,6 +367,7 @@ function normalizeHistoryRecord(raw: Record<string, unknown>): HistoryRecord {
         ? Math.max(Math.floor(raw.changed_files_count), parsedCount)
         : parsedCount,
     summary: normalizeString(raw.summary),
+    ...(raw.summary_truncated === true ? { summary_truncated: true } : {}),
     error: normalizeString(raw.error),
     events_file: normalizeString(raw.events_file),
   };
@@ -410,6 +417,7 @@ function mergeHistoryRecords(prev: HistoryRecord, next: HistoryRecord): HistoryR
     changed_files: changedFiles,
     changed_files_count: changedCount,
     summary: next.summary || prev.summary,
+    ...((next.summary ? next.summary_truncated : prev.summary_truncated) ? { summary_truncated: true } : {}),
     error: pickNonEmpty(prev.error, next.error),
     events_file: pickNonEmpty(prev.events_file, next.events_file),
   };
@@ -420,67 +428,160 @@ interface HistorySnapshot {
   runs: HistoryRecord[];
 }
 
-const historyCache = new Map<string, HistorySnapshot>();
+interface JsonlTail {
+  ino: number;
+  size: number;
+  mtimeMs: number;
+  offset: number;
+  remainder: Buffer;
+  droppingOversizedLine: boolean;
+}
 
-function parseHistory(raw: string): HistoryRecord[] {
-  const byRunId = new Map<string, HistoryRecord>();
-  const order: string[] = [];
+type FileStamp = Pick<JsonlTail, 'ino' | 'size' | 'mtimeMs'>;
 
-  for (const line of raw.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(trimmed);
-    } catch {
-      continue;
+function newJsonlTail({ ino, size, mtimeMs }: FileStamp): JsonlTail {
+  return { ino, size, mtimeMs, offset: 0, remainder: Buffer.alloc(0), droppingOversizedLine: false };
+}
+
+function tailWasReplaced(tail: JsonlTail, { ino, size, mtimeMs }: FileStamp): boolean {
+  return ino !== tail.ino || size < tail.offset || mtimeMs < tail.mtimeMs
+    || (size === tail.offset && mtimeMs !== tail.mtimeMs);
+}
+
+function parseJsonlObject(bytes: Buffer): Record<string, unknown> | undefined {
+  const line = bytes.toString('utf8').trim();
+  if (!line) return;
+  try {
+    const obj = JSON.parse(line);
+    if (obj && typeof obj === 'object' && !Array.isArray(obj)) return obj;
+  } catch { /* Ignore malformed or incomplete JSONL records. */ }
+}
+
+interface HistoryTail extends JsonlTail {
+  byRunId: Map<string, HistoryRecord>;
+  order: Map<string, number>;
+  runs: HistoryRecord[];
+  fullRuns?: HistoryRecord[];
+  trailing?: { index: number; raw: HistoryRecord; run: HistoryRecord };
+}
+
+const historyCache = new Map<string, HistoryTail>();
+
+function presentHistoryRecord(rec: HistoryRecord): HistoryRecord {
+  return {
+    ...rec,
+    source: rec.source || 'delegate',
+    mode: rec.mode || (process.platform === 'win32' ? 'windows' : 'posix'),
+    title: displayTitle(rec),
+  };
+}
+
+function parseHistoryRecord(bytes: Buffer): HistoryRecord | undefined {
+  const raw = parseJsonlObject(bytes);
+  if (!raw) return;
+  const rec = normalizeHistoryRecord(raw);
+  return rec.run_id ? rec : undefined;
+}
+
+function readHistoryTail(path: string, snapshot: HistoryTail, size: number): void {
+  const dataDir = dirname(path);
+  const cursor = { ...snapshot };
+  const updates = new Map<string, HistoryRecord>();
+  const fd = openSync(path, 'r');
+  try {
+    for (const line of readJsonlLines(fd, cursor, size)) {
+      if (!line) continue;
+      const rec = line.bytes === snapshot.remainder && snapshot.trailing
+        ? snapshot.trailing.raw : parseHistoryRecord(line.bytes);
+      if (!rec) continue;
+      const prev = updates.get(rec.run_id) ?? snapshot.byRunId.get(rec.run_id);
+      updates.set(rec.run_id, prev ? mergeHistoryRecords(prev, rec) : rec);
     }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
-    const rec = normalizeHistoryRecord(parsed as Record<string, unknown>);
-    if (!rec.run_id) continue;
-
-    const existing = byRunId.get(rec.run_id);
-    if (!existing) {
-      byRunId.set(rec.run_id, rec);
-      order.push(rec.run_id);
-    } else {
-      byRunId.set(rec.run_id, mergeHistoryRecords(existing, rec));
-    }
+  } finally {
+    closeSync(fd);
   }
+  // Publish complete records only after the read succeeds, replacing just the affected rows.
+  for (const [id, rec] of updates) {
+    const index = snapshot.order.get(id) ?? snapshot.runs.length;
+    snapshot.order.set(id, index);
+    snapshot.byRunId.set(id, rec);
+    const run = presentHistoryRecord(rec);
+    snapshot.runs[index] = run;
+    if (snapshot.fullRuns) snapshot.fullRuns[index] = withFullSummary(dataDir, run);
+  }
+  snapshot.offset = cursor.offset;
+  snapshot.remainder = cursor.remainder;
+  snapshot.trailing = undefined;
+  // A valid legacy last line is visible without a newline. Merge it only provisionally.
+  const last = cursor.remainder.length ? parseHistoryRecord(cursor.remainder) : undefined;
+  if (last) {
+    const prev = snapshot.byRunId.get(last.run_id);
+    snapshot.trailing = {
+      index: snapshot.order.get(last.run_id) ?? snapshot.runs.length,
+      raw: last,
+      run: presentHistoryRecord(prev ? mergeHistoryRecords(prev, last) : last),
+    };
+  }
+}
 
-  return order.map((id) => {
-    const rec = byRunId.get(id)!;
-    const normalized: HistoryRecord = {
-      ...rec,
-      source: rec.source || 'delegate',
-      mode: rec.mode || (process.platform === 'win32' ? 'windows' : 'posix'),
-    };
-    return {
-      ...normalized,
-      title: displayTitle(normalized),
-    };
-  });
+function historySnapshot(dataDir: string, fullSummaries: boolean): HistorySnapshot {
+  const historyPath = getHistoryFilePath(dataDir);
+  const resolvedDir = dirname(historyPath);
+  let snapshot = historyCache.get(historyPath);
+  try {
+    const st = statSync(historyPath);
+    let next = snapshot;
+    if (!next || tailWasReplaced(next, st)) {
+      next = { ...newJsonlTail(st), byRunId: new Map(), order: new Map(), runs: [] };
+    }
+    if (st.size > next.offset) readHistoryTail(historyPath, next, st.size);
+    next.size = next.offset;
+    next.mtimeMs = st.mtimeMs;
+    historyCache.set(historyPath, next);
+    snapshot = next;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      historyCache.delete(historyPath);
+      return { stamp: '-', runs: [] };
+    }
+    if (!snapshot) throw err;
+  }
+  const records = fullSummaries
+    ? (snapshot.fullRuns ??= snapshot.runs.map(run => withFullSummary(resolvedDir, run)))
+    : snapshot.runs;
+  const runs = records.slice();
+  if (snapshot.trailing) {
+    const { index, run } = snapshot.trailing;
+    runs[index] = fullSummaries ? withFullSummary(resolvedDir, run) : run;
+  }
+  return { stamp: `${snapshot.ino}:${snapshot.size}:${snapshot.mtimeMs}`, runs };
 }
 
 export function readHistorySnapshot(dataDir: string): HistorySnapshot {
-  const historyPath = getHistoryFilePath(resolve(dataDir));
-  let snapshot = historyCache.get(historyPath);
+  return historySnapshot(dataDir, false);
+}
+
+function readFinalSummary(dataDir: string, runId: string): string | undefined {
   try {
-    const { size, mtimeMs } = statSync(historyPath);
-    const stamp = `${size}:${mtimeMs}`;
-    if (snapshot?.stamp !== stamp) {
-      snapshot = { stamp, runs: parseHistory(readFileSync(historyPath, 'utf8')) };
-      historyCache.set(historyPath, snapshot);
-    }
+    return readFileSync(getRunFinalOutputPath(dataDir, runId), 'utf8');
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { stamp: '-', runs: [] };
-    if (!snapshot) throw err;
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
   }
-  return { stamp: snapshot.stamp, runs: snapshot.runs.slice() };
+}
+
+function withFullSummary(dataDir: string, run: HistoryRecord): HistoryRecord {
+  if (!run.summary_truncated) return run;
+  // waitForRun reads only its selected summary. Keep full Markdown out of the shared cache.
+  return {
+    ...run,
+    get summary() {
+      return readFinalSummary(dataDir, run.run_id) ?? recoverTruncatedSummary(dataDir, run.run_id, run.summary) ?? run.summary;
+    },
+  };
 }
 
 export function readHistoryRuns(dataDir: string = resolveDataDir()): HistoryRecord[] {
-  return readHistorySnapshot(dataDir).runs;
+  return historySnapshot(dataDir, true).runs;
 }
 
 export function readPendingRun(dataDir: string, id: string): HistoryRecord | undefined {
@@ -522,6 +623,53 @@ export function readActivePid(dataDir: string, runId: string, preferOwner = fals
   return pid;
 }
 
+function parseEventLineTimestamp(line: string): number | undefined {
+  try {
+    const ts = JSON.parse(line)?.ts;
+    const ms = typeof ts === 'string' ? Date.parse(ts) : NaN;
+    if (Number.isFinite(ms)) return ms;
+  } catch { /* A crash can leave a partial final line. */ }
+}
+
+function readLastEventTimestampMs(eventsPath: string): number | undefined {
+  try {
+    const st = statSync(eventsPath);
+    const saved = eventCache.get(eventsPath);
+    if (saved && saved.ino === st.ino && saved.size === st.size && saved.mtimeMs === st.mtimeMs) {
+      const trailing = saved.remainder.length ? parseEventLineTimestamp(saved.remainder.toString('utf8')) : undefined;
+      return trailing ?? saved.lastEventMs ?? st.mtimeMs;
+    }
+    if (st.size === 0) return st.mtimeMs;
+
+    const fd = openSync(eventsPath, 'r');
+    try {
+      for (const win of [64 * 1024, 256 * 1024, 1024 * 1024, 2 * 1024 * 1024]) {
+        const offset = Math.max(0, st.size - win);
+        const tail = Buffer.allocUnsafe(st.size - offset);
+        let bytes = 0;
+        while (bytes < tail.length) {
+          const n = readSync(fd, tail, bytes, tail.length - bytes, offset + bytes);
+          if (!n) break;
+          bytes += n;
+        }
+        const lines = tail.toString('utf8', 0, bytes).split('\n');
+        // The first fragment may start in the middle of a record.
+        for (let i = lines.length - 1; i >= (offset ? 1 : 0); i--) {
+          if (!lines[i]) continue;
+          const ms = parseEventLineTimestamp(lines[i]);
+          if (ms !== undefined) return ms;
+        }
+        if (offset === 0) break;
+      }
+    } finally {
+      closeSync(fd);
+    }
+    return st.mtimeMs;
+  } catch {
+    return undefined;
+  }
+}
+
 export function applyLiveness(runs: HistoryRecord[], dataDir: string, timeoutSeconds: number): HistoryRecord[] {
   const now = Date.now();
   return runs.map((run) => {
@@ -548,15 +696,7 @@ export function applyLiveness(runs: HistoryRecord[], dataDir: string, timeoutSec
     }
     let durationMs = run.duration_ms;
     if (!(durationMs > 0)) {
-      const snapshot = readEventSnapshot(getRunEventsFilePath(dataDir, run.run_id));
-      let lastActivity = snapshot?.lastEventMs ?? snapshot?.mtimeMs ?? startedMs;
-      if (snapshot?.remainder.length) {
-        try {
-          const ts = JSON.parse(snapshot.remainder.toString('utf8'))?.ts;
-          const ms = typeof ts === 'string' ? Date.parse(ts) : NaN;
-          if (Number.isFinite(ms)) lastActivity = ms;
-        } catch { /* A crash can leave a partial final line. */ }
-      }
+      const lastActivity = readLastEventTimestampMs(getRunEventsFilePath(dataDir, run.run_id)) ?? startedMs;
       durationMs = Math.max(0, Math.min(Math.round(lastActivity - startedMs), Math.max(0, age)));
     }
     return {
@@ -652,7 +792,7 @@ export function buildSessionTree(runs: HistoryRecord[], limit: number = 100, lit
       changed_files_count: r.changed_files_count,
       summary: lite ? '' : r.summary,
       summary_preview: summaryPreview(r.summary),
-      ...(lite && r.summary ? { summary_truncated: true } : {}),
+      ...(r.summary_truncated || (lite && r.summary) ? { summary_truncated: true } : {}),
       error: r.error,
       events_file: r.events_file,
     }));
@@ -771,20 +911,94 @@ export function computeWorkedBlocks(events: StreamEvent[]): WorkedBlock[] {
   return blocks;
 }
 
-interface EventSnapshot {
+interface ActiveStream {
+  event: StreamEvent;
+  baseSeq: number;
+  checkpoints: Array<{ seq: number; len: number }>;
+  // The last full record followed by its raw delta chunks. Polls can copy just their suffix.
+  textParts: string[];
+}
+
+interface EventSnapshot extends JsonlTail {
   lastEventMs?: number;
-  size: number;
-  mtimeMs: number;
-  ino: number;
-  offset: number;
-  remainder: Buffer;
   events: StreamEvent[];
+  replayGen: number;
+  replayedBelowSeq: number;
+  activeStreams: Map<string, ActiveStream>;
+  approxBytes: number;
   syntheticSeq: number;
-  worked?: { count: number; latestSeq: number; blocks: WorkedBlock[] };
+  worked?: WorkedBlock[];
 }
 
 const eventCache = new Map<string, EventSnapshot>();
+const MAX_LINE_BYTES = 32 * 1024 * 1024;
+const MAX_CACHED_STREAM_BYTES = 32 * 1024 * 1024;
 const MAX_CACHED_STREAMS = 32;
+
+function eventApproxBytes(ev: StreamEvent): number {
+  return (ev.text?.length || 0) * 2 + (ev.command?.length || 0) * 2 + 256;
+}
+
+function totalCachedStreamBytes(): number {
+  let bytes = 0;
+  for (const snapshot of eventCache.values()) {
+    bytes += snapshot.approxBytes + snapshot.remainder.length;
+    for (const entry of snapshot.activeStreams.values()) bytes += entry.checkpoints.length * 16 + entry.textParts.length * 8;
+  }
+  return bytes;
+}
+
+function isRootStreamSlot(ev: StreamEvent): boolean {
+  return ev.kind === 'step' && (ev.title === 'Reasoning' || ev.title === 'Drafting response') && !ev.agent_id;
+}
+
+function finalizedStreamTitle(ev: StreamEvent): string | undefined {
+  if (ev.kind === 'reasoning' || (ev.kind === 'step' && ev.title === 'Reasoning')) return 'Reasoning';
+  if (ev.kind === 'message') return 'Drafting response';
+}
+
+function foldStreamEvent(snapshot: EventSnapshot, ev: StreamEvent, isDelta: boolean): StreamEvent {
+  if (ev.agent_id || ev.kind === 'warning' || ev.kind === 'approval_requested' || ev.kind === 'approval_decided') {
+    return ev;
+  }
+  const updating = ev.raw_type === 'item.updated' && isRootStreamSlot(ev);
+  const title = updating ? ev.title : finalizedStreamTitle(ev);
+  if (!title) {
+    snapshot.activeStreams.clear();
+    return ev;
+  }
+
+  const prev = snapshot.activeStreams.get(title);
+  let next = ev;
+  if (prev && prev.event.phase_id === ev.phase_id && ev.seq >= prev.event.seq) {
+    const previous = prev.event;
+    const idx = snapshot.events.lastIndexOf(previous);
+    if (idx >= 0) {
+      snapshot.events.splice(idx, 1);
+      snapshot.approxBytes -= eventApproxBytes(previous);
+    }
+    if (updating && (isDelta || (previous.text.length > 0 && ev.text.startsWith(previous.text)))) {
+      if (isDelta) {
+        next = { ...ev, text: previous.text + ev.text };
+        prev.textParts.push(ev.text);
+      } else {
+        prev.textParts = [ev.text];
+      }
+      prev.event = next;
+      prev.checkpoints.push({ seq: next.seq, len: next.text.length });
+      return next;
+    }
+    if (!updating && title === 'Reasoning' && !ev.text) next = { ...ev, text: previous.text };
+  }
+  if (updating) {
+    snapshot.activeStreams.set(title, {
+      event: next, baseSeq: next.seq, checkpoints: [{ seq: next.seq, len: next.text.length }], textParts: [next.text],
+    });
+  } else {
+    snapshot.activeStreams.delete(title);
+  }
+  return next;
+}
 
 function normalizeEventImages(raw: unknown): StreamImageRef[] {
   const images: StreamImageRef[] = [];
@@ -804,104 +1018,203 @@ function normalizeEventImages(raw: unknown): StreamImageRef[] {
   return images;
 }
 
-function appendEventLines(snapshot: EventSnapshot, raw: string): void {
-  const events = snapshot.events;
-  let needsSort = false;
-  for (const line of raw.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(trimmed);
-    } catch {
-      continue;
-    }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
-    const obj = parsed as Record<string, unknown>;
-    if (typeof obj.ts === 'string') {
-      const ms = Date.parse(obj.ts);
-      if (Number.isFinite(ms)) snapshot.lastEventMs = ms;
-    }
-    if (
-      (obj.event === 'run.started' || obj.event === 'run.finished')
-      && typeof obj.kind !== 'string'
-      && typeof obj.seq !== 'number'
-    ) {
-      continue;
-    }
-
-    const seq = typeof obj.seq === 'number' && Number.isFinite(obj.seq) ? obj.seq : snapshot.syntheticSeq;
-    snapshot.syntheticSeq = Math.max(snapshot.syntheticSeq + 1, seq + 1);
-    if (events.length && seq < events[events.length - 1].seq) needsSort = true;
-    const kind = normalizeString(obj.kind, normalizeString(obj.event, 'status'));
-    const ts = normalizeString(obj.ts, normalizeString(obj.timestamp));
-    const text = normalizeString(obj.text);
-    const rawType = normalizeString(obj.raw_type);
-    const images = normalizeEventImages(obj.images);
-    const legacyWarning = kind === 'error' && rawType === 'item.completed:error' && isCodexFeatureWarning(text);
-
-    events.push({
-      seq,
-      ts,
-      kind: legacyWarning ? 'warning' : kind,
-      phase_id: normalizeString(obj.phase_id),
-      duration_ms: typeof obj.duration_ms === 'number' ? obj.duration_ms : 0,
-      title: legacyWarning ? 'Codex warning' : normalizeString(obj.title),
-      text,
-      command: normalizeString(obj.command),
-      exit_code: typeof obj.exit_code === 'number' ? obj.exit_code : null,
-      raw_type: rawType,
-      ...(typeof obj.tool === 'string' ? { tool: obj.tool } : {}),
-      ...(typeof obj.agent_id === 'string' ? { agent_id: obj.agent_id } : {}),
-      ...(typeof obj.parent_agent_id === 'string' ? { parent_agent_id: obj.parent_agent_id } : {}),
-      ...(typeof obj.agent_title === 'string' ? { agent_title: obj.agent_title } : {}),
-      ...(typeof obj.browser_session_id === 'string' ? { browser_session_id: obj.browser_session_id } : {}),
-      ...(typeof obj.approval_id === 'string' ? { approval_id: obj.approval_id } : {}),
-      ...(typeof obj.is_final_message === 'boolean' ? { is_final_message: obj.is_final_message } : {}),
-      ...(images.length ? { images } : {}),
-    });
+function nextEventSeq(snapshot: EventSnapshot, obj: Record<string, unknown>): number | undefined {
+  if (typeof obj.ts === 'string') {
+    const ms = Date.parse(obj.ts);
+    if (Number.isFinite(ms)) snapshot.lastEventMs = ms;
   }
+  if ((obj.event === 'run.started' || obj.event === 'run.finished')
+    && typeof obj.kind !== 'string' && typeof obj.seq !== 'number') return;
+  const seq = typeof obj.seq === 'number' && Number.isFinite(obj.seq) ? obj.seq : snapshot.syntheticSeq;
+  snapshot.syntheticSeq = Math.max(snapshot.syntheticSeq + 1, seq + 1);
+  return seq;
+}
 
-  if (needsSort) events.sort((a, b) => a.seq - b.seq);
+function appendStreamEvent(snapshot: EventSnapshot, obj: Record<string, unknown>, seq: number): void {
+  const kind = normalizeString(obj.kind, normalizeString(obj.event, 'status'));
+  const text = normalizeString(obj.text);
+  const rawType = normalizeString(obj.raw_type);
+  const images = normalizeEventImages(obj.images);
+  const legacyWarning = kind === 'error' && rawType === 'item.completed:error' && isCodexFeatureWarning(text);
+  const ev = foldStreamEvent(snapshot, {
+    seq,
+    ts: normalizeString(obj.ts, normalizeString(obj.timestamp)),
+    kind: legacyWarning ? 'warning' : kind,
+    phase_id: normalizeString(obj.phase_id),
+    duration_ms: typeof obj.duration_ms === 'number' ? obj.duration_ms : 0,
+    title: legacyWarning ? 'Codex warning' : normalizeString(obj.title),
+    text,
+    command: normalizeString(obj.command),
+    exit_code: typeof obj.exit_code === 'number' ? obj.exit_code : null,
+    raw_type: rawType === 'item.delta' ? 'item.updated' : rawType,
+    ...(typeof obj.tool === 'string' ? { tool: obj.tool } : {}),
+    ...(typeof obj.agent_id === 'string' ? { agent_id: obj.agent_id } : {}),
+    ...(typeof obj.parent_agent_id === 'string' ? { parent_agent_id: obj.parent_agent_id } : {}),
+    ...(typeof obj.agent_title === 'string' ? { agent_title: obj.agent_title } : {}),
+    ...(typeof obj.browser_session_id === 'string' ? { browser_session_id: obj.browser_session_id } : {}),
+    ...(typeof obj.approval_id === 'string' ? { approval_id: obj.approval_id } : {}),
+    ...(typeof obj.is_final_message === 'boolean' ? { is_final_message: obj.is_final_message } : {}),
+    ...(images.length ? { images } : {}),
+  }, rawType === 'item.delta');
+  snapshot.events.push(ev);
+  snapshot.approxBytes += eventApproxBytes(ev);
+  snapshot.worked = undefined;
+}
+
+function* readEventRecords(fd: number, snapshot: EventSnapshot, size: number) {
+  for (const line of readJsonlLines(fd, snapshot, size, MAX_LINE_BYTES)) {
+    if (!line) {
+      yield null;
+      continue;
+    }
+    const obj = parseJsonlObject(line.bytes);
+    if (!obj) continue;
+    const seq = nextEventSeq(snapshot, obj);
+    if (seq !== undefined) yield { obj, seq, offset: line.offset, length: line.bytes.length };
+  }
+}
+
+function* readJsonlLines(
+  fd: number, snapshot: Pick<JsonlTail, 'offset' | 'remainder' | 'droppingOversizedLine'>,
+  size: number, maxLineBytes = Infinity,
+): Generator<{ offset: number; bytes: Buffer } | null> {
+  const buffer = Buffer.allocUnsafe(Math.min(READ_CHUNK_BYTES, size - snapshot.offset));
+  const fragments = snapshot.remainder.length ? [snapshot.remainder] : [];
+  let lineBytes = snapshot.remainder.length;
+  snapshot.remainder = Buffer.alloc(0);
+  while (snapshot.offset < size) {
+    const bytes = readSync(fd, buffer, 0, Math.min(buffer.length, size - snapshot.offset), snapshot.offset);
+    if (!bytes) break;
+    snapshot.offset += bytes;
+    const chunk = buffer.subarray(0, bytes);
+    let start = 0;
+    while (start < bytes) {
+      const newline = chunk.indexOf(0x0a, start);
+      const end = newline < 0 ? bytes : newline;
+      if (!snapshot.droppingOversizedLine) {
+        lineBytes += end - start;
+        if (lineBytes > maxLineBytes) {
+          fragments.length = 0;
+          snapshot.droppingOversizedLine = true;
+        } else if (newline < 0) {
+          // The read buffer is reused. Keep unfinished UTF-8 bytes until the line is complete.
+          fragments.push(Buffer.from(chunk.subarray(start, end)));
+        }
+      }
+      if (newline < 0) break;
+      if (snapshot.droppingOversizedLine) {
+        yield null;
+      } else {
+        let data: Buffer = chunk.subarray(start, end);
+        if (fragments.length === 1 && !data.length) {
+          data = fragments[0];
+        } else if (fragments.length) {
+          fragments.push(data);
+          data = Buffer.concat(fragments, lineBytes);
+        }
+        yield { offset: snapshot.offset - bytes + end - lineBytes, bytes: data };
+      }
+      fragments.length = 0;
+      lineBytes = 0;
+      snapshot.droppingOversizedLine = false;
+      start = newline + 1;
+    }
+  }
+  if (fragments.length) {
+    snapshot.remainder = fragments.length === 1 ? fragments[0] : Buffer.concat(fragments, lineBytes);
+  }
+}
+
+function newEventSnapshot(st: FileStamp): EventSnapshot {
+  return {
+    ...newJsonlTail(st), events: [], syntheticSeq: 1, activeStreams: new Map(), approxBytes: 0,
+    replayGen: 0, replayedBelowSeq: Infinity,
+  };
+}
+
+function appendEventTail(fd: number, snapshot: EventSnapshot, size: number): number | undefined {
+  for (const record of readEventRecords(fd, snapshot, size)) {
+    if (!record) {
+      snapshot.activeStreams.clear();
+      continue;
+    }
+    if (record.seq < (snapshot.events.at(-1)?.seq ?? -Infinity)) return record.seq;
+    appendStreamEvent(snapshot, record.obj, record.seq);
+  }
+}
+
+function replayEventsBySeq(fd: number, st: FileStamp, prev: EventSnapshot, lateSeq: number): EventSnapshot {
+  const snapshot = newEventSnapshot(st);
+  // A late event can separate two updates already folded on a previous poll.
+  // Index byte ranges so replay never retains every cumulative version of the text.
+  const index: Array<{ seq: number; offset: number; end: number; section: number }> = [];
+  let section = 0;
+  let maxSeenSeq = -Infinity;
+  let minOutOfOrderSeq = lateSeq;
+  let outOfOrderCount = 0;
+  for (const record of readEventRecords(fd, snapshot, st.size)) {
+    if (!record) {
+      section++;
+      continue;
+    }
+    if (record.seq < maxSeenSeq) {
+      outOfOrderCount++;
+      minOutOfOrderSeq = Math.min(minOutOfOrderSeq, record.seq);
+    } else {
+      maxSeenSeq = record.seq;
+    }
+    index.push({ seq: record.seq, offset: record.offset, end: record.offset + record.length + 1, section });
+  }
+  index.sort((a, b) => a.seq - b.seq);
+  let activeSection = 0;
+  for (let i = 0; i < index.length;) {
+    const first = index[i];
+    if (first.section !== activeSection) snapshot.activeStreams.clear();
+    activeSection = first.section;
+    // Adjacent records in the sorted order can share the same chunked read.
+    let end = i + 1;
+    while (end < index.length && index[end].offset === index[end - 1].end) end++;
+    const cursor = { offset: first.offset, remainder: Buffer.alloc(0), droppingOversizedLine: false };
+    let row = i;
+    for (const line of readJsonlLines(fd, cursor, index[end - 1].end, MAX_LINE_BYTES)) {
+      const obj = line && parseJsonlObject(line.bytes);
+      if (!obj || row >= end) throw new Error('Event log changed during replay.');
+      appendStreamEvent(snapshot, obj, index[row++].seq);
+    }
+    if (row !== end) throw new Error('Event log changed during replay.');
+    i = end;
+  }
+  if (activeSection !== section) snapshot.activeStreams.clear();
+  snapshot.replayGen = Math.max(prev.replayGen + 1, outOfOrderCount);
+  snapshot.replayedBelowSeq = Math.min(prev.replayedBelowSeq, minOutOfOrderSeq);
+  return snapshot;
 }
 
 function readEventSnapshot(eventsPath: string, strict = false): EventSnapshot | undefined {
   try {
-    const { size, mtimeMs, ino } = statSync(eventsPath);
+    const st = statSync(eventsPath);
     let snapshot = eventCache.get(eventsPath);
-    if (!snapshot || ino !== snapshot.ino || size < snapshot.offset || mtimeMs < snapshot.mtimeMs
-      || (size === snapshot.offset && mtimeMs !== snapshot.mtimeMs)) {
-      snapshot = { size, mtimeMs, ino, offset: 0, remainder: Buffer.alloc(0), events: [], syntheticSeq: 1 };
-    }
-    if (size > snapshot.offset) {
-      const tail = Buffer.allocUnsafe(size - snapshot.offset);
+    if (!snapshot || tailWasReplaced(snapshot, st)) snapshot = newEventSnapshot(st);
+    if (st.size > snapshot.offset) {
       const fd = openSync(eventsPath, 'r');
-      let bytes = 0;
       try {
-        while (bytes < tail.length) {
-          const n = readSync(fd, tail, bytes, tail.length - bytes, snapshot.offset + bytes);
-          if (!n) break;
-          bytes += n;
-        }
+        const lateSeq = appendEventTail(fd, snapshot, st.size);
+        if (lateSeq !== undefined) snapshot = replayEventsBySeq(fd, st, snapshot, lateSeq);
       } finally {
         closeSync(fd);
       }
-      const incoming = tail.subarray(0, bytes);
-      const data = snapshot.remainder.length ? Buffer.concat([snapshot.remainder, incoming]) : incoming;
-      const end = data.lastIndexOf(0x0a) + 1;
-      if (end) appendEventLines(snapshot, data.toString('utf8', 0, end));
-      snapshot.remainder = Buffer.from(data.subarray(end));
-      snapshot.offset += bytes;
     }
-    snapshot.size = size;
-    snapshot.mtimeMs = mtimeMs;
+    snapshot.size = snapshot.offset;
+    snapshot.mtimeMs = st.mtimeMs;
     eventCache.delete(eventsPath);
     eventCache.set(eventsPath, snapshot);
-    if (eventCache.size > MAX_CACHED_STREAMS) eventCache.delete(eventCache.keys().next().value!);
+    while (eventCache.size > MAX_CACHED_STREAMS || (eventCache.size > 1 && totalCachedStreamBytes() > MAX_CACHED_STREAM_BYTES)) {
+      eventCache.delete(eventCache.keys().next().value!);
+    }
     return snapshot;
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') eventCache.delete(eventsPath);
-    else if (strict) throw err;
+    eventCache.delete(eventsPath);
+    if (strict && (err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
     return undefined;
   }
 }
@@ -915,9 +1228,28 @@ function readLegacyFinalMessages(dataDir: string, runId: string): string {
   const saved = readEventSnapshot(getRunEventsFilePath(dataDir, runId), true);
   if (!saved) return '';
   // A completed legacy JSONL file can end without a newline.
-  const snapshot = saved.remainder.length ? { ...saved, events: saved.events.slice() } : saved;
-  if (snapshot !== saved) appendEventLines(snapshot, saved.remainder.toString('utf8'));
+  const snapshot = saved.remainder.length ? {
+    ...saved,
+    events: saved.events.slice(),
+    activeStreams: new Map([...saved.activeStreams].map(([title, entry]) => [
+      title, { ...entry, checkpoints: [...entry.checkpoints], textParts: [...entry.textParts] },
+    ])),
+  } : saved;
+  if (snapshot !== saved) {
+    const obj = parseJsonlObject(saved.remainder);
+    if (obj) {
+      const seq = nextEventSeq(snapshot, obj);
+      if (seq !== undefined) appendStreamEvent(snapshot, obj, seq);
+    }
+  }
   const messages = snapshot.events.filter(event => event.kind === 'message');
+  if (snapshot !== saved) messages.sort((a, b) => a.seq - b.seq);
+  return selectFinalMessageText(messages);
+}
+
+type RecordedMessage = Pick<StreamEvent, 'text' | 'raw_type' | 'is_final_message'>;
+
+function selectFinalMessageText(messages: RecordedMessage[]): string {
   const finals = messages.filter(event => event.is_final_message === true
     || (event.is_final_message === undefined && ['final', 'result', 'turn.completed'].includes(event.raw_type)));
   // Older streams lack a final-message flag. Keep their recorded message text in order.
@@ -925,9 +1257,14 @@ function readLegacyFinalMessages(dataDir: string, runId: string): string {
   return selected.map(event => event.text).join('\n\n');
 }
 
+function recoverTruncatedSummary(dataDir: string, runId: string, prefix: string): string | undefined {
+  const output = readLegacyFinalMessages(dataDir, runId);
+  if (output.length > prefix.length && output.startsWith(prefix)) return output;
+}
+
 export function ensureRunFinalOutput(
   dataDir: string,
-  record: Pick<HistoryRecord, 'run_id' | 'status' | 'summary'>,
+  record: Pick<HistoryRecord, 'run_id' | 'status' | 'summary' | 'summary_truncated'>,
 ): string {
   if (record.status === 'running') throw new Error('Final output is available after the run finishes.');
   const path = getRunFinalOutputPath(dataDir, record.run_id);
@@ -935,19 +1272,18 @@ export function ensureRunFinalOutput(
   if (existing) {
     if (!existing.isFile()) throw new Error(`Expected final output file at ${path}`);
   } else {
-    const output = record.summary || readLegacyFinalMessages(dataDir, record.run_id);
+    const summary = record.summary;
+    const output = record.summary_truncated && summary.length <= MAX_HISTORY_SUMMARY_CHARS
+      ? recoverTruncatedSummary(dataDir, record.run_id, summary) : summary || readLegacyFinalMessages(dataDir, record.run_id);
+    if (output === undefined) throw new Error(`Full final output is unavailable for run ${record.run_id}.`);
     atomicWriteText(path, output, 0o600);
   }
   return path;
 }
 
 function snapshotWorkedBlocks(snapshot: EventSnapshot): WorkedBlock[] {
-  const count = snapshot.events.length;
-  const latestSeq = snapshot.events.at(-1)?.seq ?? 0;
-  if (snapshot.worked?.count !== count || snapshot.worked.latestSeq !== latestSeq) {
-    snapshot.worked = { count, latestSeq, blocks: computeWorkedBlocks(snapshot.events) };
-  }
-  return snapshot.worked.blocks.map((block) => ({ ...block, events: block.events.slice() }));
+  snapshot.worked ??= computeWorkedBlocks(snapshot.events);
+  return snapshot.worked.map((block) => ({ ...block, events: block.events.slice() }));
 }
 
 function eventsAfter(events: StreamEvent[], seq: number): StreamEvent[] {
@@ -962,13 +1298,48 @@ function eventsAfter(events: StreamEvent[], seq: number): StreamEvent[] {
   return events.slice(lo);
 }
 
+function sliceDeltaForAfterSeq(snapshot: EventSnapshot, events: StreamEvent[], afterSeq: number): StreamEvent[] {
+  return events.map(ev => {
+    const entry = snapshot.activeStreams.get(ev.title);
+    if (!entry || entry.event !== ev || entry.baseSeq > afterSeq) return ev;
+
+    // Locate the last checkpoint the caller has seen. Live polls usually trail by only one chunk.
+    const { checkpoints, textParts } = entry;
+    let hi = checkpoints.length - 1;
+    let back = 1;
+    while (back < hi && checkpoints[hi - back].seq > afterSeq) back *= 2;
+    let lo = Math.max(0, hi - back);
+    while (lo + 1 < hi) {
+      const mid = lo + Math.floor((hi - lo) / 2);
+      if (checkpoints[mid].seq <= afterSeq) lo = mid;
+      else hi = mid;
+    }
+
+    const cp = checkpoints[lo];
+    let text: string;
+    if (textParts.length === 1) {
+      text = ev.text.slice(cp.len);
+    } else {
+      // Slicing the concatenated event text would flatten the entire stream on every poll.
+      const fullIndex = checkpoints.length - textParts.length;
+      const prefix = lo < fullIndex ? textParts[0].slice(cp.len) : '';
+      text = prefix + textParts.slice(Math.max(1, lo - fullIndex + 1)).join('');
+    }
+    return { ...ev, raw_type: 'item.delta', text };
+  });
+}
+
 export function getRunDetail(
   dataDir: string,
   runId: string,
   afterSeqRaw: unknown = 0,
-  { lite = false }: { lite?: boolean } = {},
+  options?: { lite?: boolean; eventsRev?: number },
 ): RunDetailResponse {
-  const omitted = lite ? { worked_blocks_omitted: true } : {};
+  const afterNum = Number(afterSeqRaw);
+  const afterSeq = Number.isFinite(afterNum) && afterNum > 0 ? Math.floor(afterNum) : 0;
+  // Worked blocks contain the full text. Cursor polls only include them on explicit request.
+  const omitWorkedBlocks = options?.lite ?? (afterSeq > 0);
+  const omitted = omitWorkedBlocks ? { worked_blocks_omitted: true } : {};
   let eventsPath: string;
   try {
     eventsPath = getRunEventsFilePath(resolve(dataDir), runId);
@@ -984,11 +1355,15 @@ export function getRunDetail(
     };
   }
 
-  const afterNum = Number(afterSeqRaw);
-  const afterSeq = Number.isFinite(afterNum) && afterNum > 0 ? Math.floor(afterNum) : 0;
-
-  const runs = readHistoryRuns(dataDir);
-  const matchedRun = runs.find((r) => r.run_id === runId);
+  const { runs } = readHistorySnapshot(dataDir);
+  let matchedRun = runs.find((r) => r.run_id === runId);
+  if (matchedRun?.summary_truncated) {
+    const summary = readFinalSummary(dataDir, runId);
+    if (summary !== undefined) {
+      matchedRun = { ...matchedRun, summary };
+      delete matchedRun.summary_truncated;
+    }
+  }
   if (!matchedRun && !existsSync(eventsPath)) {
     return {
       ok: false,
@@ -1003,13 +1378,21 @@ export function getRunDetail(
 
   const snapshot = readEventSnapshot(eventsPath);
   const allEvents = snapshot?.events ?? [];
+  const eventsRev = snapshot?.replayGen ?? 0;
+  const reset = snapshot && afterSeq > 0 && eventsRev > 0
+    && afterSeq >= snapshot.replayedBelowSeq && (options?.eventsRev ?? 0) < eventsRev;
+  const events = snapshot && afterSeq > 0 && !reset
+    ? sliceDeltaForAfterSeq(snapshot, eventsAfter(allEvents, afterSeq), afterSeq)
+    : allEvents.slice();
 
   return {
     ok: true,
     run: matchedRun,
-    events: eventsAfter(allEvents, afterSeq),
+    events,
     next_seq: allEvents.at(-1)?.seq ?? afterSeq,
-    worked_blocks: snapshot && !lite ? snapshotWorkedBlocks(snapshot) : [],
+    events_rev: eventsRev,
+    ...(reset ? { reset: true } : {}),
+    worked_blocks: snapshot && !omitWorkedBlocks ? snapshotWorkedBlocks(snapshot) : [],
     ...omitted,
   };
 }
@@ -1062,7 +1445,7 @@ export function computeStats(
   const backendFilter = typeof opts.backend === 'string' ? opts.backend.trim().toLowerCase() : '';
   const gatewayFilter = typeof opts.gateway === 'string' ? opts.gateway.trim() : '';
 
-  const allRuns = typeof input === 'string' ? readHistoryRuns(input) : input;
+  const allRuns = typeof input === 'string' ? readHistorySnapshot(input).runs : input;
   const since = Date.parse(normalizeString(opts.since));
   const conversationId = normalizeString(opts.conversation_id);
   const workspaces = parseWorkspaces(opts.workspaces);
@@ -1245,6 +1628,8 @@ export class RunStreamRecorder {
   hasUsage = false;
 
   private eventsFd: number | null = null;
+  private lastStreamText = new Map<string, { phaseId: string; text: string }>();
+  private recordedMessages: RecordedMessage[] = [];
 
   constructor(options: { dataDir?: string; runId?: string } = {}) {
     this.dataDir = options.dataDir || resolveDataDir();
@@ -1265,13 +1650,15 @@ export class RunStreamRecorder {
   }
 
   close(): void {
+    this.lastStreamText.clear();
+    this.recordedMessages = [];
     if (this.eventsFd !== null) {
       try { closeSync(this.eventsFd); } catch { /* ignore */ }
       this.eventsFd = null;
     }
   }
 
-  private appendEventRecord(record: Record<string, unknown>): void {
+  private appendEventRecord(record: StreamEvent | Record<string, unknown>): void {
     this.openEvents(false);
     appendFileSync(this.eventsFd!, JSON.stringify(record) + '\n', 'utf8');
   }
@@ -1373,9 +1760,8 @@ export class RunStreamRecorder {
     raw_type?: string;
     is_final_message?: boolean;
   }): StreamEvent {
-    this.seq += 1;
     const ev: StreamEvent = {
-      seq: this.seq,
+      seq: this.seq + 1,
       ts: utcIsoNow(),
       kind: params.kind,
       phase_id: params.phase_id ?? `phase-${this.phaseIndex}`,
@@ -1394,7 +1780,32 @@ export class RunStreamRecorder {
       ...(params.is_final_message !== undefined ? { is_final_message: params.is_final_message } : {}),
       ...(params.images?.length ? { images: params.images } : {}),
     };
-    this.appendEventRecord(ev as unknown as Record<string, unknown>);
+    if (ev.raw_type === 'item.delta' && isRootStreamSlot(ev)) {
+      if (!ev.text) return { ...ev, seq: this.seq };
+      this.appendEventRecord(ev);
+      this.seq = ev.seq;
+      this.lastStreamText.delete(ev.title);
+      return ev;
+    }
+    const updating = ev.raw_type === 'item.updated' && isRootStreamSlot(ev);
+    const slot = updating ? this.lastStreamText.get(ev.title) : undefined;
+    const prev = slot?.phaseId === ev.phase_id ? slot : undefined;
+    if (prev && ev.text === prev.text) return { ...ev, seq: this.seq };
+    const record = prev && ev.text.startsWith(prev.text)
+      ? { ...ev, raw_type: 'item.delta', text: ev.text.slice(prev.text.length) }
+      : ev;
+    this.appendEventRecord(record);
+    this.seq = ev.seq;
+    if (prev) prev.text = ev.text;
+    else if (updating) this.lastStreamText.set(ev.title, { phaseId: ev.phase_id, text: ev.text });
+    else if (!ev.agent_id && ev.kind !== 'warning') {
+      const title = finalizedStreamTitle(ev);
+      if (title) this.lastStreamText.delete(title);
+      else this.lastStreamText.clear();
+    }
+    if (ev.kind === 'message') {
+      this.recordedMessages.push({ text: ev.text, raw_type: ev.raw_type, is_final_message: ev.is_final_message });
+    }
     return ev;
   }
 
@@ -1415,6 +1826,7 @@ export class RunStreamRecorder {
   }
 
   advancePhase(): void {
+    this.lastStreamText.clear();
     this.phaseIndex += 1;
     this.phaseStartMono = performance.now();
   }
@@ -1432,7 +1844,8 @@ export class RunStreamRecorder {
     const changedFiles = params.changedFiles ?? [];
     const durationMs = Math.max(0, Math.round(performance.now() - this.startedMono));
     const finishedAt = utcIsoNow();
-    const effectiveSummary = params.finalOutput ?? (params.summary || readLegacyFinalMessages(this.dataDir, this.runId));
+    const effectiveSummary = params.finalOutput ?? (params.summary || (this.started
+      ? selectFinalMessageText(this.recordedMessages) : readLegacyFinalMessages(this.dataDir, this.runId)));
     const derivedTitle = this.titleSource === 'explicit'
       ? this.title
       : (firstSentenceSummary(effectiveSummary, 60) || this.title);
@@ -1469,7 +1882,8 @@ export class RunStreamRecorder {
       sandbox: this.sandbox,
       changed_files: changedFiles,
       changed_files_count: countChangedFiles(changedFiles),
-      summary: effectiveSummary,
+      summary: effectiveSummary.slice(0, MAX_HISTORY_SUMMARY_CHARS),
+      ...(effectiveSummary.length > MAX_HISTORY_SUMMARY_CHARS ? { summary_truncated: true } : {}),
       error: params.error ?? '',
       events_file: this.eventsFile,
       ...(this.hasUsage ? { usage: this.usageTotals } : {}),
@@ -1480,5 +1894,7 @@ export class RunStreamRecorder {
     appendJsonlRecord(this.historyPath, finishedRecord);
     this.finished = true;
     this.appendEventRecord(finishedRecord);
+    this.lastStreamText.clear();
+    this.recordedMessages = [];
   }
 }

@@ -82,8 +82,8 @@ export async function handleBrowserRoute(
 
   try {
     if (url.pathname === '/api/browser/sessions') {
-      const runId = url.searchParams.get('run_id');
-      const sessions = controller.listSessions();
+      const runId = url.searchParams.get('run_id') || undefined;
+      const sessions = controller.listSessions(runId);
       return json(200, { ok: true, sessions: runId ? sessions.filter(s => s.run_id === runId) : sessions });
     }
 

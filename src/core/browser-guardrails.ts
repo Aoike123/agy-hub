@@ -136,10 +136,8 @@ export async function evaluateBrowserNavigationWithDns(rawUrl: string, options: 
   try {
     const lookup: BrowserDnsLookup = options.lookup ?? dns.lookup;
     const addresses = await lookup(host, { all: true });
-    for (const { address } of addresses) {
-      if (isPrivateIpAddress(address)) {
-        return { allowed: false, action: 'blocked_ssrf', reason: 'Private or internal network address requires confirmation.' };
-      }
+    if (addresses.some(({ address }) => isPrivateIpAddress(address))) {
+      return { allowed: false, action: 'blocked_ssrf', reason: 'Private or internal network address requires confirmation.' };
     }
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;

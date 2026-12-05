@@ -145,6 +145,24 @@ test('deleting the last migrated account leaves the pool empty for selection, ex
   assert.equal(report.backends.codex.auth_text, 'No Codex accounts configured');
 });
 
+test('empty and initialized Codex account stores can be read without creating a lock directory', async t => {
+  const { data } = fixture(t);
+  const { ensureCodexAccountsMigrated, loadCodexAccountsStore } = await import('../dist/core/codex-accounts.js');
+  const lockDir = path.join(data, 'codex-accounts.json.lock.d');
+  assert.deepEqual(loadCodexAccountsStore(data).accounts, []);
+  assert.equal(fs.existsSync(lockDir), false);
+
+  const legacy = path.join(data, 'homes', 'codex');
+  fs.mkdirSync(legacy, { recursive: true });
+  fs.writeFileSync(path.join(legacy, 'auth.json'), auth('old'));
+  const migrated = ensureCodexAccountsMigrated(data);
+  assert.equal(migrated.active_account_id, 'old');
+  fs.rmdirSync(lockDir);
+
+  assert.deepEqual(loadCodexAccountsStore(data), migrated);
+  assert.equal(fs.existsSync(lockDir), false);
+});
+
 test('credential-less imports preserve existing credentials from JSON and home imports', async t => {
   const { data, root } = fixture(t);
   const api = await pool(data);

@@ -209,9 +209,13 @@ function makeHttpError(status: number, details: { message: string; code?: string
   return err;
 }
 
+export const DEFAULT_GET_TIMEOUT_MS = 15_000;
+export const SLOW_GET_TIMEOUT_MS = 30_000;
+
 export async function getJson<T = unknown>(
   path: string,
-  query?: Record<string, string | number | boolean | undefined>
+  query?: Record<string, string | number | boolean | undefined>,
+  timeoutMs = DEFAULT_GET_TIMEOUT_MS,
 ): Promise<T> {
   let url = path;
   if (query) {
@@ -224,11 +228,43 @@ export async function getJson<T = unknown>(
     const qs = params.toString();
     if (qs) url += (url.includes('?') ? '&' : '?') + qs;
   }
-  const resp = await doFetch(url, { method: 'GET', cache: 'no-store' });
-  if (!resp.ok) {
-    throw makeHttpError(resp.status, await readErrorDetails(resp, `HTTP ${resp.status} for ${url}`));
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const fetchPromise = (async () => {
+    const resp = await doFetch(url, {
+      method: 'GET',
+      cache: 'no-store',
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    if (!resp.ok) {
+      throw makeHttpError(resp.status, await readErrorDetails(resp, `HTTP ${resp.status} for ${url}`));
+    }
+    return (await resp.json()) as T;
+  })();
+  // Prevent abandoned fetches from triggering window unhandledrejection after a timeout race.
+  fetchPromise.catch(() => {});
+
+  if (!(Number.isFinite(timeoutMs) && timeoutMs > 0) || typeof setTimeout !== 'function') {
+    return fetchPromise;
   }
-  return (await resp.json()) as T;
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      try {
+        controller?.abort();
+      } catch {
+        // Ignore abort errors on custom IPC fetch bridges
+      }
+      reject(new Error(`Request timed out after ${timeoutMs}ms: ${path}`));
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([fetchPromise, timeoutPromise]);
+  } finally {
+    if (timer !== undefined && typeof clearTimeout === 'function') {
+      clearTimeout(timer);
+    }
+  }
 }
 
 export async function postJson<T = unknown>(path: string, body: unknown): Promise<T> {
@@ -245,7 +281,11 @@ export async function postJson<T = unknown>(path: string, body: unknown): Promis
 }
 
 export function fetchDoctor(force = false): Promise<DoctorReport> {
-  return getJson<DoctorReport>('/api/doctor', force ? { refresh: '1' } : undefined);
+  return getJson<DoctorReport>(
+    '/api/doctor',
+    force ? { refresh: '1' } : undefined,
+    force ? SLOW_GET_TIMEOUT_MS : DEFAULT_GET_TIMEOUT_MS,
+  );
 }
 
 export function fetchRuns(limit = 100, conversationId = '', since = ''): Promise<RunsApiResponse> {
@@ -258,10 +298,14 @@ export function fetchRuns(limit = 100, conversationId = '', since = ''): Promise
 }
 
 export function fetchQuota(refresh = false, accountId = ''): Promise<CodexQuota> {
-  return getJson<CodexQuota>('/api/quota', {
-    ...(refresh ? { refresh: '1' } : {}),
-    ...(accountId.trim() ? { accountId: accountId.trim() } : {}),
-  });
+  return getJson<CodexQuota>(
+    '/api/quota',
+    {
+      ...(refresh ? { refresh: '1' } : {}),
+      ...(accountId.trim() ? { accountId: accountId.trim() } : {}),
+    },
+    SLOW_GET_TIMEOUT_MS,
+  );
 }
 
 export function fetchStats(params: {
@@ -282,8 +326,17 @@ export function fetchStats(params: {
   });
 }
 
-export function fetchRunDetail(runId: string, afterSeq = 0): Promise<RunDetailResponse> {
-  return getJson<RunDetailResponse>('/api/runs/detail', { id: runId, after: afterSeq, lite: 1 });
+export function fetchRunDetail(runId: string, afterSeq = 0, eventsRev?: number): Promise<RunDetailResponse> {
+  return getJson<RunDetailResponse>(
+    '/api/runs/detail',
+    {
+      id: runId,
+      after: afterSeq,
+      lite: 1,
+      ...(afterSeq > 0 && typeof eventsRev === 'number' ? { rev: eventsRev } : {}),
+    },
+    SLOW_GET_TIMEOUT_MS,
+  );
 }
 
 export function fetchRunFiles(runId: string): Promise<RunFilesResponse> {
@@ -319,7 +372,11 @@ export function updateConfigApi(patch: ConfigPatch): Promise<ConfigApiResponse> 
 }
 
 export function fetchUpdateStatus(refresh = false): Promise<UpdateStatusResponse> {
-  return getJson<UpdateStatusResponse>('/api/update', refresh ? { refresh: 'true' } : undefined);
+  return getJson<UpdateStatusResponse>(
+    '/api/update',
+    refresh ? { refresh: 'true' } : undefined,
+    refresh ? SLOW_GET_TIMEOUT_MS : DEFAULT_GET_TIMEOUT_MS,
+  );
 }
 
 export function fetchUpdateProgress(): Promise<UpdateProgressResponse> {
@@ -449,7 +506,11 @@ export function importHostCodexLoginApi(): Promise<{ ok: boolean; imported_files
 }
 
 export function fetchCodexAccountsApi(refresh = false): Promise<CodexAccountsPayload> {
-  return getJson<CodexAccountsPayload>('/api/codex/accounts', refresh ? { refresh: '1' } : undefined);
+  return getJson<CodexAccountsPayload>(
+    '/api/codex/accounts',
+    refresh ? { refresh: '1' } : undefined,
+    refresh ? SLOW_GET_TIMEOUT_MS : DEFAULT_GET_TIMEOUT_MS,
+  );
 }
 
 export function importHostCodexAccountApi(): Promise<CodexAccountsPayload> {
@@ -543,7 +604,11 @@ export type RuntimeProgressApiResponse = RuntimeInstallProgress & {
 };
 
 export function fetchRuntimes(refresh = false): Promise<RuntimesApiResponse> {
-  return getJson<RuntimesApiResponse>('/api/runtimes', refresh ? { refresh: 'true' } : undefined);
+  return getJson<RuntimesApiResponse>(
+    '/api/runtimes',
+    refresh ? { refresh: 'true' } : undefined,
+    refresh ? SLOW_GET_TIMEOUT_MS : DEFAULT_GET_TIMEOUT_MS,
+  );
 }
 
 export function checkRuntimeUpdatesApi(): Promise<RuntimesApiResponse> {

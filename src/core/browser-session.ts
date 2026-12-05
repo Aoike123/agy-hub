@@ -16,6 +16,7 @@ import type {
   BrowserSessionController, BrowserSessionMode, BrowserStreamEventType, BrowserTabSnapshot,
 } from './browser-types.js';
 import { saveUploadedImage } from './media.js';
+import { atomicWriteText } from './fs-atomic.js';
 import type { ApprovalOutcome, SandboxMode } from './types.js';
 
 export type BrowserApprovalHandler = (req: {
@@ -399,6 +400,15 @@ function frameCoordinate(position: number, viewport: unknown, extent: number) {
 
 type Profile = { dir: string; temporary: boolean };
 
+function writeProfileOwner(profile: Profile | undefined, runId?: string): void {
+  if (!profile?.temporary || !existsSync(profile.dir)) return;
+  try {
+    atomicWriteText(join(profile.dir, 'agy-hub-owner.json'), JSON.stringify({ run_id: runId ?? '', pid: process.pid }));
+  } catch {
+    // Ignore transient owner-marker write failures during browser launch or transfer.
+  }
+}
+
 class BrowserInstance {
   readonly attached = new Map<string, Tab>();
   readonly creating = new Map<string, Promise<BrowserTabSnapshot>>();
@@ -423,6 +433,7 @@ class BrowserInstance {
 
   private async launch(profile: Profile): Promise<string> {
     await mkdir(profile.dir, { recursive: true });
+    writeProfileOwner(profile, this.key);
     const env = this.options.env ?? process.env;
     const child = this.process = spawn(this.options.browserPath ?? chromePath(env), [
       '--headless=new', '--window-size=1280,800', '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1',
@@ -511,7 +522,10 @@ class BrowserInstance {
       child.stderr?.destroy();
     }
     await socketClosed;
-    if (this.profile?.temporary) await rm(this.profile.dir, { recursive: true, force: true, maxRetries: 5 });
+    if (this.profile?.temporary) {
+      await rm(join(this.profile.dir, 'agy-hub-owner.json'), { force: true }).catch(() => {});
+      await rm(this.profile.dir, { recursive: true, force: true, maxRetries: 5 });
+    }
   }
 }
 
@@ -553,7 +567,22 @@ export class BrowserSessionManager implements BrowserSessionController {
     catch { await this.closeBrowser(browser); return null; }
   }
 
-  listSessions() { return Array.from(this.tabs.values(), tab => structuredClone(tab.state)); }
+  listActiveProfileDirs(): string[] {
+    const dirs = new Set<string>();
+    for (const browser of this.browsers.values()) {
+      if (browser.profile?.dir) dirs.add(resolve(browser.profile.dir));
+    }
+    return [...dirs];
+  }
+
+  listSessions(runId?: string): BrowserTabSnapshot[] {
+    const sessions: BrowserTabSnapshot[] = [];
+    for (const tab of this.tabs.values()) {
+      if (runId !== undefined && tab.state.run_id !== runId) continue;
+      sessions.push(structuredClone(tab.state));
+    }
+    return sessions;
+  }
   getSession(id: string) {
     const tab = this.tabs.get(id);
     return tab && structuredClone(tab.state);
@@ -581,6 +610,7 @@ export class BrowserSessionManager implements BrowserSessionController {
       this.browsers.set(key, browser);
     }
     if (key !== undefined) browser.transferredSessionId = sessionId;
+    writeProfileOwner(browser.profile, newRunId);
     if (sandbox !== undefined) {
       browser.sandbox = sandbox;
       if (sandbox !== 'danger-full-access') await browser.enableAutoAttach(tab.connection);
@@ -743,7 +773,9 @@ export class BrowserSessionManager implements BrowserSessionController {
       await connection.send('Page.addScriptToEvaluateOnNewDocument', { source: cursorObserverScript }, sessionId);
       try { await connection.send('Runtime.evaluate', { expression: cursorObserverScript }, sessionId); }
       catch { /* A navigation during setup will run the registered new-document script. */ }
-      await connection.send('Page.startScreencast', { format: 'jpeg', quality: 75 }, sessionId);
+      await connection.send('Page.startScreencast', {
+        format: 'jpeg', quality: 70, maxWidth: 1280, maxHeight: 800, everyNthFrame: 2,
+      }, sessionId);
       if (!browser.attached.has(sessionId)) throw new Error('Browser target closed during setup.');
       return tab;
     } catch (error) {

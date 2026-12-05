@@ -173,7 +173,7 @@ import {
 } from './views/stats.js';
 import { renderStatusStrip } from './views/status-strip.js';
 import { buildUpdateBannerState } from './views/update-banner.js';
-import { computeWorkedBlocks } from './worked-blocks.js';
+import { computeWorkedBlocks, mergeIncomingRunEvents } from './worked-blocks.js';
 
 const TREE_POLL_MS = 3000;
 const STREAM_POLL_MS = 280;
@@ -498,8 +498,76 @@ async function boot(): Promise<void> {
   let renderRafId: number | ReturnType<typeof setTimeout> | null = null;
   let renderUseRaf = false;
   let followTarget: number | null = null;
+  const MAX_DETAIL_CACHE_ENTRIES = 20;
+  const MAX_FILES_CACHE_ENTRIES = 30;
+  const MAX_DIFF_CACHE_ENTRIES = 30;
   let lastStreamTop = 0;
   let alignedBrowserAnchorKey = '';
+
+  function isDetailPaneVisible(): boolean {
+    return state.mobilePane === 'detail' || (state.fullView && Boolean(getSelectedRunRecord(state)));
+  }
+
+  function isRunDetailVisible(): boolean {
+    return isDetailPaneVisible()
+      && !(state.mobilePane === 'detail' && state.detailMode === 'dsh-provider' && Boolean(state.dshProviderDraft));
+  }
+
+  function activeSessionRunIds(): Set<string> {
+    const protectedIds = new Set<string>();
+    if (state.selectedRunId) protectedIds.add(state.selectedRunId);
+    const selectedSess = findSelectedSession(state);
+    if (selectedSess?.runs) {
+      for (const r of selectedSess.runs) {
+        if (r.run_id) protectedIds.add(r.run_id);
+      }
+    }
+    return protectedIds;
+  }
+
+  function setLruMapEntry<V>(
+    map: Map<string, V>,
+    key: string,
+    val: V,
+    maxEntries: number,
+    isProtected: (k: string) => boolean,
+  ): void {
+    map.delete(key);
+    map.set(key, val);
+    if (map.size <= maxEntries) return;
+    for (const k of map.keys()) {
+      if (map.size <= maxEntries) break;
+      if (isProtected(k)) continue;
+      map.delete(k);
+    }
+  }
+
+  function setDetailCacheEntry(
+    runId: string,
+    entry: AppState['detailCache'] extends Map<string, infer V> ? V : never,
+  ): void {
+    const protectedIds = activeSessionRunIds();
+    setLruMapEntry(state.detailCache, runId, entry, MAX_DETAIL_CACHE_ENTRIES, (k) => protectedIds.has(k));
+  }
+
+  function setFilesCacheEntry(
+    runId: string,
+    entry: AppState['filesCache'] extends Map<string, infer V> ? V : never,
+  ): void {
+    const protectedIds = activeSessionRunIds();
+    setLruMapEntry(state.filesCache, runId, entry, MAX_FILES_CACHE_ENTRIES, (k) => protectedIds.has(k));
+  }
+
+  function setDiffCacheEntry(
+    diffKey: string,
+    entry: AppState['diffCache'] extends Map<string, infer V> ? V : never,
+  ): void {
+    const protectedIds = activeSessionRunIds();
+    setLruMapEntry(state.diffCache, diffKey, entry, MAX_DIFF_CACHE_ENTRIES, (k) => {
+      const idx = k.indexOf(':');
+      return idx > 0 && protectedIds.has(k.slice(0, idx));
+    });
+  }
 
   function persistFollowupQueue(): boolean {
     if (state.followupQueue.length === 0) {
@@ -603,14 +671,17 @@ async function boot(): Promise<void> {
       state.mobilePane === 'detail' ? 'mobile-detail' : '',
     ].filter(Boolean).join(' ');
 
-    const isDshDrill = state.mobilePane === 'detail' && state.detailMode === 'dsh-provider' && Boolean(state.dshProviderDraft);
-    const detailRes = isDshDrill ? null : buildDetailStreamItems(state, t);
-    const dockHtml = isDshDrill ? '' : renderDetailDock(state, t);
-    const streamHtml = isDshDrill
-      ? renderDshProviderDrilldown(state.dshProviderDraft!, state, t)
-      : (detailRes!.mode === 'items'
-        ? detailRes!.items.map((it) => it.html).join('\n')
-        : (detailRes!.emptyHtml || ''));
+    const showDetail = isDetailPaneVisible();
+    const isDshDrill = showDetail && state.mobilePane === 'detail' && state.detailMode === 'dsh-provider' && Boolean(state.dshProviderDraft);
+    const detailRes = !showDetail || isDshDrill ? null : buildDetailStreamItems(state, t);
+    const dockHtml = !showDetail || isDshDrill ? '' : renderDetailDock(state, t);
+    const streamHtml = !showDetail
+      ? ''
+      : (isDshDrill
+        ? renderDshProviderDrilldown(state.dshProviderDraft!, state, t)
+        : (detailRes!.mode === 'items'
+          ? detailRes!.items.map((it) => it.html).join('\n')
+          : (detailRes!.emptyHtml || '')));
 
     return [
       `<div id="shell-root" class="${shellClasses}">`,
@@ -631,13 +702,13 @@ async function boot(): Promise<void> {
       `    <div id="region-live-footer">${renderLiveFooter(state, t)}</div>`,
       '  </aside>',
       '  <section class="detail-pane" data-testid="run-detail">',
-      `    <header class="detail-bar" id="region-detail-bar"${isDshDrill ? ' hidden' : ''}>${isDshDrill ? '' : renderDetailHeader(state, t)}</header>`,
+      `    <header class="detail-bar" id="region-detail-bar"${!showDetail || isDshDrill ? ' hidden' : ''}>${!showDetail || isDshDrill ? '' : renderDetailHeader(state, t)}</header>`,
       `    <div class="detail-stream${isDshDrill ? ' is-drilldown' : ''}" id="region-detail-stream" data-testid="detail-stream">${streamHtml}</div>`,
-      `    <button type="button" id="jump-latest-btn" class="jump-latest-btn" data-action="jump-latest" data-testid="jump-latest-btn"${!isDshDrill && state.hasNewBelow && selectedRun?.status === 'running' && !state.stickToBottom ? '' : ' hidden'}>${CHEV_DOWN_SVG}<span>${esc(t('jumpToLatest'))}</span></button>`,
-      `    <div class="detail-dock" id="region-detail-dock" data-testid="detail-dock"${isDshDrill || !dockHtml ? ' hidden' : ''}>${dockHtml}</div>`,
-      `    <footer class="detail-foot" id="region-detail-foot"${isDshDrill ? ' hidden' : ''}>${isDshDrill ? '' : renderDetailFooter(state, t)}</footer>`,
-      `    <aside class="review-drawer" id="region-review-drawer" data-testid="review-drawer" role="dialog" aria-modal="false"${!isDshDrill && state.reviewDrawerOpen && selectedRun ? '' : ' hidden'}>`,
-      !isDshDrill ? renderReviewDrawerShell(selectedRun, state, t) : '',
+      `    <button type="button" id="jump-latest-btn" class="jump-latest-btn" data-action="jump-latest" data-testid="jump-latest-btn"${showDetail && !isDshDrill && state.hasNewBelow && selectedRun?.status === 'running' && !state.stickToBottom ? '' : ' hidden'}>${CHEV_DOWN_SVG}<span>${esc(t('jumpToLatest'))}</span></button>`,
+      `    <div class="detail-dock" id="region-detail-dock" data-testid="detail-dock"${!showDetail || isDshDrill || !dockHtml ? ' hidden' : ''}>${dockHtml}</div>`,
+      `    <footer class="detail-foot" id="region-detail-foot"${!showDetail || isDshDrill ? ' hidden' : ''}>${!showDetail || isDshDrill ? '' : renderDetailFooter(state, t)}</footer>`,
+      `    <aside class="review-drawer" id="region-review-drawer" data-testid="review-drawer" role="dialog" aria-modal="false"${showDetail && !isDshDrill && state.reviewDrawerOpen && selectedRun ? '' : ' hidden'}>`,
+      showDetail && !isDshDrill ? renderReviewDrawerShell(selectedRun, state, t) : '',
       '    </aside>',
       '  </section>',
       '  <div id="region-toast" class="hub-toast" role="status" aria-live="polite" data-testid="resp-note" hidden></div>',
@@ -1149,6 +1220,19 @@ async function boot(): Promise<void> {
       patchRegion(paneStats, statsHtml, statsHtml);
     }
 
+    if (!isDetailPaneVisible()) {
+      scheduleStreamPoll();
+      syncBrowserEventStream();
+      syncBrowserPoll();
+      renderUpdateBanner();
+      renderQuotaBanner();
+      renderRespToast();
+      renderLightbox();
+      updateLiveDurations();
+      updateRelativeTimes();
+      return;
+    }
+
     const isDshDrill = state.mobilePane === 'detail' && state.detailMode === 'dsh-provider' && Boolean(state.dshProviderDraft);
     const detailBarEl = getElById('region-detail-bar');
     const streamEl = getElById('region-detail-stream');
@@ -1501,7 +1585,7 @@ async function boot(): Promise<void> {
     browserSessionsRequest = null;
     syncBrowserEventStream();
     syncBrowserPoll();
-    if (runId && !document.hidden) void refreshBrowserSessions(runId);
+    if (runId && !document.hidden && isRunDetailVisible()) void refreshBrowserSessions(runId);
   }
 
   function isOlderIso(candidate?: string, current?: string): boolean {
@@ -1552,6 +1636,7 @@ async function boot(): Promise<void> {
 
   function syncBrowserPoll(): void {
     const shouldPoll = state.selectedRunId && !document.hidden && !browserStreamConnected
+      && isRunDetailVisible()
       && (isSelectedRunRunning() || hasActiveSelectedBrowserSession());
     if (shouldPoll && browserPollTimer === null && typeof setInterval === 'function') {
       browserPollTimer = setInterval(() => {
@@ -1571,7 +1656,7 @@ async function boot(): Promise<void> {
     syncBrowserPoll();
     if (typeof setTimeout !== 'function') return;
     if (typeof document !== 'undefined' && document.hidden) return;
-    if (!state.selectedRunId) return;
+    if (!state.selectedRunId || !isRunDetailVisible()) return;
     if (!isSelectedRunRunning()) {
       if (hasActiveSelectedBrowserSession('agent')) void refreshBrowserSessions(state.selectedRunId);
       return;
@@ -1583,7 +1668,7 @@ async function boot(): Promise<void> {
   }
 
   function syncBrowserEventStream(): void {
-    const nextSid = resolveActiveSessionBrowser(state)?.session.session_id || '';
+    const nextSid = isRunDetailVisible() ? (resolveActiveSessionBrowser(state)?.session.session_id || '') : '';
     if (browserStreamSessionId === nextSid) return;
     browserStreamSource?.close();
     browserStreamSource = null;
@@ -1745,12 +1830,12 @@ async function boot(): Promise<void> {
   }
 
   async function refreshBrowserSessions(runId: string, fallbackPoll = false): Promise<void> {
-    if (!runId) return;
+    if (!runId || !isRunDetailVisible()) return;
     const request = fetchBrowserSessionsApi();
     browserSessionsRequest = request;
     try {
       const res = await request;
-      if (request !== browserSessionsRequest || runId !== state.selectedRunId) return;
+      if (request !== browserSessionsRequest || runId !== state.selectedRunId || !isRunDetailVisible()) return;
       if (!res?.ok || !Array.isArray(res.sessions) || (fallbackPoll && browserStreamConnected)) return;
       const selectedSess = findSelectedSession(state);
       const targetRunIds = new Set<string>([runId]);
@@ -2715,10 +2800,10 @@ async function boot(): Promise<void> {
     const changedCount = run?.changed_files_count || (run?.changed_files?.length ?? 0);
     if (changedCount === 0) return;
 
-    state.filesCache.set(runId, { loading: true, ok: false, files: [] });
+    setFilesCacheEntry(runId, { loading: true, ok: false, files: [] });
     try {
       const res = await fetchRunFiles(runId);
-      state.filesCache.set(runId, {
+      setFilesCacheEntry(runId, {
         loading: false,
         ok: Boolean(res?.ok),
         cd: res?.cd,
@@ -2728,7 +2813,7 @@ async function boot(): Promise<void> {
         message: res?.message,
       });
     } catch (err) {
-      state.filesCache.set(runId, {
+      setFilesCacheEntry(runId, {
         loading: false,
         ok: false,
         files: [],
@@ -2744,11 +2829,11 @@ async function boot(): Promise<void> {
     const existing = state.diffCache.get(diffKey);
     if (existing && (existing.loading || existing.ok)) return;
 
-    state.diffCache.set(diffKey, { loading: true, ok: false, diff: '', truncated: false, untracked: false });
+    setDiffCacheEntry(diffKey, { loading: true, ok: false, diff: '', truncated: false, untracked: false });
     render();
     try {
       const res = await fetchRunDiff(runId, filePath);
-      state.diffCache.set(diffKey, {
+      setDiffCacheEntry(diffKey, {
         loading: false,
         ok: Boolean(res?.ok),
         diff: String(res?.diff || ''),
@@ -2757,7 +2842,7 @@ async function boot(): Promise<void> {
         error: res?.message || res?.error,
       });
     } catch (err) {
-      state.diffCache.set(diffKey, {
+      setDiffCacheEntry(diffKey, {
         loading: false,
         ok: false,
         diff: '',
@@ -2961,7 +3046,7 @@ async function boot(): Promise<void> {
 
   function needsTurnDetail(turn: SessionTurnNode): boolean {
     const cached = state.detailCache.get(turn.run_id);
-    return !cached || (cached.run?.status === 'running' && turn.status !== 'running');
+    return !cached || Boolean(cached.error) || (cached.run?.status === 'running' && turn.status !== 'running');
   }
 
   async function loadSessionDetails(primaryRunId: string, forcePrimary = false): Promise<void> {
@@ -2991,13 +3076,14 @@ async function boot(): Promise<void> {
     try {
       const existing = forceFull ? undefined : state.detailCache.get(runId);
       const afterSeq = existing ? existing.nextSeq : 0;
-      const res = await fetchRunDetail(runId, afterSeq);
+      const res = await fetchRunDetail(runId, afterSeq, afterSeq > 0 ? existing?.eventsRev : undefined);
 
       if (!res || !res.ok) {
-        state.detailCache.set(runId, {
+        setDetailCacheEntry(runId, {
           events: existing?.events || [],
           seenSeqs: existing?.seenSeqs || new Set<number>(),
           nextSeq: existing?.nextSeq || 0,
+          eventsRev: existing?.eventsRev,
           workedBlocks: existing?.workedBlocks || [],
           workedSig: existing?.workedSig || '',
           run: existing?.run,
@@ -3010,7 +3096,11 @@ async function boot(): Promise<void> {
       const prevStatus = existing?.run?.status;
       const prevSig = existing?.workedSig || '';
       const nextRun = res.run ?? existing?.run;
-      const nextSeq = Math.max(existing?.nextSeq || 0, typeof res.next_seq === 'number' ? res.next_seq : 0);
+      const resetEvents = Boolean(res.reset);
+      const nextEventsRev = typeof res.events_rev === 'number' ? res.events_rev : (existing?.eventsRev ?? 0);
+      const nextSeq = resetEvents
+        ? (typeof res.next_seq === 'number' ? res.next_seq : 0)
+        : Math.max(existing?.nextSeq || 0, typeof res.next_seq === 'number' ? res.next_seq : 0);
       const incoming = res.events || [];
       let approvalsChanged = false;
       if (Array.isArray(res.pending_approvals)) {
@@ -3023,6 +3113,40 @@ async function boot(): Promise<void> {
             ...nextRunApprovals,
           ];
         }
+      }
+
+      if (resetEvents) {
+        const replaced = mergeIncomingRunEvents([], new Set<number>(), incoming);
+        const nextWorked = res.worked_blocks_omitted
+          ? computeWorkedBlocks(replaced.events)
+          : (Array.isArray(res.worked_blocks) ? res.worked_blocks : []);
+        const nextSig = workedSignature(nextWorked);
+
+        setDetailCacheEntry(runId, {
+          run: nextRun,
+          events: replaced.events,
+          seenSeqs: replaced.seenSeqs,
+          nextSeq,
+          eventsRev: nextEventsRev,
+          workedBlocks: nextWorked,
+          workedSig: nextSig,
+        });
+
+        if (isRunInSelectedSession(runId)) {
+          scheduleRender();
+        }
+        if (
+          nextRun
+          && nextRun.status !== 'running'
+          && (nextRun.changed_files_count > 0 || (nextRun.changed_files?.length ?? 0) > 0)
+          && (runId === getReviewRunRecord(state)?.run_id || (state.reviewDrawerOpen && isRunInSelectedSession(runId)))
+        ) {
+          void loadRunFilesIfNeeded(runId, prevStatus === 'running');
+        }
+        if (prevStatus === 'running' && nextRun?.status !== 'running') {
+          void processFollowupQueue();
+        }
+        return;
       }
 
       let hasNewEvents = false;
@@ -3050,15 +3174,17 @@ async function boot(): Promise<void> {
 
         if (!statusChanged && !summaryChanged && !errorChanged && !sidChanged && !filesChanged && !sigChanged && !clearedError && !approvalsChanged) {
           existing.nextSeq = nextSeq;
+          existing.eventsRev = nextEventsRev;
           if (res.run) existing.run = res.run;
           return;
         }
 
-        state.detailCache.set(runId, {
+        setDetailCacheEntry(runId, {
           run: nextRun,
           events: existing.events,
           seenSeqs: existing.seenSeqs,
           nextSeq,
+          eventsRev: nextEventsRev,
           workedBlocks: nextWorked,
           workedSig: nextSig,
         });
@@ -3079,36 +3205,28 @@ async function boot(): Promise<void> {
         return;
       }
 
-      const mergedEvents = existing ? [...existing.events] : [];
-      const seenSeqs = existing ? new Set<number>(existing.seenSeqs) : new Set<number>();
-      let appended = false;
-
-      for (const ev of incoming) {
-        if (!seenSeqs.has(ev.seq)) {
-          seenSeqs.add(ev.seq);
-          mergedEvents.push(ev);
-          appended = true;
-        }
-      }
-      if (appended) {
-        mergedEvents.sort((a, b) => a.seq - b.seq);
-      }
+      const merged = mergeIncomingRunEvents(
+        existing ? existing.events : [],
+        existing ? existing.seenSeqs : new Set<number>(),
+        incoming,
+      );
 
       const nextWorked = res.worked_blocks_omitted
-        ? computeWorkedBlocks(mergedEvents)
+        ? computeWorkedBlocks(merged.events)
         : (Array.isArray(res.worked_blocks) ? res.worked_blocks : []);
       const nextSig = workedSignature(nextWorked);
 
-      state.detailCache.set(runId, {
+      setDetailCacheEntry(runId, {
         run: nextRun,
-        events: mergedEvents,
-        seenSeqs,
+        events: merged.events,
+        seenSeqs: merged.seenSeqs,
         nextSeq,
+        eventsRev: nextEventsRev,
         workedBlocks: nextWorked,
         workedSig: nextSig,
       });
 
-      const changed = !existing || appended || nextSig !== prevSig || nextRun?.status !== prevStatus || approvalsChanged;
+      const changed = !existing || merged.changed || nextSig !== prevSig || nextRun?.status !== prevStatus || approvalsChanged;
       if (changed && isRunInSelectedSession(runId)) {
         scheduleRender();
       }
@@ -3125,10 +3243,11 @@ async function boot(): Promise<void> {
       }
     } catch (err) {
       const existing = state.detailCache.get(runId);
-      state.detailCache.set(runId, {
+      setDetailCacheEntry(runId, {
         events: existing?.events || [],
         seenSeqs: existing?.seenSeqs || new Set<number>(),
         nextSeq: existing?.nextSeq || 0,
+        eventsRev: existing?.eventsRev,
         workedBlocks: existing?.workedBlocks || [],
         workedSig: existing?.workedSig || '',
         run: existing?.run,
@@ -3187,10 +3306,10 @@ async function boot(): Promise<void> {
         state.configNoteErr = true;
       } else {
         doctorSeq += 1;
+        state.doctorLoading = false;
         if (res.doctor) {
           state.doctor = res.doctor;
           state.doctorError = '';
-          state.doctorLoading = false;
         } else if (res.config && state.doctor?.defaults) {
           const syncedEngineEnabled = res.config.engine_enabled
             ? ({ codex: true, dsh: true, ...res.config.engine_enabled } as Record<BackendId, boolean>)
@@ -3296,10 +3415,10 @@ async function boot(): Promise<void> {
     const prevSess = findSelectedSession(state);
     const sameSession = Boolean(sess && prevSess && sess.session_key === prevSess.session_key);
     const changed = state.selectedRunId !== targetId;
+    state.mobilePane = 'detail';
     setSelectedRunId(targetId);
     state.stickToBottom = stickToBottom || isSelectedRunRunning();
     state.hasNewBelow = false;
-    state.mobilePane = 'detail';
     if (!sameSession) {
       state.reviewDrawerOpen = false;
       state.reviewFilter = '';
@@ -3308,12 +3427,36 @@ async function boot(): Promise<void> {
     resetFollowup();
     syncLiveTicker();
     render();
+    if (isRunDetailVisible() && !document.hidden) {
+      syncBrowserEventStream();
+      syncBrowserPoll();
+      if (!changed) void refreshBrowserSessions(targetId);
+    }
     void processFollowupQueue();
     if (changed || !state.detailCache.has(targetId) || sess?.runs.some(needsTurnDetail)) {
       void loadSessionDetails(targetId, !state.detailCache.has(targetId));
     } else {
       scheduleStreamPoll();
       void loadRunFilesIfNeeded(targetId);
+    }
+  }
+
+  function toggleFullView(): void {
+    state.fullView = !state.fullView;
+    writeStorage('agyHub.fullView', state.fullView ? '1' : '0');
+    render();
+    if (isRunDetailVisible() && !document.hidden) {
+      syncBrowserEventStream();
+      syncBrowserPoll();
+      scheduleStreamPoll();
+      if (state.selectedRunId) {
+        const sess = findSelectedSession(state);
+        const primary = state.detailCache.get(state.selectedRunId);
+        if (!primary || Boolean(primary.error) || sess?.runs.some(needsTurnDetail)) {
+          void loadSessionDetails(state.selectedRunId, !primary || Boolean(primary.error));
+        }
+        void refreshBrowserSessions(state.selectedRunId);
+      }
     }
   }
 
@@ -3707,7 +3850,7 @@ async function boot(): Promise<void> {
           state.scopeManual = true;
           ensureSelection(true);
           render();
-          if (state.selectedRunId) {
+          if (state.selectedRunId && isRunDetailVisible()) {
             void loadSessionDetails(state.selectedRunId, !state.detailCache.has(state.selectedRunId));
           }
           if (state.activeTab === 'stats') {
@@ -4260,23 +4403,31 @@ async function boot(): Promise<void> {
       if (target.closest('[data-action="refresh"]')) {
         state.doctorLoading = true;
         render();
-        void checkUpdate(Date.now() - lastManualUpdateForceAt >= UPDATE_MANUAL_FORCE_COOLDOWN_MS);
-        void checkRuntimeUpdatesApi().catch(() => {});
-        void (async () => {
-          await Promise.all([
-            loadDoctor(true),
-            loadResponsibilities(),
-            loadGateways(),
-            loadRuntimes(true),
-            loadEnginesOverview(),
-            loadCodexAccounts(state.activeTab === 'engines'),
-            loadScopes(),
-            loadRuns(),
-            state.activeTab === 'stats' ? loadTabStats(Boolean(state.doctor?.backends?.codex?.authenticated || (state.codexAccounts?.length ?? 0) > 0), true) : Promise.resolve(),
-          ]);
+        const forceDoctor = state.activeTab === 'engines'
+          || state.activeTab === 'config'
+          || Boolean(target.closest('[data-testid="recheck-btn"]'));
+        void checkUpdate(forceDoctor && Date.now() - lastManualUpdateForceAt >= UPDATE_MANUAL_FORCE_COOLDOWN_MS);
+        const runsRefresh = loadRuns(false, true).then(async () => {
           render();
-          if (state.selectedRunId) await loadSessionDetails(state.selectedRunId, true);
-        })();
+          if (state.selectedRunId && isRunDetailVisible()) {
+            const primary = state.detailCache.get(state.selectedRunId);
+            await loadSessionDetails(state.selectedRunId, !primary || Boolean(primary.error));
+          }
+        });
+        const doctorRefresh = loadDoctor(forceDoctor).finally(() => render());
+        void Promise.all([
+          runsRefresh,
+          doctorRefresh,
+          loadResponsibilities(),
+          loadGateways(),
+          loadScopes(),
+          loadRuntimes(false),
+          loadEnginesOverview(),
+          loadCodexAccounts(state.activeTab === 'engines'),
+          state.activeTab === 'stats'
+            ? loadTabStats(Boolean(state.doctor?.backends?.codex?.authenticated || (state.codexAccounts?.length ?? 0) > 0), true)
+            : Promise.resolve(),
+        ]).then(() => render());
         return;
       }
 
@@ -4503,9 +4654,7 @@ async function boot(): Promise<void> {
       }
 
       if (target.closest('[data-action="toggle-full-view"]')) {
-        state.fullView = !state.fullView;
-        writeStorage('agyHub.fullView', state.fullView ? '1' : '0');
-        render();
+        toggleFullView();
         return;
       }
 
@@ -7001,9 +7150,7 @@ async function boot(): Promise<void> {
         return;
       }
       if (ev.key === 'f') {
-        state.fullView = !state.fullView;
-        writeStorage('agyHub.fullView', state.fullView ? '1' : '0');
-        render();
+        toggleFullView();
       }
     });
   }
@@ -7049,14 +7196,16 @@ async function boot(): Promise<void> {
         void loadRuns(true, true).then(async (changed) => {
           if (!changed) return;
           render();
-          if (state.selectedRunId) await loadSessionDetails(state.selectedRunId, true);
+          if (state.selectedRunId && isRunDetailVisible()) await loadSessionDetails(state.selectedRunId, true);
         });
         return;
       }
-      if (state.selectedRunId && isSelectedRunRunning()) {
-        void loadRunDetail(state.selectedRunId, false);
-      } else if (state.selectedRunId) {
-        void refreshBrowserSessions(state.selectedRunId);
+      if (isRunDetailVisible()) {
+        if (state.selectedRunId && isSelectedRunRunning()) {
+          void loadRunDetail(state.selectedRunId, false);
+        } else if (state.selectedRunId) {
+          void refreshBrowserSessions(state.selectedRunId);
+        }
       }
       updateRelativeTimes();
     });
@@ -7074,7 +7223,7 @@ async function boot(): Promise<void> {
   const runsTask = (async () => {
     await loadRuns(true);
     render();
-    if (state.selectedRunId) {
+    if (state.selectedRunId && isRunDetailVisible()) {
       await loadSessionDetails(state.selectedRunId, true);
     }
     if (state.activeTab === 'stats') {
@@ -7085,7 +7234,7 @@ async function boot(): Promise<void> {
 
   const doctorTask = (async () => {
     await Promise.all([
-      loadDoctor(),
+      loadDoctor().finally(() => render()),
       loadResponsibilities(),
       loadGateways(),
       loadRuntimes(false),
@@ -7097,7 +7246,6 @@ async function boot(): Promise<void> {
   })();
 
   void checkUpdate(false);
-  await Promise.all([runsTask, doctorTask]);
 
   if (typeof setInterval === 'function') {
     setInterval(() => {
@@ -7106,7 +7254,7 @@ async function boot(): Promise<void> {
         if (await loadRuns(false)) {
           render();
         }
-        if (state.selectedRunId) {
+        if (state.selectedRunId && isRunDetailVisible()) {
           const sess = findSelectedSession(state);
           if (sess?.runs.some(needsTurnDetail)) {
             await loadSessionDetails(state.selectedRunId, false);
@@ -7142,6 +7290,8 @@ async function boot(): Promise<void> {
       updateRelativeTimes();
     }, 30_000);
   }
+
+  await Promise.all([runsTask, doctorTask]);
 }
 
 if (typeof window !== 'undefined' && typeof document !== 'undefined') {

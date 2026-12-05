@@ -930,6 +930,8 @@ export interface RunDetailResponse {
   run?: HistoryRecord;
   events: StreamEvent[];
   next_seq: number;
+  events_rev?: number;
+  reset?: boolean;
   worked_blocks: WorkedBlock[];
   worked_blocks_omitted?: boolean;
   pending_approvals?: PendingApproval[];
@@ -995,6 +997,7 @@ export interface CachedRunDetail {
   events: StreamEvent[];
   seenSeqs: Set<number>;
   nextSeq: number;
+  eventsRev?: number;
   workedBlocks: WorkedBlock[];
   workedSig: string;
   error?: string;

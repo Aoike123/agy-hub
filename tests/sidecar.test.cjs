@@ -420,7 +420,7 @@ test('browser routes delegate controls and cancel the session owner only on succ
   const screenshot = { ok: true, path: 'shot.png', name: 'shot.png', mime: 'image/png', bytes: 91 };
   const blocked = { ok: false, decision: { allowed: false, action: 'payment_blocked' }, error: 'blocked' };
   const browserController = {
-    listSessions: () => [session, other],
+    listSessions: t.mock.fn(() => [session, other]),
     getSession: id => [session, other].find(s => s.session_id === id),
     dispatchInput: t.mock.fn(async () => ({ ok: true })),
     navigate: t.mock.fn(async (_, payload) => payload.action === 'goto' ? blocked : { ok: true, session }),
@@ -433,6 +433,7 @@ test('browser routes delegate controls and cancel the session owner only on succ
   const tab = { session_id: 'tab-1' };
   assert.deepEqual((await get('browser/sessions')).sessions, [session, other]);
   assert.deepEqual((await get('browser/sessions', { run_id: 'run-2' })).sessions, [other]);
+  assert.deepEqual(browserController.listSessions.mock.calls.map(c => c.arguments), [[undefined], ['run-2']]);
   const input = { type: 'mouseDown', x: 12, y: 34, button: 'left' };
   assert.deepEqual(await post('browser/input', { ...tab, ...input }), { ok: true });
   assert.deepEqual(browserController.dispatchInput.mock.calls[0].arguments, [tab.session_id, input, 'human']);
@@ -702,6 +703,35 @@ test('sidecar describes configured DSH tools and persists gateway, rule and doct
   for (const result of [saved.config.rules[0], templates.config.custom_templates[0].rules[0]]) {
     assert.deepEqual([result.browser, result.approval_policy], [false, 'never']);
   }
+});
+
+test('/api/runs since stays unchanged across a 15-second boundary for a live run', async t => {
+  const { dir, get } = await scopeSidecar(t);
+  let now = Date.UTC(2026, 0, 1) + 14_999;
+  t.mock.method(Date, 'now', () => now);
+  const runId = 'working';
+  const timestamp = new Date(now - 60_000).toISOString();
+  writeFileSync(join(dir, 'history.jsonl'), JSON.stringify({
+    event: 'run.started', run_id: runId, timestamp, started_at: timestamp, status: 'running',
+  }) + '\n');
+  mkdirSync(join(dir, 'active'));
+  writeFileSync(join(dir, 'active', runId + '.json'), JSON.stringify({ owner_pid: process.pid }));
+
+  const first = await get('runs');
+  assert.equal(first.active_count, 1);
+  now += 1;
+  const unchanged = await get('runs', { since: first.version });
+  assert.equal(unchanged.unchanged, true);
+  assert.equal(unchanged.version, first.version);
+
+  const kill = process.kill;
+  t.mock.method(process, 'kill', (pid, signal) => {
+    if (pid !== process.pid || signal !== 0) return kill(pid, signal);
+    throw Object.assign(new Error('Exited worker fixture'), { code: 'ESRCH' });
+  });
+  const exited = await get('runs', { since: first.version });
+  assert.equal(exited.active_count, 0);
+  assert.notEqual(exited.version, first.version);
 });
 
 test('/api/runs limits metadata to returned sessions and shares one SDK deadline', async t => {

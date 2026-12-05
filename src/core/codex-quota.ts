@@ -10,6 +10,7 @@ import { isDeepStrictEqual } from 'node:util';
 import * as zlib from 'node:zlib';
 import { readCodexModelsCatalog } from './doctor.js';
 import { extractCodexAuthIdentity, loadCodexAccountsStore, updateCodexAccountQuota } from './codex-accounts.js';
+import { atomicWriteText, withFileLock } from './fs-atomic.js';
 import { getCodexAccountHomeDir, getCodexAccountLedgerDir, resolveCodexHome, resolveDataDir, resolveHostCodexHome } from './paths.js';
 import { buildBackendSpawnSpec, resolveBackendBinary } from './runtimes.js';
 import type { CodexAccountQuotaSummary, ModelCatalogEntry, UsageTotals } from './types.js';
@@ -139,6 +140,7 @@ export interface ReadCodexQuotaOptions {
   hostCodexHome?: string;
   codexHome?: string;
   accountLedgerId?: string;
+  ledgerFlushIntervalMs?: number;
 }
 
 function readAuthAccountId(codexHome: string): string {
@@ -1052,13 +1054,17 @@ function readSessionFiles(dirs: string[]): Promise<RolloutFiles> {
 }
 
 const USAGE_LEDGER_VERSION = 2;
+const LEDGER_FLUSH_INTERVAL_MS = 5 * 60_000;
 
 type UsageLedger = {
   accountId: string;
   byId: RolloutFiles;
   byPath: RolloutFiles;
+  unflushedIds: Set<string>;
   dirty: boolean;
   migrating: boolean;
+  accountSwitched: boolean;
+  lastFlushedAt: number;
   pending: Promise<void>;
 };
 
@@ -1075,7 +1081,10 @@ function validSample(value: unknown): value is Sample {
 }
 
 async function loadUsageLedger(path: string): Promise<UsageLedger> {
-  const ledger: UsageLedger = { accountId: '', byId: new Map(), byPath: new Map(), dirty: false, migrating: false, pending: Promise.resolve() };
+  const ledger: UsageLedger = {
+    accountId: '', byId: new Map(), byPath: new Map(), unflushedIds: new Set(), dirty: false, migrating: false,
+    accountSwitched: false, lastFlushedAt: -Infinity, pending: Promise.resolve(),
+  };
   try {
     const raw = record(JSON.parse(await readFile(path, 'utf8')));
     const version = raw.version;
@@ -1117,13 +1126,71 @@ function preferRollout(candidate: FileCache, current: FileCache): boolean {
   return candidate.mtimeMs > current.mtimeMs;
 }
 
-async function scanUsageLedger(ledger: UsageLedger, path: string, dirs: string[], now: number, accountId: string): Promise<RolloutFiles> {
-  if (accountId && ledger.accountId && ledger.accountId !== accountId) {
-    ledger.byId.clear();
-    ledger.byPath.clear();
-    ledger.accountId = accountId;
-    ledger.dirty = true;
-  } else if (accountId && !ledger.accountId) {
+function shouldAdoptDiskRollout(disk: FileCache, mem: FileCache): boolean {
+  if (disk.lastTime !== mem.lastTime) return disk.lastTime > mem.lastTime;
+  if (disk.mtimeMs !== mem.mtimeMs) return disk.mtimeMs > mem.mtimeMs;
+  if (disk.samples.length !== mem.samples.length) return disk.samples.length > mem.samples.length;
+  return disk.size > mem.size;
+}
+
+async function persistUsageLedger(path: string, ledger: UsageLedger, now: number): Promise<void> {
+  let skippedForeignAccount = false;
+  withFileLock(path, () => {
+    const cutoff = now - 400 * DAY;
+    const merged = new Map(ledger.byId);
+    if (existsSync(path)) {
+      try {
+        const raw = record(JSON.parse(readFileSync(path, 'utf8')));
+        const diskAccountId = typeof raw.account_id === 'string' ? raw.account_id.trim() : '';
+        if (raw.version === USAGE_LEDGER_VERSION && diskAccountId && ledger.accountId && diskAccountId !== ledger.accountId && !ledger.accountSwitched) {
+          skippedForeignAccount = true;
+          return;
+        }
+        if (raw.version === USAGE_LEDGER_VERSION && diskAccountId === ledger.accountId && raw.rollouts && typeof raw.rollouts === 'object' && !Array.isArray(raw.rollouts)) {
+          for (const [id, value] of Object.entries(raw.rollouts)) {
+            const row = record(value);
+            if (!id || typeof row.path !== 'string' || !isFiniteNumber(row.size) || !isFiniteNumber(row.mtimeMs)
+              || (row.firstTime !== null && !isFiniteNumber(row.firstTime))
+              || !Array.isArray(row.samples) || !row.samples.every(validSample)) continue;
+            const diskEntry = fileEntry(row.path, row.size, row.mtimeMs, { id, firstTime: row.firstTime ?? Infinity, samples: row.samples });
+            if (diskEntry.lastTime < cutoff) continue;
+            const memEntry = merged.get(id);
+            if (!memEntry || shouldAdoptDiskRollout(diskEntry, memEntry)) {
+              merged.set(id, diskEntry);
+              ledger.byId.set(id, diskEntry);
+              ledger.byPath.set(diskEntry.path, diskEntry);
+            }
+          }
+        }
+      } catch {
+        // Ignore malformed on-disk ledger and publish the in-memory ledger cleanly.
+      }
+    }
+    const rollouts = Object.fromEntries(Array.from(merged, ([id, { path: p, size, mtimeMs, firstTime, samples }]) =>
+      [id, { path: p, size, mtimeMs, firstTime, samples }]));
+    atomicWriteText(path, JSON.stringify({
+      version: USAGE_LEDGER_VERSION,
+      ...(ledger.accountId ? { account_id: ledger.accountId } : {}),
+      rollouts,
+    }));
+  });
+  ledger.lastFlushedAt = now;
+  ledger.dirty = false;
+  ledger.migrating = false;
+  if (!skippedForeignAccount) ledger.accountSwitched = false;
+  ledger.unflushedIds.clear();
+}
+
+async function scanUsageLedger(ledger: UsageLedger, path: string, dirs: string[], now: number, accountId: string, flushIntervalMs: number): Promise<RolloutFiles> {
+  if (accountId && ledger.accountId !== accountId) {
+    if (ledger.accountId) {
+      ledger.byId.clear();
+      ledger.byPath.clear();
+      ledger.unflushedIds.clear();
+      ledger.accountSwitched = true;
+      // Flush the switched account immediately, including on retry after a failed write.
+      ledger.lastFlushedAt = -Infinity;
+    }
     ledger.accountId = accountId;
     ledger.dirty = true;
   }
@@ -1149,28 +1216,44 @@ async function scanUsageLedger(ledger: UsageLedger, path: string, dirs: string[]
     if (!best || preferRollout(entry, best)) next.set(entry.id, entry);
   }
   for (const [id, entry] of next) {
-    if (ledger.byId.get(id) !== entry) ledger.dirty = true;
+    if (ledger.byId.get(id) !== entry) {
+      ledger.dirty = true;
+      ledger.unflushedIds.add(id);
+    }
+  }
+  const lostUnflushedSource = [...ledger.unflushedIds].some((id) => {
+    const entry = next.get(id);
+    return Boolean(entry && !found.has(entry.path));
+  });
+  for (const [, entry] of next) {
     if (!found.has(entry.path)) found.set(entry.path, entry);
   }
   ledger.byPath = found;
   if (next.size !== ledger.byId.size) ledger.dirty = true;
   ledger.byId = next;
-  if (ledger.dirty) {
-    const rollouts = Object.fromEntries(Array.from(next, ([id, { path: p, size, mtimeMs, firstTime, samples }]) =>
-      [id, { path: p, size, mtimeMs, firstTime, samples }]));
-    await writeLedgerJson(path, {
-      version: USAGE_LEDGER_VERSION,
-      ...(ledger.accountId ? { account_id: ledger.accountId } : {}),
-      rollouts,
-    });
-    ledger.dirty = false;
-    ledger.migrating = false;
+  if (ledger.dirty && (ledger.migrating || lostUnflushedSource || ledger.lastFlushedAt === -Infinity || now - ledger.lastFlushedAt >= flushIntervalMs)) {
+    await persistUsageLedger(path, ledger, now);
   }
   return next;
 }
 
 const usageLedgers = new Map<string, Promise<UsageLedger>>();
-async function readUsageLedger(dataDir: string, dirs: string[], now: number, accountId: string): Promise<RolloutFiles> {
+
+export async function flushUsageLedgers(now = Date.now()): Promise<void> {
+  await Promise.all(Array.from(usageLedgers.entries(), async ([path, loading]) => {
+    try {
+      const ledger = await loading;
+      const work = ledger.pending.then(async () => {
+        if (ledger.dirty) await persistUsageLedger(path, ledger, now);
+      });
+      ledger.pending = work.then(() => {}, () => {});
+      await work;
+    } catch {
+      // Ignore failed ledger loads during shutdown flush.
+    }
+  }));
+}
+async function readUsageLedger(dataDir: string, dirs: string[], now: number, accountId: string, flushIntervalMs: number): Promise<RolloutFiles> {
   const path = resolve(dataDir, 'usage-ledger.json');
   let loading = usageLedgers.get(path);
   if (!loading) {
@@ -1178,7 +1261,7 @@ async function readUsageLedger(dataDir: string, dirs: string[], now: number, acc
     usageLedgers.set(path, loading);
   }
   const ledger = await loading;
-  const pending = ledger.pending.then(() => scanUsageLedger(ledger, path, dirs, now, accountId));
+  const pending = ledger.pending.then(() => scanUsageLedger(ledger, path, dirs, now, accountId, flushIntervalMs));
   ledger.pending = pending.then(() => {}, () => {});
   return pending;
 }
@@ -1191,7 +1274,8 @@ export async function readCodexQuota(now = Date.now(), options: ReadCodexQuotaOp
   const ledgerDir = options.accountLedgerId === undefined ? options.dataDir
     : getCodexAccountLedgerDir(options.dataDir ?? resolveDataDir(), options.accountLedgerId);
   const { dirs, accountId } = resolveQuotaSessionDirs(home, process.env, options.hostCodexHome);
-  const rollouts = ledgerDir ? readUsageLedger(ledgerDir, dirs, now, accountId) : readSessionFiles(dirs);
+  const flushIntervalMs = options.ledgerFlushIntervalMs ?? LEDGER_FLUSH_INTERVAL_MS;
+  const rollouts = ledgerDir ? readUsageLedger(ledgerDir, dirs, now, accountId, flushIntervalMs) : readSessionFiles(dirs);
   const ledgerRows: Promise<LiveCodexRateLimits[]> = ledgerDir
     ? readLedger(ledgerDir, liveQuery, accountId)
     : Promise.resolve([]);

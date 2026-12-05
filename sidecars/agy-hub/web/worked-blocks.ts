@@ -69,3 +69,105 @@ export function computeWorkedBlocks(events: StreamEvent[]): WorkedBlock[] {
 
   return blocks;
 }
+
+function isRootStreamingIncoming(ev: StreamEvent, title?: 'Reasoning' | 'Drafting response'): boolean {
+  if (ev.agent_id || ev.kind !== 'step') return false;
+  if (ev.raw_type !== 'item.updated' && ev.raw_type !== 'item.delta') return false;
+  if (title) return ev.title === title;
+  return ev.title === 'Reasoning' || ev.title === 'Drafting response';
+}
+
+function isRootStreamingStored(ev: StreamEvent, title?: 'Reasoning' | 'Drafting response'): boolean {
+  if (ev.agent_id || ev.kind !== 'step' || ev.raw_type !== 'item.updated') return false;
+  if (title) return ev.title === title;
+  return ev.title === 'Reasoning' || ev.title === 'Drafting response';
+}
+
+function findTrailingStreamIndex(
+  events: StreamEvent[],
+  targetTitle: 'Reasoning' | 'Drafting response',
+  phaseId: string | undefined,
+): number {
+  const targetPhase = phaseId ?? '';
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const cur = events[i];
+    if (cur.agent_id) continue;
+    if ((cur.phase_id ?? '') === targetPhase && isRootStreamingStored(cur, targetTitle)) {
+      return i;
+    }
+    if (cur.kind === 'warning' || cur.kind === 'approval_requested' || cur.kind === 'approval_decided') continue;
+    if ((cur.phase_id ?? '') === targetPhase && isRootStreamingStored(cur)) {
+      continue;
+    }
+    if (
+      targetTitle === 'Drafting response'
+      && (cur.phase_id ?? '') === targetPhase
+      && (cur.kind === 'reasoning' || (cur.kind === 'step' && cur.title === 'Reasoning'))
+    ) {
+      continue;
+    }
+    return -1;
+  }
+  return -1;
+}
+
+export function mergeIncomingRunEvents(
+  existingEvents: StreamEvent[],
+  seenSeqs: Set<number>,
+  incoming: StreamEvent[],
+): { events: StreamEvent[]; seenSeqs: Set<number>; changed: boolean } {
+  const events = [...existingEvents];
+  const nextSeen = new Set<number>(seenSeqs);
+  let changed = false;
+  let needsSort = false;
+  let prevLastSeq = events.length > 0 ? events[events.length - 1].seq : -Infinity;
+
+  for (const ev of incoming) {
+    if (nextSeen.has(ev.seq)) continue;
+    nextSeen.add(ev.seq);
+    changed = true;
+
+    if (isRootStreamingIncoming(ev, 'Reasoning') || isRootStreamingIncoming(ev, 'Drafting response')) {
+      const targetTitle = ev.title as 'Reasoning' | 'Drafting response';
+      const idx = findTrailingStreamIndex(events, targetTitle, ev.phase_id);
+      if (idx >= 0) {
+        const prev = events[idx];
+        const nextText = ev.raw_type === 'item.delta'
+          ? `${prev.text || ''}${ev.text || ''}`
+          : (ev.text || prev.text);
+        events[idx] = { ...ev, seq: prev.seq, raw_type: 'item.updated', text: nextText };
+        continue;
+      }
+      const normalized = ev.raw_type === 'item.delta' ? { ...ev, raw_type: 'item.updated' } : ev;
+      if (normalized.seq < prevLastSeq) needsSort = true;
+      events.push(normalized);
+      prevLastSeq = Math.max(prevLastSeq, normalized.seq);
+      continue;
+    }
+
+    if (!ev.agent_id && (ev.kind === 'reasoning' || (ev.kind === 'step' && ev.title === 'Reasoning'))) {
+      const idx = findTrailingStreamIndex(events, 'Reasoning', ev.phase_id);
+      if (idx >= 0) {
+        const prev = events[idx];
+        events[idx] = { ...ev, seq: prev.seq, text: ev.text || prev.text };
+        continue;
+      }
+    } else if (!ev.agent_id && ev.kind === 'message') {
+      const idx = findTrailingStreamIndex(events, 'Drafting response', ev.phase_id);
+      if (idx >= 0) {
+        events.splice(idx, 1);
+        prevLastSeq = events.length > 0 ? events[events.length - 1].seq : -Infinity;
+      }
+    }
+
+    if (ev.seq < prevLastSeq) needsSort = true;
+    events.push(ev);
+    prevLastSeq = Math.max(prevLastSeq, ev.seq);
+  }
+
+  if (needsSort) {
+    events.sort((a, b) => a.seq - b.seq);
+  }
+
+  return { events, seenSeqs: nextSeen, changed };
+}

@@ -383,6 +383,8 @@ function stripTrailingDots(text: string): string {
   return String(text || '').replace(/[.。…]+$/u, '').trimEnd();
 }
 
+const STREAM_PLAIN_TEXT_THRESHOLD = 4096;
+
 function renderReasoning(
   runId: string,
   ev: StreamEvent,
@@ -398,6 +400,7 @@ function renderReasoning(
   const parsed = parseReasoningText(rawText);
   const isStreaming = ev.raw_type === 'item.updated' && isRunning;
   const showSheen = isStreaming || (isRunning && isActiveThought);
+  const sig = `${ev.seq}:${isStreaming ? 1 : 0}:${showSheen ? 1 : 0}:${state.lang}:${duration}:${rawText.length}:${rawText.slice(0, 64)}:${rawText.slice(-64)}`;
   if (parsed.mode === 'milestones') {
     const rows = parsed.titles.map((title, idx) => {
       const clean = stripTrailingDots(title);
@@ -412,7 +415,7 @@ function renderReasoning(
       rows,
       '</div>',
     ].join('\n');
-    return { key, sig: html, html };
+    return { key, sig: `${sig}:m`, html };
   }
   const summaryLabel = parsed.heading || (isStreaming ? t('thinkingStreaming') : snippetFromReasoning(parsed.body) || t('thinkingLabel'));
   const cleanSummary = stripTrailingDots(summaryLabel);
@@ -420,13 +423,22 @@ function renderReasoning(
     ? `<span class="work-sub-title"><span class="shimmer-text">${esc(cleanSummary)}</span>${THINKING_DOTS_HTML}</span>`
     : `<span class="work-sub-title">${esc(cleanSummary)}.</span>`;
   const autoOpen = isRunning && isLatest;
+  const bodyHtml = parsed.body
+    ? (isStreaming && parsed.body.length > STREAM_PLAIN_TEXT_THRESHOLD
+        ? `  <div class="work-sub-body md-body${isRunning ? ' is-live-scroll' : ''}" style="white-space:pre-wrap;">${esc(parsed.body)}</div>`
+        : `  <div class="work-sub-body md-body${isRunning ? ' is-live-scroll' : ''}">${formatMessageMarkdownHtml(parsed.body, t('copyCmd'))}</div>`)
+    : '';
   const html = [
     `<details class="work-sub reasoning-block${isStreaming ? ' is-streaming' : ''}" data-item-key="${ev.seq}" ${detailsAttrs(key, state, autoOpen)} data-testid="reasoning-block">`,
     `  <summary class="work-sub-summary">${CHEV_SVG}${titleHtml}${duration}</summary>`,
-    parsed.body ? `  <div class="work-sub-body md-body${isRunning ? ' is-live-scroll' : ''}">${formatMessageMarkdownHtml(parsed.body, t('copyCmd'))}</div>` : '',
+    bodyHtml,
     '</details>',
   ].filter(Boolean).join('\n');
-  return { key, sig: html, html };
+  return {
+    key,
+    sig: `${sig}:${autoOpen ? 1 : 0}:${state.openKeys.has(key) ? 1 : 0}:${state.closedKeys.has(key) ? 1 : 0}`,
+    html,
+  };
 }
 
 function unwrapOuterQuotes(text: string): string {
@@ -1398,14 +1410,24 @@ function renderStreamBanner(kind: 'warn' | 'crit', testId: string, text: string)
   ].join('\n');
 }
 
-function renderResponse(runId: string, seq: number, ev: StreamEvent, state: AppState, t: Translator): ReconcileItem {
+function renderResponse(
+  runId: string,
+  seq: number,
+  ev: StreamEvent,
+  state: AppState,
+  t: Translator,
+  isStreaming = false,
+): ReconcileItem {
   const txt = String(ev.text || '');
+  const plainStreaming = isStreaming && txt.length > STREAM_PLAIN_TEXT_THRESHOLD;
   return {
     key: `ev:${runId}:msg:${seq}`,
-    sig: `${state.lang}:${txt}`,
+    sig: `${state.lang}:${plainStreaming ? 1 : 0}:${txt.length}:${txt.slice(0, 64)}:${txt.slice(-64)}`,
     html: [
       `<div class="stream-response" data-run-id="${esc(runId)}" data-testid="stream-message">`,
-      `  <div class="stream-message md-body">${formatMessageMarkdownHtml(txt, t('copyCmd'))}</div>`,
+      plainStreaming
+        ? `  <div class="stream-message md-body" style="white-space:pre-wrap;">${esc(txt)}</div>`
+        : `  <div class="stream-message md-body">${formatMessageMarkdownHtml(txt, t('copyCmd'))}</div>`,
       '</div>',
     ].join('\n'),
   };
@@ -1665,7 +1687,7 @@ function appendTurnStreamItems(
     }
   }
   if (draft) {
-    items.splice(draft.index, 0, renderResponse(turnRun.run_id, draft.seq, draft.latest, state, t));
+    items.splice(draft.index, 0, renderResponse(turnRun.run_id, draft.seq, draft.latest, state, t, turnRunning));
   } else if (turnRun.summary && !events.some((ev) => ev.kind === 'message')) {
     items.push({
       key: `fb:${turnRun.run_id}:msg`,

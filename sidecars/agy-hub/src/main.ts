@@ -40,11 +40,14 @@ async function fetchConversationMetadataHidden(
   }
   return null;
 }
+import { cleanupStaleDataDir } from '../../../dist/core/cleanup.js';
 import {
   deleteCodexAccount, importCodexAuthJson, importHostCodexAccount, isCodexAccountStrategy, loadCodexAccountsStore,
   reorderCodexAccounts, setActiveCodexAccount, setCodexAccountStrategy, updateCodexAccount, upsertCodexAccountFromHome,
 } from '../../../dist/core/codex-accounts.js';
-import { readAllCodexAccountsQuota, readCodexAccountQuota, readCodexQuota, type CodexQuota } from '../../../dist/core/codex-quota.js';
+import {
+  flushUsageLedgers, readAllCodexAccountsQuota, readCodexAccountQuota, readCodexQuota, type CodexQuota,
+} from '../../../dist/core/codex-quota.js';
 import {
   buildCodexWakePayload,
   isCodexWeeklyPendingStart,
@@ -1395,7 +1398,7 @@ export async function startSidecarApp(
         dataDir, snapshot.stamp, pending, active, limit, lite, queryCid, cfgCid,
         statSync(join(dataDir, 'approvals'), { throwIfNoEntry: false })?.mtimeMs, approvalStamps, pendingApprovals,
         fileStamp(join(dataDir, 'conversations.json')), db && fileStamp(db), db && fileStamp(db + '-wal'),
-        runningIds, runningIds.length ? Math.floor(Date.now() / 15000) : null,
+        runningIds,
       ];
       const versionWithTitleCache = () => createHash('sha256')
         .update(JSON.stringify([...inputs, fileStamp(join(dataDir, 'conversation-cache.json'))])).digest('base64url');
@@ -1452,11 +1455,24 @@ export async function startSidecarApp(
     const lite = truthy(data?.lite);
     try {
       const id = typeof data?.id === 'string' ? data.id.trim() : '';
+      const rawRev = Number(data?.rev);
+      const eventsRev = Number.isInteger(rawRev) && rawRev >= 0 ? rawRev : undefined;
       const dataDir = resolveDataDir();
       const pending = readPendingRun(dataDir, id);
-      let detail = getRunDetail(dataDir, id, data?.after ?? 0, { lite });
+      let detail = getRunDetail(dataDir, id, data?.after ?? 0, {
+        lite,
+        ...(eventsRev !== undefined ? { eventsRev } : {}),
+      });
       if (!detail.run && pending) {
-        detail = { ok: true, run: pending, events: detail.events, next_seq: detail.next_seq, worked_blocks: detail.worked_blocks };
+        detail = {
+          ok: true,
+          run: pending,
+          events: detail.events,
+          next_seq: detail.next_seq,
+          ...(typeof detail.events_rev === 'number' ? { events_rev: detail.events_rev } : {}),
+          ...(detail.reset ? { reset: true } : {}),
+          worked_blocks: detail.worked_blocks,
+        };
         if (lite) detail.worked_blocks_omitted = true;
       }
       if (!detail.ok) {
@@ -1739,7 +1755,9 @@ export async function startSidecarApp(
       const res = await installUpdate(targetVer);
       if (res && res.ok && res.updated && res.restarting) {
         setTimeout(() => {
-          process.exit(0);
+          void flushUsageLedgers()
+            .catch(err => console.error('Could not flush usage ledgers before restart:', err))
+            .finally(() => process.exit(0));
         }, 300);
       }
       return res;
@@ -1828,6 +1846,22 @@ export async function startSidecarApp(
   };
   const runtimeBootTimer = setTimeout(() => { void reconcileRuntimes(); }, 8000).unref();
   const runtimeTimer = setInterval(() => { void reconcileRuntimes(); }, 6 * 60 * 60_000).unref();
+  const CLEANUP_INTERVAL_MS = 6 * 60 * 60_000;
+  let cleanupInFlight: Promise<unknown> | null = null;
+  const runScheduledCleanup = () => {
+    if (shutdown.signal.aborted || cleanupInFlight) return;
+    cleanupInFlight = cleanupStaleDataDir(quotaDataDir, {
+      protectedProfileDirs: browserController?.listActiveProfileDirs?.(),
+    })
+      .catch(err => console.error('Could not run scheduled cleanup:', err))
+      .finally(() => { cleanupInFlight = null; });
+  };
+  const cleanupBootTimer = truthy(process.env.AGY_HUB_DISABLE_AUTO_CLEANUP)
+    ? undefined
+    : setTimeout(runScheduledCleanup, 15_000).unref();
+  const cleanupIntervalTimer = truthy(process.env.AGY_HUB_DISABLE_AUTO_CLEANUP)
+    ? undefined
+    : setInterval(runScheduledCleanup, CLEANUP_INTERVAL_MS).unref();
 
   const close = app.close.bind(app);
   const bridgeFile = join(quotaDataDir, 'browser-bridge.json');
@@ -1851,6 +1885,9 @@ export async function startSidecarApp(
     clearInterval(timer);
     clearTimeout(runtimeBootTimer);
     clearInterval(runtimeTimer);
+    clearTimeout(cleanupBootTimer);
+    clearInterval(cleanupIntervalTimer);
+    await flushUsageLedgers().catch(err => console.error('Could not flush usage ledgers:', err));
     try { await closeBrowser(); }
     finally { await close(); }
   };
@@ -1887,15 +1924,20 @@ export async function startSidecarApp(
     if (server instanceof EventEmitter) {
       server.once('close', () => {
         void closeBrowser().catch(err => console.error('Could not close browser sessions:', err));
+        void flushUsageLedgers().catch(err => console.error('Could not flush usage ledgers:', err));
         clearInterval(timer);
         clearTimeout(runtimeBootTimer);
         clearInterval(runtimeTimer);
+        clearTimeout(cleanupBootTimer);
+        clearInterval(cleanupIntervalTimer);
       });
     }
   } catch (err) {
     clearInterval(timer);
     clearTimeout(runtimeBootTimer);
     clearInterval(runtimeTimer);
+    clearTimeout(cleanupBootTimer);
+    clearInterval(cleanupIntervalTimer);
     await closeBrowser();
     throw err;
   }
