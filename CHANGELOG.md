@@ -4,6 +4,11 @@
 
 ---
 
+## [v1.6.3] - 2026-12-05
+
+- **流内轮次锚点相对固定浏览器视口**：将活跃浏览器卡片移至 `#region-detail-stream` 内、当轮用户提问气泡正下方与所有思考/工具区块上方的独立锚点 `.stream-browser-anchor`（多轮会话只保留唯一活跃视口），保证后续思考与工具日志都在视口下方生长而不挤走视口；运行中与接管态施加流内 `position: sticky; top: 0` 相对固定（含顶衬防圆角穿帮遮罩、手动折叠保留 `32px` 紧凑吸顶状态条、运行结束自动解除吸顶随流滚走），并新增仅首次/展开触发的 `alignedBrowserAnchorKey` 一次性中偏上轻对齐，既能顺流回看历史又不抢用户滚轮。
+- **零留白贴合光标画布**：在 `browser-pane.ts` 新增紧贴实时帧尺寸收缩的 `.browser-live-surface[data-browser-canvas]` 包裹层并约束 `max-height: min(42vh, 360px)`，使 AI 光标定位、点击波纹及人工黑盒鼠标透传按真实画面坐标系 `1:1` 精确映射。
+
 ## [v1.6.2] - 2026-12-05
 
 - **实时 AI 鼠标可视化与无侵入 CDP 采集**：`BrowserSessionManager` 通过 `Runtime.addBinding('__agyHubCursor')` 与捕获阶段监听器无侵入采集 `click` / `move` / `type` / `scroll` 坐标、视口缩放及目标短标签（零 DOM 注入、零截图/快照污染），具备 `600ms` 点击保护窗与 `2.2s` 闲置自动回归思考状态机；前端采用 `patchBrowserCursor` 原位更新，提供 `0.22s` 平滑滑行、点击扩散波纹环及 `点击 <目标>` / `输入 <目标>` / `滚动页面` 本地化胶囊。
