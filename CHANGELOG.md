@@ -4,6 +4,14 @@
 
 ---
 
+## [v1.7.3] - 2026-12-06
+
+- **端到端 `item.delta` 增量流与防爆读盘**：DSH 解析、事件 `.jsonl` 落盘、`/api/runs/detail?after=...&lite=1` 游标轮询与 Webview 合并全链路从 `O(N²)` 改为每次 `O(Δ)`；引入 4 MiB 分块 UTF-8 读取、32 MiB 单行截断、`eventCache`（32 条 / 32 MiB）LRU 预算与尾窗 liveness 探测，修复并发长任务日志暴涨拖死面板及超 512 MiB 字符串上限问题。
+- **乱序游标重置与跨分片凭证脱敏**：晚到低 `seq` 事件按全文件乱序计数推进 `events_rev` 并下发 `reset: true`（LRU 淘汰后仍保持单调），`warning` 与审批事件不再打断草稿连续性；`runner.ts` 执行期快照凭证并按前缀暂存实现跨 `item.delta` 脱敏，终稿或去重完成时丢弃被取代前缀，过程消息（`is_final_message: false`）保留推理缓冲。
+- **面板与核心全仓性能治理**：`history.jsonl` 改为 4 MiB 增量尾读与 4096 字内嵌摘要（`getRunDetail()` 与 `wait --full` 按需从 `.final.md` 回填）；`runtime-updater` / `doctor` 增加并发 `inFlight` 去重（含 `PATH || Path` 与二进制覆盖键）、失效联动与带文件锁的同毫秒高版本 semver 合并防覆盖；`codex-accounts` / `scopes` 稳态改无锁读、`git.ts` 改异步 `lstat` 并发池、DSH `seenMessageIds` 改存 SHA-256、Screencast 降频至 JPEG 70 / 1280×800 / `everyNthFrame: 2`（保持逐请求 DNS 防 SSRF 重绑定）；`usage-ledger.json` 增加 5 分钟节流，并在源文件消失、正常关闭及自更新重启前加锁按 `lastTime`/`mtimeMs` 合并落盘（跨账号防误覆写）；Webview 补 `Promise.race` 硬超时、>4096 字流式纯文本渲染、LRU 缓存上限、列表态懒加载与 `/api/runs` 稳定 ETag。
+- **周期分层自动清理与历史同步**：新增 `cleanup.ts`，sidecar 启动 15 秒后及每 6 小时防重入执行（支持 `AGY_HUB_DISABLE_AUTO_CLEANUP=1` 关闭）；14 天或 `runs/` 超 512 MiB 时优先清理 `.jsonl` 事件流并保留 `.final.md`/`.result.json` 与 `history.jsonl`（至少保留 20 条及所有在跑/待决任务），满 90 天或容量兜底时彻底删除并加 `withFileLock` 原子同步清理 `history.jsonl` 与超 90 天孤立历史记录；通过原子写入的 `agy-hub-owner.json` 活跃 PID 与 `listActiveProfileDirs()` 跨 sidecar 保护移交与人工接管中的浏览器 profile。
+- **macOS CI 路径兼容**：修复自更新回滚用例在 macOS `/var` → `/private/var` 软链接下的路径比对失配。
+
 ## [v1.7.2] - 2026-12-05
 
 - **浏览器审批工具调用层阻塞等待**：新增 stdio MCP 门控代理 `chrome-mcp-gate`，在存在待决浏览器审批时挂起 `tools/call` 直到用户点击允许或拒绝，避免底层 10 秒导航超时先返回错误导致模型继续绕过；批准后若原调用先超时或报错则自动补发一次 `navigate_page` / `new_page` 并在结果前标注用户已放行，拒绝时返回 `isError` 并要求模型不要用替代脚本绕过或重复探测。
