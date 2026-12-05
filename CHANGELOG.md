@@ -4,6 +4,12 @@
 
 ---
 
+## [v1.7.2] - 2026-12-05
+
+- **浏览器审批工具调用层阻塞等待**：新增 stdio MCP 门控代理 `chrome-mcp-gate`，在存在待决浏览器审批时挂起 `tools/call` 直到用户点击允许或拒绝，避免底层 10 秒导航超时先返回错误导致模型继续绕过；批准后若原调用先超时或报错则自动补发一次 `navigate_page` / `new_page` 并在结果前标注用户已放行，拒绝时返回 `isError` 并要求模型不要用替代脚本绕过或重复探测。
+- **无限期挂起等待与防重复弹窗**：Codex 配置 `mcp_servers.chrome.tool_timeout_sec=86400`、DSH 配置 `toolCallTimeoutMs=86400000`；浏览器审批传 `timeoutMs=0` 取消自动过期拒绝并持久化审批结果供网关消费；按标签页记录 `deniedScopes` 避免拒绝对话后重复弹窗，`runner.ts` 在待审批期间保活空闲超时并在运行结束时清理审批文件。
+- **审批等待 UI 更新**：移除审批卡片与浏览器审批条的 2px 倒计时进度条与「剩余 N 秒」文案，改为实时递增的「已等待 X秒 / X分Y秒」，并将提示语更新为「AI 已暂停等待你的决定」。
+
 ## [v1.7.1] - 2026-12-05
 
 - **托管浏览器按沙箱策略分流与停止询问审批**：`runner.ts` 与 `/api/browser/ensure` 透传任务生效的 `sandbox` 权限模式；`danger-full-access`（完全权限）下直接放行并关闭 CDP `Fetch` 拦截，与 Chrome MCP 行为完全一致；`workspace-write`（可修改代码）下不再静默返回 `ERR_BLOCKED_BY_CLIENT`，命中 `file://`、`localhost`/`127.0.0.1`、私网/内网 DNS、支付页或危险附件下载时暂停请求并弹出人工确认，支持并发合并、批准后按回环端口/文件目录/源复用作用域、标签关闭自动中止审批与续跑切换权限动态启停拦截；页面内非文档 `data:`/`blob:` 子资源直接放行，避免破坏 WebGL/Worker 场景。
