@@ -17,6 +17,8 @@ if (!TSC_PATH) {
   process.exit(1);
 }
 
+const { default: ts } = await import('typescript');
+
 function runTsc(tsconfig) {
   const env = { ...process.env };
   if (process.versions.electron) {
@@ -43,8 +45,76 @@ rmSync(distDir, { recursive: true, force: true });
 runTsc('tsconfig.json');
 runTsc('tsconfig.web.json');
 
+function buildBootstrap() {
+  const main = join(distDir, 'main.js');
+  const updater = join(distDir, 'updater.js');
+  const atomic = join(REPO_ROOT, 'dist', 'core', 'fs-atomic.js');
+  const program = ts.createProgram([atomic, updater, main], { allowJs: true, noResolve: true, noLib: true });
+  const checker = program.getTypeChecker();
+  const imports = new Map([['node:fs', new Set(['realpathSync'])], ['node:path', new Set()]]);
+  const globals = new Set();
+  const declarations = new Set();
+
+  // Inline the compiled recovery path, including its file lock. Any plugin module
+  // imported before recovery could itself be one of the files awaiting rollback.
+  function includeFunction(file, name) {
+    const fn = program.getSourceFile(file)?.statements.find(s => ts.isFunctionDeclaration(s) && s.name?.text === name);
+    if (!fn) throw new Error(`Missing bootstrap function ${name} in ${file}`);
+    include(fn);
+  }
+
+  function include(statement) {
+    if (declarations.has(statement)) return;
+    declarations.add(statement);
+    ts.forEachChild(statement, visit);
+  }
+
+  function visit(node) {
+    if (ts.isIdentifier(node)) {
+      const symbol = checker.getSymbolAtLocation(node);
+      const decl = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
+      if (decl && ts.isImportSpecifier(decl)) {
+        const from = decl.parent.parent.parent.moduleSpecifier.text;
+        const name = (decl.propertyName ?? decl.name).text;
+        if (imports.has(from)) {
+          imports.get(from).add(decl.getText());
+        } else if (from.startsWith('.')) {
+          includeFunction(resolve(dirname(decl.getSourceFile().fileName), from), name);
+        } else if (from === 'node:crypto' && name === 'randomUUID') {
+          globals.add(`  const ${decl.name.text} = () => globalThis.crypto.randomUUID();`);
+        } else {
+          throw new Error(`Unsupported bootstrap import ${name} from ${from}`);
+        }
+      } else if (decl) {
+        const statement = ts.isVariableDeclaration(decl) ? decl.parent.parent : decl;
+        if (statement.parent === node.getSourceFile()) include(statement);
+      }
+    }
+    ts.forEachChild(node, visit);
+  }
+
+  includeFunction(updater, 'recoverAtRoot');
+  const mainExports = checker.getExportsOfModule(checker.getSymbolAtLocation(program.getSourceFile(main)))
+    .map(symbol => symbol.name).filter(name => name !== 'default').sort();
+  const recovery = program.getSourceFiles().flatMap(file => file.statements.filter(s => declarations.has(s)))
+    .map(s => s.getText().replace(/^export /, '')).join('\n\n');
+  return [
+    ...Array.from(imports, ([from, names]) => `import { ${[...names].sort().join(', ')} } from '${from}';`),
+    "import { fileURLToPath } from 'node:url';",
+    '',
+    '{',
+    ...globals,
+    recovery.replace(/^./gm, '  $&'),
+    "  await recoverAtRoot(realpathSync(fileURLToPath(new URL('../../../', import.meta.url))));",
+    '}',
+    '',
+    `export const {\n  ${mainExports.join(',\n  ')}\n} = await import('./main.js');`,
+    '',
+  ].join('\n');
+}
+
 mkdirSync(distDir, { recursive: true });
-writeFileSync(join(distDir, 'main.mjs'), "export * from './main.js';\n", 'utf8');
+writeFileSync(join(distDir, 'main.mjs'), buildBootstrap(), 'utf8');
 
 const requiredOutputs = [
   'dist/main.js',

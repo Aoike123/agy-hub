@@ -22,7 +22,8 @@ interface ApprovalRequest {
 
 interface CallEvent {
   type: string;
-  data?: { callId?: string; arguments?: string; message?: { toolCallId?: string } };
+  data?: { callId?: string; subCallId?: string; arguments?: ApprovalRequest['arguments'];
+    args?: ApprovalRequest['arguments']; message?: { toolCallId?: string } };
 }
 
 interface BridgeContext {
@@ -46,15 +47,20 @@ function approvalReason(req: ApprovalRequest): string | undefined {
 }
 
 function commandFromArgs(args: ApprovalRequest['arguments']): string | undefined {
-  if (args === undefined) return;
-  let input = args;
+  let input: unknown = args;
   if (typeof args === 'string') {
     try { input = JSON.parse(args); }
-    catch { return args; }
+    catch { input = args; }
   }
-  if (input && typeof input === 'object' && typeof input.command === 'string') return input.command;
-  return typeof args === 'string' ? args : JSON.stringify(args);
+  if (typeof input === 'string') return input.trim() ? input : undefined;
+  if (!input || typeof input !== 'object') return;
+  for (const key of ['command', 'cmd', 'script']) {
+    const value = (input as Record<string, unknown>)[key];
+    if (typeof value === 'string' && value.trim()) return value;
+  }
 }
+
+const shellTools = new Set(['pwsh', 'powershell', 'bash', 'sh', 'cmd', 'exec', 'run_command', 'shell']);
 
 function waitForDecision(dir: string, id: string, expires: number, signal?: AbortSignal): Promise<ApprovalOutcome> {
   return new Promise(resolve => {
@@ -97,18 +103,20 @@ function waitForDecision(dir: string, id: string, expires: number, signal?: Abor
 export function installApprovalBridge(ctx: BridgeContext, env: NodeJS.ProcessEnv, writeLine: (line: string) => void): void {
   const configuredDir = env.AGY_HUB_APPROVAL_DIR;
   const runId = env.AGY_HUB_RUN_ID;
-  const calls = new Map<string, string>();
+  const calls = new Map<string, { command?: string; args: ApprovalRequest['arguments'] }>();
   const key = (session: string, id: string) => JSON.stringify([session, id]);
   ctx.on('session/event', (session, event) => {
-    if (!session?.id) return;
-    if (event?.type === 'tool/result' && event.data?.message?.toolCallId) {
-      calls.delete(key(session.id, event.data.message.toolCallId));
+    const data = event?.data;
+    if (!session?.id || !data) return;
+    if (event.type === 'tool/ptc-dispatch-end' || event.type === 'tool/result') {
+      const id = data.subCallId ?? data.message?.toolCallId ?? data.callId;
+      if (id) calls.delete(key(session.id, id));
+    } else if (event.type === 'tool/ptc-dispatch-start' || event.type === 'tool/call') {
+      const ptc = event.type === 'tool/ptc-dispatch-start';
+      const id = ptc ? data.subCallId : data.callId;
+      const args = ptc ? data.args : data.arguments;
+      if (id) calls.set(key(session.id, id), { command: commandFromArgs(args), args });
     }
-    if (event?.type !== 'tool/call' || !event.data?.callId) return;
-    const args = event.data.arguments;
-    if (typeof args !== 'string') return;
-    const call = key(session.id, event.data.callId);
-    calls.set(call, commandFromArgs(args) ?? args);
   });
 
   ctx.on('approval/request', async (req, next) => {
@@ -131,10 +139,14 @@ export function installApprovalBridge(ctx: BridgeContext, env: NodeJS.ProcessEnv
           ...(policy?.additionalWritableRoots ?? [])];
         if (isWritableApprovalDir(dir, roots)) return 'unavailable';
       }
+      const call = req.callId ? calls.get(key(sessionId, req.callId)) : undefined;
+      const executable = commandFromArgs(req.arguments) ?? call?.command;
+      if (!executable && shellTools.has(req.toolName.trim().toLowerCase())) return 'unavailable';
+      const args = req.arguments ?? call?.args;
       mkdirSync(dir, { recursive: true, mode: 0o700 });
       const redact = (s?: string) => s && redactSecrets(s, dataDir, [env.AGY_HUB_API_KEY ?? '', env.AGY_HUB_DEEPSEEK_SEARCH_KEY ?? '']);
       const reason = redact(approvalReason(req));
-      const command = redact(commandFromArgs(req.arguments) ?? (req.callId ? calls.get(key(sessionId, req.callId)) : undefined));
+      const command = redact(executable ?? (typeof args === 'string' ? args : JSON.stringify(args)));
       const request: PendingApproval = {
         id, run_id: runId, session_id: sessionId, tool_name: req.toolName, call_id: req.callId,
         reason, command, created_at: new Date(now).toISOString(), expires_at: new Date(expires).toISOString(),

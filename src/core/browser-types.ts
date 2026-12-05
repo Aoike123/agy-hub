@@ -1,6 +1,10 @@
 export type BrowserSessionMode = 'agent' | 'human_takeover' | 'paused_handoff';
 export type BrowserActor = 'agent' | 'human';
 
+export class BrowserSessionOwnershipError extends Error {
+  constructor() { super('The browser session no longer belongs to the expected run.'); }
+}
+
 export type BrowserCursorAction = 'move' | 'click' | 'type' | 'scroll' | 'thinking';
 
 export interface BrowserCursorState {
@@ -80,7 +84,8 @@ export interface BrowserSessionController {
   listSessions(): BrowserTabSnapshot[];
   getSession(sessionId: string): BrowserTabSnapshot | undefined;
   ensureTab(options: { runId?: string; url?: string }): Promise<BrowserTabSnapshot>;
-  closeRunSessions(runId: string): Promise<void>;
+  transferSessionOwnership?(sessionId: string, newRunId: string, expectedRunId?: string): Promise<BrowserTabSnapshot>;
+  closeRunSessions(runId: string, options?: { preserveHumanTakeover?: boolean }): Promise<void>;
   subscribe(
     sessionId: string,
     listener: (ev: { type: BrowserStreamEventType; data: unknown }) => void,

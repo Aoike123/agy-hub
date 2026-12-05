@@ -12,6 +12,184 @@ function fixture(t) {
   return dir;
 }
 
+test('sensitive gateway headers are masked in doctor and round-trip through a masked edit', async t => {
+  const { loadGatewaysStore, maskGateway, maskSecretValue, redactSecrets, saveGatewayProfile } = await import('../dist/core/gateways.js');
+  const { runDoctor } = await import('../dist/core/doctor.js');
+  const { updateRuntimeConfig } = await import('../dist/core/config.js');
+  const dataDir = fixture(t);
+  const options = { dataDir, pluginRoot: dataDir, env: { AGY_HUB_DISABLE_UPSTREAM_CHECK: '1' } };
+  const sensitive = { Authorization: 'Bearer fixture-value', 'Proxy-Authorization': 'proxy-password',
+    'X-Api-Key': 'api-password', 'Api-Key': 'provider-password', 'X-Auth-Token': 'auth-password',
+    'x-access-token': 'access-password', Cookie: 'sid=fixture-cookie', 'X-Client-Secret': 's3',
+    'X-Service-Credential': 'credential-password' };
+  const extra_headers = { ...sensitive, 'X-Tenant': 'public-tenant' };
+  const expected = Object.fromEntries(Object.entries(sensitive).map(([key, val]) => [key, maskSecretValue(val)]));
+  expected['X-Tenant'] = 'public-tenant';
+  const input = { id: 'headers', base_url: 'https://headers.invalid', extra_headers };
+  const { gateway } = saveGatewayProfile(dataDir, input);
+  const stored = () => loadGatewaysStore(dataDir).gateways.find(g => g.id === input.id);
+  assert.deepEqual(maskGateway(stored(), {}).extra_headers, expected);
+  assert.deepEqual(gateway.extra_headers, expected);
+  updateRuntimeConfig({ default_gateway_id: input.id }, options);
+  const report = await runDoctor({ ...options, skipAuthProbe: true });
+  assert.deepEqual(report.active_gateway.extra_headers, expected);
+  assert.equal(redactSecrets(Object.values(extra_headers).join('|'), dataDir), Object.values(expected).join('|'));
+  saveGatewayProfile(dataDir, { ...gateway, extra_headers: { ...gateway.extra_headers, Cookie: 'new-cookie' } });
+  assert.deepEqual(stored().extra_headers, { ...extra_headers, Cookie: 'new-cookie' });
+});
+
+test('gateway key rotation keeps each loaded endpoint paired with its own secret', async t => {
+  const { deleteGatewayProfile, loadGatewaysStore, resolveGatewaySecret, saveGatewayProfile } = await import('../dist/core/gateways.js');
+  const dataDir = fixture(t);
+  saveGatewayProfile(dataDir, { id: 'rotate', base_url: 'https://old.invalid', api_key: 'old-fixture-key' });
+  const loaded = () => loadGatewaysStore(dataDir).gateways.find(g => g.id === 'rotate');
+  const before = loaded();
+  saveGatewayProfile(dataDir, { ...before, base_url: 'https://new.invalid', api_key: 'new-fixture-key' });
+  const after = loaded();
+  assert.notEqual(before.secret_ref, after.secret_ref);
+  assert.match(after.secret_ref, /^gw:rotate:[0-9a-f]+$/);
+  assert.deepEqual([before.base_url, resolveGatewaySecret(dataDir, before)], ['https://old.invalid', 'old-fixture-key']);
+  assert.deepEqual([after.base_url, resolveGatewaySecret(dataDir, after)], ['https://new.invalid', 'new-fixture-key']);
+  const shared = saveGatewayProfile(dataDir, { id: 'peer', base_url: after.base_url, secret_ref: after.secret_ref }).gateway;
+  deleteGatewayProfile(dataDir, 'rotate');
+  const recreated = saveGatewayProfile(dataDir, { id: 'rotate', base_url: 'https://another.invalid' }).gateway;
+  assert.equal(resolveGatewaySecret(dataDir, recreated), '');
+  assert.equal(resolveGatewaySecret(dataDir, shared), 'new-fixture-key');
+});
+
+test('case-only gateway ID collisions are rejected on save and on Windows home lookup', async t => {
+  const { saveGatewayProfile } = await import('../dist/core/gateways.js');
+  const { getIsolatedHomeDir } = await import('../dist/core/paths.js');
+  const dataDir = fixture(t);
+  const profile = { id: 'MyGateway', base_url: 'https://case.invalid' };
+  saveGatewayProfile(dataDir, profile);
+  assert.throws(() => saveGatewayProfile(dataDir, { ...profile, id: 'mygateway' }), /case|colli/i);
+  if (process.platform === 'win32') {
+    assert.throws(() => getIsolatedHomeDir(dataDir, 'codex', 'mygateway'), /case|colli/i);
+    mkdirSync(getIsolatedHomeDir(dataDir, 'dsh', 'Retired'), { recursive: true });
+    assert.throws(() => getIsolatedHomeDir(dataDir, 'dsh', 'retired'), /case|colli/i);
+  }
+});
+
+test('credentialed gateway probes reject redirects and explain the failure', async t => {
+  const { probeGatewayEndpoint } = await import('../dist/core/gateways.js');
+  const dataDir = fixture(t);
+  for (const protocol of ['openai-responses', 'anthropic-messages']) {
+    let request;
+    const result = await probeGatewayEndpoint(dataDir, { base_url: 'https://probe.invalid', protocol, api_key: 'probe-key' }, {
+      fetchFn: async (_url, init) => {
+        request = init;
+        throw new TypeError('fetch failed', { cause: new Error('unexpected redirect') });
+      },
+    });
+    assert.equal(request.redirect, 'error');
+    assert.equal(request.headers[protocol === 'openai-responses' ? 'Authorization' : 'x-api-key'],
+      protocol === 'openai-responses' ? 'Bearer probe-key' : 'probe-key');
+    assert.equal(result.ok, false);
+    assert.match(result.error, /redirect/i);
+  }
+});
+
+test('tar extraction rejects malformed octal sizes and truncated entry data or padding', async t => {
+  const { gzipSync } = require('node:zlib');
+  const { extractTarGzToDir } = await import('../dist/core/runtimes.js');
+  const dataDir = fixture(t);
+  for (const [sizeField, available] of [['1x', 512], ['-1', 0], ['2', 1], ['1', 1]]) {
+    const tar = Buffer.alloc(512 + available);
+    tar.write('entry');
+    tar.write(sizeField, 124);
+    assert.throws(() => extractTarGzToDir(gzipSync(tar), dataDir), /size|truncat|bounds|padding/i);
+    assert.equal(existsSync(join(dataDir, 'entry')), false);
+  }
+  const padded = Buffer.alloc(1024);
+  padded.write('entry');
+  padded.write('00000000001', 124);
+  padded.write('x', 512);
+  extractTarGzToDir(gzipSync(padded), dataDir);
+  assert.equal(readFileSync(join(dataDir, 'entry'), 'utf8'), 'x');
+});
+
+function writeRuntimeFixture(runtimeDir, version) {
+  const pkg = join(runtimeDir, 'node_modules', '@openai', 'codex');
+  mkdirSync(pkg, { recursive: true });
+  writeFileSync(join(pkg, 'package.json'), JSON.stringify({ version, bin: 'cli.cjs' }));
+  writeFileSync(join(pkg, 'cli.cjs'), '');
+}
+
+test('concurrent runtime installs preserve the newer published version when the older one finishes last', async t => {
+  const { installOrUpgradeBackend, readManagedPackageVersion } = await import('../dist/core/runtimes.js');
+  const dataDir = fixture(t);
+  let releaseOlder;
+  const holdOlder = new Promise(resolve => { releaseOlder = resolve; });
+  const install = (version, verified) => installOrUpgradeBackend('codex', {
+    dataDir, pluginRoot: dataDir, registries: ['https://fixture.invalid'],
+    runCommand: async (_command, args, { cwd }) => {
+      if (args.includes('install')) writeRuntimeFixture(cwd, version);
+      else await verified;
+      return { exitCode: 0, stdout: version, stderr: '' };
+    },
+  });
+  const older = install('1.9.0', holdOlder);
+  const newer = await install('1.10.0');
+  releaseOlder();
+  const last = await older;
+  assert.equal(newer.ok, true, newer.error);
+  assert.equal(last.ok, true, last.error);
+  assert.equal(readManagedPackageVersion(dataDir, 'codex', '@openai/codex'), '1.10.0');
+  assert.equal(last.installed_version, '1.10.0');
+  assert.equal(last.packages[0].installed_version, '1.10.0');
+});
+
+test('runtime resolution recovers an interrupted swap and removal retires leftover backups', async t => {
+  const { resolveBackendBinary, removeManagedBackend, readManagedPackageVersion } = await import('../dist/core/runtimes.js');
+  const dataDir = fixture(t);
+  const options = { dataDir, pluginRoot: dataDir, env: {} };
+  const backup = join(dataDir, 'runtimes', '.old-codex-1700000000000-abcd');
+  writeRuntimeFixture(backup, '1.10.0');
+  assert.equal(resolveBackendBinary('codex', options).source, 'managed');
+  assert.equal(readManagedPackageVersion(dataDir, 'codex', '@openai/codex'), '1.10.0');
+  assert.equal(existsSync(backup), false);
+  writeRuntimeFixture(backup, '1.9.0');
+  assert.equal(removeManagedBackend('codex', options), true);
+  assert.equal(resolveBackendBinary('codex', options).found, false);
+});
+
+for (const [file, flag, panelValue] of [
+  ['config.json', 'copied_config', { default_model: 'panel-model' }],
+  ['responsibilities.json', 'created_responsibilities', { preset: 'conservative', rules: [] }],
+]) {
+  test('migration respects a concurrent panel save holding the lock on ' + file, async t => {
+    const { migrateFromLegacyAgyCodex } = await import('../dist/core/migration.js');
+    const targetDataDir = fixture(t);
+    const legacyDataDir = join(targetDataDir, 'legacy');
+    mkdirSync(legacyDataDir);
+    writeFileSync(join(legacyDataDir, 'config.json'), JSON.stringify({ default_model: 'legacy' }));
+    const target = join(targetDataDir, file);
+    const panel = spawn(process.execPath, ['--input-type=module', '-e', `
+      import { existsSync, readdirSync } from 'node:fs';
+      import { withFileLock, atomicWriteJson } from './dist/core/fs-atomic.js';
+      const [target, value] = process.argv.slice(1);
+      withFileLock(target, () => {
+        process.send('locked');
+        const deadline = Date.now() + 5000;
+        const wait = new Int32Array(new SharedArrayBuffer(4));
+        while (!existsSync(target) && readdirSync(target + '.lock.d').length === 1) {
+          if (Date.now() > deadline) throw new Error('Migration never reached the panel file');
+          Atomics.wait(wait, 0, 0, 5);
+        }
+        atomicWriteJson(target, JSON.parse(value));
+      });
+    `, target, JSON.stringify(panelValue)], { cwd: join(__dirname, '..'), stdio: ['ignore', 'ignore', 'inherit', 'ipc'], windowsHide: true });
+    t.after(() => panel.kill());
+    const exited = once(panel, 'exit');
+    await Promise.race([once(panel, 'message'), exited.then(() => { throw new Error('Panel exited before locking'); })]);
+    const report = migrateFromLegacyAgyCodex({ targetDataDir, legacyDataDir, pluginRoot: targetDataDir, env: {} });
+    assert.equal((await exited)[0], 0);
+    assert.equal(report[flag], false);
+    assert.deepEqual(JSON.parse(readFileSync(target, 'utf8')), panelValue);
+  });
+}
+
 test('the DSH browser defaults on and retains file and environment overrides across config updates', async t => {
   const { loadRuntimeConfig, updateRuntimeConfig } = await import('../dist/core/config.js');
   const dataDir = fixture(t);
@@ -873,4 +1051,13 @@ test('compileAgentsRoutingBlock avoids duplicate name: name cells and preserves 
   assert.ok(compiled.includes('| `distinct-desc` | 非视觉逻辑: 所有非界面视觉的功能代码与数据处理 |'));
   assert.match(compiled, /MUST be dispatched via `delegate_start`/);
   assert.match(compiled, /STOP immediately and report the blocker to the user—NEVER silently fall back to local edits/);
+});
+
+test('builtin presets pick docs writer by benchmark order', async () => {
+  const { buildPresetConfig } = await import('../dist/core/responsibilities.js');
+  const pick = (models) => buildPresetConfig('balanced', {}, { codexModels: [], dshGateways: [{ id: 'gw', models }] }).rules.find(r => r.id === 'docs-dsh');
+  assert.equal(pick(['glm-5.3-flash', 'step-5']).model, 'glm-5.3-flash');
+  assert.equal(pick(['kimi-k3.1-pro', 'step-5']).model, 'step-5');
+  assert.equal(buildPresetConfig('budget').rules.some(r => r.id === 'docs-dsh'), true);
+  assert.equal(buildPresetConfig('flagship').rules.some(r => r.id === 'docs-dsh'), false);
 });

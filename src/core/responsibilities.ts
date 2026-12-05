@@ -72,10 +72,11 @@ function pickModelFromPool(
 }
 
 const IMPL = '只修改分配的文件并保持最小改动；运行指定的局部检查命令；修 Bug 时补一条最小 Red→Green 行为用例，保持现有断言强度';
-const CODEX_FIX = '先写清契约边界与局部验收命令；修 Bug 或改核心逻辑时补一条最小 Red→Green 行为用例，保持现有断言强度';
-const KIMI_FIX = '先写清契约边界与局部验收命令；只做小而精确的改动，需要大段新写时输出补丁方案交由主控或实现规则落地；修 Bug 时补一条最小 Red→Green 行为用例；只读诊断时可单次升到 max';
-const REVIEW = '只读审查：只报告 P0/P1 阻断问题、并发安全问题与缺失的关键回归验证；被审代码由 minimax-m4 编写时改派 kimi-k3.1-pro 审查';
-const RESEARCH = '只读：只返回带文件路径与行号的结构化结论，保护主控上下文';
+const CODEX_FIX = '先写清契约边界与局部验收命令；一次完成定位、修复与验证，不中途反问；修 Bug 或改核心逻辑时补一条最小 Red→Green 行为用例，保持现有断言强度；结论须写明根因、改动与未验证风险';
+const KIMI_FIX = '先写清契约边界与局部验收命令；只做小而精确的改动（输出上限约 31K），需要大段新写时输出补丁方案交由主控或实现规则落地；修 Bug 时补一条最小 Red→Green 行为用例；只读诊断时可单次升到 max';
+const REVIEW = '只读审查：只报告 P0/P1 阻断问题、并发安全问题与缺失的关键回归验证；每条须附文件行号、触发条件与影响，不确定的标注待验证；被审代码由 minimax-m4 编写时改派 kimi-k3.1-pro 审查';
+const RESEARCH = '只读：只返回带文件路径与行号的结构化结论，未实际读到的内容不推测，保护主控上下文';
+const WRITER = '中文自然表达、去 AI 腔；术语、数字、命令与链接以仓库现状为准，不确定处标注待核实；只改分配的文档与文案文件';
 
 type PresetId = Exclude<ResponsibilityPreset, 'custom'>;
 
@@ -102,9 +103,10 @@ function makePresetRules(preset: PresetId, pool?: AvailableModelPool): Responsib
     main: { owner: 'antigravity', backend: '', gateway_id: '', model: '' },
     astra: { owner: 'subagent', backend: 'codex', ...pickModelFromPool('codex', ['gpt-6.2-astra', 'astra'], pool) },
     sol: { owner: 'subagent', backend: 'codex', ...pickModelFromPool('codex', ['gpt-6.2-sol', 'sol'], pool) },
-    flash: { owner: 'subagent', backend: 'dsh', ...pickModelFromPool('dsh', ['deepseek-v4.1-flash'], pool) },
-    m4: { owner: 'subagent', backend: 'dsh', ...pickModelFromPool('dsh', ['minimax-m4'], pool) },
-    kimi: { owner: 'subagent', backend: 'dsh', ...pickModelFromPool('dsh', ['kimi-k3.1-pro'], pool) },
+    flash: { owner: 'subagent', backend: 'dsh', ...pickModelFromPool('dsh', ['deepseek-v4.1-flash', 'step-5'], pool) },
+    m4: { owner: 'subagent', backend: 'dsh', ...pickModelFromPool('dsh', ['minimax-m4', 'step-5'], pool) },
+    kimi: { owner: 'subagent', backend: 'dsh', ...pickModelFromPool('dsh', ['kimi-k3.1-pro', 'step-5'], pool) },
+    writer: { owner: 'subagent', backend: 'dsh', ...pickModelFromPool('dsh', ['glm-5.3-flash', 'step-5', 'kimi-k3.1-pro'], pool) },
   } as const;
 
   function rule(
@@ -136,20 +138,22 @@ function makePresetRules(preset: PresetId, pool?: AvailableModelPool): Responsib
           'main', '', '分发前为每条线写清允许修改的文件与局部验收命令；合流后统一执行跨模块验证'),
         ...hardPair(20, 'core-build', '核心逻辑与跨模块重构', '复杂核心逻辑、跨模块重构与疑难定位', 'high'),
         rule(30, 'impl-dsh', '常规功能并行实现', '契约明确的常规前后端功能、批量改造与脚本工具', 'flash', 'max', IMPL + '；完成后交审查规则复核'),
-        rule(35, 'longform-dsh', '大段新代码与模块 0→1', '单轮大段新代码、组件或模块 0→1、结合截图修复', 'm4', 'high', IMPL + '；完成后交审查规则复核'),
+        rule(35, 'longform-dsh', '大段新代码与模块 0→1', '单轮大段新代码、组件或模块 0→1、结合截图修复', 'm4', 'xhigh', IMPL + '；完成后交审查规则复核'),
         ...reviewPair(40, '并行产出与核心改动审查', '所有并行产出与核心改动的异构审查',
-          '只读审查：重点核对是否越出分配文件、需求遗漏、状态与并发问题及测试有效性；只报告 P0/P1 阻断问题；被审代码由 minimax-m4 编写时改派 kimi-k3.1-pro 审查'),
-        rule(50, 'research-dsh', '大仓只读调研', '大仓只读扫库、依赖梳理与日志整理', 'flash', 'high', RESEARCH, 'read-only'),
+          '只读审查：重点核对是否越出分配文件、需求遗漏、状态与并发问题及测试有效性；只报告 P0/P1 阻断问题；每条须附文件行号与影响；被审代码由 minimax-m4 编写时改派 kimi-k3.1-pro 审查'),
+        rule(45, 'docs-dsh', '中文文档与文案', 'README、CHANGELOG、发布说明、界面文案与 i18n 中文词条的撰写与润色', 'writer', 'high', WRITER),
+        rule(50, 'research-dsh', '大仓只读调研', '大仓只读扫库、依赖梳理与日志整理', 'flash', 'max', RESEARCH, 'read-only'),
       ];
     case 'budget':
       return [
         rule(10, 'main-lite', '决策、视觉定调与实机验收', '需求拆解、架构与接口契约拍板、核心视觉定调、一两行的顺手小改与最终实机验收',
           'main', '', '主控上下文集中在决策与验收，阅读与实现按矩阵分发给对应规则'),
         rule(20, 'impl-dsh', '常规功能实现', '常规前后端功能、批量改造与脚本工具', 'flash', 'max', IMPL),
-        rule(25, 'longform-dsh', '大段新代码与模块 0→1', '大段新代码、模块 0→1、结合截图修复', 'm4', 'high', IMPL),
+        rule(25, 'longform-dsh', '大段新代码与模块 0→1', '大段新代码、模块 0→1、结合截图修复', 'm4', 'xhigh', IMPL),
         ...hardPair(30, 'hard-fix', '疑难攻坚与深层根因', '疑难根因与复杂核心逻辑，以及实现规则两轮未闭环的问题', 'max'),
         ...reviewPair(40, '关键改动终审与深度审计', '关键改动终审与全仓审计'),
-        rule(50, 'research-dsh', '大仓只读调研', '大仓扫库、调用链与长日志', 'flash', 'high', RESEARCH, 'read-only'),
+        rule(45, 'docs-dsh', '中文文档与文案', 'README、CHANGELOG、发布说明、界面文案与 i18n 中文词条的撰写与润色', 'writer', 'high', WRITER),
+        rule(50, 'research-dsh', '大仓只读调研', '大仓扫库、调用链与长日志', 'flash', 'max', RESEARCH, 'read-only'),
       ];
     default:
       return [
@@ -157,7 +161,7 @@ function makePresetRules(preset: PresetId, pool?: AvailableModelPool): Responsib
           'main', '', '按任务性质判断归属并保持最小改动；合流时自查常规改动，按风险选择测试并负责最终收口'),
         ...hardPair(20, 'hard-fix', '疑难攻坚与深层根因', '跨模块疑难 Bug、并发竞态、复杂状态机与深层根因定位修复，以及主控两轮未解决的问题', 'max'),
         ...reviewPair(30, '关键改动终审与深度审计', '核心或高风险 Diff 终审、全仓/模块深度代码审计、并发与安全隐患排查'),
-        rule(40, 'research-dsh', '大仓只读调研', '跨模块只读扫库、调用链追踪与长日志梳理', 'flash', 'high', RESEARCH, 'read-only'),
+        rule(40, 'research-dsh', '大仓只读调研', '跨模块只读扫库、调用链追踪与长日志梳理', 'flash', 'max', RESEARCH, 'read-only'),
       ];
   }
 }

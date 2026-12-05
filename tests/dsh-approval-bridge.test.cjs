@@ -28,8 +28,38 @@ async function fixture(t, timeout = 3000) {
   function decide(overrides = {}, next = () => assert.fail('Unexpected fallback')) {
     return listeners.get('approval/request')({ ...req, ...overrides }, next);
   }
-  return { store, dataDir, runId, dir, install, events, record, decide };
+  const emit = (id, type, data) => listeners.get('session/event')({ id }, { type, data });
+  return { store, dataDir, runId, dir, install, events, record, decide, emit };
 }
+
+test('PTC approvals resolve session-scoped subcalls until dispatch end or tool result', async t => {
+  const f = await fixture(t);
+  for (const [end, data] of [['tool/ptc-dispatch-end', { subCallId: 'sub' }],
+    ['tool/result', { message: { toolCallId: 'sub' } }]]) {
+    const start = (session, command) => f.emit(session, 'tool/ptc-dispatch-start',
+      { callId: 'parent', subCallId: 'sub', args: { command } });
+    start('session', 'npm run build');
+    start('other-session', 'npm run test');
+    const pending = f.decide({ callId: 'sub', arguments: {} });
+    const [req] = f.store.listPendingApprovals(f.dataDir);
+    assert.equal(req?.command, 'npm run build');
+    f.store.writeApprovalDecision(f.dataDir, f.runId, req.id, 'allowed-once');
+    assert.equal(await pending, 'allowed-once');
+    f.emit('session', end, data);
+    assert.equal(await f.decide({ callId: 'sub' }), 'unavailable');
+  }
+});
+
+test('shell approvals without a command are unavailable before publishing', async t => {
+  const f = await fixture(t, 50);
+  for (const toolName of ['pwsh', 'powershell', 'bash', 'sh', 'cmd', 'exec', 'run_command', 'shell']) {
+    for (const args of [undefined, {}, '{"cwd":"."}', { command: '  ' }]) {
+      assert.equal(await f.decide({ toolName, arguments: args }), 'unavailable', toolName);
+    }
+  }
+  assert.deepEqual(f.events, []);
+  assert.deepEqual(f.store.listPendingApprovals(f.dataDir), []);
+});
 
 for (const outcome of ['allowed-once', 'rejected']) {
   test('host decision ' + outcome + ' is consumed once and the files are cleaned up', async t => {
@@ -53,7 +83,11 @@ for (const outcome of ['allowed-once', 'rejected']) {
       { type: 'approval_requested', approval_id: req.id, tool: 'pwsh', call_id: 'call', reason: req.reason, command: req.command, expires_at: req.expires_at },
       { type: 'approval_decided', approval_id: req.id, tool: 'pwsh', outcome },
     ]);
-    assert.deepEqual(fs.readdirSync(f.dir), []);
+    // Concurrent decision writers can reuse an empty ticket directory until run cleanup.
+    for (const entry of fs.readdirSync(f.dir)) {
+      assert.equal(entry, req.id + '.decision.json.lock.d');
+      assert.deepEqual(fs.readdirSync(path.join(f.dir, entry)), []);
+    }
     f.store.cleanupRunApprovals(f.dataDir, f.runId);
     assert.equal(fs.existsSync(f.dir), false);
   });
@@ -61,6 +95,7 @@ for (const outcome of ['allowed-once', 'rejected']) {
 
 test('abort cancels, expiry rejects, and both remove the pending request', async t => {
   const f = await fixture(t, 75);
+  f.record('session', 'call', 'npm test');
   const controller = new AbortController();
   const aborting = f.decide({ signal: controller.signal });
   const expiring = f.decide();
@@ -72,6 +107,7 @@ test('abort cancels, expiry rejects, and both remove the pending request', async
 
 test('invalid IDs, missing requests, invalid decisions and mismatched directories fail closed', async t => {
   const f = await fixture(t);
+  f.record('session', 'call', 'npm test');
   assert.throws(() => f.store.listPendingApprovals(f.dataDir, '../outside'), /Invalid run_id/);
   assert.throws(() => f.store.cleanupRunApprovals(f.dataDir, '..'), /Invalid run_id/);
   for (const id of ['../outside', 'a/bcdefghi', 'short', 'A'.repeat(81)]) {
@@ -113,6 +149,7 @@ test('active approvals retain long commands in the pending UI and stream', async
 
 test('approval reasons accept DSH locales, structured display text and the plain fallback', async t => {
   const f = await fixture(t);
+  f.record('session', 'call', 'npm test');
   for (const [displayReason, expected] of [[{ en: 'Allow command' }, 'Allow command'],
     ...['title', 'summary', 'message', 'reason', 'text'].map(field => [{ [field]: 'Run build' }, 'Run build']),
     [{ unknown: {} }, 'execute']]) {

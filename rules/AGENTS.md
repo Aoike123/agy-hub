@@ -18,8 +18,8 @@ When `agy-hub` is enabled, route tasks strictly according to the managed Respons
 | ID | 职责与判断标准 | 归属 / 引擎（模型 · 思考） | 权限 |
 | :--- | :--- | :--- | :--- |
 | `main-daily` | 全栈日常主力与实机验收: 日常开发、需求拆解、界面交互、跨模块合流与最终实机验收 (按任务性质判断归属并保持最小改动；合流时自查常规改动，按风险选择测试并负责最终收口) | **Antigravity 主控** | — |
-| `hard-fix` | 疑难攻坚与深层根因: 跨模块疑难 Bug、并发竞态、复杂状态机与深层根因定位修复，以及主控两轮未解决的问题 (先写清契约边界与局部验收命令；修 Bug 或改核心逻辑时补一条最小 Red→Green 行为用例，保持现有断言强度) | **codex**（`gpt-6.2-astra` · `max`） | `workspace-write` |
-| `code-review` | 关键改动终审与深度审计: 核心或高风险 Diff 终审、全仓/模块深度代码审计、并发与安全隐患排查 (只读审查：只报告 P0/P1 阻断问题、并发安全问题与缺失的关键回归验证；被审代码由 minimax-m4 编写时改派 kimi-k3.1-pro 审查) | **codex**（`gpt-6.2-sol` · `max`） | `read-only` |
-| `research-dsh` | 大仓只读调研: 跨模块只读扫库、调用链追踪与长日志梳理 (只读：只返回带文件路径与行号的结构化结论，保护主控上下文) | **dsh**（`deepseek-v4.1-flash` · `high`） | `read-only` |
+| `hard-fix` | 疑难攻坚与深层根因: 跨模块疑难 Bug、并发竞态、复杂状态机与深层根因定位修复，以及主控两轮未解决的问题 (先写清契约边界与局部验收命令；一次完成定位、修复与验证，不中途反问；修 Bug 或改核心逻辑时补一条最小 Red→Green 行为用例，保持现有断言强度；结论须写明根因、改动与未验证风险) | **codex**（`gpt-6.2-astra` · `max`） | `workspace-write` |
+| `code-review` | 关键改动终审与深度审计: 核心或高风险 Diff 终审、全仓/模块深度代码审计、并发与安全隐患排查 (只读审查：只报告 P0/P1 阻断问题、并发安全问题与缺失的关键回归验证；每条须附文件行号、触发条件与影响，不确定的标注待验证；被审代码由 minimax-m4 编写时改派 kimi-k3.1-pro 审查) | **codex**（`gpt-6.2-sol` · `max`） | `read-only` |
+| `research-dsh` | 大仓只读调研: 跨模块只读扫库、调用链追踪与长日志梳理 (只读：只返回带文件路径与行号的结构化结论，未实际读到的内容不推测，保护主控上下文) | **dsh**（`deepseek-v4.1-flash` · `max`） | `read-only` |
 
 <!-- agy-hub:responsibilities:end -->

@@ -37,7 +37,7 @@ export async function ensureChromeMcpInstalled(dataDir: string, pluginRoot: stri
 
 function chromeEnv(node: string, cwd: string, env: NodeJS.ProcessEnv): Record<string, string> {
   const systemDirs = process.platform === 'win32'
-    ? [join(process.env.SystemRoot!, 'System32')] : ['/usr/bin', '/bin'];
+    ? [join(process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows', 'System32')] : ['/usr/bin', '/bin'];
   const sanitizedEnv: Record<string, string> = {
     PATH: [dirname(node), ...systemDirs].join(delimiter), NODE_OPTIONS: '', NODE_PATH: '', INIT_CWD: cwd,
     npm_config_prefix: cwd, npm_config_cache: join(cwd, 'npm-cache'),
@@ -83,7 +83,7 @@ export function resolveChromeMcpLaunchSpec(options: {
     args: [...launcher,
       ...(browserUrl ? ['--browserUrl', browserUrl] : ['--headless', '--isolated']),
       '--no-category-emulation', '--no-category-performance', '--no-category-network',
-      ...(browserPath ? ['--executablePath', browserPath] : [])],
+      ...(!browserUrl && browserPath ? ['--executablePath', browserPath] : [])],
     env: chromeEnv(node, realpathSync(isolatedHomeDir), env),
   };
 }

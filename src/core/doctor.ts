@@ -3,9 +3,7 @@ import { join } from 'node:path';
 import { ALLOWED_REASONING_EFFORTS, loadRuntimeConfig, readHooksState } from './config.js';
 import { loadCodexAccountsStore } from './codex-accounts.js';
 import { readJsonSafe } from './fs-atomic.js';
-import {
-  listMaskedGateways,
-} from './gateways.js';
+import { listMaskedGateways, redactSecrets } from './gateways.js';
 import {
   getCodexAccountHomeDir,
   getCodexAccountsFilePath,
@@ -98,23 +96,25 @@ const DEFAULT_MODEL_REASONING_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max',
 const CURATED_MODEL_RANK: Array<[RegExp, number]> = [
   [/^claude[-_.]?(opus|fable)[-_.]?5/i, 96000],
   [/^claude[-_.]?sonnet[-_.]?5/i, 95000],
+  // WorkBuddy pool: ordered by 2026-12 benchmark (3-ability average, then communication ease)
+  [/^kimi[-_.]?k3\.1[-_.]?pro/i, 94500],
+  [/^step[-_.]?5$/i, 94300],
+  [/^minimax[-_.]?m4$/i, 94200],
   [/^deepseek[-_.]?v4\.1[-_.]?flash/i, 94000],
-  [/^step[-_.]?5$/i, 93000],
-  [/^hy4flash[-_.]?free$/i, 92000],
-  [/^deepseek[-_.]?v4[-_.]?pro/i, 88000],
-  [/^kimi[-_.]?k3\.1[-_.]?pro/i, 86000],
-  [/^glm[-_.]?5\.4$/i, 84000],
-  [/^glm[-_.]?5\.3$/i, 82000],
-  [/^hy4std$/i, 81000],
-  [/^kimi[-_.]?k2\.8/i, 79000],
-  [/^glm[-_.]?5\.2$/i, 72000],
-  [/^kimi[-_.]?k3([-_.]1)?$/i, 70000],
-  // Low-utility / budget models demoted into "More models" fold
+  [/^glm[-_.]?5\.3[-_.]?flash/i, 93000],
+  [/^hy4std$/i, 91000],
+  [/^glm[-_.]?5\.3$/i, 88000],
+  [/^hy4flash[-_.]?free/i, 87000],
+  // Low-utility / avoid models demoted into "More models" fold (rank <= 54000)
   [/^hy4flash$/i, 54000],
-  [/^glm[-_.]?5\.3[-_.]?flash/i, 52000],
-  [/^mimo[-_.]?/i, 45000],
+  [/^mimo[-_.]?/i, 50000],
+  [/^glm[-_.]?5\.4$/i, 48000],
   [/^minimax[-_.]?/i, 44000],
   [/^space[-_.]?bunny$/i, 42000],
+  [/^deepseek[-_.]?v4[-_.]?pro/i, 40000],
+  [/^kimi[-_.]?k2\.8/i, 39000],
+  [/^glm[-_.]?5\.2$/i, 38000],
+  [/^kimi[-_.]?k3([-_.]1)?$/i, 37000],
 ];
 
 export function rankModelSlug(slug: string): number {
@@ -290,9 +290,10 @@ export async function runDoctor(options: {
 
   const pool = env.CODEX_HOME?.trim() ? undefined : loadCodexAccountsStore(dataDir);
   const enabled = pool?.accounts.filter(account => account.enabled) ?? [];
-  const active = enabled.find(account => account.id === pool?.active_account_id) ?? enabled[0];
+  const eligible = enabled.filter(account => !account.auth_invalid_at);
+  const active = eligible.find(account => account.id === pool?.active_account_id) ?? eligible[0];
   if (pool?.accounts.length) {
-    const authenticated = enabled.filter(account => existsSync(join(getCodexAccountHomeDir(dataDir, account.id), 'auth.json')));
+    const authenticated = eligible.filter(account => existsSync(join(getCodexAccountHomeDir(dataDir, account.id), 'auth.json')));
     codexAuthed ||= authenticated.length > 0;
     codexAuthText = `Codex accounts: ${authenticated.length}/${enabled.length} enabled accounts authenticated; active: ${active?.id || 'none'}`;
   } else if (pool && existsSync(getCodexAccountsFilePath(dataDir))) {
@@ -323,7 +324,7 @@ export async function runDoctor(options: {
         env: spec.env,
       });
       codexAuthed = authRes.exitCode === 0;
-      codexAuthText = cleanAuthText(authRes.stdout, authRes.stderr, authRes.exitCode);
+      codexAuthText = redactSecrets(cleanAuthText(authRes.stdout, authRes.stderr, authRes.exitCode), dataDir);
     }
   }
 

@@ -1,6 +1,8 @@
+import { existsSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { readJsonSafe } from './fs-atomic.js';
 import type { BackendId } from './types.js';
 
 export const PLUGIN_NAME = 'agy-hub';
@@ -206,9 +208,23 @@ export function getBackendHomeDir(dataDir: string, backend: BackendId): string {
   return join(getHomesDir(dataDir), backend);
 }
 
+export function assertNoGatewayIdCaseCollision(id: string, existingIds: string[]): void {
+  const folded = id.toLowerCase();
+  const collision = existingIds.find(other => other !== id && other.toLowerCase() === folded);
+  if (collision) throw new Error(`Gateway ID "${id}" collides with "${collision}" (case-insensitive).`);
+}
+
 export function getIsolatedHomeDir(dataDir: string, backend: BackendId, gatewayId: string): string {
   const safeGw = assertSafeId(gatewayId, 'gateway_id');
-  return join(resolve(dataDir), 'isolated_homes', backend, safeGw);
+  const parent = join(resolve(dataDir), 'isolated_homes', backend);
+  if (process.platform === 'win32') {
+    const store = readJsonSafe<{ gateways?: { id?: string }[] }>(getGatewaysFilePath(dataDir));
+    if (Array.isArray(store?.gateways)) {
+      assertNoGatewayIdCaseCollision(safeGw, store.gateways.map(g => String(g?.id ?? '').trim()));
+    }
+    if (existsSync(parent)) assertNoGatewayIdCaseCollision(safeGw, readdirSync(parent));
+  }
+  return join(parent, safeGw);
 }
 
 export function getRunsDirPath(dataDir: string): string {

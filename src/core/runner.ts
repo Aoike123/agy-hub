@@ -8,8 +8,11 @@ import { createAdapterStreamState, getBackendAdapter } from '../backends/index.j
 import { dshImageError } from '../backends/dsh.js';
 import { ensureChromeMcpInstalled } from '../backends/chrome-mcp.js';
 import { approvalTimeoutMs, cleanupRunApprovals } from './approvals.js';
+import { BrowserSessionOwnershipError } from './browser-types.js';
 import { isDshImageModel } from './model-pool.js';
-import { bindSessionToCodexAccount, loadCodexAccountsStore, markCodexAccountCooldown, selectCodexAccount } from './codex-accounts.js';
+import {
+  bindSessionToCodexAccount, loadCodexAccountsStore, markCodexAccountAuthInvalid, markCodexAccountCooldown, selectCodexAccount,
+} from './codex-accounts.js';
 import { ALLOWED_DSH_SESSION_MODES, loadRuntimeConfig } from './config.js';
 import { atomicWriteJson, atomicWriteText, readJsonSafe } from './fs-atomic.js';
 import { exposedGatewayModels, readGatewayModelsCache, redactSecrets, resolveGatewaySecret, resolveRoute } from './gateways.js';
@@ -106,7 +109,7 @@ function browserJobSpec(spec: ReturnType<typeof buildBackendSpawnSpec>, cd: stri
   const quoteArg = (arg: string) => !arg || /[\s"]/.test(arg)
     ? '"' + arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1') + '"' : arg;
   return {
-    command: join(process.env.SystemRoot!, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+    command: join(process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
     args: ['-NoLogo', '-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-EncodedCommand',
       Buffer.from(windowsBrowserJob, 'utf16le').toString('base64')],
     env: { ...spec.env, AGY_HUB_JOB_COMMAND: spec.command, AGY_HUB_JOB_ARGUMENTS: spec.args.map(quoteArg).join(' '),
@@ -116,6 +119,13 @@ function browserJobSpec(spec: ReturnType<typeof buildBackendSpawnSpec>, cd: stri
 
 export const SUMMARY_MAX_CHARS = 1500;
 const QUOTA_ERROR_RE = /\b(?:usage\s+limit|rate\s+limit\s+reached|quota\s+exceeded)\b/i;
+
+function isCodexOAuthError(message: string): boolean {
+  const text = message.replace(/[_-]/g, ' ');
+  return /\b(?:invalid grant|refresh token (?:reused|was already used|has already been used)|token (?:has |is )?expired)\b/i.test(text)
+    || /\b(?:authentication required|please (?:log|sign) in again)\b/i.test(text)
+    || /(?:^\s*401\b|\b401\s+unauthorized\b|\b(?:http(?:\/[\d.]+)?|status|response|error|returned|received)(?: code)?["']?[:=\s]+401\b)/im.test(text);
+}
 
 export interface ExecuteRequest {
   prompt: string;
@@ -132,6 +142,7 @@ export interface ExecuteRequest {
   image?: string[];
   browser?: boolean;
   browser_session_id?: string;
+  browser_source_run_id?: string;
   approval_policy?: ApprovalPolicy;
   model?: string;
   reasoning_effort?: ReasoningEffort | null;
@@ -339,13 +350,14 @@ export function prepareRunSetup(
     : undefined;
   if (!responsibility && req.responsibility_id) {
     const rawRule = findResponsibilityRule(scope.responsibilities, req.responsibility_id);
-    if (rawRule?.exclusive_group) {
+    if (!rawRule) throw new Error(`Unknown or disabled responsibility_id "${req.responsibility_id}". Refusing to execute.`);
+    if (rawRule.exclusive_group) {
       const winner = respConfig.rules.find(rule => rule.enabled && rule.exclusive_group === rawRule.exclusive_group);
       if (winner && (prioritySelected.includes(winner.id) || substituted.includes(winner.id))) {
         responsibility = winner;
       }
     }
-    if (!responsibility && rawRule && !isRuleEngineAvailable(rawRule, availability)) {
+    if (!responsibility && !isRuleEngineAvailable(rawRule, availability)) {
       const engine = rawRule.backend === 'codex' ? 'Codex' : rawRule.backend === 'dsh' ? 'DSH' : '引擎';
       throw new Error(`${engine} 暂不可用，职责 "${req.responsibility_id}" 已暂停派发。`);
     }
@@ -540,31 +552,47 @@ function buildRecoveryHint(
   };
 }
 
-async function requestSidecarBrowserBridge(dataDir: string, runId: string, action: 'ensure' | 'release') {
+function readSidecarBrowserOwner(dataDir: string) {
   try {
     const bridge = readJsonSafe<{ pid: number; url: string; token: string }>(join(dataDir, 'browser-bridge.json'));
     if (!bridge || !Number.isSafeInteger(bridge.pid) || bridge.pid <= 0
       || typeof bridge.url !== 'string' || !/^http:\/\/127\.0\.0\.1:\d+$/.test(bridge.url)
       || typeof bridge.token !== 'string' || !/^[a-f\d]{32}$/i.test(bridge.token)) return null;
-    process.kill(bridge.pid, 0);
-    const response = await fetch(bridge.url + '/api/browser/' + action, {
-      method: 'POST', headers: { 'Content-Type': 'application/json', 'x-agy-bridge-token': bridge.token },
-      body: JSON.stringify({ run_id: runId }), signal: AbortSignal.timeout(action === 'ensure' ? 15_000 : 3000), redirect: 'error',
-    });
-    if (!response.ok) return null;
-    return await response.json() as { ok?: boolean; browser_url?: string; session?: { session_id?: string } } | null;
+    return bridge;
   } catch { return null; }
 }
 
-export async function acquireSidecarBrowserBridge(dataDir: string, runId: string) {
-  const result = await requestSidecarBrowserBridge(dataDir, runId, 'ensure');
+async function requestSidecarBrowserBridge(bridge: ReturnType<typeof readSidecarBrowserOwner>, runId: string,
+  action: 'ensure' | 'release', sessionId?: string, expectedRunId?: string) {
+  if (!bridge) return null;
+  let response: Response;
+  try {
+    process.kill(bridge.pid, 0);
+    response = await fetch(bridge.url + '/api/browser/' + action, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'x-agy-bridge-token': bridge.token },
+      body: JSON.stringify({ run_id: runId, ...(sessionId ? { session_id: sessionId, expected_run_id: expectedRunId } : {}) }),
+      signal: AbortSignal.timeout(action === 'ensure' ? 15_000 : 3000), redirect: 'error',
+    });
+    if (response.ok) return await response.json() as { ok?: boolean; browser_url?: string; session?: { session_id?: string } } | null;
+  } catch { return null; }
+  if (response.status === 409 && expectedRunId !== undefined) throw new BrowserSessionOwnershipError();
+  return null;
+}
+
+export async function acquireSidecarBrowserBridge(dataDir: string, runId: string, sessionId?: string, expectedRunId?: string) {
+  const owner = readSidecarBrowserOwner(dataDir);
+  const result = await requestSidecarBrowserBridge(owner, runId, 'ensure', sessionId, expectedRunId);
   if (result?.ok !== true || typeof result.browser_url !== 'string' || !result.browser_url.trim()
     || typeof result.session?.session_id !== 'string' || !result.session.session_id.trim()) return null;
-  return { browserUrl: result.browser_url.trim(), sessionId: result.session.session_id.trim() };
+  return {
+    browserUrl: result.browser_url.trim(),
+    sessionId: result.session.session_id.trim(),
+    release: () => requestSidecarBrowserBridge(owner, runId, 'release'),
+  };
 }
 
 export function releaseSidecarBrowserBridge(dataDir: string, runId: string) {
-  return requestSidecarBrowserBridge(dataDir, runId, 'release');
+  return requestSidecarBrowserBridge(readSidecarBrowserOwner(dataDir), runId, 'release');
 }
 
 async function prepareBackendProcess(req: ExecuteRequest, setup: ReturnType<typeof prepareRunSetup>, codexHomeOverride?: string) {
@@ -735,6 +763,7 @@ async function runProcessExecution(
 
   let selection: ReturnType<typeof selectCodexAccount> | undefined;
   let enabledCount = 0;
+  let poolNeedsLogin = false;
   let poolGuard: ReturnType<typeof syncPoolQuotaGuard> = null;
   let setup: ReturnType<typeof prepareRunSetup>;
   try {
@@ -750,8 +779,10 @@ async function runProcessExecution(
       const routing = { pinnedAccountId: setup.pinnedAccountId, sessionId: cleanedSession };
       selection = selectCodexAccount(dataDir, routing);
       if (!selection.poolEmpty && !selection.noAccountsConfigured) {
-        enabledCount = loadCodexAccountsStore(dataDir).accounts.filter(account => account.enabled).length;
-        if (!selection.account || existsSync(quotaGuardPath(dataDir))) {
+        const enabled = loadCodexAccountsStore(dataDir).accounts.filter(account => account.enabled);
+        enabledCount = enabled.length;
+        poolNeedsLogin = !selection.account && enabledCount > 0 && enabled.every(account => account.auth_invalid_at);
+        if (!poolNeedsLogin && (!selection.account || existsSync(quotaGuardPath(dataDir)))) {
           poolGuard = syncPoolQuotaGuard(dataDir, pluginRoot);
           // An import or quota reset can make an account available between these two snapshots.
           if (!poolGuard && !selection.account) selection = selectCodexAccount(dataDir, routing);
@@ -905,8 +936,8 @@ async function runProcessExecution(
   };
 
   const cancelledFailure = () => makeFailure('Run cancelled by user.', 'cancelled', { cancelled: true });
-  const prepareLaunch = () => prepareBackendProcess({ ...req, run_id: runId, session_id: effectiveSessionId }, setup,
-    currentAccount ? selection?.homeDir : undefined);
+  const prepareLaunch = (homeDir = selection?.account ? selection.homeDir : undefined) =>
+    prepareBackendProcess({ ...req, run_id: runId, session_id: effectiveSessionId }, setup, homeDir);
   try {
     if (!prompt.trim()) {
       return makeFailure('`PROMPT` must be a non-empty task description.');
@@ -921,6 +952,9 @@ async function runProcessExecution(
     if (setup.backend === 'codex' && setup.gateway.protocol === 'native-oauth') {
       if (selection?.noAccountsConfigured) {
         return makeFailure('No Codex accounts configured in pool. Add or import an account in Agy Hub -> Engines.');
+      }
+      if (poolNeedsLogin) {
+        return makeFailure('All enabled Codex accounts require authentication. Sign in again or import fresh credentials in Agy Hub -> Engines.');
       }
       const guard = selection && !selection.poolEmpty ? poolGuard : readQuotaGuard(dataDir);
       const applicableGuard = !env.CODEX_HOME?.trim() || guard?.source === 'mcp' ? guard : null;
@@ -983,7 +1017,7 @@ async function runProcessExecution(
   }
 
   let launch: Awaited<ReturnType<typeof prepareBackendProcess>>;
-  let bridgeAcquired = false;
+  let bridge: Awaited<ReturnType<typeof acquireSidecarBrowserBridge>> = null;
   async function runAttempt() {
     const { adapter, prepared, stdinText, spec } = launch;
     const redact = (value: string) => redactSecrets(value, dataDir, prepared.secrets);
@@ -1011,6 +1045,7 @@ async function runProcessExecution(
     }
 
     await new Promise<void>((resolveChild) => {
+      let settled = false;
       let child;
       try {
         const windowsJob = prepared.browserEnabled && process.platform === 'win32';
@@ -1065,6 +1100,7 @@ async function runProcessExecution(
         }
       };
       const touchActivity = () => {
+        if (settled) return;
         lastActivityMs = Date.now();
         if (!cancelled && !timedOut) armIdleTimer();
       };
@@ -1172,22 +1208,25 @@ async function runProcessExecution(
         }
       });
 
-      child.stdin?.on('error', () => {
-        // ignore EPIPE if child fails fast
-      });
-      child.stdin?.end(stdinText, 'utf8');
-
-      child.once('error', (err) => {
-        spawnErr = (err as Error).message;
-      });
-
-      child.once('close', (code) => {
+      const finishChild = (code: number | null) => {
+        if (settled) return;
+        settled = true;
         stopWatching();
         rlOut.close();
         rlErr.close();
         exitCode = code;
         resolveChild();
+      };
+      child.once('error', (err) => {
+        if (settled) return;
+        spawnErr = err.message;
+        finishChild(null);
       });
+      child.once('close', finishChild);
+      child.stdin?.on('error', () => {
+        // ignore EPIPE if child fails fast
+      });
+      child.stdin?.end(stdinText, 'utf8');
     });
 
     if (!timedOut && (options.signal?.aborted || isRunCancelled(dataDir, recorder.runId))) {
@@ -1232,9 +1271,8 @@ async function runProcessExecution(
 
   const execPromise = (async (): Promise<ExecutionResult> => {
     if (setup.browserEnabled && !env.AGY_HUB_BROWSER_URL?.trim()) {
-      const bridge = await acquireSidecarBrowserBridge(dataDir, runId);
+      bridge = await acquireSidecarBrowserBridge(dataDir, runId, browserSessionId, req.browser_source_run_id);
       if (bridge) {
-        bridgeAcquired = true;
         browserSessionId = bridge.sessionId;
         setup.env = { ...env, AGY_HUB_BROWSER_URL: bridge.browserUrl, AGY_HUB_BROWSER_SESSION_ID: browserSessionId };
       }
@@ -1246,13 +1284,20 @@ async function runProcessExecution(
     const maxAttempts = Math.max(1, enabledCount);
     let outcome = await runAttempt();
     let poolReset: number | null = null;
-    let stoppedAfterSideEffects = false;
-    while (currentAccount && outcome.status === 'error' && QUOTA_ERROR_RE.test(outcome.errorMsg)) {
+    let stoppedAfterSideEffects: 'quota' | 'auth' | undefined;
+    while (currentAccount && outcome.status === 'error') {
       const reason = outcome.errorMsg;
-      markCodexAccountCooldown(dataDir, currentAccount.id, parseQuotaResetMs(reason), reason.slice(0, 200));
-      poolReset = syncPoolQuotaGuard(dataDir, pluginRoot, Date.now(), 'mcp')?.resets_at ?? null;
+      const authInvalid = isCodexOAuthError(reason);
+      if (authInvalid) {
+        markCodexAccountAuthInvalid(dataDir, currentAccount.id, reason, currentAccount.auth_generation ?? 0);
+      } else if (QUOTA_ERROR_RE.test(reason)) {
+        markCodexAccountCooldown(dataDir, currentAccount.id, parseQuotaResetMs(reason), reason.slice(0, 200));
+        poolReset = syncPoolQuotaGuard(dataDir, pluginRoot, Date.now(), 'mcp')?.resets_at ?? null;
+      } else {
+        break;
+      }
       if (outcome.hadAttemptSideEffects) {
-        stoppedAfterSideEffects = true;
+        stoppedAfterSideEffects = authInvalid ? 'auth' : 'quota';
         break;
       }
       if (options.signal?.aborted || isRunCancelled(dataDir, recorder.runId)) return cancelledFailure();
@@ -1268,19 +1313,21 @@ async function runProcessExecution(
       recorder.isContinuation = false;
       recorder.emitEvent({
         kind: 'reconnect', title: 'Switching Codex account',
-        text: 'Codex account ' + (currentAccount.label || currentAccount.id) + ' hit quota limit; switching to '
+        text: 'Codex account ' + (currentAccount.label || currentAccount.id)
+          + (authInvalid ? ' failed authentication' : ' hit quota limit') + ', switching to '
           + (next.account.label || next.account.id) + '...',
       });
       currentAccount = next.account;
       recorder.accountRouting.codex_account_id = currentAccount.id;
-      launch = await prepareBackendProcess({ ...req, session_id: effectiveSessionId }, setup, next.homeDir);
+      if (launch.prepared.patchFilePath) removeRunFile(launch.prepared.patchFilePath);
+      launch = await prepareLaunch(next.homeDir);
       if (options.signal?.aborted || isRunCancelled(dataDir, recorder.runId)) return cancelledFailure();
       outcome = await runAttempt();
     }
     const { status, success, errorMsg, timedOut, cancelled, resolvedSessionId, combinedMessages, allMessages } = outcome;
     const { prepared } = launch;
     const quotaExtras = {
-      ...(poolReset || stoppedAfterSideEffects ? { quota_exhausted: true } : {}),
+      ...(poolReset || stoppedAfterSideEffects === 'quota' ? { quota_exhausted: true } : {}),
       ...(poolReset ? { resets_at: new Date(poolReset).toISOString() } : {}),
     };
     const changedFiles = gitBefore
@@ -1311,7 +1358,8 @@ async function runProcessExecution(
     const safeErrorMsg = redactSecrets(errorMsg, dataDir, prepared.secrets);
     const hintInfo = stoppedAfterSideEffects ? {
       retryable: true,
-      recovery_hint: 'The account was marked in cooldown after partial workspace side effects. Inspect the workspace state before retrying on the next healthy account.',
+      recovery_hint: (stoppedAfterSideEffects === 'auth' ? 'The account needs to sign in again.' : 'The account was marked in cooldown.')
+        + ' Inspect the workspace state before retrying on the next healthy account.',
     } : !success
       ? buildRecoveryHint(safeErrorMsg, {
           status,
@@ -1385,7 +1433,7 @@ async function runProcessExecution(
     if (options.signal?.aborted || isRunCancelled(dataDir, runId)) return cancelledFailure();
     return makeFailure(err.message);
   }).finally(async () => {
-    if (bridgeAcquired) await releaseSidecarBrowserBridge(dataDir, runId);
+    await bridge?.release();
     if (launch?.prepared.patchFilePath) removeRunFile(launch.prepared.patchFilePath);
     if (setup.backend === 'dsh' && setup.approvalPolicy === 'ask') {
       try { cleanupRunApprovals(dataDir, runId); }

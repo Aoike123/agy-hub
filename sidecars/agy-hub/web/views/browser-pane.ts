@@ -1,7 +1,7 @@
 import { esc } from '../api.js';
 import type { Translator } from '../i18n.js';
 import { ARROW_UP_RIGHT_SVG, CHEV_LEFT_SVG, CHEV_RIGHT_SVG, IMAGE_SVG, REFRESH_SVG } from '../icons.js';
-import type { AppState, BrowserTabSnapshot } from '../types.js';
+import type { AppState, BrowserTabSnapshot, StreamEvent } from '../types.js';
 
 export function isBlankBrowserUrl(url: string): boolean {
   return !url || url === 'about:blank';
@@ -11,22 +11,90 @@ export function browserFrameSrc(frame: BrowserTabSnapshot['latest_frame']): stri
   return frame?.data_base64 ? `data:${frame.mime || 'image/jpeg'};base64,${frame.data_base64}` : '';
 }
 
+function isBrowserToolEvent(ev: Pick<StreamEvent, 'kind' | 'tool' | 'command' | 'title'>): boolean {
+  const tool = String(ev.tool || '').trim().toLowerCase();
+  const cmd = String(ev.command || '').trim();
+  const ttl = String(ev.title || '').trim();
+  return /^mcp__chrome__/i.test(tool)
+    || /^mcp__chrome__/i.test(cmd)
+    || /^mcp__chrome__/i.test(ttl)
+    || /^(?:browse\b|screenshot\b|snapshot page\b|browser\s*·)/i.test(cmd)
+    || /^(?:browser\b|browse\b|screenshot\b|snapshot page\b)/i.test(ttl);
+}
+
+export function hasInFlightBrowserTool(
+  events: Pick<StreamEvent, 'kind' | 'tool' | 'command' | 'title' | 'exit_code'>[],
+): boolean {
+  let pendingStarts = 0;
+  for (const ev of events) {
+    if (!isBrowserToolEvent(ev)) continue;
+    if (ev.kind === 'command') {
+      if (ev.exit_code === null || ev.exit_code === undefined) pendingStarts += 1;
+    } else if (ev.kind === 'command_output') {
+      if (ev.exit_code === null || ev.exit_code === undefined) return true;
+      if (pendingStarts > 0) pendingStarts -= 1;
+    }
+  }
+  return pendingStarts > 0;
+}
+
+export function isLiveBrowserSessionVisible(
+  session: BrowserTabSnapshot,
+  options?: {
+    events?: Pick<StreamEvent, 'kind' | 'tool' | 'command' | 'title' | 'exit_code'>[];
+    isRunning?: boolean;
+  },
+): boolean {
+  if (session.mode !== 'agent') return true;
+  if (!isBlankBrowserUrl(session.url)) return true;
+  return Boolean(session.loading) || Boolean(options?.isRunning && hasInFlightBrowserTool(options?.events ?? []));
+}
+
+function browserSessionPriority(session: BrowserTabSnapshot, preferredSessionId?: string): number {
+  let score = 0;
+  if (session.mode === 'paused_handoff') score += 1000;
+  else if (session.mode === 'human_takeover') score += 900;
+  if (!isBlankBrowserUrl(session.url)) score += 100;
+  if (preferredSessionId && session.session_id === preferredSessionId) score += 20;
+  if (session.loading) score += 10;
+  return score;
+}
+
 export function findLiveBrowserSession(
   state: AppState,
   runId: string,
   preferredSessionId?: string,
+  options?: {
+    events?: Pick<StreamEvent, 'kind' | 'tool' | 'command' | 'title' | 'exit_code'>[];
+    isRunning?: boolean;
+    onlyVisible?: boolean;
+  },
 ): BrowserTabSnapshot | undefined {
   const map = state.browserSessions;
   if (!map) return undefined;
+  const candidates: BrowserTabSnapshot[] = [];
+  const seen = new Set<string>();
+  const add = (sess?: BrowserTabSnapshot) => {
+    if (!sess || seen.has(sess.session_id)) return;
+    if (options?.onlyVisible && !isLiveBrowserSessionVisible(sess, options)) return;
+    seen.add(sess.session_id);
+    candidates.push(sess);
+  };
   if (preferredSessionId && map[preferredSessionId]) {
-    return map[preferredSessionId];
+    add(map[preferredSessionId]);
   }
-  const list = Object.values(map);
   if (runId) {
-    const byRun = list.find((s) => s.run_id === runId);
-    if (byRun) return byRun;
+    for (const s of Object.values(map)) {
+      if (s.run_id === runId) add(s);
+    }
   }
-  return undefined;
+  if (candidates.length === 0) return undefined;
+  candidates.sort((a, b) => {
+    const diff = browserSessionPriority(b, preferredSessionId) - browserSessionPriority(a, preferredSessionId);
+    if (diff !== 0) return diff;
+    return String(b.updated_at || '').localeCompare(String(a.updated_at || ''));
+  });
+  return candidates[0];
 }
 
 export interface FormattedCursorState {
@@ -148,7 +216,7 @@ export function renderLiveBrowserViewportHtml(options: {
     ? [
         `<div class="browser-live-stage${showControls ? ' is-interactive' : ''}">`,
         `  <div class="browser-live-surface" data-browser-canvas="${esc(sid)}" data-frame-w="${frameW}" data-frame-h="${frameH}"${showControls ? ' tabindex="0"' : ''}>`,
-        `    <img class="browser-live-frame" src="${esc(frameSrc)}" alt="${esc(session.title || session.url || 'Browser live view')}" draggable="false">`,
+        `    <img class="browser-live-frame" src="${esc(frameSrc)}" data-frame-ts="${esc(frame?.ts || '')}" alt="${esc(session.title || session.url || 'Browser live view')}" draggable="false">`,
         renderLiveCursorHtml(session, t),
         '  </div>',
         controlFoot ? `  <div class="browser-live-foot">${controlFoot}</div>` : '',

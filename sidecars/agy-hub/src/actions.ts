@@ -8,7 +8,7 @@ import { assertSafeRunId } from '../../../dist/core/paths.js';
 import { cancelRun, prepareRunSetup } from '../../../dist/core/runner.js';
 import { resolveModernNodeAndNpm } from '../../../dist/core/runtimes.js';
 import { spawnDetachedWorker } from '../../../dist/core/spawn-worker.js';
-import type { DirectRequest, HistoryRecord, ReasoningEffort, SandboxMode } from '../../../dist/core/types.js';
+import type { DirectRequest as CoreDirectRequest, HistoryRecord, ReasoningEffort, SandboxMode } from '../../../dist/core/types.js';
 
 export { cancelRun, readPendingRun };
 
@@ -33,6 +33,7 @@ export function readRunsSnapshot(dataDir: string) {
   return snapshot;
 }
 
+type DirectRequest = CoreDirectRequest & { browser_session_id?: string; browser_source_run_id?: string };
 export type DirectLauncher = (request: DirectRequest, pluginRoot: string, dataDir: string) => Promise<void>;
 
 const launchDirect: DirectLauncher = async (request, pluginRoot, dataDir) => {
@@ -296,6 +297,8 @@ export async function followup(
     prompt,
     cd: run.cd,
     browser: fields.browser,
+    ...(typeof body.browser_session_id === 'string' && body.browser_session_id.trim()
+      ? { browser_session_id: body.browser_session_id.trim(), browser_source_run_id: run.run_id } : {}),
     approval_policy: fields.approval_policy,
     ...(images.paths.length ? { image: images.paths } : {}),
     backend: effectiveBackend,

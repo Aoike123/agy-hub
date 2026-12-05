@@ -8,7 +8,7 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { loadRuntimeConfig } from './config.js';
-import { atomicWriteJson, readJsonSafe } from './fs-atomic.js';
+import { atomicWriteJson, readJsonSafe, withFileLock } from './fs-atomic.js';
 import {
   getConfigFilePath,
   getHistoryFilePath,
@@ -131,7 +131,8 @@ export function migrateFromLegacyAgyCodex(options: {
   const targetCfgPath = getConfigFilePath(targetDir);
   const targetRespPath = getResponsibilitiesFilePath(targetDir);
 
-  if (legacyCfg && !existsSync(targetCfgPath)) {
+  withFileLock(targetCfgPath, () => {
+    if (!legacyCfg || existsSync(targetCfgPath)) return;
     const base = loadRuntimeConfig({ dataDir: targetDir, env, includeToml: false });
     const migratedCfg = {
       ...base,
@@ -159,9 +160,10 @@ export function migrateFromLegacyAgyCodex(options: {
     };
     atomicWriteJson(targetCfgPath, migratedCfg);
     report.copied_config = true;
-  }
+  });
 
-  if (!existsSync(targetRespPath)) {
+  withFileLock(targetRespPath, () => {
+    if (existsSync(targetRespPath)) return;
     const preset = mapLegacyDelegationToPreset(legacyCfg?.delegation_preference);
     const resp = buildPresetConfig(preset);
     if (Array.isArray(legacyCfg?.guard_dirs)) {
@@ -178,7 +180,7 @@ export function migrateFromLegacyAgyCodex(options: {
     }
     atomicWriteJson(targetRespPath, resp);
     report.created_responsibilities = true;
-  }
+  });
 
   // 4. Copy quota-guard.json, usage-ledger.json, quota-snapshots.json, conversation-cache.json, conversations.json
   const legacyGuard = join(legacyDir, 'quota-guard.json');

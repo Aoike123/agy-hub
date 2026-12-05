@@ -307,7 +307,7 @@ test('collectRuleEffortChoices reflects real per-engine and per-model supported 
   assert.equal(solMaxInfo.suggestedEffort, 'high');
 
   const dshUltraInfo = collectRuleEffortChoices({ ...baseRule, backend: 'dsh', model: 'step-5', reasoning_effort: 'ultra' }, state);
-  assert.deepEqual(dshUltraInfo.supported, ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+  assert.deepEqual(dshUltraInfo.supported, ['low', 'medium', 'high', 'xhigh', 'max']);
   assert.equal(dshUltraInfo.currentUnsupported, true);
   assert.equal(dshUltraInfo.suggestedEffort, 'max');
 
@@ -1888,7 +1888,7 @@ test('DSH UI surfaces: engine-neutral composers/config/rules, browser stream & a
   assert.match(liveAgentHtml, /class="stream-browser-anchor is-sticky" data-testid="stream-browser-anchor"/);
   assert.match(liveAgentHtml, /class="browser-card is-live" data-testid="browser-card"/);
   assert.match(liveAgentHtml, /class="browser-live-surface" data-browser-canvas="bs-1"/);
-  assert.match(liveAgentHtml, /class="browser-live-frame" src="data:image\/jpeg;base64,AAAA"/);
+  assert.match(liveAgentHtml, /class="browser-live-frame" src="data:image\/jpeg;base64,AAAA" data-frame-ts="2026-12-04T10:00:00Z"/);
   assert.match(liveAgentHtml, /class="mini-copy-btn browser-url-copy" data-copy-text="https:\/\/example\.com\/login"/);
   assert.match(liveAgentHtml, /<span class="browser-acts-sep" aria-hidden="true"><\/span><button type="button" class="browser-mode-btn"/);
   assert.doesNotMatch(liveAgentHtml, /open-browser-lightbox|browser-vp-pager/);
@@ -2400,4 +2400,209 @@ test('subagents and diff render in elevated Detail Dock above composer, default 
   assert.doesNotMatch(agentASection, /open data-rendered-open/, 'subagents default closed');
   assert.match(agentBSection, /subagent-status-live/);
   assert.doesNotMatch(agentBSection, /open data-rendered-open/, 'active async subagents also default closed until opened');
+});
+
+test('dom writer switching invalidates sigStore and multi-turn browser resolver finds active non-selected turn', async () => {
+  const { patchRegion, reconcileChildren } = await import('../sidecars/agy-hub/dist/web/dom.js');
+  const { resolveActiveSessionBrowser } = await import('../sidecars/agy-hub/dist/web/views/run-detail.js');
+
+  // Mixed-writer invalidation: patchRegion -> reconcileChildren -> patchRegion must re-render identical form sig
+  const container = { innerHTML: '' };
+  assert.equal(patchRegion(container, '<form>provider</form>', 'dsh-form-sig'), true);
+  assert.equal(patchRegion(container, '<form>provider</form>', 'dsh-form-sig'), false);
+  reconcileChildren(container, [{ key: 'k1', sig: 's1', html: '<div>stream</div>' }]);
+  assert.match(container.innerHTML, /stream/);
+  assert.equal(patchRegion(container, '<form>provider</form>', 'dsh-form-sig'), true);
+  assert.equal(container.innerHTML, '<form>provider</form>');
+
+  // Multi-turn active browser resolution when an older turn owns an active browser while selectedRunId is a newer turn
+  const turnA = { run_id: 'turn-a', status: 'running', timestamp: '2026-12-05T07:00:00Z' };
+  const turnB = { run_id: 'turn-b', status: 'completed', timestamp: '2026-12-05T07:01:00Z' };
+  const multiState = {
+    directComposerOpen: false,
+    selectedRunId: 'turn-b',
+    sessions: [{ session_key: 's-multi', latest_run_id: 'turn-b', runs: [turnA, turnB], status: 'running' }],
+    detailCache: new Map([
+      ['turn-a', { run: turnA, events: [], workedBlocks: [] }],
+      ['turn-b', { run: turnB, events: [], workedBlocks: [] }],
+    ]),
+    browserSessions: {
+      'bs-turn-a': {
+        session_id: 'bs-turn-a',
+        run_id: 'turn-a',
+        target_id: 'tgt-a',
+        url: 'https://example.org',
+        title: 'Turn A',
+        mode: 'agent',
+        updated_at: '2026-12-05T07:01:10Z',
+      },
+    },
+  };
+  const resolved = resolveActiveSessionBrowser(multiState);
+  assert.equal(resolved?.runId, 'turn-a');
+  assert.equal(resolved?.session.session_id, 'bs-turn-a');
+});
+
+test('idle about:blank browser session stays hidden until active and retracts after browser tool completion', async () => {
+  const { buildDetailStreamItems, resolveActiveSessionBrowser } = await import('../sidecars/agy-hub/dist/web/views/run-detail.js');
+  const { computeWorkedBlocks } = await import('../dist/core/history.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+
+  const t = createTranslator('en');
+  const run = {
+    run_id: 'idle-browser-1',
+    status: 'running',
+    timestamp: '2026-12-05T08:00:00Z',
+    finished_at: '',
+    duration_ms: 0,
+    source: 'delegate',
+    backend: 'codex',
+    gateway_id: 'codex-native',
+    protocol: 'native-oauth',
+    title: 'Inspect files',
+    prompt_preview: 'Inspect files',
+    cd: '/repo',
+    session_id: '',
+    parent_session_id: '',
+    is_continuation: false,
+    mode: 'windows',
+    model: 'gpt-6.2-astra',
+    reasoning_effort: 'high',
+    sandbox: 'workspace-write',
+    changed_files: [],
+    changed_files_count: 0,
+    summary: '',
+    error: '',
+    events_file: 'runs/idle-browser-1.jsonl',
+  };
+  const blankSession = {
+    session_id: 'bs-idle',
+    run_id: 'idle-browser-1',
+    target_id: 'tgt-idle',
+    url: 'about:blank',
+    title: '',
+    mode: 'agent',
+    loading: false,
+    updated_at: '2026-12-05T08:00:01Z',
+  };
+  const nonBrowserEvents = [
+    { seq: 1, kind: 'prompt', phase_id: '', text: 'Inspect files' },
+    { seq: 2, kind: 'command_output', phase_id: 'p1', title: 'Command', command: 'rg -n foo src', exit_code: 0, duration_ms: 40 },
+  ];
+  const makeState = (events, browserSessions) => ({
+    lang: 'en',
+    selectedRunId: 'idle-browser-1',
+    directComposerOpen: false,
+    gateways: [],
+    conversations: {},
+    expandedPrompts: new Set(),
+    sessions: [{ session_key: 'run:idle-browser-1', latest_run_id: 'idle-browser-1', runs: [run], status: 'running' }],
+    detailCache: new Map([['idle-browser-1', { run, events, workedBlocks: computeWorkedBlocks(events) }]]),
+    openKeys: new Set(),
+    closedKeys: new Set(),
+    copiedKey: '',
+    browserCardCollapsed: new Set(),
+    browserInteractiveKeys: new Set(),
+    browserUrlDrafts: {},
+    browserSessions,
+  });
+
+  // 1. Eagerly created idle about:blank session with no browser tool must NOT render viewport
+  const idleState = makeState(nonBrowserEvents, { 'bs-idle': blankSession });
+  assert.equal(resolveActiveSessionBrowser(idleState), null);
+  assert.doesNotMatch(buildDetailStreamItems(idleState, t).items.map((i) => i.html).join('\n'), /stream-browser-anchor/);
+
+  // 2. In-flight browser tool on about:blank DOES show waiting viewport, and retracts once completed
+  const inFlightEvents = [
+    ...nonBrowserEvents,
+    { seq: 3, kind: 'command', phase_id: 'p1', title: 'Browser', command: 'Browser · list pages', tool: 'mcp__chrome__list_pages', browser_session_id: 'bs-idle', exit_code: null },
+  ];
+  const inFlightState = makeState(inFlightEvents, { 'bs-idle': blankSession });
+  assert.equal(resolveActiveSessionBrowser(inFlightState)?.session.session_id, 'bs-idle');
+  assert.match(buildDetailStreamItems(inFlightState, t).items.map((i) => i.html).join('\n'), /stream-browser-anchor/);
+
+  const finishedBrowserEvents = [
+    ...inFlightEvents,
+    { seq: 4, kind: 'command_output', phase_id: 'p1', title: 'Browser', command: 'Browser · list pages', tool: 'mcp__chrome__list_pages', browser_session_id: 'bs-idle', exit_code: 0, duration_ms: 50 },
+  ];
+  const retractedState = makeState(finishedBrowserEvents, { 'bs-idle': blankSession });
+  assert.equal(resolveActiveSessionBrowser(retractedState), null);
+  assert.doesNotMatch(buildDetailStreamItems(retractedState, t).items.map((i) => i.html).join('\n'), /stream-browser-anchor/);
+
+  // 3. When both an idle about:blank tab and an active non-blank tab exist, prefer the active tab
+  const multiTabState = makeState(finishedBrowserEvents, {
+    'bs-idle': blankSession,
+    'bs-live': {
+      session_id: 'bs-live',
+      run_id: 'idle-browser-1',
+      target_id: 'tgt-live',
+      url: 'https://example.com',
+      title: 'Example',
+      mode: 'agent',
+      loading: false,
+      updated_at: '2026-12-05T08:00:02Z',
+    },
+  });
+  assert.equal(resolveActiveSessionBrowser(multiTabState)?.session.session_id, 'bs-live');
+  assert.match(buildDetailStreamItems(multiTabState, t).items.map((i) => i.html).join('\n'), /data-browser-canvas="bs-live"/);
+});
+
+test('running untitled subagent keeps short ID title and constrains live step pill overflow', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { renderDetailDock } = await import('../sidecars/agy-hub/dist/web/views/run-detail.js');
+  const { computeWorkedBlocks } = await import('../dist/core/history.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+
+  const t = createTranslator('zh');
+  const longCmd = 'Get-ChildItem -Force dist | Select-Object Name,Length,LastWriteTime | Format-Table -AutoSize; Write-Output done';
+  const run = {
+    run_id: 'subagent-layout-1',
+    status: 'running',
+    timestamp: '2026-12-05T08:50:00Z',
+    finished_at: '',
+    duration_ms: 0,
+    source: 'delegate',
+    backend: 'codex',
+    gateway_id: 'codex-native',
+    protocol: 'native-oauth',
+    title: 'Subagent layout',
+    prompt_preview: 'Subagent layout',
+    cd: '/repo',
+    session_id: '',
+    parent_session_id: '',
+    is_continuation: false,
+    mode: 'windows',
+    model: 'gpt-6.2-astra',
+    reasoning_effort: 'high',
+    sandbox: 'workspace-write',
+    changed_files: [],
+    changed_files_count: 0,
+    summary: '',
+    error: '',
+    events_file: 'runs/subagent-layout-1.jsonl',
+  };
+  const events = [
+    { seq: 1, kind: 'prompt', phase_id: '', text: 'Run child' },
+    { seq: 2, kind: 'command', phase_id: 'p1', title: 'Command', command: longCmd, exit_code: null, agent_id: '36a96f3c-1122-3344-5566-778899aabbcc' },
+  ];
+  const state = {
+    lang: 'zh',
+    selectedRunId: 'subagent-layout-1',
+    directComposerOpen: false,
+    gateways: [],
+    conversations: {},
+    expandedPrompts: new Set(),
+    openKeys: new Set(),
+    closedKeys: new Set(),
+    sessions: [{ session_key: 'run:subagent-layout-1', latest_run_id: 'subagent-layout-1', runs: [run], status: 'running' }],
+    detailCache: new Map([['subagent-layout-1', { run, events, workedBlocks: computeWorkedBlocks(events) }]]),
+  };
+  const dockHtml = renderDetailDock(state, t);
+  assert.match(dockHtml, /class="work-tool-group-title">[^\n]*<span class="ellipsis shimmer-text" title="36a96f3c">36a96f3c<\/span><span class="subagent-role-tag">子代理<\/span><\/span>/);
+  assert.match(dockHtml, /class="exit-pill is-run subagent-status-live" title="[^"]*Get-ChildItem/);
+  assert.doesNotMatch(dockHtml, /class="work-tool-group-title">[^\n]*Get-ChildItem/);
+
+  const css = readFileSync('sidecars/agy-hub/web/styles.css', 'utf8');
+  assert.match(css, /\.subagent-group\.is-turn-level > \.subagent-group-head > \.work-cmd-meta\s*\{[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;/s);
+  assert.match(css, /\.subagent-group\.is-turn-level > \.subagent-group-head \.subagent-status-live\s*\{[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;/s);
 });

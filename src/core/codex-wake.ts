@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { CodexQuota } from './codex-quota.js';
 import { atomicWriteJson, readJsonSafe } from './fs-atomic.js';
-import { resolveCodexHome } from './paths.js';
+import { getCodexAccountLedgerDir, resolveCodexHome } from './paths.js';
 import { buildBackendSpawnSpec, resolveBackendBinary } from './runtimes.js';
 import { runSubprocess } from './subprocess.js';
 import type { ModelCatalogEntry } from './types.js';
@@ -48,7 +48,7 @@ const defaults: CodexWakeState = {
   last_attempt_at: null, last_success_at: null, last_model: null, last_model_name: null, last_error: null,
 };
 
-export function loadWakeState(dataDir: string): CodexWakeState {
+function readWakeStateInDir(dataDir: string): CodexWakeState {
   const raw = readJsonSafe<CodexWakeState>(join(dataDir, 'quota-wake.json'));
   if (raw?.version !== WAKE_STATE_VERSION || typeof raw.auto !== 'boolean'
     || typeof raw.pending_latched !== 'boolean'
@@ -56,11 +56,20 @@ export function loadWakeState(dataDir: string): CodexWakeState {
     || ![raw.last_model, raw.last_model_name, raw.last_error].every(v => v === null || typeof v === 'string')) {
     return { ...defaults };
   }
+  // Older versions latched failed probes as well as clean pending results.
+  if (raw.last_error !== null) raw.pending_latched = false;
   return raw;
 }
 
-export function saveWakeState(dataDir: string, state: CodexWakeState): void {
-  atomicWriteJson(join(dataDir, 'quota-wake.json'), state);
+export function loadWakeState(dataDir: string, accountId?: string): CodexWakeState {
+  const global = readWakeStateInDir(dataDir);
+  if (!accountId) return global;
+  return { ...readWakeStateInDir(getCodexAccountLedgerDir(dataDir, accountId)), auto: global.auto };
+}
+
+export function saveWakeState(dataDir: string, state: CodexWakeState, accountId?: string): void {
+  const dir = accountId ? getCodexAccountLedgerDir(dataDir, accountId) : dataDir;
+  atomicWriteJson(join(dir, 'quota-wake.json'), state);
 }
 
 export function setCodexAutoWake(dataDir: string, auto: boolean): CodexWakeState {
@@ -84,14 +93,19 @@ export function isCodexWeeklyActivelyRunning(quota: Quota, nowMs = Date.now()): 
 const inFlight = new Set<string>();
 const attempts = new Map<string, number>();
 
-export function reconcileCodexWakeState(dataDir: string, quota: Quota, opts: { nowFn?: () => number } = {}): CodexWakeState {
-  const state = loadWakeState(dataDir);
+function wakeKey(dataDir: string, accountId?: string): string {
+  const key = resolve(dataDir);
+  return accountId ? `${key}:${accountId}` : key;
+}
+
+export function reconcileCodexWakeState(dataDir: string, quota: Quota, opts: { nowFn?: () => number; accountId?: string } = {}): CodexWakeState {
+  const state = loadWakeState(dataDir, opts.accountId);
   if (isCodexWeeklyActivelyRunning(quota, opts.nowFn?.() ?? Date.now())) {
     if (state.pending_latched) {
       state.pending_latched = false;
-      saveWakeState(dataDir, state);
+      saveWakeState(dataDir, state, opts.accountId);
     }
-    attempts.delete(resolve(dataDir));
+    attempts.delete(wakeKey(dataDir, opts.accountId));
   }
   return state;
 }
@@ -139,13 +153,15 @@ export function buildCodexWakePayload(state: CodexWakeState, quota: Quota, opts:
 interface ProbeOptions {
   dataDir: string;
   pluginRoot?: string;
+  codexHome?: string;
+  accountId?: string;
   model: WakeModel;
   effort: WakeModel['effort'];
   prompt: string;
 }
 
-async function runCliProbe({ dataDir, pluginRoot, model, effort, prompt }: ProbeOptions): Promise<void> {
-  const env = { ...process.env, CODEX_HOME: resolveCodexHome(process.env, dataDir) };
+async function runCliProbe({ dataDir, pluginRoot, codexHome, model, effort, prompt }: ProbeOptions): Promise<void> {
+  const env = { ...process.env, CODEX_HOME: codexHome || resolveCodexHome(process.env, dataDir) };
   const binary = resolveBackendBinary('codex', { dataDir, pluginRoot, env });
   if (!binary.found) throw new Error('Codex CLI not found');
   const cwd = mkdtempSync(join(tmpdir(), 'agy-codex-wake-'));
@@ -165,22 +181,24 @@ async function runCliProbe({ dataDir, pluginRoot, model, effort, prompt }: Probe
 interface WakeOptions {
   dataDir: string;
   pluginRoot?: string;
+  codexHome?: string;
+  accountId?: string;
   quota: Quota;
   catalog?: ModelCatalogEntry[];
   nowFn?: () => number;
   readStateFn?: typeof loadWakeState;
-  writeStateFn?: (dataDir: string, state: CodexWakeState) => void | Promise<void>;
+  writeStateFn?: (dataDir: string, state: CodexWakeState, accountId?: string) => void | Promise<void>;
   runProbe?: (opts: ProbeOptions) => void | Promise<void>;
   refreshQuota?: (force: boolean) => Quota | Promise<Quota>;
 }
 
 export async function wakeCodexCycle(options: WakeOptions) {
-  const { dataDir, quota, nowFn = Date.now, readStateFn = loadWakeState, writeStateFn = saveWakeState } = options;
-  const key = resolve(dataDir);
+  const { dataDir, accountId, codexHome, quota, nowFn = Date.now, readStateFn = loadWakeState, writeStateFn = saveWakeState } = options;
+  const key = wakeKey(dataDir, accountId);
   if (inFlight.has(key)) return { skipped: true, reason: 'in_flight' } as const;
   inFlight.add(key);
   try {
-    const state = readStateFn(dataDir);
+    const state = readStateFn(dataDir, accountId);
     if (state.auto !== true) return { skipped: true, reason: 'disabled' } as const;
     const now = nowFn();
     if (!isCodexWeeklyPendingStart(quota, now)) return { skipped: true, reason: 'not_pending' } as const;
@@ -189,14 +207,16 @@ export async function wakeCodexCycle(options: WakeOptions) {
     if (now - last < AUTO_WAKE_COOLDOWN_MS) return { skipped: true, reason: 'cooldown' } as const;
 
     const model = pickCheapestCodexWakeModel(options.catalog ?? quota?.models_catalog ?? []);
-    const attempted = { ...state, pending_latched: true, last_attempt_at: now };
-    await writeStateFn(dataDir, attempted);
+    const attempted = { ...state, pending_latched: false, last_attempt_at: now };
+    await writeStateFn(dataDir, attempted, accountId);
     attempts.set(key, now);
     let successAt: number | null = null;
     let startedNow = false;
     let error: string | null = null;
     try {
-      await (options.runProbe ?? runCliProbe)({ dataDir, pluginRoot: options.pluginRoot, model, effort: model.effort, prompt: WAKE_PROMPT });
+      await (options.runProbe ?? runCliProbe)({
+        dataDir, pluginRoot: options.pluginRoot, accountId, codexHome, model, effort: model.effort, prompt: WAKE_PROMPT,
+      });
       successAt = nowFn();
       const postQuota = await options.refreshQuota?.(true);
       startedNow = isCodexWeeklyActivelyRunning(postQuota ?? null, nowFn());
@@ -205,10 +225,10 @@ export async function wakeCodexCycle(options: WakeOptions) {
     }
     // The user may have disabled auto-wake while the subprocess was running.
     await writeStateFn(dataDir, {
-      ...attempted, auto: readStateFn(dataDir).auto, pending_latched: !startedNow,
+      ...attempted, auto: readStateFn(dataDir, accountId).auto, pending_latched: error === null && !startedNow,
       last_success_at: successAt ?? state.last_success_at, last_model: model.id,
       last_model_name: model.display_name, last_error: error,
-    });
+    }, accountId);
     if (startedNow) attempts.delete(key);
     return { skipped: false, startedNow, error } as const;
   } finally {

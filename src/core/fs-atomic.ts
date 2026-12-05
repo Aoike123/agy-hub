@@ -18,6 +18,19 @@ function sleepSync(ms: number): void {
   Atomics.wait(view, 0, 0, Math.max(1, Math.floor(ms)));
 }
 
+function retryFileOperation(operation: () => void): void {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      operation();
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (attempt >= 4 || (code !== 'EPERM' && code !== 'EACCES' && code !== 'EBUSY')) throw err;
+      sleepSync(8 + attempt * 10);
+    }
+  }
+}
+
 export function atomicWriteText(targetPath: string, content: string, mode?: number): void {
   const resolved = resolve(targetPath);
   mkdirSync(dirname(resolved), { recursive: true });
@@ -31,24 +44,10 @@ export function atomicWriteText(targetPath: string, content: string, mode?: numb
         // ignore chmod failure on unsupported filesystems
       }
     }
-    let lastErr: unknown;
-    for (let attempt = 0; attempt < 5; attempt += 1) {
-      try {
-        renameSync(tmpPath, resolved);
-        if (mode !== undefined && process.platform !== 'win32') {
-          try { chmodSync(resolved, mode); } catch { /* ignore */ }
-        }
-        return;
-      } catch (err) {
-        lastErr = err;
-        const code = (err as NodeJS.ErrnoException)?.code;
-        if (code !== 'EPERM' && code !== 'EACCES' && code !== 'EBUSY') {
-          throw err;
-        }
-        sleepSync(8 + attempt * 10);
-      }
+    retryFileOperation(() => renameSync(tmpPath, resolved));
+    if (mode !== undefined && process.platform !== 'win32') {
+      try { chmodSync(resolved, mode); } catch { /* ignore */ }
     }
-    throw lastErr;
   } finally {
     if (existsSync(tmpPath)) {
       try { unlinkSync(tmpPath); } catch { /* ignore */ }
@@ -82,6 +81,14 @@ export function readJsonSafe<T = unknown>(targetPath: string): T | null {
   }
 }
 
+function unlinkClaim(path: string): void {
+  try {
+    retryFileOperation(() => unlinkSync(path));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+}
+
 // Each contender owns a unique ticket file. Publishing a zero ticket before choosing
 // its number lets concurrent processes order themselves even when they choose the same number.
 export function withFileLock<T>(targetPath: string, operation: () => T, timeoutMs = 5000): T {
@@ -99,7 +106,7 @@ export function withFileLock<T>(targetPath: string, operation: () => T, timeoutM
     }
     const name = owner + '.' + ticket;
     const ready = join(queue, name);
-    renameSync(claim, ready);
+    retryFileOperation(() => renameSync(claim, ready));
     claim = ready;
 
     const blocks = (other: string): boolean => {
@@ -114,9 +121,7 @@ export function withFileLock<T>(targetPath: string, operation: () => T, timeoutM
         if ((err as NodeJS.ErrnoException).code !== 'ESRCH') return true;
       }
       // Dead processes cannot republish this unique claim. Concurrent cleanup is safe.
-      try { unlinkSync(join(queue, other)); } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-      }
+      unlinkClaim(join(queue, other));
       return false;
     };
     const deadline = Date.now() + Math.max(100, timeoutMs);
@@ -126,7 +131,7 @@ export function withFileLock<T>(targetPath: string, operation: () => T, timeoutM
     }
     return operation();
   } finally {
-    unlinkSync(claim);
+    unlinkClaim(claim);
   }
 }
 

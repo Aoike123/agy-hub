@@ -10,6 +10,7 @@ const treeSigStore = new WeakMap<Element, string>();
 export function patchRegion(el: HTMLElement | null, html: string, sig: string): boolean {
   if (!el) return false;
   if (sigStore.get(el) === sig) return false;
+  treeSigStore.delete(el);
   el.innerHTML = html;
   sigStore.set(el, sig);
   return true;
@@ -18,6 +19,7 @@ export function patchRegion(el: HTMLElement | null, html: string, sig: string): 
 export function patchTree(container: HTMLElement | null, html: string, sig: string): boolean {
   if (!container) return false;
   if (treeSigStore.get(container) === sig) return false;
+  sigStore.delete(container);
   if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
     container.innerHTML = html;
     treeSigStore.set(container, sig);
@@ -124,6 +126,8 @@ function reconcileKeyed<T extends { key: string }>(
 
 export function reconcileChildren(container: HTMLElement | null, items: ReconcileItem[]): void {
   if (!container) return;
+  sigStore.delete(container);
+  treeSigStore.delete(container);
   if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
     container.innerHTML = items.map((item) => item.html).join('\n');
     return;

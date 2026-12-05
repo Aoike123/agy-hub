@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import {
@@ -8,6 +9,7 @@ import {
   withFileLock,
 } from './fs-atomic.js';
 import {
+  assertNoGatewayIdCaseCollision,
   assertSafeId,
   getGatewaysFilePath,
   getGatewayModelsCachePath,
@@ -61,6 +63,20 @@ export function maskSecretValue(secret: string): string {
   return `${s.slice(0, 4)}****${s.slice(-4)}`;
 }
 
+function sensitiveHeaders(headers: Record<string, string> = {}): [string, string][] {
+  return Object.entries(headers).filter(([name]) => /token|secret|key|auth|credential|cookie/i.test(name));
+}
+
+function restoreMaskedHeaders(submitted: Record<string, string>, stored: Record<string, string>): Record<string, string> {
+  const result = { ...submitted };
+  const originals = new Map(sensitiveHeaders(stored).map(([name, value]) => [name.toLowerCase(), value]));
+  for (const [name, value] of sensitiveHeaders(submitted)) {
+    const original = stored[name] ?? originals.get(name.toLowerCase());
+    if (original && value === maskSecretValue(original)) result[name] = original;
+  }
+  return result;
+}
+
 export function readSecretsMap(dataDir: string): Record<string, string> {
   const raw = readJsonSafe<Record<string, unknown>>(getSecretsFilePath(dataDir));
   if (!raw || typeof raw !== 'object') return {};
@@ -87,8 +103,11 @@ export function redactSecrets(text: string, dataDir?: string, extraSecrets: stri
     for (const val of Object.values(readSecretsMap(dataDir))) {
       if (val.length >= 6) secrets.add(val);
     }
+    for (const gateway of readGatewaysStoreUnlocked(dataDir).gateways) {
+      for (const [, value] of sensitiveHeaders(gateway.extra_headers)) secrets.add(value);
+    }
   }
-  for (const secret of secrets) {
+  for (const secret of [...secrets].sort((a, b) => b.length - a.length)) {
     if (out.includes(secret)) {
       out = out.split(secret).join(maskSecretValue(secret));
     }
@@ -268,8 +287,11 @@ export function maskGateway(
   } else if (gateway.auth_type === 'env' && gateway.secret_ref) {
     rawSecret = env[gateway.secret_ref] || '';
   }
+  const extra_headers = { ...gateway.extra_headers };
+  for (const [name, value] of sensitiveHeaders(extra_headers)) extra_headers[name] = maskSecretValue(value);
   return {
     ...gateway,
+    extra_headers,
     has_secret: gateway.auth_type === 'native' || Boolean(rawSecret),
     secret_masked: gateway.auth_type === 'native' ? 'native' : maskSecretValue(rawSecret),
   };
@@ -326,7 +348,8 @@ export function resolveOfficialDeepSeekSearch(
 function saveProfile(dataDir: string, input: Record<string, unknown>) {
   const store = migrateGatewaySecretRefsUnlocked(dataDir);
   const normalized = normalizeGatewayProfile(input);
-  if (normalized.auth_type === 'secret' && normalized.secret_ref === normalized.id) {
+  assertNoGatewayIdCaseCollision(normalized.id, store.gateways.map(g => g.id));
+  if (normalized.auth_type === 'secret' && (!normalized.secret_ref || normalized.secret_ref === normalized.id)) {
     normalized.secret_ref = `gw:${normalized.id}`;
   }
   const now = new Date().toISOString();
@@ -334,6 +357,7 @@ function saveProfile(dataDir: string, input: Record<string, unknown>) {
   const idx = store.gateways.findIndex((g) => g.id === normalized.id);
   if (idx >= 0) {
     const existing = store.gateways[idx];
+    normalized.extra_headers = restoreMaskedHeaders(normalized.extra_headers, existing.extra_headers);
     if (input.deepseek_official === undefined) normalized.deepseek_official = existing.deepseek_official;
     const hasExplicitSecretRef = typeof input.secret_ref === 'string' && input.secret_ref.trim().length > 0;
     if (!hasExplicitSecretRef && normalized.auth_type === existing.auth_type && existing.secret_ref) {
@@ -348,10 +372,14 @@ function saveProfile(dataDir: string, input: Record<string, unknown>) {
     store.gateways.push(normalized);
   }
 
-  if (typeof input.api_key === 'string' && input.api_key.trim()) {
-    const ref = normalized.secret_ref || `gw:${normalized.id}`;
-    normalized.secret_ref = ref;
-    secrets[ref] = input.api_key.trim();
+  if (normalized.auth_type === 'secret' && typeof input.api_key === 'string' && input.api_key.trim()) {
+    if (idx >= 0) {
+      // Readers may still hold the old endpoint and its secret ref.
+      do {
+        normalized.secret_ref = `gw:${normalized.id}:${randomBytes(4).toString('hex')}`;
+      } while (Object.hasOwn(secrets, normalized.secret_ref));
+    }
+    secrets[normalized.secret_ref] = input.api_key.trim();
     writeSecretsMap(dataDir, secrets);
   }
 
@@ -385,13 +413,16 @@ function deleteProfile(dataDir: string, gatewayId: string): GatewaysStore {
   store.updated_at = new Date().toISOString();
   atomicWriteJson(getGatewaysFilePath(dataDir), store);
 
-  if (removed.auth_type === 'secret' && removed.secret_ref
-    && !store.gateways.some(g => g.auth_type === 'secret' && g.secret_ref === removed.secret_ref)) {
-    const secrets = readSecretsMap(dataDir);
-    if (Object.hasOwn(secrets, removed.secret_ref)) {
-      delete secrets[removed.secret_ref];
-      writeSecretsMap(dataDir, secrets);
-    }
+  const referenced = new Set(store.gateways.filter(g => g.auth_type === 'secret').map(g => g.secret_ref));
+  const secrets = readSecretsMap(dataDir);
+  const defaultRef = `gw:${id}`;
+  const retired = Object.keys(secrets).filter(ref => !referenced.has(ref) && (
+    ref === defaultRef || (removed.auth_type === 'secret' && ref === removed.secret_ref)
+    || (ref.startsWith(defaultRef + ':') && /^[0-9a-f]{8}$/.test(ref.slice(defaultRef.length + 1)))
+  ));
+  if (retired.length) {
+    for (const ref of retired) delete secrets[ref];
+    writeSecretsMap(dataDir, secrets);
   }
   try { syncDshNativeProvidersWithStore(dataDir, store); } catch { /* non-fatal */ }
   return store;
@@ -726,7 +757,7 @@ export async function probeGatewayEndpoint(
   const headers: Record<string, string> = {
     Accept: 'application/json',
     ...(storedGateway?.extra_headers || {}),
-    ...(input.extra_headers || {}),
+    ...restoreMaskedHeaders(input.extra_headers ?? {}, storedGateway?.extra_headers ?? {}),
   };
   if (protocol === 'anthropic-messages') {
     headers['x-api-key'] = secret;
@@ -736,10 +767,13 @@ export async function probeGatewayEndpoint(
   }
 
   const fetchImpl = options.fetchFn || fetch;
+  const probeSecrets = [secret, ...sensitiveHeaders(headers).map(([, value]) => value)];
+  const redirectError = 'Gateway redirected the models request. Configure the final endpoint URL to test it with credentials.';
   const started = Date.now();
   try {
     const resp = await fetchImpl(modelsUrl, {
       method: 'GET',
+      redirect: 'error',
       headers,
       signal: AbortSignal.timeout(options.timeoutMs ?? 8000),
     });
@@ -778,7 +812,9 @@ export async function probeGatewayEndpoint(
         status_code: resp.status,
         latency_ms,
         models,
-        error: redactSecrets(`HTTP ${resp.status}: ${bodyText.slice(0, 240)}`, dataDir, [secret]),
+        error: [301, 302, 303, 307, 308].includes(resp.status)
+          ? redirectError
+          : `HTTP ${resp.status}: ${redactSecrets(bodyText, dataDir, probeSecrets).slice(0, 240)}`,
       };
     }
 
@@ -801,6 +837,8 @@ export async function probeGatewayEndpoint(
       error: '',
     };
   } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const cause = err instanceof Error ? err.cause : undefined;
     return {
       ok: false,
       gateway_id: gatewayId,
@@ -808,7 +846,7 @@ export async function probeGatewayEndpoint(
       status_code: null,
       latency_ms: Math.max(0, Date.now() - started),
       models: [],
-      error: redactSecrets((err as Error).message, dataDir, [secret]),
+      error: /redirect/i.test(`${message} ${cause}`) ? redirectError : redactSecrets(message, dataDir, probeSecrets),
     };
   }
 }

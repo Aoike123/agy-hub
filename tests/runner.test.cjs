@@ -44,6 +44,7 @@ function fixture(t, codexSource) {
     });
   `);
   const options = { dataDir, pluginRoot: root, env: { ...process.env, CODEX_HOME: path.join(root, 'home'),
+    AGY_HUB_BROWSER_URL: '', AGY_HUB_BROWSER_SESSION_ID: '',
     AGY_HUB_CODEX_BIN: '', CODEX_BIN: '', AGY_HUB_DISABLE_AUTO_PULL: '1' } };
   const request = task => ({ cd: root, backend: 'codex', sandbox: 'read-only', prompt: JSON.stringify(task) });
   return { root, options, request };
@@ -83,6 +84,81 @@ test('isolation setup failure leaves a terminal record that another process can 
   assert.equal(result.status, 'error');
   assert.equal(fs.readFileSync(result.final_output_path, 'utf8'), '');
   assert.equal((await waitForRun(result.run_id, 0.1, options)).status, 'error');
+});
+
+test('a Codex OAuth failure releases the previous patch and keeps the run ID when switching accounts', async t => {
+  const { options, request } = fixture(t, [
+    "if (require('node:path').basename(process.env.CODEX_HOME) === 'expired') {",
+    "  if (process.env.AGY_TEST_PARTIAL) console.log(JSON.stringify({ type: 'item.started', item: { type: 'command_execution', command: 'build' } }));",
+    "  console.log(JSON.stringify({ type: 'turn.failed', error: { message: 'invalid_grant' } }));",
+    "} else console.log(JSON.stringify({ type: 'turn.completed' }));",
+  ].join('\n'));
+  delete options.env.CODEX_HOME;
+  const { executeRun } = await runner;
+  const { importCodexAuthJson, loadCodexAccountsStore, updateCodexAccount } = await import('../dist/core/codex-accounts.js');
+  const addAccount = id => importCodexAuthJson(options.dataDir,
+    JSON.stringify({ tokens: { account_id: id, access_token: 'fixture-' + id } }));
+  addAccount('expired');
+  addAccount('healthy');
+  const { codexAdapter } = await import('../dist/backends/codex.js');
+  const prepare = codexAdapter.prepareIsolation;
+  const attempts = [];
+  t.mock.method(codexAdapter, 'prepareIsolation', input => {
+    if (attempts.length) assert.equal(fs.existsSync(attempts.at(-1).patchFilePath), false, 'previous patch still exists at preparation');
+    const isolation = prepare.call(codexAdapter, input);
+    const patchFilePath = path.join(isolation.isolatedHomeDir, 'attempt.patch');
+    fs.writeFileSync(patchFilePath, '');
+    attempts.push({ runId: input.runId, patchFilePath });
+    return { ...isolation, patchFilePath };
+  });
+  const req = { ...request({}), sandbox: 'workspace-write', browser: false };
+  const result = await executeRun(req, options);
+  assert.equal(result.status, 'completed', result.error);
+  assert.equal(result.account_switched, true);
+  assert.equal(result.codex_account_id, 'healthy');
+  assert.deepEqual(attempts.map(a => a.runId), [result.run_id, result.run_id]);
+  assert.ok(attempts.every(a => !fs.existsSync(a.patchFilePath)));
+  const expired = () => loadCodexAccountsStore(options.dataDir).accounts.find(a => a.id === 'expired');
+  assert.equal(expired().auth_invalid_reason, 'invalid_grant');
+  assert.equal(expired().cooldown_until, null);
+
+  addAccount('expired');
+  options.env.AGY_TEST_PARTIAL = '1';
+  const partial = await executeRun(req, options);
+  assert.equal(partial.status, 'error');
+  assert.equal(partial.error, 'invalid_grant');
+  assert.equal(partial.codex_account_id, 'expired');
+  assert.equal(partial.quota_exhausted, undefined);
+  assert.equal(attempts.length, 3);
+  assert.equal(expired().auth_invalid_reason, 'invalid_grant');
+
+  updateCodexAccount(options.dataDir, 'healthy', { enabled: false });
+  const blocked = await executeRun(req, options);
+  assert.match(blocked.error, /authentication|sign in/i);
+  assert.equal(blocked.quota_exhausted, undefined);
+  assert.equal(attempts.length, 3);
+});
+
+test('an OAuth failure from a running legacy account leaves re-imported credentials valid', async t => {
+  const { options, request } = fixture(t);
+  delete options.env.CODEX_HOME;
+  const { importCodexAuthJson, loadCodexAccountsStore } = await import('../dist/core/codex-accounts.js');
+  const auth = token => JSON.stringify({ tokens: { account_id: 'account', access_token: token } });
+  const { store } = importCodexAuthJson(options.dataDir, auth('old-token'));
+  delete store.accounts[0].auth_generation;
+  fs.writeFileSync(path.join(options.dataDir, 'codex-accounts.json'), JSON.stringify(store));
+  const { codexAdapter } = await import('../dist/backends/codex.js');
+  const prepare = codexAdapter.prepareIsolation;
+  t.mock.method(codexAdapter, 'prepareIsolation', input => {
+    const prepared = prepare.call(codexAdapter, input);
+    importCodexAuthJson(options.dataDir, auth('new-token'));
+    return prepared;
+  });
+  const result = await (await runner).executeRun(request({ failure: 'invalid_grant' }), options);
+  assert.equal(result.error, 'invalid_grant');
+  const [account] = loadCodexAccountsStore(options.dataDir).accounts;
+  assert.equal(account.auth_invalid_at, undefined);
+  assert.equal(account.auth_generation, 1);
 });
 
 test('a full assignment keeps its unabridged final report across processes and separates commentary', async t => {
@@ -275,6 +351,32 @@ test('missing npx leaves the Codex browser disabled', async t => {
   }
 });
 
+test('browser bridge releases the sidecar that served ensure after its descriptor is replaced', async t => {
+  const { options, request } = fixture(t);
+  const { executeRun } = await runner;
+  const file = path.join(options.dataDir, 'browser-bridge.json');
+  const a = { pid: process.pid, url: 'http://127.0.0.1:8401', token: 'a'.repeat(32) };
+  const b = { pid: process.pid, url: 'http://127.0.0.1:8402', token: 'b'.repeat(32) };
+  fs.writeFileSync(file, JSON.stringify(a));
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    calls.push([url, init.headers['x-agy-bridge-token'], JSON.parse(init.body)]);
+    if (url.endsWith('/ensure')) {
+      fs.writeFileSync(file, JSON.stringify(b));
+      return Response.json({ ok: true, browser_url: 'http://127.0.0.1:9222', session: { session_id: 'tab' } });
+    }
+    return Response.json({ ok: true });
+  });
+  fs.writeFileSync(options.env.CODEX_HOME, 'force preparation failure after ensure');
+  const result = await executeRun({ ...request({}), sandbox: 'workspace-write', browser: true,
+    browser_session_id: 'tab', browser_source_run_id: 'original' }, options);
+  assert.equal(result.status, 'error');
+  assert.deepEqual(calls, [
+    [a.url + '/api/browser/ensure', a.token, { run_id: result.run_id, session_id: 'tab', expected_run_id: 'original' }],
+    [a.url + '/api/browser/release', a.token, { run_id: result.run_id }],
+  ]);
+});
+
 test('Codex streams non-image MCP calls and native searches through start and completion', async () => {
   const { codexAdapter } = await import('../dist/backends/codex.js');
   const { createAdapterStreamState } = await import('../dist/backends/base.js');
@@ -423,7 +525,7 @@ test('DSH browser labels preserve tool names and merge images per session and ca
 
 test('DSH effort uses the accepted levels for each known model', async () => {
   const { clampDshEffort } = await import('../dist/core/model-efforts.js');
-  for (const [model, expected] of [['deepseek-v4.1-flash', 'max'], ['kimi-k3.1-pro', 'max'], ['minimax-m4', 'xhigh']]) {
+  for (const [model, expected] of [['deepseek-v4.1-flash', 'max'], ['kimi-k3.1-pro', 'max'], ['minimax-m4', 'xhigh'], ['glm-5.3-flash', 'xhigh'], ['step-5', 'xhigh']]) {
     assert.equal(clampDshEffort(model.toUpperCase(), ' XHIGH '), expected);
     for (const low of ['none', 'off', 'minimal']) assert.equal(clampDshEffort(model, low), 'low');
     assert.equal(clampDshEffort(model, 'ultra'), 'max');
@@ -705,6 +807,22 @@ test('dispatching a grouped role uses the active member under DSH priority and C
   assert.throws(dispatch, /Codex 暂不可用，职责 "hard-fix" 已暂停派发/);
 });
 
+test('unknown and disabled explicit responsibilities are refused by both run entry points', async t => {
+  const { options, root } = fixture(t, "console.log(JSON.stringify({ type: 'turn.completed' }));");
+  const { buildPresetConfig } = await import('../dist/core/responsibilities.js');
+  const { executeRun, startRunBackground } = await runner;
+  const config = buildPresetConfig('flagship');
+  config.rules.find(rule => rule.id === 'hard-fix').enabled = false;
+  fs.writeFileSync(path.join(options.dataDir, 'responsibilities.json'), JSON.stringify(config));
+  for (const run of [executeRun, startRunBackground]) {
+    for (const id of ['hard-fix', 'unknown-rule']) {
+      const result = await run({ cd: root, backend: 'codex', prompt: 'test', responsibility_id: id, browser: false }, options);
+      assert.equal(result.status, 'error');
+      assert.ok(result.error.includes(id), result.error);
+    }
+  }
+});
+
 test('responsibility rule danger-full-access sandbox applies when global sandbox is not read-only', async t => {
   const { options, request } = fixture(t);
   const { prepareRunSetup } = await runner;
@@ -765,6 +883,29 @@ test('empty output with a zero exit code requires a terminal protocol event', as
   const { executeRun } = await runner;
   assert.equal((await executeRun(request({}), options)).status, 'error');
   assert.equal((await executeRun(request({ completed: true }), options)).status, 'completed');
+});
+
+test('a child error settles the run even if close has not fired', async t => {
+  const { options, request } = fixture(t);
+  const { executeRun } = await runner;
+  const cp = require('node:child_process');
+  const { PassThrough } = require('node:stream');
+  const { syncBuiltinESMExports } = require('node:module');
+  const child = new cp.ChildProcess();
+  Object.assign(child, { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+  let closed = false;
+  const spawn = t.mock.method(cp, 'spawn', () => {
+    queueMicrotask(() => {
+      child.emit('error', new Error('fixture spawn error'));
+      setImmediate(() => { closed = true; child.emit('close', 1); });
+    });
+    return child;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { spawn.mock.restore(); syncBuiltinESMExports(); });
+  const result = await executeRun(request({}), options);
+  assert.equal(result.error, 'fixture spawn error');
+  assert.equal(closed, false);
 });
 
 test('an overlay cleanup failure leaves a single completed DSH result', async t => {

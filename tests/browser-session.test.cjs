@@ -14,17 +14,24 @@ const test = require('node:test');
 const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString('base64');
 const png = Buffer.from('89504e470d0a1a0a', 'hex');
 
-// The built-in WebSocket is client-only. Frame the small unfragmented server
-// messages here so the fixture exercises a real socket without a dependency.
-function wireFrame(opcode, payload) {
-  const header = Buffer.alloc(payload.length < 126 ? 2 : 4);
-  header[0] = 0x80 | opcode;
-  header[1] = header.length === 2 ? payload.length : 126;
+function importSidecar(name) {
+  // Native type stripping lets these tests run against the source after a core-only build.
+  return process.features.typescript
+    ? import(`../sidecars/agy-hub/src/${name}.ts`)
+    : import(`../sidecars/agy-hub/dist/${name}.js`);
+}
+
+// Encode server frames here so both WebSocket clients exercise the wire protocol.
+function wireFrame(opcode, payload, final = true) {
+  const header = Buffer.alloc(payload.length < 126 ? 2 : payload.length <= 0xffff ? 4 : 10);
+  header[0] = (final ? 0x80 : 0) | opcode;
+  header[1] = header.length === 2 ? payload.length : header.length === 4 ? 126 : 127;
   if (header.length === 4) header.writeUInt16BE(payload.length, 2);
+  if (header.length === 10) header.writeBigUInt64BE(BigInt(payload.length), 2);
   return Buffer.concat([header, payload]);
 }
 
-function readClientFrames(socket, receive) {
+function readClientFrames(socket, receive, { ignoreClose, onPong }) {
   let pending = Buffer.alloc(0);
   socket.on('data', chunk => {
     pending = Buffer.concat([pending, chunk]);
@@ -45,9 +52,10 @@ function readClientFrames(socket, receive) {
       for (let i = 0; i < size; ++i) payload[i] ^= mask[i % 4];
       pending = pending.subarray(offset + 4 + size);
       if (opcode === 8) {
-        if (!socket.writableEnded) socket.end(wireFrame(8, payload));
+        if (!ignoreClose && !socket.writableEnded) socket.end(wireFrame(8, payload));
         return;
       }
+      if (opcode === 10) { onPong?.(payload); continue; }
       assert.equal(opcode, 1);
       receive(JSON.parse(payload.toString()));
     }
@@ -63,7 +71,7 @@ async function connectFixture(t, server) {
     if (error.code !== 'EACCES' && error.code !== 'EPERM') throw error;
     t.diagnostic('Loopback TCP denied. Testing the HTTP upgrade and WebSocket frames over an in-memory duplex pair.');
     const connect = net.connect;
-    t.mock.method(net, 'connect', function(options, ...rest) {
+    function connectPair(options, ...rest) {
       if (options.host !== '127.0.0.1' || Number(options.port) !== port) return connect.call(this, options, ...rest);
       const [client, peer] = duplexPair();
       peer.once('finish', () => peer.destroy());
@@ -74,11 +82,13 @@ async function connectFixture(t, server) {
       }
       process.nextTick(() => { server.emit('connection', peer); client.emit('connect'); });
       return client;
-    });
+    }
+    t.mock.method(net, 'connect', connectPair);
+    t.mock.method(http.Agent.prototype, 'createConnection', connectPair);
   } finally { probe.destroy(); }
 }
 
-async function fixture(t) {
+async function fixture(t, options = {}) {
   const { BrowserSessionManager } = await import('../dist/core/browser-session.js');
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-browser-test-'));
   const server = http.createServer();
@@ -105,7 +115,10 @@ async function fixture(t) {
       commands.push(command);
       events.emit('command', command);
       function reply(result) { send({ id, sessionId, result }); }
-      if (overrides.has(method)) { overrides.get(method)(command, reply); return; }
+      if (overrides.has(method)) {
+        overrides.get(method)(command, reply, error => send({ id, sessionId, error }));
+        return;
+      }
       switch (method) {
         case 'Target.createTarget': {
           assert.equal(params.url, 'about:blank');
@@ -137,13 +150,14 @@ async function fixture(t) {
           break;
         default: reply({});
       }
-    });
+    }, options);
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   await connectFixture(t, server);
   const host = '127.0.0.1:' + server.address().port;
-  const manager = new BrowserSessionManager({ dataDir: root, cdpEndpoint: 'ws://' + host + '/devtools/browser/mock' });
+  const manager = new BrowserSessionManager({ dataDir: root, cdpEndpoint: 'ws://' + host + '/devtools/browser/mock',
+    lookup: async name => [{ address: name === 'localhost' ? '127.0.0.1' : '203.0.113.1', family: 4 }] });
   t.after(async () => {
     try { await manager.closeAll(); } finally {
       socket?.destroy();
@@ -153,12 +167,13 @@ async function fixture(t) {
   });
   async function waitCommand(method, match = () => true) {
     const matches = cmd => cmd.method === method && match(cmd);
-    const seen = commands.find(matches);
-    if (seen) return seen;
     const signal = AbortSignal.timeout(3000);
     while (true) {
-      const [command] = await once(events, 'command', { signal });
-      if (matches(command)) return command;
+      const seen = commands.find(matches);
+      if (seen) return seen;
+      await once(events, 'command', { signal }).catch(error => {
+        throw new Error('Waiting for ' + method + ', received ' + commands.slice(-12).map(c => c.method).join(', '), { cause: error });
+      });
     }
   }
   let nextFrame = 0;
@@ -217,6 +232,79 @@ test('credentials are stripped from headers and diagnostic messages', async () =
     + 'trace Bearer abc+123= and ' + jwt + '\nresponse 200');
   assert.doesNotMatch(text, /secret|abc\+123|eyJ|Bearer|Cookie|Authorization/i);
   assert.match(text, /response 200/);
+});
+
+test('guardrails work without URL.parse and check every DNS address before allowing navigation', async t => {
+  const { evaluateBrowserNavigation: check, evaluateBrowserNavigationWithDns: resolveUrl,
+    isPrivateIpAddress, isBlockedBrowserDownload } = await import('../dist/core/browser-guardrails.js');
+  const parse = Object.getOwnPropertyDescriptor(URL, 'parse');
+  delete URL.parse;
+  t.after(() => { if (parse) Object.defineProperty(URL, 'parse', parse); });
+  assert.equal(check('invalid').action, 'blocked_ssrf');
+  assert.ok(isBlockedBrowserDownload('https://example.test/file.exe'));
+  const url = 'http://public.example.test:8123/app';
+  for (const address of ['10.1.2.3', '169.254.1.2', '127.0.0.2', '::1', 'fe80::1', 'fd00::1', '::ffff:192.168.1.2']) {
+    assert.ok(isPrivateIpAddress(address), address);
+    const lookup = async (host, options) => {
+      assert.equal(host, 'public.example.test');
+      assert.equal(options.all, true);
+      return [{ address: '93.184.216.34', family: 4 }, { address, family: net.isIP(address) }];
+    };
+    assert.equal((await resolveUrl(url, { allowedOrigin: 'http://localhost:8123', lookup })).action, 'blocked_ssrf');
+  }
+  for (const code of ['ENOTFOUND', 'EAI_AGAIN']) {
+    const lookup = async () => { throw Object.assign(new Error(code), { code }); };
+    assert.equal((await resolveUrl(url, { lookup })).allowed, true);
+  }
+  const local = 'http://localhost:8123';
+  assert.equal((await resolveUrl(local, { allowedOrigin: local,
+    lookup: async () => [{ address: '::1', family: 6 }] })).allowed, true);
+});
+
+test('Node 20 WebSocket fallback exchanges fragmented CDP text, large frames, ping and close', async t => {
+  const native = Object.getOwnPropertyDescriptor(globalThis, 'WebSocket');
+  delete globalThis.WebSocket;
+  t.after(() => { if (native) Object.defineProperty(globalThis, 'WebSocket', native); });
+  const pongs = new EventEmitter();
+  const f = await fixture(t, { onPong: data => pongs.emit('pong', data.toString()) });
+  const tab = await f.manager.ensureTab({ runId: 'node20' });
+  const sessionId = f.targets.get(tab.target_id);
+  const data = 'A'.repeat(100_000);
+  const packet = Buffer.from(JSON.stringify({ method: 'Page.screencastFrame', sessionId,
+    params: { sessionId: 42, data, metadata: { deviceWidth: 800, deviceHeight: 600 } } }));
+  const pong = once(pongs, 'pong', { signal: AbortSignal.timeout(3000) });
+  const first = wireFrame(1, packet.subarray(0, 70_000), false);
+  f.peer().write(first.subarray(0, 5));
+  f.peer().write(Buffer.concat([first.subarray(5), wireFrame(9, Buffer.from('alive')), wireFrame(0, packet.subarray(70_000))]));
+  assert.deepEqual(await pong, ['alive']);
+  await f.waitCommand('Page.screencastFrameAck', c => c.params.sessionId === 42);
+  assert.equal(f.manager.getSession(tab.session_id).latest_frame.data_base64, data);
+  const closed = once(f.peer(), 'close', { signal: AbortSignal.timeout(3000) });
+  await f.manager.closeAll();
+  await closed;
+});
+
+test('paused handoff requires human interaction before an intercepted sign-in request can continue', async t => {
+  const f = await fixture(t);
+  const tab = await f.manager.ensureTab({ url: 'https://example.org/' });
+  const session = f.targets.get(tab.target_id);
+  async function request(id, action) {
+    f.publish('Fetch.requestPaused', { requestId: id, frameId: tab.target_id, resourceType: 'Document',
+      request: { url: 'https://accounts.google.com/' } }, session);
+    await f.waitCommand('Fetch.' + action, c => c.params.requestId === id);
+  }
+  await request('handoff', 'failRequest');
+  assert.equal(f.manager.getSession(tab.session_id).mode, 'paused_handoff');
+  await request('agent-retry', 'failRequest');
+  await f.manager.dispatchInput(tab.session_id, { type: 'keyDown', key: 'Tab' }, 'human');
+  await request('human', 'continueRequest');
+  assert.ok((await f.manager.resumeAgent(tab.session_id)).ok);
+  await request('new-handoff', 'failRequest');
+  await request('second-agent-retry', 'failRequest');
+  f.publish('Page.frameStartedLoading', { frameId: tab.target_id }, session);
+  f.publish('Page.frameNavigated', { frame: { id: tab.target_id, url: 'about:blank' } }, session);
+  await f.publishFrame(session);
+  assert.equal(f.manager.getSession(tab.session_id).loading, false);
 });
 
 test('concurrent runs isolate frames, cursor and input, and only explicit capture writes an image', async t => {
@@ -553,6 +641,164 @@ function mockChrome(t, endpointForLaunch) {
   return spawn;
 }
 
+for (const stalled of ['inherited stderr', 'missing child close', 'unfinished WebSocket handshake']) {
+  test('shutdown has a deadline for ' + stalled, async t => {
+    const f = await fixture(t, { ignoreClose: true });
+    const { BrowserSessionManager } = await import('../dist/core/browser-session.js');
+    let child;
+    const signals = [];
+    const external = stalled === 'unfinished WebSocket handshake';
+    if (!external) mockChrome(t, (_cmd, _args, _opts, launched) => { child = launched; return f.host; });
+    const manager = external ? f.manager : new BrowserSessionManager({ dataDir: f.root });
+    await manager.ensureTab({ runId: 'shutdown' });
+    if (child) {
+      child.kill = (signal = 'SIGTERM') => {
+        signals.push(signal);
+        if (stalled === 'inherited stderr' && !child.signalCode) {
+          child.signalCode = signal;
+          child.stderr.once('close', () => child.emit('close'));
+          child.emit('exit', null, signal);
+        }
+        return true;
+      };
+    }
+    let deadline;
+    try {
+      await Promise.race([manager.closeAll(), new Promise((_, reject) => {
+        deadline = setTimeout(() => reject(new Error('Browser shutdown did not finish')), 4000);
+      })]);
+      if (child) assert.equal(child.stderr.destroyed, true);
+      if (stalled === 'missing child close') assert.ok(signals.includes('SIGKILL'));
+    } finally {
+      clearTimeout(deadline);
+      f.peer()?.destroy();
+      child?.stderr.destroy();
+      child?.emit('close');
+      await manager.closeAll();
+    }
+  });
+}
+
+test('concurrent followups allow only the first to claim the preserved tab, profile and subscribers', async t => {
+  const f = await fixture(t);
+  const { BrowserSessionManager } = await import('../dist/core/browser-session.js');
+  const { followup } = await importSidecar('actions');
+  const { handleBrowserRoute } = await importSidecar('browser-routes');
+  const spawn = mockChrome(t, () => f.host);
+  f.overrides.set('Target.setAutoAttach', (_cmd, _reply, fail) => fail({ code: -32601, message: 'Method unavailable' }));
+  const manager = new BrowserSessionManager({ dataDir: f.root });
+  try {
+    const tab = await manager.ensureTab({ runId: 'old', url: 'https://example.org/app' });
+    await manager.takeOver(tab.session_id);
+    await manager.closeRunSessions('old', { preserveHumanTakeover: true });
+    const events = [];
+    manager.subscribe(tab.session_id, ev => events.push(ev));
+    const run = { run_id: 'old', cd: f.root, session_id: 'thread', backend: 'codex' };
+    const claims = new Map();
+    const claim = () => followup(f.root, f.root, run, { action: 'resume', browser: true, browser_session_id: tab.session_id },
+      async request => {
+        assert.equal(request.browser_session_id, tab.session_id);
+        const req = new http.IncomingMessage(new PassThrough());
+        req.method = 'POST';
+        req.headers['x-agy-bridge-token'] = 'worker';
+        req.push(JSON.stringify({ run_id: request.run_id, session_id: request.browser_session_id,
+          expected_run_id: request.browser_source_run_id }));
+        req.push(null);
+        const response = await handleBrowserRoute(req, null, new URL('http://localhost/api/browser/ensure'),
+          { controller: manager, bridgeToken: 'worker' });
+        claims.set(request.run_id, response.status);
+      });
+    const [next, competing] = await Promise.all([claim(), claim()]);
+    assert.equal(claims.get(next.run_id), 200);
+    assert.equal(claims.get(competing.run_id), 409);
+    assert.equal(manager.getSession(tab.session_id).run_id, next.run_id);
+    await manager.closeRunSessions('old');
+    const resumed = await manager.ensureTab({ runId: next.run_id });
+    assert.deepEqual([resumed.session_id, resumed.target_id, resumed.url], [tab.session_id, tab.target_id, tab.url]);
+    assert.equal(await manager.getBrowserUrl(next.run_id), 'http://' + f.host);
+    assert.equal(spawn.mock.callCount(), 1);
+    await f.publishFrame(f.targets.get(tab.target_id));
+    assert.equal(events.at(-1).type, 'frame');
+    await manager.closeRunSessions(next.run_id);
+    assert.equal(events.at(-1).type, 'closed');
+    assert.equal(f.targets.size, 0);
+  } finally { await manager.closeAll(); }
+});
+
+test('isolated browser guards an auto-attached page without an opener before resuming it', async t => {
+  const f = await fixture(t);
+  const { BrowserSessionManager } = await import('../dist/core/browser-session.js');
+  mockChrome(t, () => f.host);
+  const lookup = async host => [{ address: host === 'internal.test' ? '192.168.1.3' : '93.184.216.34', family: 4 }];
+  const manager = new BrowserSessionManager({ dataDir: f.root, lookup });
+  try {
+    const tab = await manager.ensureTab({ runId: 'only', url: 'https://example.org/first' });
+    assert.deepEqual(f.commands.find(c => c.method === 'Target.setAutoAttach')?.params,
+      { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
+    const targetInfo = { targetId: 'new', type: 'page', url: 'about:blank' };
+    const session = 'auto-new';
+    f.targets.set(targetInfo.targetId, session);
+    let enable;
+    f.overrides.set('Fetch.enable', (_cmd, reply) => { enable = reply; });
+    f.publish('Target.attachedToTarget', { targetInfo, sessionId: session, waitingForDebugger: true });
+    f.publish('Target.targetCreated', { targetInfo });
+    await f.waitCommand('Fetch.enable', c => c.sessionId === session);
+    assert.ok(!f.commands.some(c => c.method === 'Runtime.runIfWaitingForDebugger' && c.sessionId === session));
+    enable({});
+    await f.waitCommand('Runtime.runIfWaitingForDebugger', c => c.sessionId === session);
+    for (const [id, url, action, redirect] of [
+      ['first', 'https://internal.test', 'failRequest'], ['public', 'https://public.test', 'continueRequest'],
+      ['redirect', 'https://internal.test', 'failRequest', 'public'],
+    ]) {
+      f.publish('Fetch.requestPaused', { requestId: id, frameId: 'new', resourceType: 'Document',
+        request: { url }, redirectedRequestId: redirect }, session);
+      await f.waitCommand('Fetch.' + action, c => c.sessionId === session && c.params.requestId === id);
+    }
+    await f.waitCommand('Page.startScreencast', c => c.sessionId === session);
+    await f.publishFrame(session);
+    assert.equal(manager.getSession(tab.session_id).target_id, 'new');
+    assert.equal(f.commands.filter(c => c.method === 'Fetch.enable' && c.sessionId === session).length, 1);
+    f.overrides.set('Fetch.enable', (_cmd, _reply, fail) => fail({ code: -32000, message: 'Interception unavailable' }));
+    f.targets.set('failed', 'auto-failed');
+    f.publish('Target.attachedToTarget', { targetInfo: { ...targetInfo, targetId: 'failed' },
+      sessionId: 'auto-failed', waitingForDebugger: true });
+    await f.waitCommand('Target.closeTarget', c => c.params.targetId === 'failed');
+    assert.ok(!f.commands.some(c => c.method === 'Runtime.runIfWaitingForDebugger' && c.sessionId === 'auto-failed'));
+  } finally { await manager.closeAll(); }
+});
+
+test('racing explicit and automatic CDP attachments leave one guarded session on the page', async t => {
+  const f = await fixture(t);
+  const { BrowserSessionManager } = await import('../dist/core/browser-session.js');
+  mockChrome(t, () => f.host);
+  const manager = new BrowserSessionManager({ dataDir: f.root });
+  try {
+    const tab = await manager.ensureTab({ runId: 'owned', url: 'https://example.org' });
+    const info = { targetId: 'racing', url: 'about:blank', type: 'page' };
+    f.targets.set(info.targetId, 'automatic');
+    let explicitReply;
+    f.overrides.set('Target.attachToTarget', (_cmd, reply) => { explicitReply = reply; });
+    const detached = new Set();
+    f.overrides.set('Target.detachFromTarget', ({ params }, reply, fail) => {
+      if (detached.has(params.sessionId)) return fail({ code: -32001, message: 'Session already detached' });
+      detached.add(params.sessionId);
+      f.publish('Target.detachedFromTarget', { sessionId: params.sessionId });
+      reply({});
+    });
+    f.publish('Target.targetCreated', { targetInfo: info });
+    await f.waitCommand('Target.attachToTarget', c => c.params.targetId === info.targetId);
+    for (const [sessionId, waitingForDebugger] of [['automatic', true], ['explicit', false]]) {
+      f.publish('Target.attachedToTarget', { targetInfo: info, sessionId, waitingForDebugger });
+    }
+    explicitReply({ sessionId: 'explicit' });
+    await f.waitCommand('Page.startScreencast', c => c.sessionId === 'automatic');
+    await f.publishFrame('automatic');
+    assert.equal(manager.getSession(tab.session_id).target_id, info.targetId);
+    assert.deepEqual([...detached], ['explicit']);
+    assert.equal(f.commands.filter(c => c.method === 'Fetch.enable' && c.sessionId === 'explicit').length, 0);
+  } finally { await manager.closeAll(); }
+});
+
 test('owned Chrome launches once, reads its debug endpoint from stderr and exits on shutdown', async t => {
   const f = await fixture(t);
   const { BrowserSessionManager } = await import('../dist/core/browser-session.js');
@@ -676,4 +922,238 @@ test('owned Chrome removes startup blank pages and follows a navigated target on
     assert.equal(observed.at(-1).data.data_base64, jpeg);
     assert.equal(f.commands.filter(c => c.method === 'Target.attachToTarget' && c.params.targetId === targetId).length, 1);
   } finally { await manager.closeAll(); }
+});
+
+test('navigating off about:blank clears any stale blank screencast frame until the real page renders', async t => {
+  const f = await fixture(t);
+  try {
+    const tab = await f.manager.ensureTab({ runId: 'nav-clear' });
+    const cdp = f.targets.get(tab.target_id);
+    await f.publishFrame(cdp, 1280, 800);
+    assert.ok(f.manager.getSession(tab.session_id).latest_frame);
+    const navigated = new Promise(resolve => {
+      const off = f.manager.subscribe(tab.session_id, ev => {
+        if (ev.type === 'state' && ev.data.url === 'https://example.org/app') {
+          off();
+          resolve(ev.data);
+        }
+      });
+    });
+    f.publish('Page.frameNavigated', { frame: { id: tab.target_id, url: 'https://example.org/app' } }, cdp);
+    const navState = await navigated;
+    assert.equal(navState.latest_frame, undefined);
+    assert.equal(f.manager.getSession(tab.session_id).latest_frame, undefined);
+    await f.publishFrame(cdp, 1280, 800);
+    assert.equal(f.manager.getSession(tab.session_id).latest_frame.data_base64, jpeg);
+  } finally { await f.manager.closeAll(); }
+});
+
+test('frame and cursor timestamps advance independently on a frozen clock', async t => {
+  const f = await fixture(t);
+  const { session_id: id, target_id } = await f.manager.ensureTab({});
+  const now = Date.UTC(2026, 0, 1);
+  t.mock.timers.enable({ apis: ['Date'], now });
+  for (const offset of [0, 1]) {
+    await f.publishFrame(f.targets.get(target_id));
+    assert.ok(f.manager.updateCursor(id, { action: 'scroll', x: 1, y: 2, label: '' }).ok);
+    const { latest_frame, cursor } = f.manager.getSession(id);
+    const expected = new Date(now + offset).toISOString();
+    assert.equal(latest_frame.ts, expected);
+    assert.equal(cursor.ts, expected);
+  }
+});
+
+test('main-frame commit clears the previous page after navigate already replied', async t => {
+  const f = await fixture(t);
+  const m = f.manager;
+  const { session_id: id, target_id } = await m.ensureTab({ url: 'https://example.org/first' });
+  const cdp = f.targets.get(target_id);
+  await f.publishFrame(cdp);
+  assert.ok(m.updateCursor(id, { action: 'click', x: 2, y: 3, label: 'First page' }).ok);
+  await m.takeOver(id);
+  f.overrides.set('Page.navigate', (_, reply) => reply({ frameId: target_id }));
+  const url = 'https://example.org/second';
+  assert.equal((await m.navigate(id, { action: 'goto', url }, 'human')).session.url, url);
+
+  const states = [];
+  m.subscribe(id, event => { if (event.type === 'state') states.push(event.data); });
+  f.publish('Page.frameNavigated', { frame: { id: target_id, url } }, cdp);
+  await m.dispatchInput(id, { type: 'mouseMove' }, 'human');
+  assert.equal(states.at(-1).url, url);
+  assert.equal(states.at(-1).latest_frame, undefined);
+  assert.equal(Object.hasOwn(states.at(-1), 'cursor'), false);
+  assert.equal((await m.resumeAgent(id)).session.cursor, undefined);
+});
+
+function openPage(f, targetId, url, openerId) {
+  const cdp = 'cdp-' + targetId;
+  f.targets.set(targetId, cdp);
+  f.publish('Target.targetCreated', { targetInfo: { targetId, type: 'page', url, openerId } });
+  return cdp;
+}
+
+test('detaching the blank owner during screencast setup preserves its published stream', async t => {
+  const f = await fixture(t);
+  const { session_id: id, target_id } = await f.manager.ensureTab({ runId: 'worker' });
+  t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 0, 1) });
+  await f.publishFrame(f.targets.get(target_id));
+  const previousTs = f.manager.getSession(id).latest_frame.ts;
+  const events = [];
+  let swapped;
+  const swappedPromise = new Promise(resolve => { swapped = resolve; });
+  f.manager.subscribe(id, event => {
+    events.push(event);
+    if (event.type === 'state' && event.data.target_id === 'replacement') swapped();
+  });
+  let start;
+  f.overrides.set('Page.startScreencast', (_, reply) => { start = reply; });
+  const replacement = openPage(f, 'replacement', 'https://example.org');
+  await f.waitCommand('Page.startScreencast', c => c.sessionId === replacement);
+  try {
+    f.publish('Target.detachedFromTarget', { sessionId: f.targets.get(target_id) });
+    f.targets.delete(target_id);
+    await f.publishFrame(replacement, 640, 480);
+    assert.deepEqual(events, []);
+    assert.equal(f.manager.getSession(id).target_id, target_id);
+    assert.deepEqual(f.manager.listSessions().map(s => s.target_id), [target_id]);
+  } finally { start({}); }
+  await swappedPromise;
+  await f.publishFrame(replacement, 800, 600);
+  assert.deepEqual(f.manager.listSessions().map(s => [s.session_id, s.target_id]), [[id, 'replacement']]);
+  assert.equal(events[0].type, 'state');
+  assert.equal(events[0].data.target_id, 'replacement');
+  assert.ok(events[0].data.latest_frame.ts > previousTs);
+  assert.deepEqual(events.filter(e => e.type === 'frame').map(e => e.data.width), [640, 800]);
+  assert.equal(events.some(e => e.type === 'closed'), false);
+});
+
+test('a detached owner closes its published stream once its replacement fails', async t => {
+  const f = await fixture(t);
+  const { session_id: id, target_id } = await f.manager.ensureTab({ runId: 'worker' });
+  const events = new EventEmitter();
+  f.manager.subscribe(id, event => events.emit(event.type));
+  const closed = once(events, 'closed', { signal: AbortSignal.timeout(3000) });
+  let attach;
+  f.overrides.set('Target.attachToTarget', (_, reply) => { attach = reply; });
+  const blocked = openPage(f, 'blocked', 'https://checkout.stripe.com');
+  await f.waitCommand('Target.attachToTarget', c => c.params.targetId === 'blocked');
+  f.publish('Target.detachedFromTarget', { sessionId: f.targets.get(target_id) });
+  f.targets.delete(target_id);
+  attach({ sessionId: blocked });
+  await closed;
+  assert.deepEqual(f.manager.listSessions(), []);
+  assert.equal(f.targets.size, 0);
+});
+
+test('a popup inherits its non-blank opener stream even with a blank tab in another run', async t => {
+  const f = await fixture(t);
+  const opener = await f.manager.ensureTab({ runId: 'opener', url: 'https://example.org' });
+  const other = await f.manager.ensureTab({ runId: 'other' });
+  const events = [];
+  f.manager.subscribe(opener.session_id, event => events.push(event));
+  const popup = openPage(f, 'popup', 'https://example.org/popup', opener.target_id);
+  await f.waitCommand('Page.startScreencast', c => c.sessionId === popup);
+  await f.publishFrame(popup);
+  const current = f.manager.getSession(opener.session_id);
+  assert.deepEqual([current.target_id, current.run_id], ['popup', 'opener']);
+  assert.equal(events[0].data.target_id, 'popup');
+  assert.equal(events.at(-1).data.data_base64, jpeg);
+  assert.deepEqual(f.manager.getSession(other.session_id), other);
+});
+
+test('a paused handoff permits human sign-in and resumes the agent after leaving sign-in', async t => {
+  const f = await fixture(t);
+  const { session_id: id, target_id } = await f.manager.ensureTab({ url: 'https://example.org' });
+  const signIn = 'https://accounts.google.com/';
+  const go = (url, actor) => f.manager.navigate(id, { action: 'goto', url }, actor);
+  assert.equal((await go(signIn, 'agent')).session.mode, 'paused_handoff');
+  const input = { type: 'keyDown', key: 'Tab' };
+  assert.equal((await f.manager.dispatchInput(id, input, 'agent')).ok, false);
+  assert.equal((await go(signIn, 'agent')).ok, false);
+  assert.ok((await f.manager.dispatchInput(id, input, 'human')).ok);
+  assert.ok((await go(signIn, 'human')).ok);
+  assert.equal((await f.manager.resumeAgent(id)).ok, false);
+  assert.equal((await go('https://checkout.stripe.com', 'human')).decision.action, 'payment_blocked');
+  assert.equal((await go('http://localhost:9000', 'human')).decision.action, 'blocked_ssrf');
+  const cdp = f.targets.get(target_id);
+  f.publish('Fetch.requestPaused', { requestId: 'download', frameId: target_id, resourceType: 'Document',
+    request: { url: signIn }, responseHeaders: [{ name: 'Content-Disposition', value: 'attachment; filename=run.exe' }] }, cdp);
+  await f.waitCommand('Fetch.failRequest', c => c.params.requestId === 'download');
+  const url = 'https://example.org/done';
+  f.overrides.set('Page.navigate', (_, reply) => reply({ frameId: target_id }));
+  assert.ok((await go(url, 'human')).ok);
+  assert.equal((await f.manager.resumeAgent(id)).ok, false);
+  f.publish('Page.frameNavigated', { frame: { id: target_id, url } }, cdp);
+  await f.publishFrame(cdp);
+  assert.equal((await f.manager.resumeAgent(id)).session.mode, 'agent');
+  assert.ok((await f.manager.dispatchInput(id, input, 'agent')).ok);
+});
+
+test('human input and navigation during paused handoff wait for the owning run to stop', async t => {
+  const f = await fixture(t);
+  const { handleBrowserRoute } = await importSidecar('browser-routes');
+  const { session_id: id } = await f.manager.ensureTab({ runId: 'worker' });
+  for (const [route, action, payload] of [
+    ['input', 'dispatchInput', { input: { type: 'keyDown', key: 'Tab' } }],
+    ['navigate', 'navigate', { action: 'reload' }],
+  ]) {
+    await f.manager.pauseForHandoff(id, 'Sign in');
+    const dispatch = t.mock.method(f.manager, action);
+    let finishStop;
+    const stopping = new Promise(resolve => { finishStop = resolve; });
+    const stops = [];
+    const context = {
+      controller: f.manager, bridgeToken: 'worker',
+      async onTakeoverStop(runId) {
+        stops.push([runId, f.manager.getSession(id).mode]);
+        await stopping;
+      },
+    };
+    const interact = () => handleBrowserRoute({ method: 'POST', body: { session_id: id, ...payload } }, null,
+      new URL('http://localhost/api/browser/' + route), { ...context });
+    const requests = [interact(), interact()];
+    await new Promise(resolve => setImmediate(resolve));
+    const dispatchedWhileStopping = dispatch.mock.callCount();
+    finishStop();
+    const responses = await Promise.all(requests);
+    assert.deepEqual(stops, [['worker', 'human_takeover']], route);
+    assert.equal(dispatchedWhileStopping, 0, route);
+    assert.deepEqual(responses.map(response => response.status), [200, 200]);
+    assert.equal(dispatch.mock.callCount(), 2);
+  }
+});
+
+test('worker release closes agent tabs while the owned human tab keeps streaming and accepting input', async t => {
+  const f = await fixture(t);
+  const { BrowserSessionManager } = await import('../dist/core/browser-session.js');
+  const { handleBrowserRoute } = await importSidecar('browser-routes');
+  mockChrome(t, () => f.host);
+  const manager = new BrowserSessionManager({ dataDir: f.root });
+  try {
+    const { session_id: id, target_id, run_id } = await manager.ensureTab({ runId: 'worker' });
+    const cdp = openPage(f, 'visible', 'https://example.org', target_id);
+    await f.waitCommand('Page.startScreencast', c => c.sessionId === cdp);
+    await f.publishFrame(cdp);
+    const events = [];
+    manager.subscribe(id, event => events.push(event));
+    for (const mode of ['human_takeover', 'paused_handoff']) {
+      if (mode === 'human_takeover') await manager.takeOver(id);
+      else await manager.pauseForHandoff(id, 'Sign in');
+      const req = new http.IncomingMessage(new PassThrough());
+      req.method = 'POST';
+      req.headers['x-agy-bridge-token'] = 'worker';
+      req.push(JSON.stringify({ run_id }));
+      req.push(null);
+      const response = await handleBrowserRoute(req, null, new URL('http://localhost/api/browser/release'),
+        { controller: manager, bridgeToken: 'worker' });
+      assert.equal(response.status, 200);
+      assert.deepEqual([...f.targets.keys()], ['visible']);
+      assert.equal(manager.getSession(id).mode, mode);
+      await f.publishFrame(cdp);
+      assert.equal(events.at(-1).type, 'frame');
+      assert.ok((await manager.dispatchInput(id, { type: 'keyDown', key: 'Tab' }, 'human')).ok);
+    }
+    assert.equal(events.some(e => e.type === 'closed'), false);
+  } finally { await manager.closeAll(); }
+  assert.equal(f.targets.size, 0);
 });

@@ -14,6 +14,64 @@ function tempDir(t) {
   return dir;
 }
 
+test('Chrome MCP selects either a browser endpoint or a local executable without SystemRoot', async t => {
+  const { resolveChromeMcpLaunchSpec } = await import('../dist/backends/chrome-mcp.js');
+  const dataDir = tempDir(t);
+  const entry = path.join(dataDir, 'runtimes/chrome-mcp/node_modules/chrome-devtools-mcp/build/src/index.js');
+  fs.mkdirSync(path.dirname(entry), { recursive: true });
+  fs.writeFileSync(entry, '');
+  const systemRoot = process.env.SystemRoot;
+  delete process.env.SystemRoot;
+  t.after(() => { if (systemRoot !== undefined) process.env.SystemRoot = systemRoot; });
+  const options = { dataDir, isolatedHomeDir: dataDir, env: {}, browserPath: 'fixture-chrome' };
+  const local = resolveChromeMcpLaunchSpec(options);
+  assert.deepEqual(local.args.slice(-2), ['--executablePath', options.browserPath]);
+  if (process.platform === 'win32') {
+    assert.ok(local.env.PATH.split(path.delimiter).includes(path.join(process.env.WINDIR || 'C:\\Windows', 'System32')));
+  }
+  const browserUrl = 'http://127.0.0.1:9222';
+  const remote = resolveChromeMcpLaunchSpec({ ...options, browserUrl });
+  assert.equal(remote.args[remote.args.indexOf('--browserUrl') + 1], browserUrl);
+  assert.ok(!remote.args.includes('--executablePath') && !remote.args.includes(options.browserPath));
+});
+
+test('Codex snapshots gateway URLs and header credentials across overlapping preparations and resume', async t => {
+  const { codexAdapter } = await import('../dist/backends/codex.js');
+  const dataDir = tempDir(t);
+  const gateway = { id: 'shared', protocol: 'openai-responses', base_url: 'https://one.invalid/v1',
+    extra_headers: { 'X-Tenant': 'first-tenant', 'X-First': 'first-only' } };
+  const input = { gateway, dataDir, baseEnv: {}, prompt: 'continue', cd: dataDir, image: [], sandbox: 'read-only' };
+  const first = codexAdapter.prepareIsolation({ ...input, secret: 'first-key' });
+  const sessions = path.join(first.env.CODEX_HOME, 'sessions');
+  fs.mkdirSync(sessions, { recursive: true });
+  fs.writeFileSync(path.join(sessions, 'saved.jsonl'), 'saved thread');
+  gateway.base_url = 'https://two.invalid/v1';
+  gateway.extra_headers = { 'X-Second': 'second-only' };
+  const second = codexAdapter.prepareIsolation({ ...input, secret: 'second-key' });
+  assert.equal(second.env.CODEX_HOME, first.env.CODEX_HOME);
+  assert.equal(fs.readFileSync(path.join(sessions, 'saved.jsonl'), 'utf8'), 'saved thread');
+  for (const [prepared, host, headers] of [[first, 'one', { 'X-Tenant': 'first-tenant', 'X-First': 'first-only' }],
+    [second, 'two', { 'X-Second': 'second-only' }]]) {
+    const { args } = codexAdapter.buildCommand({ ...input, sessionId: 'saved' }, prepared);
+    const overrides = args.filter((_, i) => args[i - 1] === '-c');
+    const config = fs.readFileSync(path.join(prepared.env.CODEX_HOME, 'config.toml'), 'utf8');
+    assert.match(config, /^\[shell_environment_policy\]\r?\nexclude = \["AGY_HUB_API_KEY",\s*"AGY_HUB_GW_HDR_\*"\]$/m);
+    assert.ok(overrides.includes('shell_environment_policy.exclude=["AGY_HUB_API_KEY","AGY_HUB_GW_HDR_*"]'));
+    assert.ok(overrides.includes('model_providers.agy_gateway.base_url="https://' + host + '.invalid/v1"'));
+    const table = overrides.find(s => s.startsWith('model_providers.agy_gateway.env_http_headers='));
+    const pairs = [...table.matchAll(/"([^"]+)"\s*=\s*"(\w+)"/g)];
+    assert.deepEqual(Object.fromEntries(pairs.map(([, header, variable]) => [header, prepared.env[variable]])), headers);
+    const key = prepared === first ? 'first-key' : 'second-key';
+    assert.equal(prepared.env.AGY_HUB_API_KEY, key);
+    for (const value of [key, ...Object.values(headers)]) {
+      assert.ok(prepared.secrets.includes(value));
+      assert.ok(!args.join(' ').includes(value));
+      assert.ok(!config.includes(value));
+    }
+    assert.deepEqual(args.slice(-3), ['resume', 'saved', '-']);
+  }
+});
+
 test('Codex feature notices remain warnings in live output and older saved transcripts', async t => {
   const { codexAdapter } = await import('../dist/backends/codex.js');
   const { createAdapterStreamState } = await import('../dist/backends/base.js');
@@ -192,9 +250,10 @@ test('CLI worker validates and forwards native browser and approval settings fro
   fs.writeFileSync(path.join(dir, 'gateways.json'), JSON.stringify({ gateways: [{
     id: 'local', protocol: 'openai-completions', base_url: 'http://localhost', auth_type: 'env', secret_ref: 'TEST_KEY',
   }] }));
-  function worker(fields) {
-    return spawnSync(process.execPath, [path.join(__dirname, '../dist/cli.mjs'), 'worker'], {
-      env: { ...process.env, AGY_HUB_DATA_DIR: dir, AGY_HUB_PLUGIN_ROOT: dir, TEST_KEY: 'test-worker-key', AGY_HUB_DISABLE_AUTO_PULL: '1', AGY_HUB_DSH_BIN: '', DSH_BIN: '' },
+  function worker(fields, nodeArgs = []) {
+    return spawnSync(process.execPath, [...nodeArgs, path.join(__dirname, '../dist/cli.mjs'), 'worker'], {
+      env: { ...process.env, AGY_HUB_DATA_DIR: dir, AGY_HUB_PLUGIN_ROOT: dir, AGY_HUB_BROWSER_URL: '',
+        TEST_KEY: 'test-worker-key', AGY_HUB_DISABLE_AUTO_PULL: '1', AGY_HUB_DSH_BIN: '', DSH_BIN: '' },
       input: JSON.stringify({ run_id: 'worker-test', cd, prompt: 'inspect', backend: 'dsh', gateway_id: 'local', ...fields }),
       encoding: 'utf8', timeout: 10000, windowsHide: true,
     });
@@ -209,6 +268,23 @@ test('CLI worker validates and forwards native browser and approval settings fro
   fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ dsh_approval_policy: 'ask' }));
   const defaults = worker({ run_id: 'worker-defaults' });
   assert.equal(defaults.status, 0, defaults.stderr);
+
+  fs.writeFileSync(path.join(dir, 'browser-bridge.json'), JSON.stringify({
+    pid: process.pid, url: 'http://127.0.0.1:8401', token: 'a'.repeat(32),
+  }));
+  const conflict = `
+    globalThis.fetch = async (_url, init) => {
+      process.stdout.write(init.body);
+      return new Response(null, { status: 409 });
+    };
+  `;
+  const followup = worker({ run_id: 'followup', browser: true, sandbox: 'workspace-write',
+    browser_session_id: 'tab', browser_source_run_id: 'original' }, ['--import', 'data:text/javascript,' + encodeURIComponent(conflict)]);
+  assert.deepEqual(JSON.parse(followup.stdout), { run_id: 'followup', session_id: 'tab', expected_run_id: 'original' });
+  assert.equal(followup.status, 1);
+  const last = JSON.parse(fs.readFileSync(path.join(dir, 'history.jsonl'), 'utf8').trimEnd().split('\n').at(-1));
+  assert.equal(last.run_id, 'followup');
+  assert.match(last.error, /no longer belongs to the expected run/);
 });
 
 test('CLI wait distinguishes an expired wait from task completion', t => {

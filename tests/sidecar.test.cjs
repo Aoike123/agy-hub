@@ -1,9 +1,19 @@
 const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
-const { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } = require('node:fs');
+const { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { dirname, join } = require('node:path');
 const test = require('node:test');
+const { once } = require('node:events');
+const { syncBuiltinESMExports } = require('node:module');
+const { setImmediate: nextTurn, setTimeout: delay } = require('node:timers/promises');
+
+function replaceBuiltin(t, mod, name, replacement) {
+  const original = mod[name];
+  mod[name] = replacement;
+  syncBuiltinESMExports();
+  t.after(() => { mod[name] = original; syncBuiltinESMExports(); });
+}
 
 function tempDir(t) {
   const dir = mkdtempSync(join(tmpdir(), 'agy-sidecar-'));
@@ -147,16 +157,17 @@ test('SDK-only conversations resolve nested ancestors and retain their root titl
   }
 });
 
-async function scopeSidecar(t, explicitHome = false, launcher, { browserController, server } = {}) {
-  const dir = tempDir(t);
+async function scopeSidecar(t, explicitHome = false, launcher, { browserController, server, conversationId, rootDir, dataDir } = {}) {
+  const dir = dataDir ?? tempDir(t);
   setEnv(t, {
     AGY_HUB_NO_SERVER: '1', AGY_HUB_DISABLE_UPSTREAM_CHECK: '1', AGY_HUB_NO_LIVE_QUOTA: '1',
-    AGY_HUB_PLUGIN_ROOT: dir, AGY_HUB_DATA_DIR: dir, CODEX_HOME: explicitHome ? join(dir, 'external') : '',
+    AGY_HUB_PLUGIN_ROOT: rootDir ?? dir, AGY_HUB_DATA_DIR: dir, CODEX_HOME: explicitHome ? join(dir, 'external') : '',
     AGY_HUB_CODEX_BIN: '', CODEX_BIN: '',
   });
   const { startSidecarApp } = await import('../sidecars/agy-hub/dist/main.js?fixture=' + encodeURIComponent(dir));
   const routes = new Map();
   class SidecarApp {
+    config = { conversationId };
     api(path, handler, method) { routes.set(method + ' ' + path, handler); }
     page() {}
     async run() { t.after(() => this.close()); return server; }
@@ -195,6 +206,71 @@ test('browser routes report unavailable without a controller', async t => {
   }
 });
 
+test('bridge rejects oversized declared and chunked bodies before EOF or controller calls', async t => {
+  const { IncomingMessage, ServerResponse } = require('node:http');
+  const { PassThrough } = require('node:stream');
+  const { handleBrowserRoute } = await import('../sidecars/agy-hub/dist/browser-routes.js');
+  const controller = { getBrowserUrl: t.mock.fn(), ensureTab: t.mock.fn(), closeRunSessions: t.mock.fn() };
+  for (const route of ['ensure', 'release']) {
+    for (const declared of [true, false]) {
+      const socket = new PassThrough();
+      const wire = [];
+      socket.on('data', bytes => wire.push(bytes));
+      const req = new IncomingMessage(socket);
+      req.method = 'POST';
+      req.headers = { 'x-agy-bridge-token': 'token', ...(declared ? { 'content-length': '65537' } : { 'transfer-encoding': 'chunked' }) };
+      const res = new ServerResponse(req);
+      res.assignSocket(socket);
+      let response;
+      const handled = handleBrowserRoute(req, res, new URL('http://localhost/api/browser/' + route),
+        { bridgeToken: 'token', controller }).then(result => { response = result; });
+      if (!declared) {
+        req.push(Buffer.alloc(64 * 1024, 32));
+        await nextTurn();
+        assert.equal(response, undefined);
+        req.push(Buffer.from(' '));
+      }
+      await nextTurn();
+      req.push(null);
+      assert.equal(response?.status, 413, route + (declared ? ' Content-Length' : ' chunked'));
+      assert.match(Buffer.concat(wire).toString(), /^HTTP\/1\.1 413 .*\r\n[\s\S]*"payload_too_large"/);
+      await handled;
+      assert.equal(JSON.parse(response.body).error, 'payload_too_large');
+    }
+  }
+  for (const method of Object.values(controller)) assert.equal(method.mock.callCount(), 0);
+});
+
+test('bridge ensure transfers the requested session before opening a replacement', async t => {
+  const { IncomingMessage } = require('node:http');
+  const { PassThrough } = require('node:stream');
+  const { handleBrowserRoute } = await import('../sidecars/agy-hub/dist/browser-routes.js');
+  const browserUrl = 'http://127.0.0.1:9222';
+  const existing = { session_id: 'tab', run_id: 'next' };
+  const replacement = { session_id: 'new', run_id: 'next' };
+  const calls = [];
+  const controller = {
+    async transferSessionOwnership(id, run) {
+      calls.push([id, run]);
+      if (id === 'tab') return existing;
+      throw new Error('session closed');
+    },
+    async getBrowserUrl(run) { calls.push(run); return browserUrl; },
+    ensureTab: t.mock.fn(async () => replacement),
+  };
+  for (const [id, expected] of [[' tab ', existing], ['gone', replacement]]) {
+    const req = new IncomingMessage(new PassThrough());
+    req.method = 'POST';
+    req.headers = { 'x-agy-bridge-token': 'token' };
+    req.push(JSON.stringify({ run_id: 'next', session_id: id }));
+    req.push(null);
+    const response = await handleBrowserRoute(req, null, new URL('http://localhost/api/browser/ensure'), { bridgeToken: 'token', controller });
+    assert.deepEqual(JSON.parse(response.body), { ok: true, browser_url: browserUrl, session: expected });
+  }
+  assert.deepEqual(calls, [['tab', 'next'], 'next', ['gone', 'next'], 'next']);
+  assert.equal(controller.ensureTab.mock.callCount(), 1);
+});
+
 async function connectLoopbackFixture(t, server) {
   const { once } = require('node:events');
   const { duplexPair } = require('node:stream');
@@ -225,11 +301,18 @@ test('the listening sidecar publishes an authenticated, run-scoped browser bridg
   const session = { run_id: 'run-a', session_id: 'tab-a' };
   const browserController = { getBrowserUrl: async () => browserUrl, ensureTab: t.mock.fn(async () => session),
     closeRunSessions: t.mock.fn(async () => {}), closeAll: async () => {} };
+  const bridgeController = {
+    ...browserController,
+    closeRunSessions(runId, ...options) {
+      assert.deepEqual(options, [{ preserveHumanTakeover: true }]);
+      return browserController.closeRunSessions(runId);
+    },
+  };
   const server = require('node:http').createServer((_, res) => { res.writeHead(403); res.end(); });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const port = server.address().port;
   await connectLoopbackFixture(t, server);
-  const { dir } = await scopeSidecar(t, false, undefined, { browserController, server });
+  const { dir } = await scopeSidecar(t, false, undefined, { browserController: bridgeController, server });
   const file = join(dir, 'browser-bridge.json');
   const bridge = JSON.parse(readFileSync(file, 'utf8'));
   assert.equal(bridge.pid, process.pid);
@@ -434,6 +517,91 @@ test('browser SSE sends the snapshot and live events, then unsubscribes on disco
   assert.equal(browserController.closeAll.mock.callCount(), 1);
 });
 
+test('browser SSE flushes only the last pending frame on drain without another event', async () => {
+  const { EventEmitter } = require('node:events');
+  const { handleBrowserRoute } = await import('../sidecars/agy-hub/dist/browser-routes.js');
+  const res = new EventEmitter();
+  const writes = [];
+  let writable = true;
+  res.writeHead = () => {};
+  res.write = chunk => { writes.push(chunk); return writable; };
+  let publish;
+  const controller = {
+    getSession: () => ({ session_id: 'tab' }),
+    subscribe: (_, listener) => { publish = listener; return () => {}; },
+  };
+  await handleBrowserRoute({ method: 'GET' }, res, new URL('http://localhost/api/browser/stream?session_id=tab'), { controller });
+  const frame = n => publish({ type: 'frame', data: { data_base64: n } });
+  res.writableNeedDrain = true;
+  frame('first');
+  frame('last');
+  assert.equal(writes.length, 1); // Only the initial state has been written.
+  assert.equal(res.listenerCount('drain'), 1);
+  res.writableNeedDrain = false;
+  res.emit('drain');
+  assert.deepEqual(writes.slice(1), ['event: frame\ndata: {"data_base64":"last"}\n\n']);
+  assert.equal(res.listenerCount('drain'), 0);
+
+  writable = false;
+  frame('accepted');
+  frame('superseded');
+  frame('newest');
+  assert.equal(res.listenerCount('drain'), 1);
+  writable = true;
+  res.emit('drain');
+  assert.deepEqual(writes.slice(2), ['event: frame\ndata: {"data_base64":"accepted"}\n\n',
+    'event: frame\ndata: {"data_base64":"newest"}\n\n']);
+  res.writableNeedDrain = true;
+  frame('old-page');
+  publish({ type: 'state', data: { target_id: 'page', latest_frame: undefined } });
+  res.writableNeedDrain = false;
+  res.emit('drain');
+  assert.deepEqual(writes.slice(4), ['event: state\ndata: {"target_id":"page"}\n\n']);
+
+  res.writableNeedDrain = true;
+  frame('discarded');
+  res.emit('close');
+  assert.equal(res.listenerCount('drain'), 0);
+  res.emit('drain');
+  assert.equal(writes.length, 5);
+});
+
+test('slow browser SSE coalesces state, cursor and frame and unsubscribes at the buffer cap', async t => {
+  const { EventEmitter } = require('node:events');
+  const { handleBrowserRoute } = await import('../sidecars/agy-hub/dist/browser-routes.js');
+  const res = new EventEmitter();
+  const writes = [];
+  const events = new EventEmitter();
+  res.writeHead = () => {};
+  res.write = chunk => { writes.push(chunk); return true; };
+  res.end = res.destroy = t.mock.fn();
+  await handleBrowserRoute({ method: 'GET' }, res, new URL('http://localhost/api/browser/stream?session_id=tab'), {
+    controller: {
+      getSession: () => ({ session_id: 'tab' }),
+      subscribe: (_, listener) => { events.on('update', listener); return () => events.off('update', listener); },
+    },
+  });
+  const publish = (type, data) => events.emit('update', { type, data });
+  res.writableNeedDrain = true;
+  for (let seq = 1; seq <= 10; seq++) {
+    publish('state', { seq, latest_frame: { data_base64: 'frame bytes' } });
+    publish('cursor', { seq });
+    publish('frame', { seq });
+  }
+  assert.equal(writes.length, 1);
+  assert.equal(res.listenerCount('drain'), 1);
+  res.writableNeedDrain = false;
+  res.emit('drain');
+  assert.deepEqual(writes.slice(1).sort(), ['cursor', 'frame', 'state'].map(type => 'event: ' + type + '\ndata: {"seq":10}\n\n'));
+  res.writableNeedDrain = true;
+  publish('cursor', {});
+  res.writableLength = 4 * 1024 * 1024 + 1;
+  publish('frame', {});
+  assert.ok(res.end.mock.callCount() > 0);
+  assert.equal(events.listenerCount('update'), 0);
+  assert.equal(res.listenerCount('drain'), 0);
+});
+
 test('media upload, scoped reads and image-only direct, followup and retry requests', async t => {
   const { pathToFileURL } = require('node:url');
   const launched = [];
@@ -534,6 +702,45 @@ test('sidecar describes configured DSH tools and persists gateway, rule and doct
   for (const result of [saved.config.rules[0], templates.config.custom_templates[0].rules[0]]) {
     assert.deepEqual([result.browser, result.approval_policy], [false, 'never']);
   }
+});
+
+test('/api/runs limits metadata to returned sessions and shares one SDK deadline', async t => {
+  const childProcess = require('node:child_process');
+  const original = childProcess.execFile;
+  const lookedUp = [];
+  setEnv(t, { ANTIGRAVITY_AGENTAPI_EXE: 'metadata-fixture' });
+  replaceBuiltin(t, childProcess, 'execFile', function(exe, args, options, callback) {
+    if (exe !== 'metadata-fixture') return original.apply(this, arguments);
+    const id = args.at(-1);
+    lookedUp.push(id);
+    const timer = setTimeout(() => callback(null, { stdout: JSON.stringify({ title: id }) }),
+      id === 'visible' ? 1000 : id === 'query' ? 4000 : 0);
+    t.after(() => clearTimeout(timer));
+  });
+  const { dir, get } = await scopeSidecar(t, false, undefined, { conversationId: 'configured' });
+  const history = ['hidden', 'visible'].map((cid, i) => ({
+    event: 'run.finished', run_id: cid, session_id: cid, conversation_id: cid, status: 'completed',
+    timestamp: new Date(Date.UTC(2026, 0, i + 1)).toISOString(),
+  }));
+  writeFileSync(join(dir, 'history.jsonl'), history.map(JSON.stringify).join('\n') + '\n');
+  const start = performance.now();
+  const result = await get('runs', { limit: 1, conversationId: 'query' });
+  const elapsed = performance.now() - start;
+  assert.deepEqual(result.sessions.map(s => s.session_id), ['visible']);
+  assert.deepEqual(Object.keys(result.conversations).sort(), ['configured', 'query', 'visible']);
+  assert.deepEqual(lookedUp, ['visible', 'query']);
+  assert.equal(result.conversations.visible.title, 'visible');
+  assert.equal(result.conversations.query.title, '');
+  assert.ok(elapsed < 3200, 'shared 2500 ms budget took ' + elapsed + ' ms');
+
+  const { resolveAntigravityConversations } = await import('../sidecars/agy-hub/dist/antigravity.js');
+  const retried = [];
+  const options = { dataDir: dir, getMetadata: id => { retried.push(id); return { title: id }; } };
+  const cached = await resolveAntigravityConversations(['query', 'visible'], { ...options, budgetMs: 0 });
+  assert.equal(cached.visible.title, 'visible');
+  assert.deepEqual(retried, []);
+  assert.equal((await resolveAntigravityConversations(['query'], options)).query.title, 'query');
+  assert.deepEqual(retried, ['query']);
 });
 
 test('approval decisions update runs polling immediately and only live requests can be decided', async t => {
@@ -732,6 +939,33 @@ test('both login routes isolate staging homes and clean up on success, error and
   assert.equal((await get('codex/accounts')).accounts.length, 1);
 });
 
+test('login staging cleanup retries a locked directory after an asynchronous login error', async t => {
+  const fs = require('node:fs');
+  const { dir, get, post } = await scopeSidecar(t);
+  const log = t.mock.method(console, 'error', () => {});
+  const pkg = join(dir, 'runtimes', 'codex', 'node_modules', '@openai', 'codex');
+  mkdirSync(pkg, { recursive: true });
+  writeFileSync(join(pkg, 'package.json'), JSON.stringify({ bin: 'login.cjs' }));
+  writeFileSync(join(pkg, 'login.cjs'), 'process.exitCode = 1;');
+  let staging;
+  let attempts = 0;
+  replaceBuiltin(t, fs, 'rmSync', (path, options) => {
+    if (String(path).startsWith(join(tmpdir(), 'agy-codex-login-'))) {
+      staging = path;
+      if (++attempts <= 3) throw Object.assign(new Error('staging directory busy'), { code: 'EPERM' });
+    }
+    return rmSync(path, options);
+  });
+  t.after(() => { if (staging) rmSync(staging, { recursive: true, force: true }); });
+  await post('codex/accounts/login', {});
+  const deadline = Date.now() + 5000;
+  while ((!staging || existsSync(staging)) && Date.now() < deadline) await delay(20);
+  assert.equal((await get('engines/codex/login/status')).login.status, 'error');
+  assert.equal(attempts, 4);
+  assert.equal(existsSync(staging), false);
+  assert.equal(log.mock.calls.filter(call => call.arguments[1]?.code === 'EPERM').length, 3);
+});
+
 test('explicit CODEX_HOME owns sidecar login and quota with a configured pool', async t => {
   const { dir, get, post } = await scopeSidecar(t, true);
   const { importCodexAuthJson, loadCodexAccountsStore } = await import('../dist/core/codex-accounts.js');
@@ -763,6 +997,223 @@ function installedFixture(dir) {
   return rootDir;
 }
 
+async function releaseFixture(targetVersion, extraFiles = []) {
+  const { buildZipBuffer, RUNTIME_FILES } = await import('../scripts/dist/build-release.mjs');
+  const archive = buildZipBuffer([
+    ...RUNTIME_FILES, 'dist/mcp/server.mjs', 'dist/cli.mjs', 'dist/hooks/guard-paths.mjs',
+    'sidecars/agy-hub/dist/main.mjs', 'sidecars/agy-hub/dist/web/app.js', ...extraFiles,
+  ].map(rel => ({
+    name: 'agy-hub/' + rel,
+    data: rel === 'plugin.json' ? JSON.stringify({ name: 'agy-hub', version: targetVersion }) : '{}',
+  })));
+  const sums = Buffer.from(createHash('sha256').update(archive).digest('hex') + '  agy-hub-v' + targetVersion + '.zip');
+  return { targetVersion, fetchBuffer: async url => url.endsWith('.zip') ? archive : sums };
+}
+
+// Interrupt the normal atomic writer, or hold an async writer to exercise lock contention.
+async function startManifestFixture(t, rootDir, dataDir, release, interruptAt) {
+  const { spawn } = require('node:child_process');
+  const { pathToFileURL } = require('node:url');
+  const updaterUrl = pathToFileURL(require.resolve('../sidecars/agy-hub/dist/updater.js')).href;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', `
+    import { installReleaseUpdate } from ${JSON.stringify(updaterUrl)};
+    import fs, { mkdirSync, writeFileSync } from 'node:fs';
+    import { dirname, join } from 'node:path';
+    import { syncBuiltinESMExports } from 'node:module';
+    import { once } from 'node:events';
+    const [rootDir, dataDir, targetVersion, zip, sums, interruptAt] = process.argv.slice(1);
+    if (interruptAt) {
+      const manifest = join(fs.realpathSync(rootDir), 'plugin.json');
+      const rename = fs.renameSync;
+      fs.renameSync = (from, to) => {
+        if (to === manifest && interruptAt === 'before') process.exit(75);
+        rename(from, to);
+        if (to === manifest && interruptAt === 'after') process.exit(75);
+      };
+      syncBuiltinESMExports();
+    }
+    await installReleaseUpdate({ rootDir, dataDir, targetVersion,
+      fetchBuffer: async url => url.endsWith('.zip') ? Buffer.from(zip, 'base64') : Buffer.from(sums),
+      writeFile: interruptAt ? undefined : async (dest, bytes, seq, rel) => {
+        if (rel === 'plugin.json') {
+          const resume = once(process, 'message');
+          process.send('before manifest');
+          await resume;
+        }
+        mkdirSync(dirname(dest), { recursive: true });
+        writeFileSync(dest, bytes);
+      },
+    });
+    process.disconnect();
+  `, rootDir, dataDir, release.targetVersion, (await release.fetchBuffer('.zip')).toString('base64'),
+  (await release.fetchBuffer('sums')).toString(), interruptAt ?? ''], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'], windowsHide: true });
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill(); });
+  const exited = once(child, 'exit');
+  if (interruptAt) {
+    assert.equal((await exited)[0], 75);
+    return;
+  }
+  await Promise.race([once(child, 'message'), exited.then(([code]) => { throw new Error('installer exited early: ' + code); })]);
+  return { child, exited };
+}
+
+test('self-update rejects an escaping junction before any plugin write or obsolete deletion', async t => {
+  const { installReleaseUpdate } = await import('../sidecars/agy-hub/dist/updater.js');
+  const dir = tempDir(t);
+  setEnv(t, { AGY_HUB_NO_SELF_UPDATE: '0' });
+  const rootDir = installedFixture(dir);
+  const outside = join(dir, 'outside');
+  const dataDir = join(dir, 'data');
+  mkdirSync(outside);
+  mkdirSync(join(rootDir, 'dist'));
+  writeFileSync(join(rootDir, 'dist', 'obsolete'), 'old');
+  writeFileSync(join(outside, 'keep'), 'untouched');
+  const fs = require('node:fs');
+  const links = ['dist/link', 'skills'].map(rel => join(rootDir, rel));
+  try {
+    for (const path of links) fs.symlinkSync(outside, path, 'junction');
+  } catch (err) {
+    if (err.code !== 'EPERM' && err.code !== 'EACCES') throw err;
+    t.diagnostic('Junction creation denied. Simulating lstat and realpath for the two directory entries.');
+    for (const path of links) {
+      if (!existsSync(path)) mkdirSync(path);
+      writeFileSync(join(path, 'keep'), 'untouched');
+    }
+    const lstat = fs.lstatSync;
+    replaceBuiltin(t, fs, 'lstatSync', (path, ...args) => {
+      const stat = lstat(path, ...args);
+      if (links.includes(path)) stat.isSymbolicLink = () => true;
+      return stat;
+    });
+    replaceBuiltin(t, fs, 'realpathSync', (path, ...args) => realpathSync(links.includes(path) ? outside : path, ...args));
+  }
+  const writeFile = t.mock.fn(() => { throw new Error('unexpected write'); });
+  await assert.rejects(installReleaseUpdate({ rootDir, dataDir, writeFile,
+    ...await releaseFixture('1.1.0', ['dist/link/missing/file']),
+  }), /outside|escapes|unsafe/i);
+  assert.equal(writeFile.mock.callCount(), 0);
+  assert.equal(readFileSync(join(rootDir, 'dist', 'obsolete'), 'utf8'), 'old');
+  await installReleaseUpdate({ rootDir, dataDir, ...await releaseFixture('1.1.0') });
+  assert.equal(readFileSync(join(outside, 'keep'), 'utf8'), 'untouched');
+  for (const path of links) assert.equal(readFileSync(join(path, 'keep'), 'utf8'), 'untouched');
+});
+
+test('self-update recovers an interrupted install and retries transient rollback locks', async t => {
+  const fs = require('node:fs');
+  const { installReleaseUpdate, recoverPendingUpdate, readCurrentVersion } = await import('../sidecars/agy-hub/dist/updater.js');
+  const dir = tempDir(t);
+  setEnv(t, { AGY_HUB_NO_SELF_UPDATE: '0' });
+  const rootDir = installedFixture(dir);
+  const dataDir = join(dir, 'data');
+  const previous = join(rootDir, 'mcp_config.json');
+  const added = join(rootDir, 'hooks.json');
+  const obsolete = join(rootDir, 'dist', 'old.js');
+  mkdirSync(dirname(obsolete));
+  writeFileSync(previous, 'previous settings');
+  writeFileSync(obsolete, 'obsolete before update');
+  const release = await releaseFixture('1.1.0');
+  await startManifestFixture(t, rootDir, dataDir, release, 'before');
+  const staging = readdirSync(rootDir).find(name => name.endsWith('.tmp'));
+  assert.ok(staging);
+  assert.equal(readCurrentVersion(rootDir), '1.0.0');
+  assert.equal(readFileSync(previous, 'utf8'), '{}');
+  assert.ok(existsSync(added));
+  assert.equal(existsSync(obsolete), false);
+  let copies = 0, unlinks = 0;
+  const copy = fs.copyFileSync, unlink = fs.unlinkSync;
+  replaceBuiltin(t, fs, 'copyFileSync', (src, dest, ...rest) => {
+    if (dest === previous && ++copies === 1) throw Object.assign(new Error('busy'), { code: 'EPERM' });
+    return copy(src, dest, ...rest);
+  });
+  replaceBuiltin(t, fs, 'unlinkSync', path => {
+    if (path === added && ++unlinks === 1) throw Object.assign(new Error('locked'), { code: 'EBUSY' });
+    return unlink(path);
+  });
+  await scopeSidecar(t, false, undefined, { rootDir, dataDir: join(dir, 'other-data') });
+  assert.equal(readFileSync(previous, 'utf8'), 'previous settings');
+  await recoverPendingUpdate(rootDir, dataDir);
+  assert.deepEqual([copies, unlinks], [2, 2]);
+  assert.equal(readCurrentVersion(rootDir), '1.0.0');
+  assert.equal(readFileSync(previous, 'utf8'), 'previous settings');
+  assert.equal(readFileSync(obsolete, 'utf8'), 'obsolete before update');
+  assert.equal(existsSync(added), false);
+  assert.equal(existsSync(join(rootDir, staging)), false);
+  assert.equal(existsSync(join(rootDir, '.agy-hub-pending-update.json')), false);
+  assert.equal(readdirSync(rootDir).some(name => name.startsWith('.update-backup-')), false);
+
+  await startManifestFixture(t, rootDir, dataDir, release, 'after');
+  const committed = await installReleaseUpdate({ rootDir, dataDir, targetVersion: '1.0.0' });
+  assert.equal(committed.updated, false);
+  assert.equal(committed.version, '1.1.0');
+  assert.ok(existsSync(added));
+  assert.equal(existsSync(obsolete), false);
+  assert.equal(existsSync(join(rootDir, '.agy-hub-pending-update.json')), false);
+  assert.equal(readdirSync(rootDir).some(name => name.startsWith('.update-backup-')), false);
+});
+
+test('sidecar bootstrap restores main.js before linking its broken static import', t => {
+  const { spawnSync } = require('node:child_process');
+  const rootDir = realpathSync(installedFixture(tempDir(t)));
+  const main = 'sidecars/agy-hub/dist/main.js';
+  const entry = join(rootDir, 'sidecars', 'agy-hub', 'dist', 'main.mjs');
+  copyFileSync(require.resolve('../sidecars/agy-hub/dist/main.mjs'), entry);
+  writeFileSync(join(rootDir, 'package.json'), JSON.stringify({ type: 'module', version: '1.1.0' }));
+  writeFileSync(join(rootDir, main), "import './missing-during-update.js';\n");
+
+  const previous = "export const startSidecarApp = () => 'restored';\nconsole.log(startSidecarApp());\n";
+  const backupName = '.update-backup-bootstrap';
+  const backupDir = join(rootDir, backupName);
+  const savedMain = join(backupDir, 'files', main);
+  mkdirSync(dirname(savedMain), { recursive: true });
+  writeFileSync(savedMain, previous);
+  writeFileSync(join(backupDir, 'pending-rollback.json'), JSON.stringify({
+    realRoot: rootDir, targetVersion: '1.1.0', files: [{ rel: main, existed: true }],
+  }));
+  const pointer = join(rootDir, '.agy-hub-pending-update.json');
+  writeFileSync(pointer, JSON.stringify(backupName));
+
+  const child = spawnSync(process.execPath, [entry], { encoding: 'utf8', windowsHide: true });
+  assert.equal(child.status, 0, child.stderr);
+  assert.equal(child.stdout.trim(), 'restored');
+  assert.equal(readFileSync(join(rootDir, main), 'utf8'), previous);
+  assert.equal(existsSync(pointer), false);
+  assert.equal(existsSync(backupDir), false);
+});
+
+test('concurrent self-updates with different data directories cannot downgrade at manifest commit', async t => {
+  const { EventEmitter } = require('node:events');
+  const { installReleaseUpdate, readCurrentVersion } = await import('../sidecars/agy-hub/dist/updater.js');
+  const dir = tempDir(t);
+  setEnv(t, { AGY_HUB_NO_SELF_UPDATE: '0' });
+  const rootDir = installedFixture(dir);
+  const release = await releaseFixture('1.1.0');
+  const download = new EventEmitter();
+  const started = once(download, 'started');
+  const extracting = once(download, 'extracting');
+  const older = installReleaseUpdate({
+    rootDir, dataDir: join(dir, 'older-data'), ...release,
+    onProgress({ stage }) { if (stage === 'extracting') download.emit('extracting'); },
+    async fetchBuffer(url) {
+      if (url.endsWith('.zip')) {
+        const resume = once(download, 'resume');
+        download.emit('started');
+        await resume;
+      }
+      return release.fetchBuffer(url);
+    },
+  });
+  await started;
+  const { child, exited } = await startManifestFixture(t, rootDir, join(dir, 'newer-data'), await releaseFixture('1.2.0'))
+    .finally(() => download.emit('resume'));
+  await extracting;
+  child.send('commit');
+  const [result, [code]] = await Promise.all([older, exited]);
+  assert.equal(code, 0);
+  assert.equal(result.updated, false);
+  assert.equal(result.version, '1.2.0');
+  assert.equal(readCurrentVersion(rootDir), '1.2.0');
+});
+
 test('self-update checks write the cache to the requested data directory', async (t) => {
   const { installReleaseUpdate } = await import('../sidecars/agy-hub/dist/updater.js');
   const dir = tempDir(t);
@@ -778,22 +1229,13 @@ test('self-update checks write the cache to the requested data directory', async
 
 test('self-update retains the backup when restoring a previous file fails', async (t) => {
   const { installReleaseUpdate } = await import('../sidecars/agy-hub/dist/updater.js');
-  const { buildZipBuffer, RUNTIME_FILES } = await import('../scripts/dist/build-release.mjs');
   const dir = tempDir(t);
   setEnv(t, { AGY_HUB_NO_SELF_UPDATE: '0' });
   const rootDir = installedFixture(dir);
   const dataDir = join(dir, 'data');
-  const archive = buildZipBuffer([
-    ...RUNTIME_FILES, 'dist/mcp/server.mjs', 'dist/cli.mjs', 'dist/hooks/guard-paths.mjs',
-    'sidecars/agy-hub/dist/main.mjs', 'sidecars/agy-hub/dist/web/app.js',
-  ].map((rel) => ({
-    name: 'agy-hub/' + rel,
-    data: rel === 'plugin.json' ? JSON.stringify({ name: 'agy-hub', version: '1.1.0' }) : '{}',
-  })));
   writeFileSync(join(rootDir, 'mcp_config.json'), 'original settings');
-  const sums = Buffer.from(createHash('sha256').update(archive).digest('hex') + '  agy-hub-v1.1.0.zip');
   await assert.rejects(installReleaseUpdate({
-    rootDir, dataDir, targetVersion: '1.1.0', fetchBuffer: async (url) => url.endsWith('.zip') ? archive : sums,
+    rootDir, dataDir, ...await releaseFixture('1.1.0'),
     writeFile: (dest, data, seq, rel) => {
       if (rel === 'mcp_config.json') {
         rmSync(dest);
@@ -804,8 +1246,8 @@ test('self-update retains the backup when restoring a previous file fails', asyn
       writeFileSync(dest, data);
     },
   }), /Backups retained/);
-  const backup = readdirSync(dataDir).find((name) => name.startsWith('.update-backup-'));
-  assert.equal(readFileSync(join(dataDir, backup, 'mcp_config.json'), 'utf8'), 'original settings');
+  const backup = JSON.parse(readFileSync(join(rootDir, '.agy-hub-pending-update.json'), 'utf8'));
+  assert.equal(readFileSync(join(rootDir, backup, 'files', 'mcp_config.json'), 'utf8'), 'original settings');
 });
 
 test('sidecar API and Engines pane manage and render dsh_session_mode', async (t) => {

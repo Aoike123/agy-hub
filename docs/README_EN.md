@@ -92,8 +92,8 @@ curl -fsSL https://raw.githubusercontent.com/Aoike123/agy-hub/main/scripts/insta
 | Scheme | Who Owns What | Best For |
 | :--- | :--- | :--- |
 | **Focused Strike** (Default) | Main writes most code; Codex handles hard bugs & final reviews (with Kimi/M4 fallback); DSH handles repo scans | Daily development and continuous solo iteration with strong second opinions. |
-| **Parallel Pipeline** | Main defines contracts & merges; Codex handles core & reviews; DSH runs routine, longform & repo scans | Multi-module delivery where concurrent streams run in parallel. |
-| **Coordinator Lite** | Main handles decisions, visual direction & verification; engines handle coding, hard fixes & scans | Long sessions, large repos, or saving main assistant quota. |
+| **Parallel Pipeline** | Main defines contracts & merges; Codex handles core & reviews; DSH runs routine, longform & repo scans; Chinese docs/copy go to GLM-5.3-Flash (falls back to step-5 / Kimi) | Multi-module delivery where concurrent streams run in parallel. |
+| **Coordinator Lite** | Main handles decisions, visual direction & verification; engines handle coding, hard fixes & scans; Chinese docs/copy go to GLM-5.3-Flash (falls back to step-5 / Kimi) | Long sessions, large repos, or saving main assistant quota. |
 
 Hard-fix and review groups support priority-order auto-fallback: if an engine is disabled or Codex quota is exhausted, the next enabled candidate in the group automatically steps in.
 

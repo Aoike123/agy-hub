@@ -1,6 +1,6 @@
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { atomicWriteText, readJsonSafe } from './fs-atomic.js';
+import { atomicWriteText, readJsonSafe, withFileLock } from './fs-atomic.js';
 import { assertSafeRunId } from './paths.js';
 import type { ApprovalOutcome, PendingApproval } from './types.js';
 
@@ -85,23 +85,25 @@ export function writeApprovalDecision(dataDir: string, runId: string, approvalId
   if (!existsSync(dir)) throw new Error('Approval is not pending');
   const path = join(dir, id + '.decision.json');
   // Two host clients may answer simultaneously. Only one may publish the decision.
-  const claim = path + '.lock';
-  mkdirSync(claim, { mode: 0o700 });
-  try {
+  withFileLock(path, () => {
     if (!readPending(dir, runId, id)) throw new Error('Approval is not pending');
     atomicWriteText(path, JSON.stringify({ outcome }) + '\n', 0o600);
     if (!existsSync(join(dir, id + '.request.json'))) rmSync(path, { force: true });
-  } finally {
-    rmSync(claim, { recursive: true, force: true });
-  }
+  });
 }
 
 export function readApprovalDecision(path: string): ApprovalOutcome | undefined {
   const stat = lstatSync(path, { throwIfNoEntry: false });
   if (!stat) return undefined;
   if (!stat.isFile()) return 'unavailable';
-  const decision = JSON.parse(readFileSync(path, 'utf8'));
-  return decision?.outcome === 'allowed-once' || decision?.outcome === 'rejected' ? decision.outcome : 'unavailable';
+  try {
+    const decision = JSON.parse(readFileSync(path, 'utf8'));
+    return decision?.outcome === 'allowed-once' || decision?.outcome === 'rejected' ? decision.outcome : 'unavailable';
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    if (err instanceof SyntaxError) return 'unavailable';
+    throw err;
+  }
 }
 
 export function cleanupRunApprovals(dataDir: string, runId: string): void {

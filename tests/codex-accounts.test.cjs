@@ -40,6 +40,89 @@ function fakeRunner(data, root, script) {
   return { dataDir: data, pluginRoot: root, env };
 }
 
+test('sequential selection skips an auth-invalid account until its credentials are re-imported', async t => {
+  const { data, root } = fixture(t);
+  const api = await pool(data);
+  assert.equal(api.selectCodexAccount(data).account.id, 'first');
+  api.bindSessionToCodexAccount(data, 'bound', 'first');
+  api.markCodexAccountAuthInvalid(data, 'first', 'login expired');
+  const invalid = api.loadCodexAccountsStore(data).accounts.find(a => a.id === 'first');
+  assert.ok(Number.isFinite(Date.parse(invalid.auth_invalid_at)));
+  assert.equal(invalid.auth_invalid_reason, 'login expired');
+  assert.equal(api.selectCodexAccount(data).account.id, 'second');
+  assert.equal(api.selectCodexAccount(data, { pinnedAccountId: 'first', sessionId: 'bound' }).account.id, 'second');
+  fs.writeFileSync(path.join(root, 'auth.json'), auth('first'));
+  api.upsertCodexAccountFromHome(data, root);
+  const refreshed = api.selectCodexAccount(data).account;
+  assert.equal(refreshed.id, 'first');
+  assert.equal(refreshed.auth_invalid_at, undefined);
+  assert.equal(refreshed.auth_invalid_reason, undefined);
+});
+
+test('a stale auth failure cannot invalidate a re-imported Codex account', async t => {
+  const { data } = fixture(t);
+  const api = await import('../dist/core/codex-accounts.js');
+  const first = api.importCodexAuthJson(data, auth('first')).account;
+  const refreshed = api.importCodexAuthJson(data, auth('first')).account;
+  const before = api.loadCodexAccountsStore(data);
+  api.markCodexAccountAuthInvalid(data, first.id, 'old login expired', first.auth_generation ?? 0);
+  assert.deepEqual(api.loadCodexAccountsStore(data), before);
+  assert.equal(first.auth_generation, 1);
+  assert.equal(refreshed.auth_generation, first.auth_generation + 1);
+  api.markCodexAccountAuthInvalid(data, first.id, 'current login expired', refreshed.auth_generation);
+  assert.equal(api.loadCodexAccountsStore(data).accounts[0].auth_invalid_reason, 'current login expired');
+});
+
+test('wake timeout retries at cooldown expiry while other managed accounts wake independently', async t => {
+  const { data } = fixture(t);
+  const { AUTO_WAKE_COOLDOWN_MS, loadWakeState, setCodexAutoWake, wakeCodexCycle } = await import('../dist/core/codex-wake.js');
+  setCodexAutoWake(data, true);
+  const start = Date.now();
+  let now = start;
+  const quota = { observed_at: start, weekly: { used_percent: 0, window_minutes: 10080, resets_at: start + 10080 * 60000 } };
+  const calls = [];
+  const wake = accountId => wakeCodexCycle({
+    dataDir: data, accountId, codexHome: path.join(data, 'homes', 'codex-accounts', accountId), quota, nowFn: () => now,
+    runProbe(opts) {
+      calls.push([opts.accountId, opts.codexHome]);
+      if (accountId === 'first' && now === start) throw new Error('Codex wake probe timed out');
+    },
+    refreshQuota: () => quota,
+  });
+  const [failed, other, duplicate] = await Promise.all([wake('first'), wake('second'), wake('first')]);
+  assert.match(failed.error, /timed out/);
+  assert.equal(other.skipped, false);
+  assert.equal(duplicate.reason, 'in_flight');
+  const state = loadWakeState(data, 'first');
+  assert.equal(state.last_attempt_at, start);
+  assert.equal(state.pending_latched, false);
+  now += AUTO_WAKE_COOLDOWN_MS - 1;
+  assert.equal((await wake('first')).reason, 'cooldown');
+  now += 1;
+  assert.deepEqual(await wake('first'), { skipped: false, startedNow: false, error: null });
+  assert.equal((await wake('first')).reason, 'latched');
+  assert.equal((await wake('second')).reason, 'latched');
+  assert.deepEqual(calls, ['first', 'second', 'first'].map(id => [id, path.join(data, 'homes', 'codex-accounts', id)]));
+});
+
+test('managed wake CLI receives the requested CODEX_HOME', async t => {
+  const { data, root } = fixture(t);
+  const accountHome = path.join(data, 'homes', 'codex-accounts', 'first');
+  const { env } = fakeRunner(data, root, `
+    if (process.env.CODEX_HOME !== ${JSON.stringify(accountHome)}) throw new Error('Wrong CODEX_HOME');
+  `);
+  const { setCodexAutoWake } = await import('../dist/core/codex-wake.js');
+  setCodexAutoWake(data, true);
+  const output = execFileSync(process.execPath, ['--input-type=module', '-e', `
+    import { wakeCodexCycle } from './dist/core/codex-wake.js';
+    const [dataDir, pluginRoot, codexHome] = process.argv.slice(1);
+    const now = Date.now();
+    const quota = { observed_at: now, weekly: { used_percent: 0, window_minutes: 10080, resets_at: now + 10080 * 60000 } };
+    console.log(JSON.stringify(await wakeCodexCycle({ dataDir, pluginRoot, codexHome, accountId: 'first', quota })));
+  `, data, root, accountHome], { cwd: path.join(__dirname, '..'), env: { ...env, CODEX_HOME: root }, encoding: 'utf8', windowsHide: true });
+  assert.deepEqual(JSON.parse(output), { skipped: false, startedNow: false, error: null });
+});
+
 test('deleting the last migrated account leaves the pool empty for selection, execution and doctor', async t => {
   const { data, root } = fixture(t);
   const api = await import('../dist/core/codex-accounts.js');

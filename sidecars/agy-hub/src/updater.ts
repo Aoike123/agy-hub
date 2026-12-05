@@ -1,25 +1,31 @@
 // Opt-out-safe GitHub Release update checker & verified self-updater for Agy Hub.
 // Pure ESM + Node.js built-ins only, zero external runtime dependencies, 6h local cache in update-cache.json.
 
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import {
   accessSync,
   chmodSync,
+  closeSync,
   constants as fsConstants,
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
+  mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import https from 'node:https';
-import { dirname, join, posix, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { inflateRawSync } from 'node:zlib';
 import { expandHome, getUpdateCacheFilePath, resolveDataDir, resolvePluginRoot } from '../../../dist/core/paths.js';
+import { readJsonSafe, withFileLock } from '../../../dist/core/fs-atomic.js';
 
 export const GITHUB_REPO = 'Aoike123/agy-hub';
 export const UPDATE_TTL_MS = 6 * 60 * 60 * 1000;
@@ -213,40 +219,33 @@ function crc32(buf: Buffer): number {
 
 const SLEEP_ARRAY = new Int32Array(new SharedArrayBuffer(4));
 
-function writeFileAtomicSameDir(destPath: string, data: Buffer | string, seq = 0): void {
-  mkdirSync(dirname(destPath), { recursive: true });
-  const tmp = `${destPath}.tmp.${process.pid}.${seq}`;
-  writeFileSync(tmp, data);
-  let lastErr: unknown = null;
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    try {
-      renameSync(tmp, destPath);
-      return;
-    } catch (err) {
-      lastErr = err;
-      const code = (err as NodeJS.ErrnoException | null)?.code;
-      if ((code === 'EPERM' || code === 'EBUSY') && attempt < 2) {
-        try {
-          Atomics.wait(SLEEP_ARRAY, 0, 0, 25);
-        } catch {
-          // ignore
-        }
-        continue;
-      }
-      break;
+function retryLockedFile(operation: () => void): void {
+  for (let attempt = 0; ; attempt++) {
+    try { operation(); return; } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (attempt >= 3 || (code !== 'EPERM' && code !== 'EACCES' && code !== 'EBUSY')) throw err;
+      Atomics.wait(SLEEP_ARRAY, 0, 0, 15 * (attempt + 1));
     }
   }
+}
+
+function writeFileAtomicSameDir(
+  destPath: string, data: Buffer | string, tmp = join(dirname(destPath), `.agy-update-${randomUUID()}.tmp`),
+): void {
+  mkdirSync(dirname(destPath), { recursive: true });
+  const fd = openSync(tmp, 'wx');
   try {
-    unlinkSync(tmp);
-  } catch {
-    // ignore
+    try { writeFileSync(fd, data, { flush: true }); } finally { closeSync(fd); }
+    retryLockedFile(() => renameSync(tmp, destPath));
+  } catch (err) {
+    try { unlinkSync(tmp); } catch { /* best-effort cleanup */ }
+    throw err;
   }
-  throw lastErr;
 }
 
 function writeJsonAtomic(filePath: string, payload: unknown): void {
   const text = `${JSON.stringify(payload, null, 2)}\n`;
-  writeFileAtomicSameDir(filePath, Buffer.from(text, 'utf8'), Date.now() % 100000);
+  writeFileAtomicSameDir(filePath, text);
 }
 
 export function detectInstallMode(rootDir: string = resolvePluginRoot()): InstallModeInfo {
@@ -845,24 +844,45 @@ export function extractZipEntries(
   return entries;
 }
 
-function collectManagedFiles(rootDir: string): string[] {
-  const files: string[] = [];
-  for (const relBase of MANAGED_SUBDIRS) {
-    const absBase = join(rootDir, relBase);
-    if (!existsSync(absBase)) continue;
-    const walk = (absCur: string, relCur: string) => {
-      for (const ent of readdirSync(absCur, { withFileTypes: true })) {
-        if (ent.name.startsWith('.')) continue;
-        if (ent.isDirectory()) {
-          if (IGNORED_MANAGED_DIRS.has(ent.name)) continue;
-          walk(join(absCur, ent.name), posix.join(relCur, ent.name));
-        } else if (ent.isFile()) {
-          files.push(posix.join(relCur, ent.name));
-        }
-      }
-    };
-    walk(absBase, relBase);
+function isInside(root: string, path: string): boolean {
+  const rel = relative(root, path);
+  return rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel);
+}
+
+function checkedPath(realRoot: string, rel: string): string;
+function checkedPath(realRoot: string, rel: string, skipLinks: true): string | undefined;
+function checkedPath(realRoot: string, rel: string, skipLinks = false): string | undefined {
+  const dest = resolve(realRoot, rel);
+  const fromRoot = relative(realRoot, dest);
+  if (!fromRoot || !isInside(realRoot, dest)) throw new Error(`Path escapes update root: ${rel}`);
+  let path = realRoot;
+  for (const part of ['', ...fromRoot.split(sep)]) {
+    path = join(path, part);
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (!stat) {
+      if (path === realRoot) throw new Error(`Missing update root: ${realRoot}`);
+      break;
+    }
+    if (skipLinks && stat.isSymbolicLink()) return undefined;
+    if (!isInside(realRoot, realpathSync(path))) throw new Error(`Path escapes update root: ${rel}`);
   }
+  return dest;
+}
+
+function collectManagedFiles(realRoot: string): string[] {
+  const files: string[] = [];
+  const walk = (rel: string) => {
+    const path = checkedPath(realRoot, rel, true);
+    if (!path) return;
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (stat?.isFile()) files.push(rel);
+    if (!stat?.isDirectory()) return;
+    for (const ent of readdirSync(path, { withFileTypes: true })) {
+      if (ent.isSymbolicLink() || ent.name.startsWith('.') || (ent.isDirectory() && IGNORED_MANAGED_DIRS.has(ent.name))) continue;
+      walk(posix.join(rel, ent.name));
+    }
+  };
+  for (const base of MANAGED_SUBDIRS) walk(base);
   return files;
 }
 
@@ -924,37 +944,191 @@ function preserveLocalHooksState(existingHooksPath: string, nextHooksBuf: Buffer
 }
 
 interface RollbackOp {
-  dest: string;
-  backupPath: string | null;
+  rel: string;
+  existed: boolean;
 }
 
-function rollbackUpdatedFiles(ops: RollbackOp[]): string[] {
+function pendingUpdatePath(realRoot: string): string {
+  return join(realRoot, '.agy-hub-pending-update.json');
+}
+
+async function withUpdateLock<T>(pointer: string, operation: () => T | Promise<T>): Promise<T> {
+  const realRoot = dirname(pointer);
+  const ownerFile = checkedPath(realRoot, basename(pointer) + '.owner');
+  checkedPath(realRoot, basename(ownerFile) + '.lock.d');
+  const deadline = Date.now() + UPDATE_DOWNLOAD_TIMEOUT_MS;
+  // withFileLock guards synchronous operations. The owner file keeps the install
+  // exclusive across awaited writes without blocking other requests on the event loop.
+  while (!withFileLock(ownerFile, () => {
+    const pid = readJsonSafe<number>(ownerFile);
+    if (pid !== null) {
+      if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error(`Invalid update lock owner: ${ownerFile}`);
+      try { process.kill(pid, 0); return false; } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ESRCH') return false;
+      }
+    }
+    writeJsonAtomic(ownerFile, process.pid);
+    return true;
+  })) {
+    if (Date.now() >= deadline) throw new Error(`Timed out waiting for update lock: ${ownerFile}`);
+    await new Promise<void>(done => setTimeout(done, 25));
+  }
+  try { return await operation(); }
+  finally { retryLockedFile(() => unlinkSync(ownerFile)); }
+}
+
+function rollbackUpdatedFiles(realRoot: string, backupDir: string, ops: RollbackOp[]): string[] {
+  // Preflight the entire journal before replay, including backups retained across restarts.
+  for (const { rel, existed } of ops) {
+    checkedPath(realRoot, rel);
+    if (existed && !lstatSync(checkedPath(backupDir, 'files/' + rel)).isFile()) {
+      throw new Error(`Invalid rollback backup: ${rel}`);
+    }
+  }
   const failed: string[] = [];
   for (let i = ops.length - 1; i >= 0; i -= 1) {
-    const { dest, backupPath } = ops[i];
+    const { rel, existed } = ops[i];
     try {
-      if (backupPath) {
-        mkdirSync(dirname(dest), { recursive: true });
-        copyFileSync(backupPath, dest);
-      } else {
-        try {
-          unlinkSync(dest);
-        } catch (err) {
-          if ((err as NodeJS.ErrnoException | null)?.code !== 'ENOENT') throw err;
+      retryLockedFile(() => {
+        const dest = checkedPath(realRoot, rel);
+        if (existed) {
+          mkdirSync(dirname(dest), { recursive: true });
+          copyFileSync(checkedPath(backupDir, 'files/' + rel), dest);
+        } else {
+          try { unlinkSync(dest); } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+          }
         }
-      }
+      });
     } catch {
-      failed.push(dest);
+      failed.push(rel);
     }
   }
   return failed;
+}
+
+function removeBackup(backupDir: string): void {
+  try { rmSync(backupDir, { recursive: true, force: true }); } catch { /* best effort after retirement */ }
+}
+
+function retireJournal(pointer: string, backupDir: string): void {
+  retryLockedFile(() => unlinkSync(pointer));
+  removeBackup(backupDir);
+}
+
+function recoverUnderLock(realRoot: string, pointer: string): void {
+  if (!lstatSync(pointer, { throwIfNoEntry: false })) return;
+  const backupName: unknown = JSON.parse(readFileSync(checkedPath(realRoot, basename(pointer)), 'utf8'));
+  if (typeof backupName !== 'string' || !/^\.update-backup-[a-zA-Z0-9-]+$/.test(backupName)) {
+    throw new Error(`Invalid rollback pointer: ${pointer}`);
+  }
+  const backupDir = checkedPath(realRoot, backupName, true);
+  if (!backupDir) throw new Error(`Unsafe rollback directory: ${backupName}`);
+  const journal = JSON.parse(readFileSync(checkedPath(backupDir, 'pending-rollback.json'), 'utf8'));
+  if (typeof journal?.realRoot !== 'string' || relative(realRoot, journal.realRoot) !== ''
+    || !parseSemver(journal.targetVersion) || !Array.isArray(journal.files)
+    || !journal.files.every((op: RollbackOp) => op && typeof op.rel === 'string' && typeof op.existed === 'boolean')) {
+    throw new Error(`Invalid rollback journal in ${backupDir}`);
+  }
+  // Only plugin.json commits the release. package.json may already have been replaced.
+  const manifest = readJsonSafe<{ version?: string }>(checkedPath(realRoot, 'plugin.json'));
+  const committed = parseSemver(manifest?.version ?? '');
+  if (!committed || compareSemver(committed.raw, journal.targetVersion) < 0) {
+    const failed = rollbackUpdatedFiles(realRoot, backupDir, journal.files);
+    if (failed.length) throw new Error(`Could not restore ${failed.join(', ')}. Backups retained at ${backupDir}.`);
+  }
+  retireJournal(pointer, backupDir);
+}
+
+// The build also embeds this recovery path in main.mjs, before the plugin is loaded.
+async function recoverAtRoot(realRoot: string): Promise<void> {
+  const pointer = pendingUpdatePath(realRoot);
+  if (lstatSync(pointer, { throwIfNoEntry: false })) {
+    await withUpdateLock(pointer, () => recoverUnderLock(realRoot, pointer));
+  }
+}
+
+export async function recoverPendingUpdate(rootDir: string, _dataDir: string): Promise<void> {
+  const resolvedRoot = resolve(expandHome(rootDir));
+  if (lstatSync(resolvedRoot, { throwIfNoEntry: false })) {
+    await recoverAtRoot(realpathSync(resolvedRoot));
+  }
+}
+
+async function installVerifiedFiles(
+  realRoot: string, pointer: string, targetVersion: string, entries: Map<string, Buffer>,
+  write: WriteFileFn | null, onFile: (done: number) => void,
+): Promise<number> {
+  const obsolete = collectManagedFiles(realRoot).filter(rel => !entries.has(rel));
+  const changes = [...entries.keys()].filter(rel => rel !== 'plugin.json').concat(obsolete, 'plugin.json');
+  for (const rel of changes) checkedPath(realRoot, rel);
+
+  const hooks = entries.get('hooks.json');
+  if (hooks) entries.set('hooks.json', preserveLocalHooksState(checkedPath(realRoot, 'hooks.json'), hooks));
+  const agents = entries.get('rules/AGENTS.md');
+  if (agents) entries.set('rules/AGENTS.md', preserveAgentsManagedBlock(checkedPath(realRoot, 'rules/AGENTS.md'), agents));
+
+  const backupDir = mkdtempSync(join(realRoot, '.update-backup-'));
+  const tempName = `.agy-update-${randomUUID()}.tmp`;
+  try {
+    const files = changes.map(rel => {
+      const dest = checkedPath(realRoot, rel);
+      const existed = !!lstatSync(dest, { throwIfNoEntry: false });
+      if (existed) {
+        const backup = checkedPath(backupDir, 'files/' + rel);
+        mkdirSync(dirname(backup), { recursive: true });
+        copyFileSync(dest, backup, fsConstants.COPYFILE_EXCL);
+      }
+      return { rel, existed };
+    });
+    if (!write) {
+      // A crash inside writeFileSync can leave the same-directory staging file behind.
+      const temps = new Set([...entries.keys()].map(rel => posix.join(posix.dirname(rel), tempName)));
+      for (const rel of temps) {
+        if (lstatSync(checkedPath(realRoot, rel), { throwIfNoEntry: false })) throw new Error(`Staging file exists: ${rel}`);
+        files.push({ rel, existed: false });
+      }
+    }
+    writeJsonAtomic(join(backupDir, 'pending-rollback.json'), { realRoot, targetVersion, files });
+    writeJsonAtomic(pointer, basename(backupDir));
+  } catch (err) {
+    removeBackup(backupDir);
+    throw err;
+  }
+
+  let done = 0;
+  try {
+    for (const rel of changes) {
+      const dest = checkedPath(realRoot, rel);
+      const bytes = entries.get(rel);
+      if (!bytes) {
+        unlinkSync(dest);
+        continue;
+      }
+      done++;
+      if (write) await write(dest, bytes, done, rel);
+      else writeFileAtomicSameDir(dest, bytes, join(dirname(dest), tempName));
+      if ((rel === 'scripts/install.sh' || rel === 'bin/run-node.cjs') && process.platform !== 'win32') {
+        const path = checkedPath(realRoot, rel);
+        try { chmodSync(path, 0o755); } catch { /* best-effort executable bit */ }
+      }
+      if (done === entries.size - 1 || done % 4 === 0) onFile(done);
+    }
+  } catch (err) {
+    try { recoverUnderLock(realRoot, pointer); } catch (restoreError) {
+      throw new Error(`Update failed (${String(err)}). ${String(restoreError)}`, { cause: err });
+    }
+    throw err;
+  }
+  retireJournal(pointer, backupDir);
+  return obsolete.length;
 }
 
 export async function installReleaseUpdate({
   rootDir = resolvePluginRoot(),
   dataDir = resolveDataDir(),
   updateCachePath = getUpdateCacheFilePath(dataDir),
-  currentVersion = readCurrentVersion(rootDir),
+  currentVersion,
   targetVersion = null,
   fetchJson = null,
   fetchBuffer = null,
@@ -964,15 +1138,15 @@ export async function installReleaseUpdate({
   now = Date.now(),
 }: InstallReleaseUpdateOptions = {}): Promise<UpdateInstallResult> {
   const resolvedRoot = resolve(expandHome(rootDir));
-  const resolvedDataDir = resolve(expandHome(dataDir));
+  await recoverPendingUpdate(resolvedRoot, dataDir);
   const mode = detectInstallMode(resolvedRoot);
   if (!mode.can_self_update) {
     throw new Error(`Self-update is unavailable in install_mode="${mode.install_mode}"`);
   }
 
-  const normCurrent = parseSemver(String(currentVersion || ''))?.raw
-    || String(currentVersion || '0.0.0').trim().replace(/^v/i, '')
-    || '0.0.0';
+  const realRoot = realpathSync(resolvedRoot);
+  const pointer = pendingUpdatePath(realRoot);
+  const normCurrent = parseSemver(currentVersion ?? '')?.raw ?? readCurrentVersion(resolvedRoot);
 
   let resolvedTarget = '';
   let maxPct = 0;
@@ -1020,16 +1194,23 @@ export async function installReleaseUpdate({
     releaseMeta = checkRes;
   }
 
-  if (compareSemver(resolvedTarget, normCurrent) <= 0) {
-    return {
+  const checkInstalled = () => {
+    recoverUnderLock(realRoot, pointer);
+    if (relative(realRoot, realpathSync(resolvedRoot)) !== '') throw new Error('Plugin root changed during update');
+    checkedPath(realRoot, 'plugin.json');
+    const freshCurrent = readCurrentVersion(resolvedRoot);
+    const unchanged: UpdateInstallResult | undefined = compareSemver(resolvedTarget, freshCurrent) <= 0 ? {
       ok: true,
       updated: false,
-      previous_version: normCurrent,
-      version: normCurrent,
+      previous_version: freshCurrent,
+      version: freshCurrent,
       restarting: false,
       install_mode: mode.install_mode,
-    };
-  }
+    } : undefined;
+    return { freshCurrent, unchanged };
+  };
+  const { unchanged } = await withUpdateLock(pointer, checkInstalled);
+  if (unchanged) return unchanged;
 
   const doFetchBuffer = typeof fetchBuffer === 'function' ? fetchBuffer : fetchUpdateBuffer;
   const zipName = `agy-hub-v${resolvedTarget}.zip`;
@@ -1092,147 +1273,40 @@ export async function installReleaseUpdate({
     throw new Error(`Archive version mismatch: expected ${resolvedTarget}, got ${archiveVer || 'invalid'}`);
   }
 
-  // Preserve user-toggled local hook state across self-updates.
-  const hooksEntry = entries.get('hooks.json');
-  if (hooksEntry) {
-    entries.set('hooks.json', preserveLocalHooksState(join(resolvedRoot, 'hooks.json'), hooksEntry));
-  }
-  const agentsEntry = entries.get('rules/AGENTS.md');
-  if (agentsEntry) {
-    entries.set('rules/AGENTS.md', preserveAgentsManagedBlock(join(resolvedRoot, 'rules', 'AGENTS.md'), agentsEntry));
-  }
-
-  const resolvedRootPrefix = resolvedRoot.endsWith(sep) ? resolvedRoot : resolvedRoot + sep;
-  const plan: Array<{ rel: string; dest: string; data: Buffer }> = [];
-  let manifestDest = '';
-  let manifestBuf: Buffer | null = null;
-  for (const [rel, data] of entries.entries()) {
-    const dest = resolve(resolvedRoot, rel);
-    if (!dest.startsWith(resolvedRootPrefix)) {
-      throw new Error(`Resolved path escapes plugin root: ${rel}`);
-    }
-    if (rel === 'plugin.json') {
-      manifestDest = dest;
-      manifestBuf = data;
-    } else {
-      plan.push({ rel, dest, data });
-    }
-  }
-
-  const obsoleteFiles = collectManagedFiles(resolvedRoot).filter((rel) => !entries.has(rel));
-  const backupDir = join(resolvedDataDir, `.update-backup-${process.pid}-${Date.now()}`);
-  mkdirSync(backupDir, { recursive: true });
-
-  const writeFn: WriteFileFn = typeof writeFile === 'function' ? writeFile : writeFileAtomicSameDir;
-  const rollbackOps: RollbackOp[] = [];
-  let seq = 0;
-  const filesTotal = plan.length + 1;
-  emitProgress({
-    stage: 'installing',
-    loaded: zipTotal,
-    total: zipTotal,
-    files_done: 0,
-    files_total: filesTotal,
-    pct: 90,
-  });
-
-  const backupTarget = (rel: string, dest: string) => {
-    if (!existsSync(dest)) {
-      rollbackOps.push({ dest, backupPath: null });
-      return;
-    }
-    const bk = join(backupDir, rel);
-    mkdirSync(dirname(bk), { recursive: true });
-    copyFileSync(dest, bk);
-    rollbackOps.push({ dest, backupPath: bk });
-  };
-
-  let keepBackup = false;
-  try {
-    for (const { rel, dest, data } of plan) {
-      backupTarget(rel, dest);
-      seq += 1;
-      await writeFn(dest, data, seq, rel);
-      if ((rel === 'scripts/install.sh' || rel === 'bin/run-node.cjs') && process.platform !== 'win32') {
-        try {
-          chmodSync(dest, 0o755);
-        } catch {
-          // best-effort executable bit
-        }
-      }
-      if (seq === plan.length || seq % 4 === 0) {
-        emitProgress({
-          stage: 'installing',
-          loaded: zipTotal,
-          total: zipTotal,
-          files_done: seq,
-          files_total: filesTotal,
-          pct: Math.min(98, 90 + Math.round((seq / filesTotal) * 8)),
-        });
-      }
-    }
-
-    for (const rel of obsoleteFiles) {
-      const dest = resolve(resolvedRoot, rel);
-      if (!dest.startsWith(resolvedRootPrefix) || !existsSync(dest)) continue;
-      backupTarget(rel, dest);
-      unlinkSync(dest);
-    }
-
-    if (manifestDest && manifestBuf) {
-      backupTarget('plugin.json', manifestDest);
-      seq += 1;
-      await writeFn(manifestDest, manifestBuf, seq, 'plugin.json');
-    }
-
-    emitProgress({
-      stage: 'restarting',
-      loaded: zipTotal,
-      total: zipTotal,
-      files_done: filesTotal,
-      files_total: filesTotal,
-      pct: 100,
+  return withUpdateLock(pointer, async () => {
+    const { freshCurrent, unchanged } = checkInstalled();
+    if (unchanged) return unchanged;
+    const filesTotal = entries.size;
+    const installing = (done: number) => emitProgress({
+      stage: 'installing', loaded: zipTotal, total: zipTotal, files_done: done, files_total: filesTotal,
+      pct: Math.min(98, 90 + Math.round((done / filesTotal) * 8)),
     });
-  } catch (err) {
-    const failed = rollbackUpdatedFiles(rollbackOps);
-    if (failed.length) {
-      keepBackup = true;
-      throw new Error(`Update failed (${err instanceof Error ? err.message : String(err)}). Could not restore ${failed.join(', ')}. Backups retained at ${backupDir}.`, { cause: err });
-    }
-    throw err;
-  } finally {
-    try {
-      if (!keepBackup) rmSync(backupDir, { recursive: true, force: true });
-    } catch {
-      // best-effort backup cleanup
-    }
-  }
+    installing(0);
+    const removed = await installVerifiedFiles(realRoot, pointer, resolvedTarget, entries, writeFile, installing);
+    emitProgress({
+      stage: 'restarting', loaded: zipTotal, total: zipTotal, files_done: filesTotal, files_total: filesTotal, pct: 100,
+    });
 
-  if (updateCachePath) {
-    try {
-      const prevMeta = releaseMeta || readUpdateMeta(updateCachePath, resolvedTarget, now);
-      const sameVer = prevMeta && prevMeta.latest_version === resolvedTarget;
-      writeJsonAtomic(updateCachePath, {
-        latest_version: resolvedTarget,
-        release_url: `https://github.com/${GITHUB_REPO}/releases/tag/v${resolvedTarget}`,
-        published_at: sameVer ? (prevMeta.published_at || null) : null,
-        notes_summary: sameVer ? (prevMeta.notes_summary || null) : null,
-        source: (sameVer && prevMeta.source) || 'github_release',
-        checked_at: new Date(now).toISOString(),
-      });
-    } catch {
-      // best-effort cache refresh
+    if (updateCachePath) {
+      try {
+        const prevMeta = releaseMeta || readUpdateMeta(updateCachePath, resolvedTarget, now);
+        const sameVer = prevMeta && prevMeta.latest_version === resolvedTarget;
+        writeJsonAtomic(updateCachePath, {
+          latest_version: resolvedTarget,
+          release_url: `https://github.com/${GITHUB_REPO}/releases/tag/v${resolvedTarget}`,
+          published_at: sameVer ? (prevMeta.published_at || null) : null,
+          notes_summary: sameVer ? (prevMeta.notes_summary || null) : null,
+          source: (sameVer && prevMeta.source) || 'github_release',
+          checked_at: new Date(now).toISOString(),
+        });
+      } catch {
+        // best-effort cache refresh
+      }
     }
-  }
 
-  return {
-    ok: true,
-    updated: true,
-    previous_version: normCurrent,
-    version: resolvedTarget,
-    restarting: true,
-    install_mode: mode.install_mode,
-    files_written: entries.size,
-    files_removed: obsoleteFiles.length,
-  };
+    return {
+      ok: true, updated: true, previous_version: freshCurrent, version: resolvedTarget, restarting: true,
+      install_mode: mode.install_mode, files_written: entries.size, files_removed: removed,
+    };
+  });
 }

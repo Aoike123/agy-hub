@@ -40,7 +40,7 @@
     { "id": "main-daily", "name": "全栈日常主力与实机验收", "owner": "antigravity", "priority": 10, "enabled": true, "sandbox": "workspace-write" },
     { "id": "hard-fix", "name": "疑难攻坚与深层根因", "exclusive_group": "hard", "owner": "subagent", "backend": "codex", "model": "gpt-6.2-astra", "reasoning_effort": "max", "priority": 20, "enabled": true, "sandbox": "workspace-write" },
     { "id": "hard-fix-kimi", "name": "疑难攻坚与深层根因", "exclusive_group": "hard", "owner": "subagent", "backend": "dsh", "model": "kimi-k3.1-pro", "reasoning_effort": "high", "priority": 21, "enabled": true, "sandbox": "workspace-write" },
-    { "id": "research-dsh", "name": "大仓只读调研", "owner": "subagent", "backend": "dsh", "model": "deepseek-v4.1-flash", "reasoning_effort": "high", "priority": 40, "enabled": true, "sandbox": "read-only" }
+    { "id": "research-dsh", "name": "大仓只读调研", "owner": "subagent", "backend": "dsh", "model": "deepseek-v4.1-flash", "reasoning_effort": "max", "priority": 40, "enabled": true, "sandbox": "read-only" }
   ]
 }
 ```

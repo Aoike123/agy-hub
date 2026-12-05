@@ -13,9 +13,9 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { createRequire } from 'node:module';
-import { delimiter, dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve, sep } from 'node:path';
 import { gunzipSync } from 'node:zlib';
-import { readJsonSafe } from './fs-atomic.js';
+import { readJsonSafe, withFileLock } from './fs-atomic.js';
 import {
   getBackendRuntimeDir,
   getManifestFilePath,
@@ -332,27 +332,35 @@ function parsePaxHeaders(buf: Buffer): Record<string, string> {
 export function extractTarGzToDir(tgzBuf: Buffer, outDir: string): void {
   const tarBuf = gunzipSync(tgzBuf);
   const absOut = resolve(outDir);
+  const prefix = absOut.endsWith(sep) ? absOut : absOut + sep;
   mkdirSync(absOut, { recursive: true });
   let offset = 0;
   let paxPath = '';
   let gnuLongName = '';
 
-  while (offset + 512 <= tarBuf.length) {
+  while (offset < tarBuf.length) {
+    if (offset + 512 > tarBuf.length) throw new Error(`Truncated tar header at offset ${offset}`);
     const header = tarBuf.subarray(offset, offset + 512);
     offset += 512;
     if (header.every((b) => b === 0)) break;
 
     const rawName = header.subarray(0, 100).toString('utf8').replace(/\0.*$/, '');
     const rawPrefix = header.subarray(345, 500).toString('utf8').replace(/\0.*$/, '');
-    const sizeOct = header.subarray(124, 136).toString('utf8').replace(/\0.*$/, '').trim();
-    const size = sizeOct ? parseInt(sizeOct, 8) : 0;
+    const sizeOct = header.subarray(124, 136).toString('latin1').replace(/^ +|[\0 ]+$/g, '');
+    const size = Number.parseInt(sizeOct || '0', 8);
+    if (!/^[0-7]*$/.test(sizeOct) || !Number.isSafeInteger(size) || size < 0) {
+      throw new Error(`Invalid tar entry size at header offset ${offset - 512}`);
+    }
     const typeFlag = String.fromCharCode(header[156] || 48);
     const modeOct = header.subarray(100, 108).toString('utf8').replace(/\0.*$/, '').trim();
     const mode = modeOct ? parseInt(modeOct, 8) : 0o644;
 
     const dataEnd = offset + size;
-    const payload = size > 0 ? tarBuf.subarray(offset, dataEnd) : Buffer.alloc(0);
-    offset += Math.ceil(size / 512) * 512;
+    const nextOffset = offset + Math.ceil(size / 512) * 512;
+    if (dataEnd > tarBuf.length) throw new Error(`Truncated tar entry data at offset ${offset} (size ${size})`);
+    if (nextOffset > tarBuf.length) throw new Error(`Truncated tar entry padding at offset ${dataEnd}`);
+    const payload = tarBuf.subarray(offset, dataEnd);
+    offset = nextOffset;
 
     if (typeFlag === 'x') {
       const pax = parsePaxHeaders(payload);
@@ -374,7 +382,7 @@ export function extractTarGzToDir(tgzBuf: Buffer, outDir: string): void {
     const normalized = combinedName.replace(/\\/g, '/').replace(/^\/+/, '');
     if (!normalized || normalized.split('/').some((seg) => seg === '..')) continue;
     const dest = resolve(absOut, normalized);
-    if (!dest.startsWith(absOut)) continue;
+    if (dest !== absOut && !dest.startsWith(prefix)) continue;
 
     if (typeFlag === '5' || normalized.endsWith('/')) {
       mkdirSync(dest, { recursive: true });
@@ -698,6 +706,26 @@ function readCachedLatestVersion(dataDir: string, pkgName: string): string | nul
   return typeof latest === 'string' && parseSemver(latest) ? latest.trim() : null;
 }
 
+function runtimeBackups(runtimesDir: string, backend: BackendId): string[] {
+  const prefix = `.old-${backend}-`;
+  return readdirSync(runtimesDir, { withFileTypes: true })
+    .filter(entry => entry.isDirectory() && entry.name.startsWith(prefix))
+    .map(entry => join(runtimesDir, entry.name));
+}
+
+function withRuntimeLock<T>(dataDir: string, backend: BackendId, operation: (targetDir: string) => T): T {
+  const runtimesDir = getRuntimesDir(dataDir);
+  const targetDir = getBackendRuntimeDir(dataDir, backend);
+  return withFileLock(join(runtimesDir, `${backend}.lock`), () => {
+    // A publisher can exit between moving the old runtime and publishing its replacement.
+    if (!existsSync(targetDir)) {
+      const backup = runtimeBackups(runtimesDir, backend).sort().at(-1);
+      if (backup) renameSync(backup, targetDir);
+    }
+    return operation(targetDir);
+  });
+}
+
 export function resolveBackendBinary(
   backend: BackendId,
   options: { dataDir?: string; pluginRoot?: string; env?: NodeJS.ProcessEnv } = {},
@@ -717,18 +745,21 @@ export function resolveBackendBinary(
     return { found: true, source: 'env', bin: envBin, manifest };
   }
 
-  const managedDir = getBackendRuntimeDir(dataDir, backend);
-  const managedBin = resolveBinInDir(managedDir, manifest);
-  const entryScript = resolveManagedEntryScriptInDir(managedDir, manifest);
-  if (managedBin || entryScript) {
+  const findManaged = (managedDir: string) => {
+    const managedBin = resolveBinInDir(managedDir, manifest);
+    const entryScript = resolveManagedEntryScriptInDir(managedDir, manifest);
+    if (!managedBin && !entryScript) return;
     return {
       found: true,
-      source: 'managed',
+      source: 'managed' as const,
       bin: managedBin || entryScript,
       ...(entryScript ? { entry_script: entryScript } : {}),
       manifest,
     };
-  }
+  };
+  const managed = findManaged(getBackendRuntimeDir(dataDir, backend))
+    ?? (existsSync(getRuntimesDir(dataDir)) && withRuntimeLock(dataDir, backend, findManaged));
+  if (managed) return managed;
 
   const hostNames = process.platform === 'win32'
     ? [`${manifest.bin_name}.exe`, `${manifest.bin_name}.cmd`, `${manifest.bin_name}.bat`]
@@ -834,6 +865,19 @@ function safeRmDir(targetPath: string): void {
   }
 }
 
+function swapRuntime(stagingDir: string, targetDir: string, backend: BackendId): void {
+  const backup = join(dirname(targetDir), `.old-${backend}-${Date.now()}-${randomBytes(2).toString('hex')}`);
+  const hadOld = existsSync(targetDir);
+  if (hadOld) renameSync(targetDir, backup);
+  try {
+    renameSync(stagingDir, targetDir);
+  } catch (err) {
+    if (hadOld) renameSync(backup, targetDir);
+    throw err;
+  }
+  if (hadOld) safeRmDir(backup);
+}
+
 async function pickFastestRegistryOrder(
   registries: string[],
   fetchFn: typeof fetch,
@@ -935,7 +979,6 @@ export async function installOrUpgradeBackend(
   const pluginRoot = options.pluginRoot || resolvePluginRoot(env);
   const manifest = loadBackendsManifest(pluginRoot).backends[backend];
   const runtimesDir = getRuntimesDir(dataDir);
-  const targetDir = getBackendRuntimeDir(dataDir, backend);
   const runFn = options.runCommand || runSubprocess;
   const fetchFn = options.fetchFn || fetch;
 
@@ -1095,40 +1138,26 @@ export async function installOrUpgradeBackend(
       return { ok: false, backend, installed_version: null, bin: '', packages: [], error: msg };
     }
 
-    // Atomic swap: move old targetDir to transient recycle path, rename staging -> targetDir, clean old
-    emit('verifying', `Switching ${backend} runtime atomically...`, 94);
-    const oldRecycle = join(runtimesDir, `.old-${backend}-${Date.now()}-${randomBytes(2).toString('hex')}`);
-    const hadOld = existsSync(targetDir);
-    try {
-      if (hadOld) renameSync(targetDir, oldRecycle);
-      renameSync(stagingDir, targetDir);
-      if (hadOld) safeRmDir(oldRecycle);
-    } catch (swapErr) {
-      if (hadOld && existsSync(oldRecycle) && !existsSync(targetDir)) {
-        try { renameSync(oldRecycle, targetDir); } catch { /* ignore */ }
-      }
-      throw swapErr;
-    }
-
-    const finalBin = resolveBinInDir(targetDir, manifest) || resolveManagedEntryScriptInDir(targetDir, manifest);
-    const mainVer = readManagedPackageVersion(dataDir, backend, manifest.package)
+    const stagedVersion = readPackageVersionInDir(stagingDir, manifest.package)
       || extractSemver(`${verRes.stdout}\n${verRes.stderr}`);
-
-    const packages: PackageVersionStatus[] = manifest.upstream_check.packages.map((pkgName) => ({
-      name: pkgName,
-      installed_version: readManagedPackageVersion(dataDir, backend, pkgName),
-      latest_version: readManagedPackageVersion(dataDir, backend, pkgName),
-      update_available: false,
-    }));
-
-    emit('done', `${manifest.display_name} ${mainVer || ''} ready`.trim(), 100);
-    return {
-      ok: true,
-      backend,
-      installed_version: mainVer,
-      bin: finalBin,
-      packages,
-    };
+    emit('verifying', `Switching ${backend} runtime atomically...`, 94);
+    const published = withRuntimeLock(dataDir, backend, targetDir => {
+      const currentVersion = readPackageVersionInDir(targetDir, manifest.package);
+      if (compareSemver(currentVersion, stagedVersion) !== 1) {
+        swapRuntime(stagingDir, targetDir, backend);
+      }
+      const packages = manifest.upstream_check.packages.map(name => {
+        const version = readPackageVersionInDir(targetDir, name);
+        return { name, installed_version: version, latest_version: version, update_available: false };
+      });
+      return {
+        ok: true, backend, packages,
+        installed_version: readPackageVersionInDir(targetDir, manifest.package) || stagedVersion,
+        bin: resolveBinInDir(targetDir, manifest) || resolveManagedEntryScriptInDir(targetDir, manifest),
+      };
+    });
+    emit('done', `${manifest.display_name} ${published.installed_version || ''} ready`.trim(), 100);
+    return published;
   } catch (err) {
     const msg = (err instanceof Error ? err.message : String(err)).slice(0, 400);
     emit('error', msg, 0, msg);
@@ -1289,10 +1318,14 @@ export function removeManagedBackend(
   options: { dataDir?: string; env?: NodeJS.ProcessEnv } = {},
 ): boolean {
   const dataDir = options.dataDir || resolveDataDir(options.env);
-  const targetDir = getBackendRuntimeDir(dataDir, backend);
-  if (!existsSync(targetDir)) return false;
-  rmSync(targetDir, { recursive: true, force: true });
-  return true;
+  return withRuntimeLock(dataDir, backend, targetDir => {
+    if (!existsSync(targetDir)) return false;
+    for (const backup of runtimeBackups(dirname(targetDir), backend)) {
+      rmSync(backup, { recursive: true, force: true });
+    }
+    rmSync(targetDir, { recursive: true, force: true });
+    return true;
+  });
 }
 
 export function listManagedNodeModulesDirs(dataDir: string, backend: BackendId): string[] {

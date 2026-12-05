@@ -1,8 +1,15 @@
 import { timingSafeEqual } from 'node:crypto';
 import { IncomingMessage, type ServerResponse } from 'node:http';
+import { BrowserSessionOwnershipError } from '../../../dist/core/browser-types.js';
 import type {
   BrowserSessionController, BrowserInputPayload, BrowserNavigatePayload,
 } from '../../../dist/core/browser-types.js';
+
+const MAX_BRIDGE_BODY_BYTES = 64 * 1024;
+const MAX_STREAM_BUFFER_BYTES = 4 * 1024 * 1024;
+
+type Takeover = ReturnType<BrowserSessionController['takeOver']>;
+const pendingTakeovers = new WeakMap<BrowserSessionController, Map<string, Takeover | null>>();
 
 export const browserRoutes = {
   '/api/browser/ensure': 'POST',
@@ -82,8 +89,21 @@ export async function handleBrowserRoute(
     let body: unknown = {};
     if (req.method === 'POST') {
       if (req instanceof IncomingMessage) {
+        const tooLarge = () => {
+          if (res) res.shouldKeepAlive = false;
+          req.resume();
+          return fail(413, 'payload_too_large');
+        };
+        if (bridge && Number(req.headers['content-length']) > MAX_BRIDGE_BODY_BYTES) return tooLarge();
         const chunks: Buffer[] = [];
-        for await (const chunk of req) chunks.push(Buffer.from(chunk));
+        let received = 0;
+        // An early 413 must still reach the client when we stop reading a chunked request.
+        for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+          const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          received += bytes.length;
+          if (bridge && received > MAX_BRIDGE_BODY_BYTES) return tooLarge();
+          chunks.push(bytes);
+        }
         try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
         catch { return fail(400, 'invalid_json'); }
       } else {
@@ -95,17 +115,40 @@ export async function handleBrowserRoute(
       const runId = typeof body.run_id === 'string' && body.run_id.trim();
       if (!runId) return fail(400, 'missing_run_id');
       if (url.pathname === '/api/browser/release') {
-        await controller.closeRunSessions(runId);
+        await controller.closeRunSessions(runId, { preserveHumanTakeover: true });
         return json(200, { ok: true });
       }
-      const browserUrl = await controller.getBrowserUrl(runId);
-      if (!browserUrl) return fail(503, 'browser_unavailable');
-      if (shutdown?.aborted || res?.destroyed) {
-        await controller.closeRunSessions(runId);
-        return fail(503, 'browser_unavailable');
+      const sessionId = typeof body.session_id === 'string' && body.session_id.trim();
+      const expectedRunId = body.expected_run_id;
+      if (expectedRunId !== undefined && typeof expectedRunId !== 'string') return fail(400, 'invalid_expected_run_id');
+      let transferredSession: Record<string, unknown> | undefined;
+      let transferredUrl: string | undefined;
+      if (sessionId && controller.transferSessionOwnership) {
+        try {
+          const result: unknown = await controller.transferSessionOwnership(sessionId, runId, expectedRunId);
+          if (isObject(result) && result.ok !== false) {
+            if (isObject(result.session)) {
+              transferredSession = result.session;
+              const url = result.browser_url ?? result.browserUrl;
+              if (typeof url === 'string') transferredUrl = url;
+            } else if (typeof result.session_id === 'string') {
+              transferredSession = result;
+            }
+          }
+        } catch (error) {
+          if (error instanceof BrowserSessionOwnershipError) return fail(409, 'session_owner_changed');
+          // A closed session can be replaced with a fresh tab.
+        }
       }
-      const session = await controller.ensureTab({ runId });
-      if (res?.destroyed) { await controller.closeRunSessions(runId); return; }
+      const browserUrl = transferredUrl || await controller.getBrowserUrl(runId);
+      if (!browserUrl) return fail(503, 'browser_unavailable');
+      const releaseInterrupted = async () => {
+        await controller.closeRunSessions(runId);
+        if (!res?.destroyed) return fail(503, 'browser_unavailable');
+      };
+      if (shutdown?.aborted || res?.destroyed) return await releaseInterrupted();
+      const session = transferredSession ?? await controller.ensureTab({ runId });
+      if (shutdown?.aborted || res?.destroyed) return await releaseInterrupted();
       return json(200, { ok: true, browser_url: browserUrl, session });
     }
     const { session_id, ...payload } = body;
@@ -117,42 +160,116 @@ export async function handleBrowserRoute(
     if (url.pathname === '/api/browser/stream') {
       if (!res || shutdown?.aborted) return fail(503, 'stream_unavailable');
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' });
-      const send = (type: string, data: unknown) => res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
+      const pending = new Map<string, unknown>();
+      let waitingForDrain = false;
+      let stopped = false;
+      let unsubscribe: (() => void) | undefined;
+      const cleanup = () => {
+        if (stopped) return;
+        stopped = true;
+        pending.clear();
+        res.off('drain', flush);
+        res.off('close', cleanup);
+        shutdown?.removeEventListener('abort', end);
+        unsubscribe?.();
+      };
+      const end = () => { cleanup(); res.end(); };
+      const overflow = () => {
+        if (res.writableLength > MAX_STREAM_BUFFER_BYTES) {
+          end();
+          res.socket?.destroy();
+          return true;
+        }
+        return false;
+      };
+      const send = (type: string, data: unknown) => {
+        if (stopped || overflow()) return;
+        if (type !== 'closed' && (waitingForDrain || res.writableNeedDrain)) {
+          pending.delete(type);
+          pending.set(type, data);
+        } else {
+          const writable = res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
+          if (overflow() || writable) return;
+        }
+        // A false write already queued its bytes. Only subsequent updates need replaying.
+        if (!waitingForDrain) {
+          waitingForDrain = true;
+          res.once('drain', flush);
+        }
+      };
+      const flush = () => {
+        waitingForDrain = false;
+        if (res.destroyed || res.writableEnded) { cleanup(); return; }
+        for (const [type, data] of pending) {
+          pending.delete(type);
+          send(type, data);
+          if (waitingForDrain || stopped) break;
+        }
+      };
+      res.once('close', cleanup);
+      shutdown?.addEventListener('abort', end, { once: true });
       const { latest_frame, ...state } = session;
       send('state', state);
       if (latest_frame) send('frame', latest_frame);
-      const unsubscribe = controller.subscribe(id, ({ type, data }) => {
-        if (res.destroyed || res.writableEnded) return;
-        if (type === 'frame' && res.writableNeedDrain) return;
-        send(type, data);
-        if (type === 'closed') res.end();
+      if (stopped) return;
+      unsubscribe = controller.subscribe(id, ({ type, data }) => {
+        if (res.destroyed || res.writableEnded) { cleanup(); return; }
+        if (type === 'state' && isObject(data)) {
+          const { latest_frame, ...state } = data;
+          // Navigation can invalidate an older frame while the socket is blocked.
+          if ('target_id' in state && latest_frame === undefined) pending.delete('frame');
+          send(type, state);
+        } else {
+          send(type, data);
+        }
+        if (type === 'closed' && !stopped) end();
       });
-      const end = () => { res.end(); };
-      shutdown?.addEventListener('abort', end, { once: true });
-      res.once('close', () => {
-        shutdown?.removeEventListener('abort', end);
-        unsubscribe();
-      });
+      if (stopped) unsubscribe();
       return;
     }
 
+    const takeoverKey = JSON.stringify([id, session.run_id]);
+    const takeOverAndStop = () => {
+      const takeovers = pendingTakeovers.get(controller) ?? new Map<string, Takeover | null>();
+      const pending = takeovers.get(takeoverKey);
+      if (pending) return pending;
+      pendingTakeovers.set(controller, takeovers);
+      const takeover = (async () => {
+        const result = await controller.takeOver(id);
+        if (result.ok && session.run_id) await onTakeoverStop?.(session.run_id);
+        takeovers.delete(takeoverKey);
+        return result;
+      })().catch(error => {
+        // The mode may already be human_takeover. Retry the stop on the next interaction.
+        takeovers.set(takeoverKey, null);
+        throw error;
+      });
+      takeovers.set(takeoverKey, takeover);
+      return takeover;
+    };
+    const humanAction = async (dispatch: () => Promise<{ ok: boolean; error?: string }>) => {
+      if ((session.mode === 'paused_handoff' && session.run_id) || pendingTakeovers.get(controller)?.has(takeoverKey)) {
+        const takeover = await takeOverAndStop();
+        if (!takeover.ok) return takeover;
+        if (controller.getSession(id)?.run_id !== session.run_id) return { ok: false, error: 'session_owner_changed' };
+      }
+      return dispatch();
+    };
     let result;
     switch (url.pathname) {
       case '/api/browser/input': {
         const input = payload.input ?? payload;
         if (!isInput(input)) return fail(400, 'invalid_input');
-        result = await controller.dispatchInput(id, input, 'human');
+        result = await humanAction(() => controller.dispatchInput(id, input, 'human'));
         break;
       }
       case '/api/browser/navigate':
         if (!isNavigation(payload)) return fail(400, 'invalid_navigation');
-        result = await controller.navigate(id, payload, 'human');
+        result = await humanAction(() => controller.navigate(id, payload, 'human'));
         break;
       case '/api/browser/takeover':
         if (payload.action === 'stop') {
-          const runId = session.run_id;
-          result = await controller.takeOver(id);
-          if (result.ok && runId) await onTakeoverStop?.(runId);
+          result = await takeOverAndStop();
         } else if (payload.action === 'resume') {
           result = await controller.resumeAgent(id);
         } else {

@@ -341,13 +341,34 @@ function extractSdkMetadata(raw: unknown, cid: string): RawConversationEntry | n
 export interface ResolveConversationsOptions {
   dataDir: string;
   env?: NodeJS.ProcessEnv;
-  getMetadata?: ((conversationId: string) => unknown | Promise<unknown>) | null;
+  getMetadata?: ((conversationId: string, signal?: AbortSignal) => unknown | Promise<unknown>) | null;
+  budgetMs?: number;
+}
+
+// An expired lookup is retryable. Only a completed lookup can populate the miss cache.
+async function lookupSdkMetadata(
+  getMetadata: NonNullable<ResolveConversationsOptions['getMetadata']>, cid: string, remainingMs: number,
+): Promise<RawConversationEntry | null | undefined> {
+  const controller = new AbortController();
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<null>(done => {
+    timer = setTimeout(() => { controller.abort(); done(null); }, Math.ceil(remainingMs));
+  });
+  try {
+    const raw = await Promise.race([getMetadata(cid, controller.signal), timeout]);
+    return controller.signal.aborted ? undefined : extractSdkMetadata(raw, cid);
+  } catch {
+    return controller.signal.aborted ? undefined : null;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export async function resolveAntigravityConversations(
   requestedIds: Iterable<string>,
   options: ResolveConversationsOptions
 ): Promise<Record<string, AntigravityConversationInfo>> {
+  const deadline = performance.now() + (options.budgetMs ?? 2500);
   const uniqueIds = new Set<string>();
   for (const raw of requestedIds) {
     const id = String(raw || '').trim();
@@ -399,13 +420,14 @@ export async function resolveAntigravityConversations(
         if (cached && now - cached.at < ttlMs) {
           fromSdk = cached.info;
         } else {
-          try {
-            const raw = await options.getMetadata(cid);
-            fromSdk = extractSdkMetadata(raw, cid);
-          } catch {
-            fromSdk = null;
+          const remaining = deadline - performance.now();
+          if (remaining > 0) {
+            const info = await lookupSdkMetadata(options.getMetadata, cid, remaining);
+            if (info !== undefined) {
+              fromSdk = info;
+              sdkMetaCache.set(sdkKey, { at: Date.now(), info });
+            }
           }
-          sdkMetaCache.set(sdkKey, { at: now, info: fromSdk });
         }
         if (fromSdk) {
           merged.set(cid, {

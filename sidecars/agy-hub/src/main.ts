@@ -12,6 +12,7 @@ const execFileAsync = promisify(execFile);
 async function fetchConversationMetadataHidden(
   cid: string,
   appGetMeta?: ((conversationId: string) => unknown | Promise<unknown>) | null,
+  signal?: AbortSignal,
 ): Promise<unknown> {
   const exe = process.env.ANTIGRAVITY_AGENTAPI_EXE;
   if (exe) {
@@ -21,6 +22,7 @@ async function fetchConversationMetadataHidden(
         env: process.env,
         windowsHide: true,
         timeout: 3000,
+        signal,
       });
       const trimmed = String(stdout || '').trim();
       return trimmed ? JSON.parse(trimmed) : {};
@@ -161,6 +163,7 @@ import {
   parseSha256Sums,
   readCurrentVersion,
   readUpdateMeta,
+  recoverPendingUpdate,
   sanitizeReleaseUrl,
   type UpdateInstallResult,
   type UpdateProgress,
@@ -200,6 +203,7 @@ export {
   readHistoryRuns,
   readRunEvents,
   readUpdateMeta,
+  recoverPendingUpdate,
   resolveAntigravityConversations,
   resolveAntigravityDir,
   resolveDataDir,
@@ -351,6 +355,7 @@ export async function startSidecarApp(
   sdk?: typeof import('sidecar_sdk'),
   { browserController = null }: { browserController?: BrowserSessionController | null } = {},
 ) {
+  await recoverPendingUpdate(PLUGIN_ROOT, resolveDataDir());
   const { Response, SidecarApp } = sdk ?? await import('sidecar_sdk');
   const app = new SidecarApp();
   const shutdown = new AbortController();
@@ -759,7 +764,16 @@ export async function startSidecarApp(
     const stagingDir = process.env.CODEX_HOME?.trim() ? undefined : mkdtempSync(join(tmpdir(), 'agy-codex-login-'));
     function cleanup() {
       codexLoginHandle = null;
-      if (stagingDir) rmSync(stagingDir, { recursive: true, force: true, maxRetries: 3 });
+      if (!stagingDir) return;
+      const remove = (attempt: number) => {
+        try {
+          rmSync(stagingDir, { recursive: true, force: true });
+        } catch (err) {
+          console.error('Could not remove Codex login staging directory:', err);
+          if (attempt < 3) setTimeout(() => remove(attempt + 1), 100 * (attempt + 1)).unref();
+        }
+      };
+      remove(0);
     }
     try {
       const handle = startCodexLoginProcess({
@@ -1148,7 +1162,8 @@ export async function startSidecarApp(
   let lastFullQuota: CodexQuota | null = null;
   let lastQuotaAt = 0;
   let quotaRefreshPromise: Promise<CodexQuota> | null = null;
-  let wakeInFlight = false;
+  const wakeInFlightKeys = new Set<string>();
+  const lastPoolQuotas = new Map<string, CodexQuota>();
   let resumedAt = -Infinity;
 
   const isCodexAuthedFast = () => (
@@ -1185,27 +1200,47 @@ export async function startSidecarApp(
     };
   };
 
-  function wakeStatusPayload() {
-    return buildCodexWakePayload(loadWakeState(quotaDataDir), lastFullQuota, { inFlight: wakeInFlight });
+  function activePoolAccountId(): string | undefined {
+    if (process.env.CODEX_HOME?.trim()) return undefined;
+    const pool = loadCodexAccountsStore(quotaDataDir);
+    if (!pool.accounts.length) return undefined;
+    return pool.active_account_id || pool.accounts.find(a => a.enabled && !a.auth_invalid_at)?.id || pool.accounts[0]?.id;
   }
 
-  function scheduleCodexAutoWake(quota: CodexQuota | null) {
+  function wakeStatusPayload(accountId = activePoolAccountId()) {
+    const quota = accountId ? (lastPoolQuotas.get(accountId) ?? null) : lastFullQuota;
+    const flightKey = accountId || '__default__';
+    return buildCodexWakePayload(loadWakeState(quotaDataDir, accountId), quota, { inFlight: wakeInFlightKeys.has(flightKey) });
+  }
+
+  function scheduleCodexAutoWake(
+    quota: CodexQuota | null,
+    opts: {
+      accountId?: string;
+      codexHome?: string;
+      refreshQuota?: (force: boolean) => Promise<CodexQuota>;
+    } = {},
+  ) {
     if (!quota || truthy(process.env.AGY_HUB_NO_AUTO_WAKE)) return;
-    const st = reconcileCodexWakeState(quotaDataDir, quota);
-    if (!st.auto || !isCodexWeeklyPendingStart(quota) || wakeInFlight) return;
-    wakeInFlight = true;
+    const accountId = opts.accountId;
+    const flightKey = accountId || '__default__';
+    const st = reconcileCodexWakeState(quotaDataDir, quota, { accountId });
+    if (!st.auto || !isCodexWeeklyPendingStart(quota) || wakeInFlightKeys.has(flightKey)) return;
+    wakeInFlightKeys.add(flightKey);
     void wakeCodexCycle({
       dataDir: quotaDataDir,
       pluginRoot: PLUGIN_ROOT,
+      accountId,
+      codexHome: opts.codexHome,
       quota,
       catalog: quota.models_catalog,
-      refreshQuota: (force) => refreshQuota(force),
+      refreshQuota: opts.refreshQuota ?? ((force) => refreshQuota(force)),
     })
       .catch((err) => {
         console.error('Codex auto-wake failed:', err);
       })
       .finally(() => {
-        wakeInFlight = false;
+        wakeInFlightKeys.delete(flightKey);
       });
   }
 
@@ -1246,9 +1281,15 @@ export async function startSidecarApp(
         return jsonResponse({ ok: false, error: 'unknown_account', message: 'Unknown Codex account.' }, 404);
       }
       const quota = await readCodexAccountQuota(quotaDataDir, id, { pluginRoot: PLUGIN_ROOT, forceRefresh: force });
+      lastPoolQuotas.set(id, quota);
       const previous = readQuotaGuard(quotaDataDir, -Infinity);
       const quota_guard = syncPoolQuotaGuard(quotaDataDir, PLUGIN_ROOT);
       if (!isDeepStrictEqual(previous, quota_guard)) invalidateDoctorCache();
+      scheduleCodexAutoWake(quota, {
+        accountId: id,
+        codexHome: getCodexAccountHomeDir(quotaDataDir, id),
+        refreshQuota: (forceRefresh) => readCodexAccountQuota(quotaDataDir, id, { pluginRoot: PLUGIN_ROOT, forceRefresh }),
+      });
       return { ...quota, account_id: id, logged_in: true, quota_guard };
     }
     if ((pool && existsSync(getCodexAccountsFilePath(quotaDataDir))) || !isCodexAuthedFast()) {
@@ -1284,7 +1325,10 @@ export async function startSidecarApp(
     return { ok: true, resumed, quota_guard: null };
   }, 'POST');
 
-  app.api('/api/quota/wake', () => ({ ok: true, wake: wakeStatusPayload() }), 'GET');
+  app.api('/api/quota/wake', (data) => {
+    const accountId = typeof data?.accountId === 'string' && data.accountId.trim() ? data.accountId.trim() : undefined;
+    return { ok: true, wake: wakeStatusPayload(accountId ?? activePoolAccountId()) };
+  }, 'GET');
 
   app.api('/api/quota/wake/config', (data, ctx) => {
     const payload = mergePayload(data, ctx);
@@ -1292,8 +1336,23 @@ export async function startSidecarApp(
       return jsonResponse({ ok: false, error: 'invalid_config', message: 'Expected boolean "auto".', wake: wakeStatusPayload() }, 400);
     }
     setCodexAutoWake(quotaDataDir, payload.auto);
-    if (payload.auto && lastFullQuota) {
-      scheduleCodexAutoWake(lastFullQuota);
+    if (payload.auto) {
+      const pool = process.env.CODEX_HOME?.trim() ? undefined : loadCodexAccountsStore(quotaDataDir);
+      if (pool?.accounts.length) {
+        for (const account of pool.accounts) {
+          if (!account.enabled || account.auth_invalid_at) continue;
+          const q = lastPoolQuotas.get(account.id);
+          if (q) {
+            scheduleCodexAutoWake(q, {
+              accountId: account.id,
+              codexHome: getCodexAccountHomeDir(quotaDataDir, account.id),
+              refreshQuota: (forceRefresh) => readCodexAccountQuota(quotaDataDir, account.id, { pluginRoot: PLUGIN_ROOT, forceRefresh }),
+            });
+          }
+        }
+      } else if (lastFullQuota) {
+        scheduleCodexAutoWake(lastFullQuota);
+      }
     }
     return { ok: true, wake: wakeStatusPayload() };
   }, 'POST');
@@ -1347,9 +1406,6 @@ export async function startSidecarApp(
       const sessions = buildSessionTree(runs, limit, lite);
       const stats = computeStats(runs, { limit: 20 });
       const convIds = new Set<string>();
-      for (const run of runs) {
-        if (run.conversation_id) convIds.add(run.conversation_id);
-      }
       for (const sess of sessions) {
         for (const cid of sess.conversation_ids || []) {
           if (cid) convIds.add(cid);
@@ -1359,11 +1415,12 @@ export async function startSidecarApp(
       if (cfgCid) convIds.add(cfgCid);
       const conversations = await resolveAntigravityConversations(convIds, {
         dataDir,
-        getMetadata: (cid) => fetchConversationMetadataHidden(
+        getMetadata: (cid, signal) => fetchConversationMetadataHidden(
           cid,
           typeof app.getConversationMetadata === 'function'
             ? (id) => app.getConversationMetadata(id)
             : null,
+          signal,
         ),
       });
       return {
@@ -1704,6 +1761,29 @@ export async function startSidecarApp(
 
   const reconcileQuota = async () => {
     try {
+      const pool = process.env.CODEX_HOME?.trim() ? undefined : loadCodexAccountsStore(quotaDataDir);
+      if (pool?.accounts.length) {
+        if (readQuotaGuard(quotaDataDir) || loadWakeState(quotaDataDir).auto) {
+          for (const account of pool.accounts) {
+            if (!account.enabled || account.auth_invalid_at) continue;
+            try {
+              const fresh = await readCodexAccountQuota(quotaDataDir, account.id, { pluginRoot: PLUGIN_ROOT, forceRefresh: false });
+              lastPoolQuotas.set(account.id, fresh);
+              scheduleCodexAutoWake(fresh, {
+                accountId: account.id,
+                codexHome: getCodexAccountHomeDir(quotaDataDir, account.id),
+                refreshQuota: (force) => readCodexAccountQuota(quotaDataDir, account.id, { pluginRoot: PLUGIN_ROOT, forceRefresh: force }),
+              });
+            } catch (err) {
+              console.error(`Could not refresh quota for account ${account.id}:`, err);
+            }
+          }
+        }
+        const previous = readQuotaGuard(quotaDataDir, -Infinity);
+        const next = syncPoolQuotaGuard(quotaDataDir, PLUGIN_ROOT);
+        if (!isDeepStrictEqual(previous, next)) invalidateDoctorCache();
+        return;
+      }
       if (readQuotaGuard(quotaDataDir) || loadWakeState(quotaDataDir).auto) {
         try {
           const fresh = await refreshQuota(false);

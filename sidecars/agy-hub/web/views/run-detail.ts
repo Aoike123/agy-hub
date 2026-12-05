@@ -1163,12 +1163,13 @@ function renderSubagentTrackHtml(
   flushSubTools();
 
   const resolvedDur = totalDur > 0 ? totalDur : track.durationMs;
-  const title = track.agentTitle || activeStepLabel || shortSessionId(track.agentId) || t('subagentBadge');
+  const title = track.agentTitle || shortSessionId(track.agentId) || t('subagentBadge');
   const activeNow = isRunning && !track.finished;
+  const liveLabel = activeStepLabel || t('subagentRunning');
   const durStr = resolvedDur > 0 ? fmtDuration(resolvedDur, state.lang) : '';
   const durBadge = durStr ? `<span class="dim num">${esc(durStr)}</span>` : '';
   const metaHtml = activeNow
-    ? `<span class="exit-pill is-run subagent-status-live"><span class="tool-run-dot" aria-hidden="true"></span><span class="ellipsis">${esc(activeStepLabel || t('subagentRunning'))}</span></span>`
+    ? `<span class="exit-pill is-run subagent-status-live" title="${esc(liveLabel)}"><span class="tool-run-dot" aria-hidden="true"></span><span class="ellipsis">${esc(liveLabel)}</span></span>`
     : failedCount > 0
       ? `${durBadge}<span class="exit-pill is-err">${esc(t('toolGroupFailed', failedCount))}</span>`
       : [
@@ -1193,7 +1194,7 @@ function renderSubagentTrackHtml(
   return [
     `<details class="work-tool-group subagent-group is-turn-level" data-item-key="sub:${esc(track.agentId)}" data-testid="subagent-card" data-agent-id="${esc(track.agentId)}" ${detailsAttrs(subKey, state, false)}>`,
     '  <summary class="work-tool-group-head subagent-group-head">',
-    `    <span class="work-tool-group-title">${CHEV_SVG}${SUBAGENT_SVG}<span class="ellipsis${activeNow ? ' shimmer-text' : ''}">${esc(title)}</span><span class="subagent-role-tag">${esc(t('subagentBadge'))}</span></span>`,
+    `    <span class="work-tool-group-title">${CHEV_SVG}${SUBAGENT_SVG}<span class="ellipsis${activeNow ? ' shimmer-text' : ''}" title="${esc(title)}">${esc(title)}</span><span class="subagent-role-tag">${esc(t('subagentBadge'))}</span></span>`,
     `    <span class="work-cmd-meta">${metaHtml}</span>`,
     '  </summary>',
     `  <div class="work-tool-group-list subagent-group-body">${bodyHtml}${summaryFooter}</div>`,
@@ -1638,7 +1639,11 @@ function appendTurnStreamItems(
 
   if (allowLiveBrowser) {
     const sessionIdHint = events.find((e) => e.browser_session_id)?.browser_session_id;
-    const liveSession = findLiveBrowserSession(state, turnRun.run_id, sessionIdHint);
+    const liveSession = findLiveBrowserSession(state, turnRun.run_id, sessionIdHint, {
+      events,
+      isRunning: turnRunning,
+      onlyVisible: true,
+    });
     if (liveSession) {
       const firstTurnItem = items[turnStartIdx];
       const afterPrompt = Boolean(
@@ -1931,6 +1936,32 @@ export function renderDirectFooter(state: AppState, t: Translator): string {
   ].filter(Boolean).join('\n');
 }
 
+export function resolveActiveSessionBrowser(state: AppState): { runId: string; session: BrowserTabSnapshot } | null {
+  if (state.directComposerOpen || !state.selectedRunId) return null;
+  const run = getSelectedRunRecord(state);
+  if (!run) return null;
+  const sess = findSelectedSession(state);
+  const turns: HistoryRecord[] = sess && sess.runs.length > 0
+    ? sess.runs.map((turn) => getTurnRecord(turn, state.detailCache.get(turn.run_id)))
+    : [run];
+  let fallback: { runId: string; session: BrowserTabSnapshot } | null = null;
+  for (const tr of [...turns].reverse()) {
+    const events = state.detailCache.get(tr.run_id)?.events ?? [];
+    const hint = events.find((e) => e.browser_session_id)?.browser_session_id;
+    const sessMatch = findLiveBrowserSession(state, tr.run_id, hint, {
+      events,
+      isRunning: tr.status === 'running',
+      onlyVisible: true,
+    });
+    if (!sessMatch) continue;
+    if (!fallback) fallback = { runId: tr.run_id, session: sessMatch };
+    if (tr.status === 'running' || sessMatch.mode !== 'agent') {
+      return { runId: tr.run_id, session: sessMatch };
+    }
+  }
+  return fallback;
+}
+
 export function buildDetailStreamItems(state: AppState, t: Translator): {
   mode: 'empty' | 'loading' | 'error' | 'items';
   emptyHtml?: string;
@@ -2025,17 +2056,7 @@ export function buildDetailStreamItems(state: AppState, t: Translator): {
   ];
 
   const activeRunningTurnId = [...turns].reverse().find((tr) => tr.status === 'running')?.run_id ?? '';
-  let activeBrowserTurnId = '';
-  for (const tr of [...turns].reverse()) {
-    const hint = (state.detailCache.get(tr.run_id)?.events ?? []).find((e) => e.browser_session_id)?.browser_session_id;
-    const sessMatch = findLiveBrowserSession(state, tr.run_id, hint);
-    if (!sessMatch) continue;
-    if (!activeBrowserTurnId) activeBrowserTurnId = tr.run_id;
-    if (tr.status === 'running' || sessMatch.mode !== 'agent') {
-      activeBrowserTurnId = tr.run_id;
-      break;
-    }
-  }
+  const activeBrowserTurnId = resolveActiveSessionBrowser(state)?.runId ?? '';
   for (const [idx, turnRun] of turns.entries()) {
     if (turns.length > 1) {
       const html = `<h2 class="stream-turn-heading"><strong>${esc(t('turnLabel', idx + 1))}</strong><span>${esc(fmtRunStatus(turnRun.status, state.lang))}</span>${liveDurSpan(turnRun, 0, state.lang)}</h2>`;

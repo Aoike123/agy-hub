@@ -12,6 +12,42 @@ const test = require('node:test');
 const exec = promisify(execFile);
 const repo = path.resolve(__dirname, '..');
 
+test('readApprovalDecision handles missing and malformed decisions', async t => {
+  const { readApprovalDecision } = await import('../dist/core/approvals.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-approval-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const decision = path.join(root, 'decision.json');
+  assert.equal(readApprovalDecision(decision), undefined);
+  fs.writeFileSync(decision, '{"outcome":');
+  assert.equal(readApprovalDecision(decision), 'unavailable');
+
+  const { syncBuiltinESMExports } = require('node:module');
+  const read = fs.readFileSync;
+  const race = t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    if (file === decision) fs.unlinkSync(file);
+    return read(file, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.equal(readApprovalDecision(decision), undefined);
+  } finally {
+    race.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test('Windows batch subprocess preserves spaces, embedded quotes, and empty arguments', { skip: process.platform !== 'win32' }, async t => {
+  const { runSubprocess } = await import('../dist/core/subprocess.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy batch '));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const command = path.join(root, 'print %AGY_TEST_NODE% arguments.cmd');
+  fs.writeFileSync(command, '@echo off\r\n"%AGY_TEST_NODE%" -p "JSON.stringify(process.argv.slice(1))" -- %*\r\n');
+  const args = ['two words', 'a "quoted & spaced" value', 'path with spaces\\', '', '%AGY_TEST_NODE%'];
+  const result = await runSubprocess(command, args, { env: { ...process.env, AGY_TEST_NODE: process.execPath } });
+  assert.equal(result.exitCode, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), args);
+});
+
 function mcpFixture(backendScript) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy hub's cli-"));
   const dataDir = path.join(root, "agent's data");

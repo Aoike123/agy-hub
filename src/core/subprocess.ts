@@ -83,6 +83,15 @@ export function drainAfterExit(child: ChildProcess, onExit: () => void): void {
   child.once('close', () => clearTimeout(drainTimer));
 }
 
+function quoteBatchArgument(arg: string): string {
+  if (arg && !/[\s",;=()%!^&<>|]/.test(arg)) return arg;
+  // Paired quotes keep cmd metacharacters inside the argument. Double adjacent
+  // backslashes for batch shims that forward their arguments to a native program.
+  const quoted = arg.replace(/(\\*)"/g, '$1$1""').replace(/(\\+)$/, '$1$1');
+  // cmd expands %variables% even inside quotes, but does not expand the result again.
+  return '"' + quoted.replaceAll('%', '%AGY_HUB_LITERAL_PERCENT%') + '"';
+}
+
 export function runSubprocess(
   command: string,
   args: string[],
@@ -101,14 +110,18 @@ export function runSubprocess(
 
     const isBatch = process.platform === 'win32' && /\.(cmd|bat)$/i.test(command);
     const spawnCmd = isBatch ? (options.env?.ComSpec || process.env.ComSpec || 'cmd.exe') : command;
-    const spawnArgs = isBatch ? ['/d', '/c', command, ...args] : args;
+    const spawnArgs = isBatch
+      ? ['/d', '/v:off', '/s', '/c', '"' + [command, ...args].map(quoteBatchArgument).join(' ') + '"']
+      : args;
+    const env = options.env ?? process.env;
 
     let child;
     try {
       child = spawn(spawnCmd, spawnArgs, {
         cwd: options.cwd,
-        env: options.env ?? process.env,
+        env: isBatch ? { ...env, AGY_HUB_LITERAL_PERCENT: '%' } : env,
         windowsHide: true,
+        windowsVerbatimArguments: isBatch,
         detached: process.platform !== 'win32',
         stdio: [options.stdinText !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       });

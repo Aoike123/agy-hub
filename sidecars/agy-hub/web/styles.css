@@ -3582,6 +3582,7 @@ details[open] > summary .chev { transform: rotate(90deg); }
   padding: 0 2px;
 }
 .tool-run-dot {
+  flex: none;
   width: 5px;
   height: 5px;
   border-radius: 999px;
@@ -7767,10 +7768,41 @@ select, option {
   display: flex;
   flex-direction: column;
   gap: 3px;
+  min-width: 0;
+  overflow: hidden;
+}
+.subagent-group.is-turn-level {
+  min-width: 0;
 }
 .subagent-group.is-turn-level > .subagent-group-head {
   font-size: var(--fs-ui);
   line-height: var(--lh-ui);
+  min-width: 0;
+  overflow: hidden;
+}
+.subagent-group.is-turn-level > .subagent-group-head > .work-tool-group-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+.subagent-group.is-turn-level > .subagent-group-head > .work-cmd-meta {
+  flex: 0 1 44%;
+  min-width: 0;
+  max-width: min(220px, 44%);
+  overflow: hidden;
+  justify-content: flex-end;
+}
+.subagent-group.is-turn-level > .subagent-group-head .subagent-status-live {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+.subagent-group.is-turn-level > .subagent-group-head .subagent-status-live > .ellipsis {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .subagent-group.is-turn-level > .subagent-group-head .work-tool-group-title svg {
   width: 14px;

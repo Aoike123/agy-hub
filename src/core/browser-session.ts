@@ -1,22 +1,28 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, rm } from 'node:fs/promises';
+import { request as httpRequest, type ClientRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
-import { evaluateBrowserNavigation, isBlockedBrowserDownload, isSameLoopbackPort, sanitizeBrowserLogText } from './browser-guardrails.js';
+import type { Duplex } from 'node:stream';
+import { evaluateBrowserNavigation, evaluateBrowserNavigationWithDns, isBlockedBrowserDownload,
+  isSameLoopbackPort, sanitizeBrowserLogText, type BrowserDnsLookup } from './browser-guardrails.js';
+import { BrowserSessionOwnershipError } from './browser-types.js';
 import type {
   BrowserActor, BrowserCursorState, BrowserGuardrailDecision, BrowserInputPayload, BrowserNavigatePayload,
   BrowserSessionController, BrowserSessionMode, BrowserStreamEventType, BrowserTabSnapshot,
 } from './browser-types.js';
 import { saveUploadedImage } from './media.js';
 
-type Options = { dataDir: string; browserPath?: string; cdpEndpoint?: string; env?: NodeJS.ProcessEnv };
+type Options = { dataDir: string; browserPath?: string; cdpEndpoint?: string; env?: NodeJS.ProcessEnv; lookup?: BrowserDnsLookup };
 type Listener = Parameters<BrowserSessionController['subscribe']>[1];
 type Frame = { id: string; parentId?: string; url: string };
 type TargetInfo = { targetId: string; url?: string; title?: string; openerId?: string };
 type DiscoveredTarget = TargetInfo & { type: string };
 type CdpEvents = {
+  'Target.attachedToTarget': { sessionId: string; targetInfo: DiscoveredTarget; waitingForDebugger: boolean };
   'Target.targetCreated': { targetInfo: DiscoveredTarget };
   'Target.targetDestroyed': { targetId: string };
   'Target.detachedFromTarget': { sessionId: string };
@@ -97,6 +103,142 @@ function message(error: unknown): string {
   return sanitizeBrowserLogText(error instanceof Error ? error.message : String(error));
 }
 
+async function settlesWithin(work: Promise<unknown>, ms: number) {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([work.then(() => true), new Promise<boolean>(done => {
+      timer = setTimeout(() => done(false), ms);
+    })]);
+  } finally { clearTimeout(timer); }
+}
+
+// CDP uses UTF-8 text messages, with no negotiated extensions or subprotocol.
+class NodeWebSocket extends EventTarget {
+  readonly OPEN = 1;
+  readyState = 0;
+  private readonly request: ClientRequest;
+  private stream?: Duplex;
+
+  constructor(endpoint: string) {
+    super();
+    const url = new URL(endpoint);
+    if (!['ws:', 'wss:'].includes(url.protocol)) throw new Error('Invalid CDP WebSocket URL.');
+    const secure = url.protocol === 'wss:';
+    url.protocol = secure ? 'https:' : 'http:';
+    const key = randomBytes(16).toString('base64');
+    const accept = createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+    const req = this.request = (secure ? httpsRequest : httpRequest)(url, {
+      agent: false, headers: { Connection: 'Upgrade', Upgrade: 'websocket',
+        'Sec-WebSocket-Version': '13', 'Sec-WebSocket-Key': key },
+    });
+    req.once('error', () => this.abort());
+    req.once('response', response => { response.destroy(); this.abort(); });
+    req.once('upgrade', (response, socket, head) => {
+      this.stream = socket;
+      socket.on('error', () => this.abort());
+      socket.once('close', () => this.finish());
+      socket.once('end', () => socket.end());
+      if (this.readyState !== 0 || response.statusCode !== 101 || response.headers.upgrade?.toLowerCase() !== 'websocket'
+        || !response.headers.connection?.toLowerCase().split(/\s*,\s*/).includes('upgrade')
+        || response.headers['sec-websocket-accept'] !== accept || response.headers['sec-websocket-extensions']
+        || response.headers['sec-websocket-protocol']) { this.abort(); return; }
+      this.readyState = this.OPEN;
+      if (head.length) socket.unshift(head);
+      this.readFrames(socket);
+      this.dispatchEvent(new Event('open'));
+    });
+    req.end();
+  }
+
+  private readFrames(socket: Duplex) {
+    let header: Buffer | null = null;
+    let length: number | undefined;
+    let fragments: Buffer[] = [];
+    let total = 0;
+    const maxBytes = 100 * 1024 * 1024;
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    socket.on('readable', () => {
+      try {
+        while (this.readyState < 3) {
+          header ??= socket.read(2);
+          if (!header) return;
+          const final = Boolean(header[0] & 0x80);
+          const opcode = header[0] & 15;
+          const size = header[1];
+          if ((header[0] & 0x70) || (size & 0x80) || (opcode >= 8 && (!final || size > 125))) return this.abort();
+          if (length === undefined) {
+            length = size;
+            if (size >= 126) {
+              const extended: Buffer | null = socket.read(size === 126 ? 2 : 8);
+              if (!extended) { length = undefined; return; }
+              length = size === 126 ? extended.readUInt16BE() : Number(extended.readBigUInt64BE());
+              if (length < (size === 126 ? 126 : 65536)) return this.abort();
+            }
+            if (length > maxBytes || (opcode < 8 && total + length > maxBytes)) return this.abort();
+          }
+          const payload: Buffer | null = length ? socket.read(length) : Buffer.alloc(0);
+          if (!payload) return;
+          header = null;
+          length = undefined;
+          if (opcode === 8) {
+            if (payload.length === 1) return this.abort();
+            if (this.readyState === this.OPEN) this.writeFrame(8, payload);
+            this.readyState = 2;
+            socket.end();
+            return;
+          }
+          if (opcode === 9) { this.writeFrame(10, payload); continue; }
+          if (opcode === 10) continue;
+          if (opcode !== (fragments.length ? 0 : 1)) return this.abort();
+          fragments.push(payload);
+          total += payload.length;
+          if (final) {
+            const data = decoder.decode(fragments.length === 1 ? payload : Buffer.concat(fragments, total));
+            fragments = [];
+            total = 0;
+            if (this.readyState === this.OPEN) this.dispatchEvent(new MessageEvent('message', { data }));
+          }
+        }
+      } catch { this.abort(); }
+    });
+  }
+
+  private writeFrame(opcode: number, payload: Buffer) {
+    const length = payload.length;
+    const offset = length < 126 ? 2 : length <= 0xffff ? 4 : 10;
+    const frame = Buffer.allocUnsafe(offset + 4 + length);
+    frame[0] = 0x80 | opcode;
+    frame[1] = 0x80 | (offset === 2 ? length : offset === 4 ? 126 : 127);
+    if (offset === 4) frame.writeUInt16BE(length, 2);
+    if (offset === 10) frame.writeBigUInt64BE(BigInt(length), 2);
+    const mask = randomBytes(4);
+    mask.copy(frame, offset);
+    for (let i = 0; i < length; i++) frame[offset + 4 + i] = payload[i] ^ mask[i % 4];
+    this.stream!.write(frame);
+  }
+
+  send(text: string) { this.writeFrame(1, Buffer.from(text)); }
+
+  close() {
+    if (this.readyState === 0) return this.abort();
+    if (this.readyState !== this.OPEN) return;
+    this.readyState = 2;
+    this.writeFrame(8, Buffer.alloc(0));
+  }
+
+  abort() {
+    this.request.destroy();
+    this.stream?.destroy();
+    this.finish();
+  }
+
+  private finish() {
+    if (this.readyState === 3) return;
+    this.readyState = 3;
+    this.dispatchEvent(new Event('close'));
+  }
+}
+
 // Flattened CDP sessions share a socket and command ID space. The outer sessionId
 // routes events to a tab. Page.screencastFrame's inner sessionId identifies a frame ACK.
 class Connection {
@@ -104,15 +246,15 @@ class Connection {
   private pending = new Map<number, (result?: unknown, error?: Error) => void>();
   readonly ready: Promise<void>;
   readonly closed: Promise<void>;
-  readonly socket: WebSocket;
+  private readonly socket: WebSocket | NodeWebSocket;
   readonly browserUrl: string;
 
   constructor(endpoint: string, event: (event: CdpEvent) => void) {
     const url = new URL(endpoint);
     this.browserUrl = (url.protocol === 'wss:' ? 'https://' : 'http://') + url.host;
-    const socket = this.socket = new WebSocket(endpoint);
+    const socket = this.socket = new (globalThis.WebSocket ?? NodeWebSocket)(endpoint);
     this.ready = new Promise((ok, fail) => {
-      const timeout = setTimeout(() => socket.close(), timeoutMs);
+      const timeout = setTimeout(() => { fail(new Error('CDP connection timed out.')); socket.close(); }, timeoutMs);
       socket.addEventListener('open', () => { clearTimeout(timeout); ok(); }, { once: true });
       socket.addEventListener('close', () => { clearTimeout(timeout); fail(new Error('CDP connection closed.')); }, { once: true });
       socket.addEventListener('error', () => { clearTimeout(timeout); fail(new Error('CDP connection failed.')); });
@@ -121,19 +263,20 @@ class Connection {
       for (const finish of this.pending.values()) finish(undefined, new Error('CDP connection closed.'));
       done();
     }, { once: true }));
-    socket.addEventListener('message', ({ data }) => {
-      const packet = JSON.parse(String(data));
+    socket.addEventListener('message', eventMessage => {
+      const packet = JSON.parse(String((eventMessage as MessageEvent).data));
       if (packet.id !== undefined) {
-        this.pending.get(packet.id)?.(packet.result, packet.error && new Error(message(packet.error.message)));
+        const error = packet.error && Object.assign(new Error(message(packet.error.message)), { code: packet.error.code });
+        this.pending.get(packet.id)?.(packet.result, error);
       } else if (packet.method) event(packet);
     });
   }
 
-  send<T = void>(method: string, params: object = {}, sessionId?: string): Promise<T> {
+  send<T = void>(method: string, params: object = {}, sessionId?: string, deadline = timeoutMs): Promise<T> {
     return new Promise((ok, fail) => {
-      if (this.socket.readyState !== WebSocket.OPEN) throw new Error('CDP connection is unavailable.');
+      if (this.socket.readyState !== this.socket.OPEN) throw new Error('CDP connection is unavailable.');
       const id = ++this.nextId;
-      const timer = setTimeout(() => finish(undefined, new Error(method + ' timed out.')), timeoutMs);
+      const timer = setTimeout(() => finish(undefined, new Error(method + ' timed out.')), deadline);
       const finish = (result?: unknown, error?: Error) => {
         clearTimeout(timer);
         this.pending.delete(id);
@@ -144,6 +287,12 @@ class Connection {
       try { this.socket.send(JSON.stringify({ id, method, params, sessionId })); }
       catch (error) { finish(undefined, new Error(message(error))); }
     });
+  }
+
+  async close() {
+    this.socket.close();
+    const closed = await settlesWithin(this.closed, 250);
+    if (!closed && this.socket instanceof NodeWebSocket) this.socket.abort();
   }
 }
 
@@ -166,15 +315,39 @@ interface Tab {
   cdpId: string;
   browser: BrowserInstance;
   connection: Connection;
+  fetchReady: Promise<void>;
+  managed: boolean;
+  humanInteraction: boolean;
   mainFrame: string;
+  committedUrl: string;
   frameUrls: Map<string, string>;
   canGrantLoopback: boolean;
   navigationRevision: number;
   controlRevision: number;
+  pendingReplacements: number;
+  lastFrameMs: number;
+  lastCursorMs: number;
   cursorHoldUntil: number;
   cursorIdleTimer?: NodeJS.Timeout;
   allowedOrigin?: string;
   listeners: Set<Listener>;
+}
+
+function canFollowPage(owner: Tab, info: TargetInfo) {
+  return owner.state.mode === 'agent'
+    && (info.openerId ? owner.state.target_id === info.openerId : owner.browser.key !== undefined || owner.state.url === 'about:blank');
+}
+
+function hasHumanControl(tab: Tab) {
+  return tab.state.mode === 'human_takeover' || tab.state.mode === 'paused_handoff';
+}
+
+function inheritTimestamp(previousMs: number, currentMs: number, latest?: { ts: string }) {
+  if (latest && currentMs <= previousMs) {
+    currentMs = Math.max(Date.now(), previousMs + 1);
+    latest.ts = new Date(currentMs).toISOString();
+  }
+  return Math.max(previousMs, currentMs);
 }
 
 function clearCursorIdleTimer(tab: Tab) {
@@ -202,18 +375,20 @@ class BrowserInstance {
   readonly attached = new Map<string, Tab>();
   readonly creating = new Map<string, Promise<BrowserTabSnapshot>>();
   readonly requestedTargets = new Set<Promise<{ targetId: string }>>();
+  readonly requestedAttachments = new Map<string, Promise<{ sessionId: string }>>();
   readonly discovered = new Map<string, Promise<void>>();
   readonly startupBlanks = new Set<string>();
   readonly ready: Promise<Connection>;
+  transferredSessionId?: string;
   startupCleanup?: Promise<void>;
   closing?: Promise<void>;
   private connection?: Connection;
   private process?: ChildProcess;
   private processClosed?: Promise<void>;
 
-  constructor(private readonly options: Options, readonly key: string | undefined, readonly profile: Profile | undefined,
-    onEvent: (browser: BrowserInstance, event: CdpEvent) => void) {
-    this.ready = this.open(event => onEvent(this, event));
+  constructor(private readonly options: Options, public key: string | undefined, readonly profile: Profile | undefined,
+    onEvent: (browser: BrowserInstance, event: CdpEvent, connection: Connection) => void) {
+    this.ready = this.open((event, connection) => onEvent(this, event, connection));
   }
 
   private async launch(profile: Profile): Promise<string> {
@@ -224,7 +399,14 @@ class BrowserInstance {
       '--user-data-dir=' + profile.dir,
       '--no-first-run', '--no-default-browser-check', 'about:blank',
     ], { env, stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
-    this.processClosed = new Promise(done => child.once('close', () => done()));
+    this.processClosed = new Promise(done => {
+      let drain: NodeJS.Timeout | undefined;
+      child.once('exit', () => {
+        // Descendants can retain the write end after Chrome exits.
+        drain = setTimeout(() => child.stderr?.destroy(), 100).unref();
+      });
+      child.once('close', () => { clearTimeout(drain); done(); });
+    });
     return new Promise((ok, fail) => {
       const timer = setTimeout(() => fail(new Error('Chrome startup timed out.')), timeoutMs);
       const lines = createInterface({ input: child.stderr! });
@@ -237,10 +419,16 @@ class BrowserInstance {
     });
   }
 
-  private async open(onEvent: (event: CdpEvent) => void): Promise<Connection> {
+  private async open(onEvent: (event: CdpEvent, connection: Connection) => void): Promise<Connection> {
     const endpoint = this.options.cdpEndpoint ?? await this.launch(this.profile!);
-    const connection = this.connection = new Connection(endpoint, onEvent);
+    const connection: Connection = this.connection = new Connection(endpoint, event => onEvent(event, connection));
     await connection.ready;
+    await connection.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true })
+      .catch(error => {
+        if (error.code !== -32601 && !/not found|wasn't found|unsupported|not supported|unknown (?:method|command)|not implemented/i.test(message(error))) {
+          throw error;
+        }
+      });
     await connection.send('Target.setDiscoverTargets', { discover: true });
     await connection.send('Browser.setDownloadBehavior', { behavior: 'default', eventsEnabled: true });
     return connection;
@@ -253,9 +441,14 @@ class BrowserInstance {
     for (const result of requests) {
       if (result.status === 'fulfilled') this.startupBlanks.delete(result.value.targetId);
     }
-    for (const tab of this.attached.values()) this.startupBlanks.delete(tab.state.target_id);
+    for (const tab of this.attached.values()) if (tab.managed) this.startupBlanks.delete(tab.state.target_id);
     await Promise.all([...this.startupBlanks].map(async targetId => {
-      try { await connection.send('Target.closeTarget', { targetId }); }
+      try {
+        await connection.send('Target.closeTarget', { targetId });
+        for (const tab of this.attached.values()) {
+          if (!tab.managed && tab.state.target_id === targetId) this.attached.delete(tab.cdpId);
+        }
+      }
       catch (error) { if (this.startupBlanks.has(targetId)) throw error; }
     }));
     this.startupBlanks.clear();
@@ -263,20 +456,23 @@ class BrowserInstance {
 
   async stop() {
     const connection = this.connection;
-    if (connection) {
-      if (this.process) await connection.send('Browser.close').catch(() => {});
-      connection.socket.close();
-    }
+    if (this.process && connection) await connection.send('Browser.close', {}, undefined, 300).catch(() => {});
+    const socketClosed = connection?.close();
     const child = this.process;
-    if (child) {
+    if (child && this.processClosed) {
       // Let Browser.close flush the profile. A stuck Chrome must also exit if
       // it never completes the WebSocket close handshake.
-      const terminate = setTimeout(() => child.kill(), 500);
-      const force = setTimeout(() => child.kill('SIGKILL'), 2000);
-      try { await this.processClosed; } finally { clearTimeout(terminate); clearTimeout(force); }
+      if (!await settlesWithin(this.processClosed, 500)) {
+        child.kill();
+        if (!await settlesWithin(this.processClosed, 1500)) {
+          child.kill('SIGKILL');
+          await settlesWithin(this.processClosed, 250);
+        }
+      }
+      child.stderr?.destroy();
     }
+    await socketClosed;
     if (this.profile?.temporary) await rm(this.profile.dir, { recursive: true, force: true, maxRetries: 5 });
-    if (connection) await connection.ready.then(() => connection.closed, () => {});
   }
 }
 
@@ -303,7 +499,7 @@ export class BrowserSessionManager implements BrowserSessionController {
         profile = { dir: persistent, temporary: false };
       }
     }
-    const browser = new BrowserInstance(this.options, key, profile, (source, event) => this.onEvent(source, event));
+    const browser = new BrowserInstance(this.options, key, profile, (source, event, connection) => this.onEvent(source, event, connection));
     this.browsers.set(key, browser);
     const disconnected = () => this.closeBrowser(browser);
     void browser.ready.then(connection => connection.closed).then(disconnected, disconnected).catch(() => {});
@@ -324,6 +520,36 @@ export class BrowserSessionManager implements BrowserSessionController {
     return tab && structuredClone(tab.state);
   }
 
+  async transferSessionOwnership(sessionId: string, newRunId: string, expectedRunId?: string): Promise<BrowserTabSnapshot> {
+    const tab = this.tabs.get(sessionId);
+    if (!tab || !newRunId.trim() || this.closing || tab.browser.closing || !tab.browser.attached.has(tab.cdpId)) {
+      throw new Error('Browser session is unavailable.');
+    }
+    if (expectedRunId !== undefined && tab.state.run_id !== expectedRunId) throw new BrowserSessionOwnershipError();
+    const browser = tab.browser;
+    const key = this.browserKey(newRunId);
+    const destination = this.browsers.get(key);
+    if ((destination && destination !== browser) || (tab.state.run_id !== newRunId
+      && (browser.creating.has(newRunId) || [...this.tabs.values()].some(other => other.state.run_id === newRunId)))) {
+      throw new Error('The destination run already owns a browser session.');
+    }
+    if (browser.key !== key) {
+      if (browser.key === undefined && [...browser.attached.values()].some(other => other !== tab && other.managed)) {
+        throw new Error('The browser profile is shared with another session.');
+      }
+      this.browsers.delete(browser.key);
+      browser.key = key;
+      this.browsers.set(key, browser);
+    }
+    if (key !== undefined) browser.transferredSessionId = sessionId;
+    // A dedicated profile moves as a unit. A shared endpoint keeps its other owners.
+    const moved = [...browser.attached.values()].filter(owned => (browser.key !== undefined || owned === tab)
+      && owned.state.run_id !== newRunId);
+    for (const owned of moved) owned.state.run_id = newRunId;
+    for (const owned of moved) this.emit(owned, 'state');
+    return structuredClone(tab.state);
+  }
+
   async ensureTab(options: { runId?: string; url?: string }): Promise<BrowserTabSnapshot> {
     if (this.closing) throw new Error('Browser is closing.');
     const browser = this.browserFor(options.runId);
@@ -331,7 +557,9 @@ export class BrowserSessionManager implements BrowserSessionController {
     const key = options.runId ?? randomUUID();
     const pending = browser.creating.get(key);
     if (pending) return structuredClone(await pending);
-    const existing = options.runId !== undefined && [...this.tabs.values()].find(tab => tab.state.run_id === options.runId);
+    const transferred = browser.transferredSessionId && this.tabs.get(browser.transferredSessionId);
+    const existing = options.runId !== undefined && (transferred && transferred.state.run_id === options.runId
+      ? transferred : [...this.tabs.values()].find(tab => tab.browser === browser && tab.state.run_id === options.runId));
     if (existing) return structuredClone(existing.state);
     const work = this.createTab(browser, options).finally(() => browser.creating.delete(key));
     browser.creating.set(key, work);
@@ -351,6 +579,7 @@ export class BrowserSessionManager implements BrowserSessionController {
     try {
       const target = await request;
       tab = await this.attachTab(browser, connection, target, runId);
+      this.tabs.set(tab.state.session_id, tab);
     } finally { browser.requestedTargets.delete(request); }
     try {
       if (browser.profile) await (browser.startupCleanup ??= browser.closeStartupPages(connection));
@@ -365,31 +594,63 @@ export class BrowserSessionManager implements BrowserSessionController {
     }
   }
 
+  private guardedPage(browser: BrowserInstance, targetId: string) {
+    return [...browser.attached.values()].find(tab => tab.state.target_id === targetId);
+  }
+
+  private async enableInterception(connection: Connection, sessionId: string) {
+    await connection.send('Fetch.enable', { patterns: [
+      { urlPattern: '*', requestStage: 'Request' }, { urlPattern: '*', requestStage: 'Response' },
+    ] }, sessionId);
+    await connection.send('Network.enable', {}, sessionId);
+    await connection.send('Network.setBypassServiceWorker', { bypass: true }, sessionId);
+  }
+
+  private guardPage(browser: BrowserInstance, connection: Connection, sessionId: string, info: TargetInfo,
+    runId: string | undefined, canGrantLoopback: boolean): Tab {
+    const url = info.url || 'about:blank';
+    const initial = url === 'about:blank' ? undefined : evaluateBrowserNavigation(url);
+    const handoff = initial?.action === 'sign_in_handoff';
+    const fetchReady = initial && !initial.allowed && !handoff ? Promise.reject(new Error(initial.reason))
+      : this.enableInterception(connection, sessionId);
+    const tab: Tab = {
+      cdpId: sessionId, browser, connection, mainFrame: info.targetId, committedUrl: url, frameUrls: new Map(), listeners: new Set(),
+      fetchReady, managed: false, humanInteraction: false,
+      canGrantLoopback: canGrantLoopback && !info.openerId && url === 'about:blank',
+      navigationRevision: 0, controlRevision: 0, pendingReplacements: 0,
+      lastFrameMs: -Infinity, lastCursorMs: -Infinity, cursorHoldUntil: 0,
+      state: { session_id: randomUUID(), target_id: info.targetId, run_id: runId, url, title: sanitizeBrowserLogText(info.title || ''),
+        mode: handoff ? 'paused_handoff' : 'agent', ...(handoff ? { handoff_reason: initial.reason } : {}),
+        updated_at: new Date().toISOString() },
+    };
+    browser.attached.set(sessionId, tab);
+    return tab;
+  }
+
   private async attachTab(browser: BrowserInstance, connection: Connection, info: TargetInfo, runId?: string, canGrantLoopback = true) {
     const { targetId } = info;
-    const url = info.url || 'about:blank';
     let tab: Tab | undefined;
     try {
-      const { sessionId } = await connection.send<{ sessionId: string }>('Target.attachToTarget', { targetId, flatten: true });
-      tab = {
-        cdpId: sessionId, browser, connection, mainFrame: targetId, frameUrls: new Map(), listeners: new Set(),
-        canGrantLoopback: canGrantLoopback && !info.openerId && url === 'about:blank',
-        navigationRevision: 0, controlRevision: 0, cursorHoldUntil: 0,
-        state: { session_id: randomUUID(), target_id: targetId, run_id: runId, url, title: sanitizeBrowserLogText(info.title || ''),
-          mode: 'agent', updated_at: new Date().toISOString() },
-      };
-      browser.attached.set(sessionId, tab);
-      this.tabs.set(tab.state.session_id, tab);
-      if (url !== 'about:blank') {
-        const decision = this.check(tab, url);
-        if (!decision.allowed && decision.action !== 'sign_in_handoff') throw new Error(decision.reason);
+      tab = this.guardedPage(browser, targetId);
+      if (!tab) {
+        const request = connection.send<{ sessionId: string }>('Target.attachToTarget', { targetId, flatten: true });
+        browser.requestedAttachments.set(targetId, request);
+        try {
+          const { sessionId } = await request;
+          // Chrome can report its automatic session before the explicit attach replies.
+          tab = this.guardedPage(browser, targetId) ?? this.guardPage(browser, connection, sessionId, info, runId, canGrantLoopback);
+          if (sessionId !== tab.cdpId) {
+            await tab.fetchReady;
+            await connection.send('Target.detachFromTarget', { sessionId }).catch(() => {});
+          }
+        } finally { browser.requestedAttachments.delete(targetId); }
       }
-      await connection.send('Fetch.enable', { patterns: [
-        { urlPattern: '*', requestStage: 'Request' }, { urlPattern: '*', requestStage: 'Response' },
-      ] }, sessionId);
+      tab.managed = true;
+      tab.state.run_id = browser.key ?? runId;
+      tab.canGrantLoopback &&= canGrantLoopback;
+      const sessionId = tab.cdpId;
+      await tab.fetchReady;
       await connection.send('Page.enable', {}, sessionId);
-      await connection.send('Network.enable', {}, sessionId);
-      await connection.send('Network.setBypassServiceWorker', { bypass: true }, sessionId);
       await connection.send('Runtime.enable', {}, sessionId);
       await connection.send('Runtime.addBinding', { name: cursorBindingName }, sessionId);
       await connection.send('Page.addScriptToEvaluateOnNewDocument', { source: cursorObserverScript }, sessionId);
@@ -399,8 +660,8 @@ export class BrowserSessionManager implements BrowserSessionController {
       if (!browser.attached.has(sessionId)) throw new Error('Browser target closed during setup.');
       return tab;
     } catch (error) {
-      await connection.send('Target.closeTarget', { targetId }).catch(() => {});
-      if (tab) this.forget(tab);
+      if (tab) await this.closeTab(tab);
+      else await connection.send('Target.closeTarget', { targetId }).catch(() => {});
       throw error;
     }
   }
@@ -414,15 +675,22 @@ export class BrowserSessionManager implements BrowserSessionController {
       if (requested.some(result => result.status === 'fulfilled' && result.value.targetId === info.targetId)) return;
     }
     if (browser.closing || this.tabs.get(ownerId) !== owner
-      || [...browser.attached.values()].some(tab => tab.state.target_id === info.targetId)) return;
+      || this.guardedPage(browser, info.targetId)?.managed) return;
     const tab = await this.attachTab(browser, owner.connection, info, owner.state.run_id, owner.canGrantLoopback);
-    if (!this.tabs.has(owner.state.session_id)) { await this.closeTab(tab); return; }
-    if (this.tabs.get(ownerId) !== owner || owner.state.url !== 'about:blank' || owner.state.mode !== 'agent') return;
+    const ownerAttached = browser.attached.has(owner.cdpId);
+    if (this.tabs.get(ownerId) !== owner || (ownerAttached && !canFollowPage(owner, info))) {
+      this.tabs.set(tab.state.session_id, tab);
+      return;
+    }
+    if (!ownerAttached && owner.state.mode !== 'agent') this.setMode(tab, owner.state.mode, owner.state.handoff_reason);
     // Keep the published session and its SSE subscribers on the page the agent opened.
+    tab.state.run_id = owner.state.run_id;
+    tab.lastFrameMs = inheritTimestamp(owner.lastFrameMs, tab.lastFrameMs, tab.state.latest_frame);
+    tab.lastCursorMs = inheritTimestamp(owner.lastCursorMs, tab.lastCursorMs, tab.state.cursor);
     [tab.state.session_id, owner.state.session_id] = [owner.state.session_id, tab.state.session_id];
     [tab.listeners, owner.listeners] = [owner.listeners, tab.listeners];
     this.tabs.set(tab.state.session_id, tab);
-    this.tabs.set(owner.state.session_id, owner);
+    if (ownerAttached) this.tabs.set(owner.state.session_id, owner);
     this.emit(tab, 'state');
     if (tab.state.latest_frame) this.emit(tab, 'frame', tab.state.latest_frame);
   }
@@ -431,29 +699,81 @@ export class BrowserSessionManager implements BrowserSessionController {
     if (info.type !== 'page' || info.url !== 'about:blank') browser.startupBlanks.delete(info.targetId);
     else if (browser.profile && !browser.startupCleanup) browser.startupBlanks.add(info.targetId);
 
-    const tabs = [...this.tabs.values()].filter(tab => tab.browser === browser);
-    const tab = tabs.find(tab => tab.state.target_id === info.targetId);
-    if (tab) {
-      if (!created && info.title !== undefined && tab.state.title !== info.title) {
+    const tab = this.guardedPage(browser, info.targetId);
+    if (tab && !created) {
+      if (info.title !== undefined && tab.state.title !== info.title) {
         tab.state.title = sanitizeBrowserLogText(info.title);
-        this.emit(tab, 'state');
+        if (tab.managed) this.emit(tab, 'state');
       }
-      return;
+      // A guarded page can navigate before a stream follows it and enables Page events.
+      if (!tab.managed && info.url && info.url !== tab.committedUrl) {
+        if (info.url !== 'about:blank') {
+          const decision = this.check(tab, evaluateBrowserNavigation(info.url, { allowedOrigin: tab.allowedOrigin }), false);
+          if (!decision.allowed && decision.action !== 'sign_in_handoff') { void this.closeTab(tab); return; }
+          tab.canGrantLoopback = false;
+        }
+        tab.committedUrl = tab.state.url = info.url;
+      }
     }
-    if (info.type !== 'page' || browser.closing || browser.discovered.has(info.targetId)) return;
+    if (tab?.managed || info.type !== 'page' || browser.closing || browser.discovered.has(info.targetId)) return;
     if (!created && (!info.url || info.url === 'about:blank')) return;
 
-    const owners = tabs.filter(({ state }) => {
-      if (state.url !== 'about:blank' || state.mode !== 'agent') return false;
-      if (info.openerId && info.openerId !== state.target_id) return false;
-      if (state.run_id !== undefined) return !browser.creating.has(state.run_id);
-      return !browser.creating.size && (!created || browser.profile !== undefined);
+    const owner = this.pageOwner(browser, info, created);
+    if (!owner) return;
+    // Keep the published ID and subscribers until a replacement is ready or all attempts fail.
+    ++owner.pendingReplacements;
+    const work = this.trackPage(owner, info).catch(() => {}).finally(() => {
+      browser.discovered.delete(info.targetId);
+      if (--owner.pendingReplacements === 0 && !browser.attached.has(owner.cdpId)) this.unpublish(owner);
+    });
+    browser.discovered.set(info.targetId, work);
+  }
+
+  private pageOwner(browser: BrowserInstance, info: TargetInfo, created: boolean) {
+    const owners = [...this.tabs.values()].filter(tab => {
+      if (tab.browser !== browser || !browser.attached.has(tab.cdpId) || !canFollowPage(tab, info)) return false;
+      const { run_id } = tab.state;
+      if (run_id !== undefined) return !browser.creating.has(run_id);
+      return !browser.creating.size && (!!info.openerId || !created || browser.profile !== undefined);
     });
     const owner = owners[0];
-    if (!owner || owners.some(tab => tab.state.run_id !== owner.state.run_id)) return;
-    if (owners.length > 1 && (!created || owner.state.run_id === undefined)) return;
-    const work = this.trackPage(owner, info).catch(() => {}).finally(() => browser.discovered.delete(info.targetId));
-    browser.discovered.set(info.targetId, work);
+    if (browser.key !== undefined) return owners.find(tab => tab.state.session_id === browser.transferredSessionId) ?? owner;
+    if (!owner || owners.some(tab => tab.state.run_id !== owner.state.run_id)
+      || (owners.length > 1 && (!created || owner.state.run_id === undefined))) return;
+    return owner;
+  }
+
+  private async onAttached(browser: BrowserInstance, connection: Connection, event: CdpEvents['Target.attachedToTarget']) {
+    const { targetInfo: info, sessionId, waitingForDebugger } = event;
+    const detach = () => connection.send('Target.detachFromTarget', { sessionId });
+    const releaseUnmanaged = async () => {
+      try {
+        if (waitingForDebugger) await connection.send('Runtime.runIfWaitingForDebugger', {}, sessionId);
+      } finally { await detach(); }
+    };
+    if (browser.closing) return;
+    if (info.type !== 'page') return releaseUnmanaged();
+    // An explicit attach also emits this event. Its command reply owns that session.
+    const request = browser.requestedAttachments.get(info.targetId);
+    if (request && !waitingForDebugger && (await request).sessionId === sessionId) return;
+    const owner = this.pageOwner(browser, info, true);
+    let tab = this.guardedPage(browser, info.targetId);
+    if (!tab && !browser.profile && !owner && !browser.discovered.has(info.targetId)) {
+      // Leave unrelated pages on a shared CDP endpoint under their existing owner's control.
+      const requested = await Promise.allSettled(browser.requestedTargets);
+      if (!requested.some(r => r.status === 'fulfilled' && r.value.targetId === info.targetId)) return releaseUnmanaged();
+      tab = this.guardedPage(browser, info.targetId);
+    }
+    tab ??= this.guardPage(browser, connection, sessionId, info, browser.key ?? owner?.state.run_id,
+      owner?.canGrantLoopback ?? browser.requestedTargets.size > 0);
+    this.onTarget(browser, info, true);
+    try {
+      await tab.fetchReady;
+      if (waitingForDebugger) await connection.send('Runtime.runIfWaitingForDebugger', {}, sessionId);
+    } catch {
+      if (tab.cdpId === sessionId) await this.closeTab(tab);
+    }
+    if (sessionId !== tab.cdpId) await detach();
   }
 
   subscribe(id: string, listener: Listener) {
@@ -474,16 +794,21 @@ export class BrowserSessionManager implements BrowserSessionController {
   private forget(tab: Tab) {
     clearCursorIdleTimer(tab);
     tab.browser.attached.delete(tab.cdpId);
-    if (!this.tabs.delete(tab.state.session_id)) return;
+    if (tab.pendingReplacements === 0) this.unpublish(tab);
+  }
+
+  private unpublish(tab: Tab) {
+    if (this.tabs.get(tab.state.session_id) !== tab) return;
+    this.tabs.delete(tab.state.session_id);
     delete tab.state.latest_frame;
     this.emit(tab, 'closed');
     tab.listeners.clear();
   }
 
-  private setMode(id: string, mode: BrowserSessionMode, reason?: string) {
-    const tab = this.tabs.get(id);
+  private setMode(tab: Tab | undefined, mode: BrowserSessionMode, reason?: string) {
     if (!tab) return { ok: false, error: 'Unknown browser session.' };
     ++tab.controlRevision;
+    tab.humanInteraction = mode === 'human_takeover';
     if (mode !== 'agent') {
       clearCursorIdleTimer(tab);
       tab.cursorHoldUntil = 0;
@@ -495,27 +820,32 @@ export class BrowserSessionManager implements BrowserSessionController {
     return { ok: true, session: structuredClone(tab.state) };
   }
 
-  async takeOver(id: string) { return this.setMode(id, 'human_takeover'); }
+  async takeOver(id: string) { return this.setMode(this.tabs.get(id), 'human_takeover'); }
   async resumeAgent(id: string) {
     const tab = this.tabs.get(id);
     if (tab) {
-      const decision = evaluateBrowserNavigation(tab.state.url);
-      if (decision.action === 'sign_in_handoff') {
-        return { ...this.setMode(id, 'paused_handoff', decision.reason), ok: false, error: decision.reason };
+      for (const url of [tab.state.url, tab.committedUrl]) {
+        const decision = evaluateBrowserNavigation(url);
+        if (decision.action === 'sign_in_handoff') {
+          return { ...this.setMode(tab, 'paused_handoff', decision.reason), ok: false, error: decision.reason };
+        }
       }
     }
-    return this.setMode(id, 'agent');
+    return this.setMode(tab, 'agent');
   }
-  async pauseForHandoff(id: string, reason: string) { return this.setMode(id, 'paused_handoff', reason); }
+  async pauseForHandoff(id: string, reason: string) { return this.setMode(this.tabs.get(id), 'paused_handoff', reason); }
 
   private controlError(tab: Tab | undefined, actor: BrowserActor) {
-    if (!tab || !this.tabs.has(tab.state.session_id) || this.closing) return 'Browser session is unavailable.';
-    if (actor === 'human' && tab.state.mode !== 'human_takeover') return 'Take over the tab before sending human input.';
+    if (!tab || !tab.browser.attached.has(tab.cdpId) || this.closing || tab.browser.closing) return 'Browser session is unavailable.';
+    if (actor === 'human' && !hasHumanControl(tab)) return 'Take over the tab before sending human input.';
     if (actor !== 'human' && (actor !== 'agent' || tab.state.mode !== 'agent')) return 'Agent control is paused: ' + tab.state.mode;
   }
 
   updateCursor(id: string, cursor: Omit<BrowserCursorState, 'ts'> & { ts?: string }) {
-    const tab = this.tabs.get(id);
+    return this.recordCursor(this.tabs.get(id), cursor);
+  }
+
+  private recordCursor(tab: Tab | undefined, cursor: Omit<BrowserCursorState, 'ts'>) {
     const error = this.controlError(tab, 'agent');
     if (!tab || error) return { ok: false, error };
     clearCursorIdleTimer(tab);
@@ -523,7 +853,7 @@ export class BrowserSessionManager implements BrowserSessionController {
       const timer = setTimeout(() => {
         const last = tab.state.cursor;
         if (tab.cursorIdleTimer === timer && tab.state.mode === 'agent' && last) {
-          this.updateCursor(tab.state.session_id, { x: last.x, y: last.y, action: 'thinking', thinking: true, label: '' });
+          this.recordCursor(tab, { x: last.x, y: last.y, action: 'thinking', thinking: true, label: '' });
         }
       }, 2200);
       tab.cursorIdleTimer = timer.unref();
@@ -532,7 +862,8 @@ export class BrowserSessionManager implements BrowserSessionController {
     if (cursor.action === 'move' && now < tab.cursorHoldUntil) return { ok: true };
     tab.cursorHoldUntil = cursor.action === 'click' || cursor.action === 'type' ? now + 600 : 0;
     const label = sanitizeBrowserLogText(cursor.label).replace(/[\s\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 28).trimEnd();
-    tab.state.cursor = { ...cursor, label, ts: cursor.ts ?? new Date(now).toISOString() };
+    tab.lastCursorMs = Math.max(now, tab.lastCursorMs + 1);
+    tab.state.cursor = { ...cursor, label, ts: new Date(tab.lastCursorMs).toISOString() };
     this.emit(tab, 'cursor', tab.state.cursor);
     return { ok: true };
   }
@@ -546,7 +877,7 @@ export class BrowserSessionManager implements BrowserSessionController {
     if (action !== 'click' && action !== 'move' && action !== 'type' && action !== 'scroll') return;
     if (typeof x !== 'number' || !Number.isFinite(x) || typeof y !== 'number' || !Number.isFinite(y)) return;
     const { width, height } = cursorFrameSize(tab);
-    this.updateCursor(tab.state.session_id, { action, x: frameCoordinate(x, vw, width), y: frameCoordinate(y, vh, height),
+    this.recordCursor(tab, { action, x: frameCoordinate(x, vw, width), y: frameCoordinate(y, vh, height),
       label: typeof label === 'string' ? label : '', thinking: false });
   }
 
@@ -557,6 +888,7 @@ export class BrowserSessionManager implements BrowserSessionController {
     const { type, x = 0, y = 0, button, clickCount, deltaX, deltaY, key, code, text, modifiers } = payload;
     const mouseTypes = { mouseMove: 'mouseMoved', mouseDown: 'mousePressed', mouseUp: 'mouseReleased', mouseWheel: 'mouseWheel' } as const;
     try {
+      if (actor === 'human') tab.humanInteraction = true;
       if (type === 'char' || type === 'keyUp' || type === 'keyDown') {
         await tab.connection.send('Input.dispatchKeyEvent', { type, key, code, text, modifiers }, tab.cdpId);
       } else {
@@ -569,11 +901,10 @@ export class BrowserSessionManager implements BrowserSessionController {
     } catch (error) { return { ok: false, error: message(error) }; }
   }
 
-  private check(tab: Tab, url: string, allowedOrigin?: string): BrowserGuardrailDecision {
-    const decision = evaluateBrowserNavigation(url, { allowedOrigin });
+  private check(tab: Tab, decision: BrowserGuardrailDecision, human: boolean): BrowserGuardrailDecision {
     if (decision.action === 'sign_in_handoff') {
-      if (tab.state.mode === 'human_takeover') return { allowed: true, action: 'allow' };
-      this.setMode(tab.state.session_id, 'paused_handoff', decision.reason);
+      if (human && hasHumanControl(tab)) return { allowed: true, action: 'allow' };
+      if (tab.state.mode === 'agent') this.setMode(tab, 'paused_handoff', decision.reason);
     }
     return decision;
   }
@@ -600,8 +931,9 @@ export class BrowserSessionManager implements BrowserSessionController {
       // Only an explicit first address can grant a local port. Redirects never create a grant.
       const origin = tab.canGrantLoopback && payload.action === 'goto' ? url : tab.allowedOrigin;
       const decision: BrowserGuardrailDecision = url === 'about:blank' && payload.action !== 'goto'
-        ? { allowed: true, action: 'allow' } : this.check(tab, url, origin);
+        ? { allowed: true, action: 'allow' } : this.check(tab, evaluateBrowserNavigation(url, { allowedOrigin: origin }), actor === 'human');
       if (!decision.allowed) return { ok: false, decision, error: decision.reason, session: structuredClone(tab.state) };
+      if (actor === 'human') tab.humanInteraction = true;
       tab.allowedOrigin = origin && isSameLoopbackPort(url, origin) ? origin : undefined;
       tab.canGrantLoopback = false;
       const revision = ++tab.navigationRevision;
@@ -628,8 +960,8 @@ export class BrowserSessionManager implements BrowserSessionController {
     } catch (error) { return { ok: false, error: message(error) }; }
   }
 
-  private handleRequest(tab: Tab, request: CdpEvents['Fetch.requestPaused']) {
-    const { requestId, frameId, resourceType, responseHeaders } = request;
+  private requestOrigin(tab: Tab, request: CdpEvents['Fetch.requestPaused']) {
+    const { frameId, resourceType, responseHeaders } = request;
     const url = request.request.url;
     const frameUrl = tab.frameUrls.get(frameId);
     const localOrigin = tab.allowedOrigin ?? '';
@@ -637,10 +969,22 @@ export class BrowserSessionManager implements BrowserSessionController {
       || (frameId === tab.mainFrame && (!frameUrl || frameUrl === 'about:blank'));
     const externalInitiator = Object.entries(request.request.headers ?? {}).some(([key, value]) =>
       /^(origin|referer)$/i.test(key) && !isSameLoopbackPort(value, localOrigin));
-    let origin = frameIsLocal && !externalInitiator ? tab.allowedOrigin : undefined;
     if (resourceType === 'Document' && !responseHeaders && !request.redirectedRequestId && frameId === tab.mainFrame
-      && tab.canGrantLoopback && !externalInitiator && isSameLoopbackPort(url, url)) origin = url;
-    const decision = this.check(tab, url, origin);
+      && tab.canGrantLoopback && !externalInitiator && isSameLoopbackPort(url, url)) return url;
+    return frameIsLocal && !externalInitiator ? tab.allowedOrigin : undefined;
+  }
+
+  private async handleRequest(tab: Tab, request: CdpEvents['Fetch.requestPaused']) {
+    const { requestId, frameId, resourceType, responseHeaders } = request;
+    const url = request.request.url;
+    const allowedOrigin = this.requestOrigin(tab, request);
+    const controlRevision = tab.controlRevision;
+    const human = tab.humanInteraction;
+    let resolved = await evaluateBrowserNavigationWithDns(url, { allowedOrigin, lookup: this.options.lookup });
+    if (!tab.browser.attached.has(tab.cdpId) || tab.browser.closing) return;
+    const origin = this.requestOrigin(tab, request);
+    if (resolved.allowed && origin !== allowedOrigin) resolved = evaluateBrowserNavigation(url, { allowedOrigin: origin });
+    const decision = this.check(tab, resolved, human && controlRevision === tab.controlRevision);
     const disposition = responseHeaders?.find(header => header.name.toLowerCase() === 'content-disposition')?.value ?? '';
     const filenames = [...disposition.matchAll(/(?:^|;)\s*filename\*?\s*=\s*(?:"([^"]*)"|([^;]*))/gi)];
     const contentType = responseHeaders?.find(header => header.name.toLowerCase() === 'content-type')?.value;
@@ -659,9 +1003,15 @@ export class BrowserSessionManager implements BrowserSessionController {
       : tab.connection.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }, tab.cdpId);
   }
 
-  private onEvent(browser: BrowserInstance, event: CdpEvent) {
+  private onEvent(browser: BrowserInstance, event: CdpEvent, connection: Connection) {
+    if (event.method === 'Target.attachedToTarget') {
+      void this.onAttached(browser, connection, event.params).catch(() => {});
+      return;
+    }
     if (event.method === 'Target.targetDestroyed') {
       browser.startupBlanks.delete(event.params.targetId);
+      const tab = this.guardedPage(browser, event.params.targetId);
+      if (tab) this.forget(tab);
       return;
     }
     if (event.method === 'Target.targetCreated' || event.method === 'Target.targetInfoChanged') {
@@ -688,9 +1038,7 @@ export class BrowserSessionManager implements BrowserSessionController {
         this.handleCursorBinding(tab, event.params);
         break;
       case 'Fetch.requestPaused':
-        void this.handleRequest(tab, event.params).catch(() => {
-          void tab.connection.send('Target.closeTarget', { targetId: tab.state.target_id }).catch(() => {});
-        });
+        void this.handleRequest(tab, event.params).catch(() => this.closeTab(tab));
         break;
       case 'Page.frameNavigated': {
         const { id, parentId, url } = event.params.frame;
@@ -698,6 +1046,14 @@ export class BrowserSessionManager implements BrowserSessionController {
         if (!parentId) {
           ++tab.navigationRevision;
           if (url !== 'about:blank') tab.canGrantLoopback = false;
+          else tab.state.loading = false;
+          if (tab.committedUrl !== url) {
+            tab.state.latest_frame = undefined;
+            delete tab.state.cursor;
+            clearCursorIdleTimer(tab);
+            tab.cursorHoldUntil = 0;
+          }
+          tab.committedUrl = url;
           tab.mainFrame = id;
           tab.state.url = url;
           if (!isSameLoopbackPort(url, tab.allowedOrigin ?? '')) tab.allowedOrigin = undefined;
@@ -711,7 +1067,12 @@ export class BrowserSessionManager implements BrowserSessionController {
       case 'Page.frameDetached': tab.frameUrls.delete(event.params.frameId); break;
       case 'Page.navigatedWithinDocument':
         tab.frameUrls.set(event.params.frameId, event.params.url);
-        if (event.params.frameId === tab.mainFrame) { tab.state.url = event.params.url; this.emit(tab, 'state'); }
+        if (event.params.frameId === tab.mainFrame) {
+          ++tab.navigationRevision;
+          tab.committedUrl = event.params.url;
+          tab.state.url = event.params.url;
+          this.emit(tab, 'state');
+        }
         break;
       case 'Page.frameStartedLoading':
       case 'Page.frameStoppedLoading':
@@ -720,7 +1081,7 @@ export class BrowserSessionManager implements BrowserSessionController {
           this.emit(tab, 'state');
           if (!tab.state.loading && tab.state.url !== 'about:blank' && tab.state.mode === 'agent' && !tab.state.cursor) {
             const { width, height } = cursorFrameSize(tab);
-            this.updateCursor(tab.state.session_id, { x: Math.round(width * 0.5), y: Math.round(height * 0.36),
+            this.recordCursor(tab, { x: Math.round(width * 0.5), y: Math.round(height * 0.36),
               action: 'thinking', thinking: true, label: '' });
           }
         }
@@ -728,8 +1089,9 @@ export class BrowserSessionManager implements BrowserSessionController {
       case 'Page.screencastFrame': {
         const { data, metadata, sessionId } = event.params;
         void tab.connection.send('Page.screencastFrameAck', { sessionId }, tab.cdpId).catch(() => {});
+        tab.lastFrameMs = Math.max(Date.now(), tab.lastFrameMs + 1);
         tab.state.latest_frame = { data_base64: data, mime: 'image/jpeg', width: metadata.deviceWidth,
-          height: metadata.deviceHeight, ts: new Date().toISOString() };
+          height: metadata.deviceHeight, ts: new Date(tab.lastFrameMs).toISOString() };
         this.emit(tab, 'frame', tab.state.latest_frame);
         break;
       }
@@ -742,17 +1104,24 @@ export class BrowserSessionManager implements BrowserSessionController {
   }
 
   private async closeTab(tab: Tab) {
+    if (!tab.browser.attached.has(tab.cdpId)) return;
     this.forget(tab);
-    await tab.connection.send('Target.closeTarget', { targetId: tab.state.target_id }).catch(() => {});
+    await tab.connection.send('Target.closeTarget', { targetId: tab.state.target_id }, undefined,
+      tab.browser.closing ? 300 : timeoutMs).catch(() => {});
   }
 
-  async closeRunSessions(runId: string): Promise<void> {
+  async closeRunSessions(runId: string, { preserveHumanTakeover = false }: { preserveHumanTakeover?: boolean } = {}): Promise<void> {
     const browser = this.browsers.get(this.browserKey(runId));
     if (!browser) return;
     // Every tab and pending creation on an owned instance belongs to this run.
-    if (browser.profile || browser.closing) return this.closeBrowser(browser);
+    if (browser.closing || (browser.profile && !preserveHumanTakeover)) return this.closeBrowser(browser);
     await Promise.allSettled([browser.creating.get(runId), ...browser.discovered.values()]);
-    await Promise.all([...browser.attached.values()].filter(tab => tab.state.run_id === runId).map(tab => this.closeTab(tab)));
+    const tabs = [...browser.attached.values()].filter(tab => tab.state.run_id === runId
+      && (!preserveHumanTakeover || tab.state.mode === 'agent'));
+    await Promise.all(tabs.map(tab => this.closeTab(tab)));
+    if (browser.profile && !browser.attached.size && !browser.creating.size && !browser.discovered.size) {
+      await this.closeBrowser(browser);
+    }
   }
 
   private closeBrowser(browser: BrowserInstance) {

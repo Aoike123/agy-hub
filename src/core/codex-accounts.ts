@@ -8,6 +8,16 @@ import {
 } from './paths.js';
 import type { CodexAccountEntry, CodexAccountQuotaSummary, CodexAccountsStore, CodexAccountStrategy } from './types.js';
 
+export interface CodexAccountRecord extends CodexAccountEntry {
+  auth_generation?: number;
+  auth_invalid_at?: string;
+  auth_invalid_reason?: string;
+}
+
+interface AccountStore extends CodexAccountsStore {
+  accounts: CodexAccountRecord[];
+}
+
 export const CODEX_ACCOUNT_STRATEGIES = ['sequential', 'most_remaining', 'expiring_soon'] as const;
 
 export function isCodexAccountStrategy(value: unknown): value is CodexAccountStrategy {
@@ -54,7 +64,7 @@ function parseAuth(raw: string) {
   catch { throw new Error('Invalid Codex auth.json: expected JSON.'); }
 }
 
-function allocateId(dataDir: string, store: CodexAccountsStore, accountId: string): string {
+function allocateId(dataDir: string, store: AccountStore, accountId: string): string {
   let id = accountId.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/\.{2,}/g, '-').slice(0, 110).replace(/\.+$/, '');
   try { assertSafeId(id); } catch { id = 'acct-' + randomUUID().slice(0, 8); }
   const base = id;
@@ -69,7 +79,7 @@ interface ImportOptions {
   copyConfig?: boolean;
 }
 
-function upsert(dataDir: string, store: CodexAccountsStore, raw: string, auth: Record<string, unknown>,
+function upsert(dataDir: string, store: AccountStore, raw: string, auth: Record<string, unknown>,
   opts: ImportOptions, sourceHome?: string, migrateSessions = false) {
   const identity = extractCodexAuthIdentity(auth);
   const existing = store.accounts.find(a => identity.account_id && a.account_id === identity.account_id)
@@ -77,7 +87,7 @@ function upsert(dataDir: string, store: CodexAccountsStore, raw: string, auth: R
       && (!identity.account_id || !a.account_id));
   const now = new Date().toISOString();
   const id = existing?.id ?? allocateId(dataDir, store, identity.account_id);
-  const account: CodexAccountEntry = existing ?? {
+  const account: CodexAccountRecord = existing ?? {
     id, ...identity, label: identity.email || id, enabled: true,
     order: Math.max(-1, ...store.accounts.map(a => a.order)) + 1,
     created_at: now, updated_at: now, cooldown_until: null, cooldown_reason: '', last_quota: null,
@@ -93,6 +103,7 @@ function upsert(dataDir: string, store: CodexAccountsStore, raw: string, auth: R
     }
   }
   atomicWriteText(join(home, 'auth.json'), raw, 0o600);
+  account.auth_generation = (account.auth_generation ?? 0) + 1;
   account.account_id = identity.account_id || account.account_id;
   account.email = identity.email || account.email;
   account.plan_type = identity.plan_type ?? account.plan_type;
@@ -100,20 +111,22 @@ function upsert(dataDir: string, store: CodexAccountsStore, raw: string, auth: R
   account.updated_at = now;
   account.cooldown_until = null;
   account.cooldown_reason = '';
+  delete account.auth_invalid_at;
+  delete account.auth_invalid_reason;
   if (!existing) store.accounts.push(account);
   store.active_account_id ||= id;
   return { account, deduplicated: Boolean(existing), store };
 }
 
-function save(dataDir: string, store: CodexAccountsStore) {
+function save(dataDir: string, store: AccountStore) {
   store.updated_at = new Date().toISOString();
   atomicWriteJson(getCodexAccountsFilePath(dataDir), store, 0o600);
 }
 
-function loadOrMigrate(dataDir: string): CodexAccountsStore {
+function loadOrMigrate(dataDir: string): AccountStore {
   const file = getCodexAccountsFilePath(dataDir);
-  if (existsSync(file)) return JSON.parse(readFileSync(file, 'utf8')) as CodexAccountsStore;
-  const store: CodexAccountsStore = {
+  if (existsSync(file)) return JSON.parse(readFileSync(file, 'utf8')) as AccountStore;
+  const store: AccountStore = {
     schema_version: 1, strategy: 'sequential', active_account_id: '', accounts: [],
     session_bindings: {}, updated_at: new Date().toISOString(),
   };
@@ -129,13 +142,13 @@ function loadOrMigrate(dataDir: string): CodexAccountsStore {
   return store;
 }
 
-export function ensureCodexAccountsMigrated(dataDir: string): CodexAccountsStore {
+export function ensureCodexAccountsMigrated(dataDir: string): AccountStore {
   return withFileLock(getCodexAccountsFilePath(dataDir), () => loadOrMigrate(dataDir));
 }
 
 export const loadCodexAccountsStore = ensureCodexAccountsMigrated;
 
-function modify<T>(dataDir: string, change: (store: CodexAccountsStore) => T): T {
+function modify<T>(dataDir: string, change: (store: AccountStore) => T): T {
   return withFileLock(getCodexAccountsFilePath(dataDir), () => {
     const store = loadOrMigrate(dataDir);
     const result = change(store);
@@ -163,7 +176,7 @@ function importAccount(dataDir: string, raw: string, opts: ImportOptions, source
   return modify(dataDir, store => upsert(dataDir, store, raw, auth, opts, sourceHome));
 }
 
-function requireAccount(store: CodexAccountsStore, id: string) {
+function requireAccount(store: AccountStore, id: string) {
   const account = store.accounts.find(a => a.id === id);
   if (!account) throw new Error('Unknown Codex account: ' + id);
   return account;
@@ -239,6 +252,20 @@ export function markCodexAccountCooldown(dataDir: string, id: string, resetsAtMs
   });
 }
 
+export function markCodexAccountAuthInvalid(dataDir: string, accountId: string, reason: string,
+  expectedAuthGeneration?: number): CodexAccountRecord {
+  return withFileLock(getCodexAccountsFilePath(dataDir), () => {
+    const store = loadOrMigrate(dataDir);
+    const account = requireAccount(store, accountId);
+    if (expectedAuthGeneration !== undefined && (account.auth_generation ?? 0) !== expectedAuthGeneration) return account;
+    account.updated_at = new Date().toISOString();
+    account.auth_invalid_at = account.updated_at;
+    account.auth_invalid_reason = reason;
+    save(dataDir, store);
+    return account;
+  });
+}
+
 export function updateCodexAccountQuota(dataDir: string, id: string, quota: CodexAccountQuotaSummary | null) {
   return modify(dataDir, store => {
     const account = requireAccount(store, id);
@@ -266,8 +293,8 @@ export function lookupSessionCodexAccount(dataDir: string, sessionId: string): s
   return Object.hasOwn(bindings, sessionId) ? bindings[sessionId] : null;
 }
 
-export function isCodexAccountHealthy(account: CodexAccountEntry, now = Date.now()): boolean {
-  if (!account.enabled || (account.cooldown_until !== null && account.cooldown_until > now)) return false;
+export function isCodexAccountHealthy(account: CodexAccountRecord, now = Date.now()): boolean {
+  if (!account.enabled || account.auth_invalid_at || (account.cooldown_until !== null && account.cooldown_until > now)) return false;
   const q = account.last_quota;
   return !q || Boolean(q.unlimited || q.has_credits) ||
     ![q.five_hour, q.weekly].some(w => w && w.used_percent >= 100 && w.resets_at > now);

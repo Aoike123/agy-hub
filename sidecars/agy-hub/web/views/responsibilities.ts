@@ -797,6 +797,8 @@ const FALLBACK_DSH_MODEL_EFFORTS: Record<string, readonly string[]> = {
   'deepseek-v4.1-flash': ['low', 'medium', 'high', 'max'],
   'minimax-m4': ['low', 'medium', 'high', 'xhigh', 'max'],
   'kimi-k3.1-pro': ['low', 'medium', 'high', 'max'],
+  'glm-5.3-flash': ['low', 'medium', 'high', 'xhigh', 'max'],
+  'step-5': ['low', 'medium', 'high', 'xhigh', 'max'],
 };
 const CODEX_FALLBACK_EFFORTS = ['low', 'medium', 'high', 'xhigh'] as const;
 

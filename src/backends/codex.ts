@@ -20,9 +20,11 @@ import type {
 
 interface CodexIsolation extends PreparedIsolation {
   chromeMcp?: ReturnType<typeof resolveChromeMcpLaunchSpec>;
+  gatewayProvider?: { baseUrl: string; headerEnv: Record<string, string> };
 }
 
 const RECONNECTING_RE = /^Reconnecting\.\.\.\s+\d+\/\d+/;
+const gatewayShellExclusions = ['AGY_HUB_API_KEY', 'AGY_HUB_GW_HDR_*'];
 const terminalAgentStates = new Set(['completed', 'failed', 'errored', 'interrupted', 'shutdown', 'not_found', 'closed', 'cancelled']);
 
 // Codex exec emits this startup notice as an item of type "error", even on successful turns.
@@ -277,24 +279,25 @@ export const codexAdapter: BackendAdapter = {
       `base_url = "${tomlEscape(gateway.base_url)}"`,
       'wire_api = "responses"',
       'env_key = "AGY_HUB_API_KEY"',
+      '',
+      '[shell_environment_policy]',
+      `exclude = ["${gatewayShellExclusions.join('", "')}"]`,
     );
-    const headerEntries = Object.entries(gateway.extra_headers || {});
-    if (headerEntries.length > 0) {
-      lines.push('');
-      lines.push('[model_providers.agy_gateway.http_headers]');
-      for (const [k, v] of headerEntries) {
-        lines.push(`"${tomlEscape(k)}" = "${tomlEscape(v)}"`);
-      }
-    }
-
+    const headerEnv = Object.fromEntries(Object.entries(gateway.extra_headers ?? {}).map(([header, value], index) => {
+      const variable = 'AGY_HUB_GW_HDR_' + index;
+      env[variable] = value;
+      secrets.push(value);
+      return [header, variable];
+    }));
     atomicWriteText(join(isolatedHomeDir, 'config.toml'), lines.join('\n') + '\n', 0o600);
     if (secret) {
       env.AGY_HUB_API_KEY = secret;
       secrets.push(secret);
-    }
+    } else delete env.AGY_HUB_API_KEY;
 
     return {
       ...isolation,
+      gatewayProvider: { baseUrl: gateway.base_url, headerEnv },
       preferWindowsMxc: process.platform === 'win32',
     };
   },
@@ -302,6 +305,14 @@ export const codexAdapter: BackendAdapter = {
   buildCommand(input: AdapterExecutionInput, prepared: CodexIsolation): { args: string[]; stdinText: string } {
     const args: string[] = ['exec'];
     let stdinText = input.prompt;
+    if (prepared.gatewayProvider) {
+      // Runs share the sessions directory. Bind the URL and the header names to this process's keys.
+      const { baseUrl, headerEnv } = prepared.gatewayProvider;
+      const headers = Object.entries(headerEnv).map(([header, variable]) => JSON.stringify(header) + ' = ' + JSON.stringify(variable));
+      args.push('-c', 'model_providers.agy_gateway.base_url=' + JSON.stringify(baseUrl),
+        '-c', 'model_providers.agy_gateway.env_http_headers={ ' + headers.join(', ') + ' }',
+        '-c', 'shell_environment_policy.exclude=' + JSON.stringify(gatewayShellExclusions));
+    }
     const chrome = prepared.chromeMcp;
     if (chrome && prepared.browserEnabled && input.sandbox !== 'read-only') {
       const envEntries = Object.entries(chrome.env).map(([key, value]) => JSON.stringify(key) + ' = ' + JSON.stringify(value));

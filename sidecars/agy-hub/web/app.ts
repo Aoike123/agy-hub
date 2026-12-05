@@ -143,6 +143,7 @@ import {
   renderDetailFooter,
   renderDetailHeader,
   renderLightboxHtml,
+  resolveActiveSessionBrowser,
 } from './views/run-detail.js';
 import { getFilteredSessions, renderSessionTree } from './views/run-tree.js';
 import {
@@ -467,6 +468,7 @@ async function boot(): Promise<void> {
   let browserStreamSource: EventSource | null = null;
   let browserStreamSessionId = '';
   let browserStreamConnected = false;
+  const closedBrowserSessionIds = new Set<string>();
   let liveTickTimer: ReturnType<typeof setInterval> | null = null;
   let updateProgressTimer: ReturnType<typeof setInterval> | null = null;
   let runtimeProgressTimer: ReturnType<typeof setInterval> | null = null;
@@ -1238,6 +1240,13 @@ async function boot(): Promise<void> {
         streamRenderedKey = `items:${activeStreamId}`;
         streamRenderedRunIds = new Set(currentRunIds);
         reconcileChildren(streamEl, detailRes.items);
+        const activeBrowser = resolveActiveSessionBrowser(state);
+        if (activeBrowser) {
+          if (activeBrowser.session.latest_frame) {
+            patchBrowserFrame(activeBrowser.session);
+          }
+          patchBrowserCursor(activeBrowser.session);
+        }
       } else {
         streamRenderedKey = `empty:${detailRes.mode}:${activeStreamId}`;
         streamRenderedRunIds = new Set();
@@ -1495,9 +1504,50 @@ async function boot(): Promise<void> {
     if (runId && !document.hidden) void refreshBrowserSessions(runId);
   }
 
+  function isOlderIso(candidate?: string, current?: string): boolean {
+    if (!candidate || !current) return false;
+    const tc = Date.parse(candidate);
+    const tcur = Date.parse(current);
+    return Number.isFinite(tc) && Number.isFinite(tcur) ? tc < tcur : candidate < current;
+  }
+
+  function mergeBrowserSessionSnapshot(
+    prev: BrowserTabSnapshot | undefined,
+    incoming: BrowserTabSnapshot,
+  ): BrowserTabSnapshot {
+    if (!prev) return incoming;
+    if (isOlderIso(incoming.updated_at, prev.updated_at)) {
+      return prev;
+    }
+    const merged: BrowserTabSnapshot = { ...prev, ...incoming };
+    const urlChanged = incoming.url !== prev.url;
+    if (incoming.latest_frame && prev.latest_frame && isOlderIso(incoming.latest_frame.ts, prev.latest_frame.ts)) {
+      merged.latest_frame = prev.latest_frame;
+    } else if (!incoming.latest_frame) {
+      merged.latest_frame = !urlChanged && !isBlankBrowserUrl(incoming.url) && isOlderIso(incoming.updated_at, prev.updated_at)
+        ? prev.latest_frame
+        : undefined;
+    }
+    if (urlChanged || incoming.mode !== 'agent') {
+      merged.cursor = incoming.cursor;
+    } else if (incoming.cursor && prev.cursor && isOlderIso(incoming.cursor.ts, prev.cursor.ts)) {
+      merged.cursor = prev.cursor;
+    } else {
+      merged.cursor = incoming.cursor;
+    }
+    return merged;
+  }
+
+  function applyBrowserHttpSession(sid: string, incoming?: BrowserTabSnapshot | null): boolean {
+    if (!sid || !incoming || closedBrowserSessionIds.has(sid)) return false;
+    state.browserSessions ??= {};
+    state.browserSessions[sid] = mergeBrowserSessionSnapshot(state.browserSessions[sid], incoming);
+    return true;
+  }
+
   function hasActiveSelectedBrowserSession(mode?: BrowserTabSnapshot['mode']): boolean {
-    return Object.values(state.browserSessions || {}).some((s) =>
-      s.run_id === state.selectedRunId && (!mode || s.mode === mode));
+    const active = resolveActiveSessionBrowser(state);
+    return Boolean(active && (!mode || active.session.mode === mode));
   }
 
   function syncBrowserPoll(): void {
@@ -1533,7 +1583,7 @@ async function boot(): Promise<void> {
   }
 
   function syncBrowserEventStream(): void {
-    const nextSid = findLiveBrowserSession(state, state.selectedRunId)?.session_id || '';
+    const nextSid = resolveActiveSessionBrowser(state)?.session.session_id || '';
     if (browserStreamSessionId === nextSid) return;
     browserStreamSource?.close();
     browserStreamSource = null;
@@ -1565,22 +1615,50 @@ async function boot(): Promise<void> {
       es.addEventListener('frame', (ev) => {
         try {
           const data = JSON.parse((ev as MessageEvent).data);
-          updateSnap((cur) => { cur.latest_frame = data; });
+          const cur = state.browserSessions?.[nextSid];
+          if (browserStreamSource !== es || !cur || closedBrowserSessionIds.has(nextSid)) return;
+          if (isOlderIso(data?.ts, cur.latest_frame?.ts)) return;
+          const hadFrame = Boolean(cur.latest_frame?.data_base64);
+          const prevW = cur.latest_frame?.width;
+          const prevH = cur.latest_frame?.height;
+          cur.latest_frame = data;
+          if (data?.ts && !isOlderIso(data.ts, cur.updated_at)) cur.updated_at = data.ts;
+          if (!hadFrame || prevW !== data?.width || prevH !== data?.height || !patchBrowserFrame(cur)) {
+            render(false);
+          }
         } catch {}
       });
       es.addEventListener('cursor', (ev) => {
         try {
           const data = JSON.parse((ev as MessageEvent).data);
           const cur = state.browserSessions?.[nextSid];
-          if (browserStreamSource !== es || !cur) return;
-          cur.cursor = data;
+          if (browserStreamSource !== es || !cur || closedBrowserSessionIds.has(nextSid)) return;
+          if (data && isOlderIso(data.ts, cur.cursor?.ts)) return;
+          cur.cursor = data ?? undefined;
+          if (data?.ts && !isOlderIso(data.ts, cur.updated_at)) cur.updated_at = data.ts;
           if (!patchBrowserCursor(cur)) render(false);
         } catch {}
       });
       es.addEventListener('state', (ev) => {
         try {
           const data = JSON.parse((ev as MessageEvent).data);
-          updateSnap((cur) => { Object.assign(cur, data); });
+          const cur = state.browserSessions?.[nextSid];
+          if (browserStreamSource !== es || !cur || closedBrowserSessionIds.has(nextSid)) return;
+          const prevUrl = cur.url;
+          const prevFrameTs = cur.latest_frame?.ts;
+          Object.assign(cur, data);
+          const urlChanged = Boolean(prevUrl && cur.url && cur.url !== prevUrl);
+          if (urlChanged && !('latest_frame' in data)) {
+            cur.latest_frame = undefined;
+          }
+          if (!('cursor' in data) && (urlChanged || cur.mode !== 'agent')) {
+            cur.cursor = undefined;
+          }
+          render(false);
+          if (cur.latest_frame?.ts && cur.latest_frame.ts !== prevFrameTs) {
+            patchBrowserFrame(cur);
+          }
+          patchBrowserCursor(cur);
         } catch {}
       });
       es.addEventListener('handoff', (ev) => {
@@ -1595,6 +1673,8 @@ async function boot(): Promise<void> {
       es.addEventListener('closed', () => {
         if (browserStreamSource !== es) return;
         browserSessionsRequest = null;
+        if (closedBrowserSessionIds.size > 100) closedBrowserSessionIds.clear();
+        closedBrowserSessionIds.add(nextSid);
         if (state.browserSessions) delete state.browserSessions[nextSid];
         syncBrowserEventStream();
         syncBrowserPoll();
@@ -1609,19 +1689,26 @@ async function boot(): Promise<void> {
     if (session.mode === 'agent' && isBlankBrowserUrl(session.url)) return false;
     const src = browserFrameSrc(session.latest_frame);
     if (!src) return false;
+    const frameTs = session.latest_frame?.ts || '';
     const frames = root!.querySelectorAll<HTMLImageElement>(
       `[data-browser-canvas="${CSS.escape(session.session_id)}"] .browser-live-frame`,
     );
-    for (const img of frames) img.src = src;
+    for (const img of frames) {
+      if (frameTs && img.dataset.frameTs === frameTs) continue;
+      img.src = src;
+      img.dataset.frameTs = frameTs;
+    }
     return frames.length > 0;
   }
 
   function patchBrowserCursor(session: BrowserTabSnapshot): boolean {
     const formatted = formatCursorState(session, t);
-    if (!formatted) return false;
-    const nodes = root!.querySelectorAll<HTMLElement>(
-      `[data-browser-canvas="${CSS.escape(session.session_id)}"] [data-testid="browser-live-cursor"]`,
-    );
+    const canvasSel = `[data-browser-canvas="${CSS.escape(session.session_id)}"]`;
+    const nodes = root!.querySelectorAll<HTMLElement>(`${canvasSel} [data-testid="browser-live-cursor"]`);
+    if (!formatted) {
+      for (const el of nodes) el.remove();
+      return true;
+    }
     if (nodes.length === 0) return false;
     const clicking = !formatted.thinking && formatted.action === 'click';
     const pillHtml = renderCursorPillHtml(formatted);
@@ -1659,36 +1746,48 @@ async function boot(): Promise<void> {
 
   async function refreshBrowserSessions(runId: string, fallbackPoll = false): Promise<void> {
     if (!runId) return;
-    const request = fetchBrowserSessionsApi(runId);
+    const request = fetchBrowserSessionsApi();
     browserSessionsRequest = request;
     try {
       const res = await request;
       if (request !== browserSessionsRequest || runId !== state.selectedRunId) return;
       if (!res?.ok || !Array.isArray(res.sessions) || (fallbackPoll && browserStreamConnected)) return;
+      const selectedSess = findSelectedSession(state);
+      const targetRunIds = new Set<string>([runId]);
+      if (selectedSess?.runs?.length) {
+        for (const tr of selectedSess.runs) {
+          if (tr.run_id) targetRunIds.add(tr.run_id);
+        }
+      }
       const previous = state.browserSessions || {};
       const next: Record<string, BrowserTabSnapshot> = {};
       for (const s of res.sessions) {
-        if (s?.session_id) next[s.session_id] = s;
+        if (!s?.session_id || closedBrowserSessionIds.has(s.session_id)) continue;
+        if (s.run_id && !targetRunIds.has(s.run_id)) continue;
+        next[s.session_id] = mergeBrowserSessionSnapshot(previous[s.session_id], s);
       }
       state.browserSessions = next;
       syncBrowserEventStream();
 
       let needsRender = Object.keys(previous).length !== Object.keys(next).length;
       for (const session of Object.values(next)) {
-        if (needsRender) break;
         const prev = previous[session.session_id];
         const frame = session.latest_frame;
         const frameChanged = prev?.latest_frame?.ts !== frame?.ts;
-        const cursorChanged = prev?.cursor?.ts !== session.cursor?.ts;
+        const cursorChanged = prev?.cursor?.ts !== session.cursor?.ts
+          || (Boolean(prev?.cursor) !== Boolean(session.cursor));
         const metaUpdatedOnly = prev?.updated_at !== session.updated_at && !frameChanged && !cursorChanged;
-        // A screencast frame or cursor pulse advances updated_at; structural or mode changes need a full render.
-        needsRender = !prev || prev.url !== session.url || prev.title !== session.title
+        const structChanged = !prev || prev.url !== session.url || prev.title !== session.title
           || prev.mode !== session.mode || prev.loading !== session.loading
           || prev.handoff_reason !== session.handoff_reason
           || metaUpdatedOnly
-          || prev.latest_frame?.width !== frame?.width || prev.latest_frame?.height !== frame?.height
-          || (frameChanged && !patchBrowserFrame(session))
-          || (cursorChanged && !patchBrowserCursor(session));
+          || Boolean(prev.latest_frame?.data_base64) !== Boolean(frame?.data_base64)
+          || prev.latest_frame?.width !== frame?.width || prev.latest_frame?.height !== frame?.height;
+        const patchedFrame = !frameChanged || patchBrowserFrame(session);
+        const patchedCursor = !cursorChanged || patchBrowserCursor(session);
+        if (structChanged || !patchedFrame || !patchedCursor) {
+          needsRender = true;
+        }
       }
       if (needsRender) render(false);
     } catch {
@@ -3294,6 +3393,16 @@ async function boot(): Promise<void> {
     state.followupNoteErr = true;
   }
 
+  function followupBrowserSessionId(targetRunId: string): string | undefined {
+    if (!targetRunId) return undefined;
+    const preserved = Object.values(state.browserSessions || {}).find(
+      (s) => s.run_id === targetRunId && s.mode !== 'agent',
+    );
+    if (preserved?.session_id) return preserved.session_id;
+    const active = resolveActiveSessionBrowser(state);
+    return active?.session.run_id === targetRunId ? active.session.session_id : undefined;
+  }
+
   async function processFollowupQueue(): Promise<void> {
     if (state.followupQueue.length === 0 || state.sessions.length === 0) return;
 
@@ -3347,6 +3456,7 @@ async function boot(): Promise<void> {
       queueDispatching.add(dispatchKey);
       let restoredDraft = false;
       try {
+        const browserSessionId = followupBrowserSessionId(latest.run_id);
         const res = await sendFollowupApi({
           action: 'resume',
           run_id: latest.run_id,
@@ -3354,6 +3464,7 @@ async function boot(): Promise<void> {
           model: model || undefined,
           reasoning_effort: effort || undefined,
           sandbox: sandbox || undefined,
+          ...(browserSessionId ? { browser_session_id: browserSessionId } : {}),
           ...(mergedImagePaths.length > 0 ? { images: mergedImagePaths } : {}),
           lang: state.lang,
         });
@@ -3433,6 +3544,7 @@ async function boot(): Promise<void> {
     state.quickMenu = '';
     render(true);
     try {
+      const browserSessionId = followupBrowserSessionId(run.run_id);
       const res = await sendFollowupApi({
         action: run.session_id ? action : 'retry',
         run_id: run.run_id,
@@ -3440,6 +3552,7 @@ async function boot(): Promise<void> {
         model: state.followupModel || undefined,
         reasoning_effort: state.followupEffort || undefined,
         sandbox: state.followupSandbox || undefined,
+        ...(browserSessionId ? { browser_session_id: browserSessionId } : {}),
         ...(readyImagePaths.length > 0 ? { images: readyImagePaths } : {}),
         lang: state.lang,
       });
@@ -3845,11 +3958,7 @@ async function boot(): Promise<void> {
             state.browserInteractiveKeys.add(cardKey);
           }
           void sendBrowserTakeoverApi(sid, 'stop').then((res) => {
-            if (res?.session) {
-              state.browserSessions ??= {};
-              state.browserSessions[sid] = res.session;
-              render(true);
-            }
+            if (applyBrowserHttpSession(sid, res?.session)) render(true);
           }).catch(() => {});
         }
         return;
@@ -3860,11 +3969,7 @@ async function boot(): Promise<void> {
         const sid = browserResumeBtn.dataset.browserSessionId || '';
         if (sid) {
           void sendBrowserTakeoverApi(sid, 'resume').then((res) => {
-            if (res?.session) {
-              state.browserSessions ??= {};
-              state.browserSessions[sid] = res.session;
-              render(true);
-            }
+            if (applyBrowserHttpSession(sid, res?.session)) render(true);
           }).catch(() => {});
         }
         return;
@@ -3876,9 +3981,7 @@ async function boot(): Promise<void> {
         const navAction = browserNavBtn.dataset.navAction as 'back' | 'forward' | 'reload' | undefined;
         if (sid && navAction) {
           void sendBrowserNavigateApi(sid, { action: navAction }).then((res) => {
-            if (res?.session) {
-              state.browserSessions ??= {};
-              state.browserSessions[sid] = res.session;
+            if (applyBrowserHttpSession(sid, res?.session)) {
               if (state.browserUrlDrafts) delete state.browserUrlDrafts[sid];
               render(true);
             }
@@ -6578,9 +6681,7 @@ async function boot(): Promise<void> {
         const urlVal = (target as HTMLInputElement).value.trim();
         if (urlVal) {
           void sendBrowserNavigateApi(browserUrlSid, { action: 'goto', url: urlVal }).then((res) => {
-            if (res?.session) {
-              state.browserSessions ??= {};
-              state.browserSessions[browserUrlSid] = res.session;
+            if (applyBrowserHttpSession(browserUrlSid, res?.session)) {
               if (state.browserUrlDrafts) delete state.browserUrlDrafts[browserUrlSid];
               render(true);
             }

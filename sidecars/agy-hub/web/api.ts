@@ -48,18 +48,19 @@ export { esc };
 const CURATED_MODEL_RANK: Array<[RegExp, number]> = [
   [/^claude[-_.]?(opus|fable)[-_.]?5/i, 96000],
   [/^claude[-_.]?sonnet[-_.]?5/i, 95000],
+  // WorkBuddy pool: ordered by 2026-12 benchmark (3-ability average, then communication ease)
   [/^kimi[-_.]?k3\.1[-_.]?pro/i, 94500],
+  [/^step[-_.]?5$/i, 94300],
   [/^minimax[-_.]?m4$/i, 94200],
   [/^deepseek[-_.]?v4\.1[-_.]?flash/i, 94000],
-  [/^step[-_.]?5$/i, 93000],
+  [/^glm[-_.]?5\.3[-_.]?flash/i, 93000],
   [/^hy4std$/i, 91000],
-  [/^glm[-_.]?5\.4$/i, 90000],
   [/^glm[-_.]?5\.3$/i, 88000],
   [/^hy4flash[-_.]?free/i, 87000],
-  // Low-utility / budget models demoted into "More models" fold
+  // Low-utility / avoid models demoted into "More models" fold (rank <= 54000)
   [/^hy4flash$/i, 54000],
-  [/^glm[-_.]?5\.3[-_.]?flash/i, 52000],
-  [/^mimo[-_.]?/i, 45000],
+  [/^mimo[-_.]?/i, 50000],
+  [/^glm[-_.]?5\.4$/i, 48000],
   [/^minimax[-_.]?/i, 44000],
   [/^space[-_.]?bunny$/i, 42000],
   [/^deepseek[-_.]?v4[-_.]?pro/i, 40000],
@@ -306,6 +307,7 @@ export function sendFollowupApi(payload: {
   sandbox?: string;
   images?: string[];
   browser?: boolean;
+  browser_session_id?: string;
   approval_policy?: ApprovalPolicy;
   lang?: Lang;
 }): Promise<FollowupResponse> {
@@ -580,6 +582,7 @@ export interface DirectRunPayload {
   sandbox?: SandboxMode;
   images?: string[];
   browser?: boolean;
+  browser_session_id?: string;
   approval_policy?: ApprovalPolicy;
   lang?: Lang;
   conversation_id?: string;

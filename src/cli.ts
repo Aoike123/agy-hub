@@ -154,6 +154,7 @@ async function cmdWorker(): Promise<number> {
       responsibility_id: typeof request.responsibility_id === 'string' ? request.responsibility_id : undefined,
       session_id: typeof request.session_id === 'string' ? request.session_id : '',
       browser_session_id: typeof request.browser_session_id === 'string' ? request.browser_session_id : undefined,
+      browser_source_run_id: typeof request.browser_source_run_id === 'string' ? request.browser_source_run_id : undefined,
       model: typeof request.model === 'string' ? request.model : '',
       reasoning_effort: (effort as ReasoningEffort) || null,
       sandbox: (sandbox as SandboxMode) || null,
