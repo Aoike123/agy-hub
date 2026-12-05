@@ -1464,6 +1464,16 @@ async function boot(): Promise<void> {
         el.textContent = nextText;
       }
     }
+    const barEls = document.querySelectorAll('[data-approval-bar]');
+    for (let i = 0; i < barEls.length; i += 1) {
+      const el = barEls[i] as HTMLElement;
+      const created = Date.parse(el.getAttribute('data-approval-created') || '');
+      const expires = Date.parse(el.getAttribute('data-approval-expires-at') || '');
+      const frac = Number.isFinite(created) && Number.isFinite(expires) && expires > created
+        ? Math.max(0, Math.min(1, (expires - now) / (expires - created)))
+        : 0;
+      el.style.setProperty('--ttl', String(frac));
+    }
   }
 
   function anyRunRunning(): boolean {

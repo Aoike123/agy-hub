@@ -159,10 +159,11 @@ export function renderLiveBrowserViewportHtml(options: {
   cardKey: string;
   session: BrowserTabSnapshot;
   interactive: boolean;
+  awaiting?: boolean;
   urlDraft?: string;
   t: Translator;
 }): string {
-  const { cardKey, session, interactive, urlDraft, t } = options;
+  const { cardKey, session, interactive, awaiting = false, urlDraft, t } = options;
   const sid = session.session_id;
   const isAgent = session.mode === 'agent';
   const isTakeover = session.mode === 'human_takeover';
@@ -212,20 +213,25 @@ export function renderLiveBrowserViewportHtml(options: {
 
   const frameW = frame?.width || 1280;
   const frameH = frame?.height || 800;
+  const awaitVeilHtml = awaiting
+    ? `<div class="browser-await-veil" aria-hidden="true"><span class="browser-cursor-pill is-thinking"><span class="browser-thinking-dots" aria-hidden="true"><span></span><span></span><span></span></span><span class="browser-cursor-text">${esc(t('browserApprovalVeil'))}</span></span></div>`
+    : '';
   const stageHtml = frameSrc
     ? [
-        `<div class="browser-live-stage${showControls ? ' is-interactive' : ''}">`,
+        `<div class="browser-live-stage${awaiting ? ' is-awaiting' : ''}${showControls ? ' is-interactive' : ''}">`,
         `  <div class="browser-live-surface" data-browser-canvas="${esc(sid)}" data-frame-w="${frameW}" data-frame-h="${frameH}"${showControls ? ' tabindex="0"' : ''}>`,
         `    <img class="browser-live-frame" src="${esc(frameSrc)}" data-frame-ts="${esc(frame?.ts || '')}" alt="${esc(session.title || session.url || 'Browser live view')}" draggable="false">`,
-        renderLiveCursorHtml(session, t),
+        awaiting ? '' : renderLiveCursorHtml(session, t),
         '  </div>',
+        awaitVeilHtml,
         controlFoot ? `  <div class="browser-live-foot">${controlFoot}</div>` : '',
         '</div>',
       ].filter(Boolean).join('\n')
     : [
-        `<div class="browser-live-stage${waitingForPage ? ' is-waiting' : ''}${showControls ? ' is-interactive' : ''}" data-browser-canvas="${esc(sid)}" data-frame-w="${frameW}" data-frame-h="${frameH}"${showControls ? ' tabindex="0"' : ''}>`,
-        `  <div class="browser-vp-skel"><span class="browser-thinking-dots" aria-hidden="true"><span></span><span></span><span></span></span><span>${esc(t('browserLiveWaiting'))}</span></div>`,
-        renderLiveCursorHtml(session, t),
+        `<div class="browser-live-stage${waitingForPage ? ' is-waiting' : ''}${awaiting ? ' is-awaiting' : ''}${showControls ? ' is-interactive' : ''}" data-browser-canvas="${esc(sid)}" data-frame-w="${frameW}" data-frame-h="${frameH}"${showControls ? ' tabindex="0"' : ''}>`,
+        awaiting ? '' : `  <div class="browser-vp-skel"><span class="browser-thinking-dots" aria-hidden="true"><span></span><span></span><span></span></span><span>${esc(t('browserLiveWaiting'))}</span></div>`,
+        awaiting ? '' : renderLiveCursorHtml(session, t),
+        awaitVeilHtml,
         controlFoot ? `  <div class="browser-live-foot">${controlFoot}</div>` : '',
         '</div>',
       ].filter(Boolean).join('\n');

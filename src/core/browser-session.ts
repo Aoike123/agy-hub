@@ -23,9 +23,20 @@ export type BrowserApprovalHandler = (req: {
   sessionId: string;
   toolName: string;
   reason: string;
+  reasonCode: string;
   target: string;
   signal: AbortSignal;
 }) => Promise<ApprovalOutcome>;
+
+function browserReasonCode(grantKey: string, decision?: BrowserGuardrailDecision): string {
+  if (grantKey.startsWith('download:')) return 'download';
+  if (grantKey.startsWith('file:')) return 'file';
+  if (grantKey.startsWith('loopback:')) return 'loopback';
+  if (grantKey.startsWith('data:') || grantKey.startsWith('blob:')) return 'data';
+  if (decision?.action === 'payment_blocked') return 'payment';
+  if (decision?.reason && /private|internal/i.test(decision.reason)) return 'private';
+  return 'other';
+}
 
 type Options = {
   dataDir: string;
@@ -975,6 +986,7 @@ export class BrowserSessionManager implements BrowserSessionController {
     grantKey: string;
     toolName: 'browser_navigation' | 'browser_download';
     reason: string;
+    reasonCode: string;
     target: string;
   }): Promise<boolean> {
     if (tab.sandbox === 'danger-full-access' || tab.grantedScopes.has(req.grantKey)) return Promise.resolve(true);
@@ -994,6 +1006,7 @@ export class BrowserSessionManager implements BrowserSessionController {
             sessionId: tab.state.session_id,
             toolName: req.toolName,
             reason: req.reason,
+            reasonCode: req.reasonCode,
             target: req.target,
             signal: abort.signal,
           })
@@ -1003,6 +1016,7 @@ export class BrowserSessionManager implements BrowserSessionController {
             sessionId: tab.state.session_id,
             toolName: req.toolName,
             reason: req.reason,
+            reasonCode: req.reasonCode,
             command: req.target,
             signal: abort.signal,
           });
@@ -1061,6 +1075,7 @@ export class BrowserSessionManager implements BrowserSessionController {
             grantKey,
             toolName: 'browser_navigation',
             reason: decision.reason || 'Browser navigation requires confirmation.',
+            reasonCode: browserReasonCode(grantKey, decision),
             target: sanitizeBrowserLogText(url),
           });
           const changed = this.controlError(tab, actor);
@@ -1141,6 +1156,7 @@ export class BrowserSessionManager implements BrowserSessionController {
         grantKey,
         toolName: 'browser_navigation',
         reason: resolved.reason || 'Browser navigation requires confirmation.',
+        reasonCode: browserReasonCode(grantKey, resolved),
         target: sanitizeBrowserLogText(url),
       });
       if (!tab.browser.attached.has(tab.cdpId) || tab.browser.closing) return;
@@ -1152,6 +1168,7 @@ export class BrowserSessionManager implements BrowserSessionController {
         grantKey: downloadGrantKey,
         toolName: 'browser_download',
         reason: 'Potentially dangerous file download requires confirmation.',
+        reasonCode: browserReasonCode(downloadGrantKey),
         target: sanitizeBrowserLogText(downloadTarget),
       });
       if (!tab.browser.attached.has(tab.cdpId) || tab.browser.closing) return;

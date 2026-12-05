@@ -128,6 +128,7 @@ export interface PendingApproval {
   tool_name: string;
   call_id?: string;
   reason?: string;
+  reason_code?: string;
   command?: string;
   created_at: string;
   expires_at: string;

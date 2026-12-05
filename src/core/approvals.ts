@@ -118,6 +118,7 @@ export interface RunApprovalRequest {
   sessionId: string;
   toolName: string;
   reason?: string;
+  reasonCode?: string;
   command?: string;
   timeoutMs?: number;
   signal?: AbortSignal;
@@ -139,6 +140,7 @@ export async function requestRunApproval(req: RunApprovalRequest): Promise<Appro
       session_id: req.sessionId,
       tool_name: req.toolName,
       reason: req.reason,
+      ...(req.reasonCode ? { reason_code: req.reasonCode } : {}),
       command: req.command,
       created_at: new Date(now).toISOString(),
       expires_at: new Date(expires).toISOString(),

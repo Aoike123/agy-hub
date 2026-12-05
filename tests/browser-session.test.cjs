@@ -514,6 +514,7 @@ test('workspace-write stops and asks for file://, loopback, private IP, payment,
   await new Promise(r => setTimeout(r, 30));
   assert.equal(seen.length, 1);
   assert.equal(seen[0].toolName, 'browser_navigation');
+  assert.equal(seen[0].reasonCode, 'loopback');
   assert.equal(f.commands.some(c => c.method.startsWith('Fetch.') && (c.params?.requestId === 'lb-1' || c.params?.requestId === 'lb-2')), false);
   resolveLoopback('allowed-once');
   holdLoopback = undefined;
@@ -528,6 +529,7 @@ test('workspace-write stops and asks for file://, loopback, private IP, payment,
   const fileNav = await m.navigate(id, { action: 'goto', url: 'file:///D:/project/cosmos.html' });
   assert.equal(fileNav.ok, true);
   assert.equal(seen.length, 2);
+  assert.equal(seen[1].reasonCode, 'file');
   await pauseReq('file-sibling', 'file:///D:/project/app.js', 'continueRequest', { resourceType: 'Script' });
   assert.equal(seen.length, 2);
 
@@ -540,6 +542,7 @@ test('workspace-write stops and asks for file://, loopback, private IP, payment,
   });
   assert.equal(seen.length, 6);
   assert.equal(seen.at(-1).toolName, 'browser_download');
+  assert.equal(seen.at(-1).reasonCode, 'download');
 
   // Approving dangerous download continues the response.
   nextOutcome.set('tool.exe', 'allowed-once');
@@ -572,6 +575,7 @@ test('workspace-write file-based approval integrates with listPendingApprovals a
   }
   assert.equal(pending.length, 1);
   assert.equal(pending[0].tool_name, 'browser_navigation');
+  assert.equal(pending[0].reason_code, 'file');
   assert.equal(pending[0].command, 'file:///D:/cosmos/index.html');
 
   writeApprovalDecision(f.root, 'live-approval', pending[0].id, 'allowed-once');

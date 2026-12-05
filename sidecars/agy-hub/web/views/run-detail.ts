@@ -890,6 +890,57 @@ function renderToolGroup(
   ].join('\n');
 }
 
+const BROWSER_REASON_KEYS = {
+  file: 'browserApprovalReason_file',
+  loopback: 'browserApprovalReason_loopback',
+  private: 'browserApprovalReason_private',
+  payment: 'browserApprovalReason_payment',
+  data: 'browserApprovalReason_data',
+  download: 'browserApprovalReason_download',
+  other: 'browserApprovalReason_other',
+} as const;
+
+export function isBrowserApproval(ap: Pick<PendingApproval, 'tool_name'>): boolean {
+  return ap.tool_name === 'browser_navigation' || ap.tool_name === 'browser_download';
+}
+
+export function browserApprovalLabel(ap: Pick<PendingApproval, 'reason_code'>, t: Translator): string {
+  const code = ap.reason_code as keyof typeof BROWSER_REASON_KEYS | undefined;
+  const key = code && Object.hasOwn(BROWSER_REASON_KEYS, code) ? BROWSER_REASON_KEYS[code] : 'browserApprovalReason_other';
+  return t(key);
+}
+
+function approvalTtlFrac(ap: PendingApproval): string {
+  const created = Date.parse(ap.created_at);
+  const expires = Date.parse(ap.expires_at);
+  if (!Number.isFinite(created) || !Number.isFinite(expires) || expires <= created) return '0';
+  return Math.max(0, Math.min(1, (expires - Date.now()) / (expires - created))).toFixed(4);
+}
+
+function renderBrowserApprovalStrip(ap: PendingApproval, state: AppState, t: Translator): string {
+  const deciding = Boolean(state.approvalsDecidingIds?.has(ap.id));
+  const remSec = Math.max(0, Math.ceil((Date.parse(ap.expires_at) - Date.now()) / 1000));
+  const ttlText = remSec > 0 ? t('approvalTimeLeft', remSec) : t('approvalExpired');
+  const label = browserApprovalLabel(ap, t);
+  const actsHtml = deciding
+    ? `<span class="browser-approval-deciding shimmer-text">${esc(t('browserApprovalDeciding'))}</span>`
+    : [
+        `<button type="button" class="btn-xs btn-primary" data-action="decide-approval" data-decision="allowed-once" data-run-id="${esc(ap.run_id)}" data-approval-id="${esc(ap.id)}" data-testid="approval-allow-${esc(ap.id)}">${esc(t('browserApprovalAllowOnce'))}</button>`,
+        `<button type="button" class="quiet-btn" data-action="decide-approval" data-decision="rejected" data-run-id="${esc(ap.run_id)}" data-approval-id="${esc(ap.id)}" data-testid="approval-reject-${esc(ap.id)}">${esc(t('approvalReject'))}</button>`,
+      ].join('');
+  return [
+    `<div class="browser-approval-strip" data-testid="browser-approval-strip-${esc(ap.id)}" data-approval-id="${esc(ap.id)}">`,
+    `  <span class="browser-approval-ico" aria-hidden="true">${SHIELD_SVG}</span>`,
+    '  <div class="browser-approval-body">',
+    `    <div class="browser-approval-title"><span class="shimmer-text">${esc(label)}</span>${ap.command ? `<code class="inline-pill ellipsis" title="${esc(ap.command)}">${esc(ap.command)}</code>` : ''}</div>`,
+    `    <div class="browser-approval-sub dim">${esc(t('browserApprovalHint'))} · <span class="num" data-approval-expires="${esc(ap.expires_at)}">${esc(ttlText)}</span></div>`,
+    '  </div>',
+    `  <div class="browser-approval-acts">${actsHtml}</div>`,
+    `  <span class="approval-ttl-bar" data-approval-bar data-approval-created="${esc(ap.created_at)}" data-approval-expires-at="${esc(ap.expires_at)}" style="--ttl:${approvalTtlFrac(ap)}" aria-hidden="true"></span>`,
+    '</div>',
+  ].join('\n');
+}
+
 function renderTurnBrowserAnchorItem(
   turnRun: HistoryRecord,
   liveSession: BrowserTabSnapshot,
@@ -898,22 +949,28 @@ function renderTurnBrowserAnchorItem(
 ): ReconcileItem {
   const runId = turnRun.run_id;
   const isRunning = turnRun.status === 'running';
-  const isSticky = isRunning || liveSession.mode !== 'agent';
+  const browserApprovals = isRunning && Array.isArray(state.pendingApprovals)
+    ? state.pendingApprovals.filter((ap) => ap.run_id === runId && isBrowserApproval(ap))
+    : [];
+  const awaiting = browserApprovals.length > 0;
+  const isSticky = isRunning || liveSession.mode !== 'agent' || awaiting;
   const cardKey = `bc:${runId}:${liveSession.session_id}`;
   const fullUrl = liveSession.url;
   const waitingForPage = isBlankBrowserUrl(fullUrl);
   const urlDisplay = waitingForPage ? t('browserWaitingPage') : fullUrl.replace(/^https?:\/\//i, '');
-  const isCardActive = liveSession.mode === 'agent' && (isRunning || liveSession.loading);
+  const isCardActive = !awaiting && liveSession.mode === 'agent' && (isRunning || liveSession.loading);
   const isInteractiveOpen = liveSession.mode !== 'agent' || Boolean(state.browserInteractiveKeys?.has(cardKey));
   const vpCollapsed = Boolean(state.browserCardCollapsed?.has(cardKey));
 
-  const statusHtml = liveSession.mode === 'paused_handoff'
-    ? `<span class="browser-status-warn">${esc(t('browserHandoffShort'))}</span>`
-    : liveSession.mode === 'human_takeover'
-      ? `<span class="browser-status-live">${esc(t('browserTakeoverShort'))}</span>`
-      : isCardActive
-        ? `<span class="browser-status-live"><span class="tool-run-dot" aria-hidden="true"></span><span>${esc(t('browserActive'))}</span></span>`
-        : '';
+  const statusHtml = awaiting
+    ? `<span class="browser-status-await"><span class="await-dot" aria-hidden="true"></span><span class="shimmer-text">${esc(t('browserApprovalAwait'))}</span></span>`
+    : liveSession.mode === 'paused_handoff'
+      ? `<span class="browser-status-await"><span class="await-dot" aria-hidden="true"></span><span class="shimmer-text">${esc(t('browserHandoffShort'))}</span></span>`
+      : liveSession.mode === 'human_takeover'
+        ? `<span class="browser-status-live">${esc(t('browserTakeoverShort'))}</span>`
+        : isCardActive
+          ? `<span class="browser-status-live"><span class="tool-run-dot" aria-hidden="true"></span><span>${esc(t('browserActive'))}</span></span>`
+          : '';
 
   const copyBtnHtml = !waitingForPage
     ? `<button type="button" class="mini-copy-btn browser-url-copy" data-copy-text="${esc(fullUrl)}" data-copy-key="url:${esc(cardKey)}" data-copied="${state.copiedKey === `url:${cardKey}`}" title="${esc(t('copyCmd'))}" aria-label="${esc(t('copyCmd'))}">${COPY_SVG}</button>`
@@ -934,6 +991,8 @@ function renderTurnBrowserAnchorItem(
     '</div>',
   ].filter(Boolean).join('\n');
 
+  const stripsHtml = browserApprovals.map((ap) => renderBrowserApprovalStrip(ap, state, t)).join('\n');
+
   const viewportHtml = !vpCollapsed
     ? [
         `<div class="browser-card-viewport is-live" data-run-id="${esc(runId)}" data-browser-live-slot="${esc(cardKey)}" data-browser-session-id="${esc(liveSession.session_id)}">`,
@@ -942,6 +1001,7 @@ function renderTurnBrowserAnchorItem(
           cardKey,
           session: liveSession,
           interactive: isInteractiveOpen,
+          awaiting,
           urlDraft: state.browserUrlDrafts?.[liveSession.session_id],
           t,
         }),
@@ -950,8 +1010,9 @@ function renderTurnBrowserAnchorItem(
     : '';
 
   const cardHtml = [
-    `<div class="browser-card is-live" data-testid="browser-card" data-browser-card-key="${esc(cardKey)}" data-run-id="${esc(runId)}">`,
+    `<div class="browser-card is-live${awaiting ? ' is-awaiting' : ''}" data-testid="browser-card" data-browser-card-key="${esc(cardKey)}" data-run-id="${esc(runId)}">`,
     topHtml,
+    stripsHtml,
     viewportHtml,
     '</div>',
   ].filter(Boolean).join('\n');
@@ -961,6 +1022,11 @@ function renderTurnBrowserAnchorItem(
     cardHtml,
     '</div>',
   ].join('\n');
+
+  const approvalSig = browserApprovals.map((ap) => {
+    const remSec = Math.max(0, Math.ceil((Date.parse(ap.expires_at) - Date.now()) / 1000));
+    return `${ap.id}:${state.approvalsDecidingIds?.has(ap.id) ? '1' : '0'}:${Math.floor(remSec / 5)}`;
+  }).join(',');
 
   const sig = [
     liveSession.session_id,
@@ -977,6 +1043,7 @@ function renderTurnBrowserAnchorItem(
     liveSession.cursor ? '1' : '0',
     state.browserUrlDrafts?.[liveSession.session_id] || '',
     state.copiedKey === `url:${cardKey}` ? '1' : '0',
+    approvalSig,
     state.lang,
   ].join(':');
 
@@ -1611,10 +1678,19 @@ function appendTurnStreamItems(
       html: `<div class="stream-response" data-run-id="${esc(turnRun.run_id)}" data-testid="stream-message"><div class="stream-message md-body">${formatMessageMarkdownHtml(turnRun.summary, t('copyCmd'))}</div></div>`,
     });
   }
+  const liveSession = allowLiveBrowser
+    ? findLiveBrowserSession(state, turnRun.run_id, events.find((e) => e.browser_session_id)?.browser_session_id, {
+        events,
+        isRunning: turnRunning,
+        onlyVisible: true,
+      })
+    : undefined;
   if (turnRunning && Array.isArray(state.pendingApprovals)) {
     const runApprovals = state.pendingApprovals.filter((ap) => ap.run_id === turnRun.run_id);
     for (const ap of runApprovals) {
-      items.push(renderPendingApprovalCard(ap, state, t));
+      if (!(liveSession && isBrowserApproval(ap))) {
+        items.push(renderPendingApprovalCard(ap, state, t));
+      }
     }
   }
   const errorLines = Array.from(new Set(
@@ -1637,25 +1713,17 @@ function appendTurnStreamItems(
     });
   }
 
-  if (allowLiveBrowser) {
-    const sessionIdHint = events.find((e) => e.browser_session_id)?.browser_session_id;
-    const liveSession = findLiveBrowserSession(state, turnRun.run_id, sessionIdHint, {
-      events,
-      isRunning: turnRunning,
-      onlyVisible: true,
-    });
-    if (liveSession) {
-      const firstTurnItem = items[turnStartIdx];
-      const afterPrompt = Boolean(
-        firstTurnItem
-        && (firstTurnItem.key === `fb:${turnRun.run_id}:prompt` || firstTurnItem.html.includes('data-testid="stream-prompt"')),
-      );
-      items.splice(
-        afterPrompt ? turnStartIdx + 1 : turnStartIdx,
-        0,
-        renderTurnBrowserAnchorItem(turnRun, liveSession, state, t),
-      );
-    }
+  if (liveSession) {
+    const firstTurnItem = items[turnStartIdx];
+    const afterPrompt = Boolean(
+      firstTurnItem
+      && (firstTurnItem.key === `fb:${turnRun.run_id}:prompt` || firstTurnItem.html.includes('data-testid="stream-prompt"')),
+    );
+    items.splice(
+      afterPrompt ? turnStartIdx + 1 : turnStartIdx,
+      0,
+      renderTurnBrowserAnchorItem(turnRun, liveSession, state, t),
+    );
   }
 }
 
@@ -2345,21 +2413,30 @@ function renderPendingApprovalCard(ap: PendingApproval, state: AppState, t: Tran
   const deciding = Boolean(state.approvalsDecidingIds?.has(ap.id));
   const remSec = Math.max(0, Math.ceil((Date.parse(ap.expires_at) - Date.now()) / 1000));
   const ttlText = remSec > 0 ? t('approvalTimeLeft', remSec) : t('approvalExpired');
-  const isBrowser = ap.tool_name === 'browser_navigation' || ap.tool_name === 'browser_download';
-  const titleText = t(isBrowser ? 'browserApprovalPendingTitle' : 'approvalPendingTitle');
+  const isBrowser = isBrowserApproval(ap);
+  const titleText = isBrowser ? browserApprovalLabel(ap, t) : t('approvalPendingTitle');
   const allowText = t(isBrowser ? 'browserApprovalAllowOnce' : 'approvalAllowOnce');
+  const decidingText = t(isBrowser ? 'browserApprovalDeciding' : 'approvalDeciding');
+  const actsHtml = deciding
+    ? `<span class="approval-card-deciding shimmer-text">${esc(decidingText)}</span>`
+    : [
+        `    <button type="button" class="btn-xs btn-primary" data-action="decide-approval" data-decision="allowed-once" data-run-id="${esc(ap.run_id)}" data-approval-id="${esc(ap.id)}" data-testid="approval-allow-${esc(ap.id)}">${esc(allowText)}</button>`,
+        `    <button type="button" class="quiet-btn" data-action="decide-approval" data-decision="rejected" data-run-id="${esc(ap.run_id)}" data-approval-id="${esc(ap.id)}" data-testid="approval-reject-${esc(ap.id)}">${esc(t('approvalReject'))}</button>`,
+      ].join('\n');
   const html = [
     `<div class="approval-card" data-testid="approval-card-${esc(ap.id)}" data-approval-id="${esc(ap.id)}">`,
     '  <div class="approval-card-head">',
-    `    <span class="approval-card-title">${SHIELD_SVG}<span>${esc(titleText)}</span><code class="mono">${esc(ap.tool_name)}</code></span>`,
+    `    <span class="approval-card-title">${SHIELD_SVG}<span class="shimmer-text">${esc(titleText)}</span>${isBrowser ? '' : `<code class="mono">${esc(ap.tool_name)}</code>`}</span>`,
     `    <span class="approval-card-ttl num" data-approval-expires="${esc(ap.expires_at)}">${esc(ttlText)}</span>`,
     '  </div>',
-    ap.reason ? `  <div class="approval-card-reason">${esc(ap.reason)}</div>` : '',
+    isBrowser
+      ? `  <div class="approval-card-reason dim">${esc(t('browserApprovalHint'))}</div>`
+      : (ap.reason ? `  <div class="approval-card-reason">${esc(ap.reason)}</div>` : ''),
     ap.command ? `  <pre class="approval-card-cmd mono">${esc(ap.command)}</pre>` : '',
     '  <div class="approval-card-acts">',
-    `    <button type="button" class="btn-xs btn-primary" data-action="decide-approval" data-decision="allowed-once" data-run-id="${esc(ap.run_id)}" data-approval-id="${esc(ap.id)}" data-testid="approval-allow-${esc(ap.id)}"${deciding ? ' disabled' : ''}>${esc(allowText)}</button>`,
-    `    <button type="button" class="quiet-btn danger-text" data-action="decide-approval" data-decision="rejected" data-run-id="${esc(ap.run_id)}" data-approval-id="${esc(ap.id)}" data-testid="approval-reject-${esc(ap.id)}"${deciding ? ' disabled' : ''}>${esc(t('approvalReject'))}</button>`,
+    actsHtml,
     '  </div>',
+    `  <span class="approval-ttl-bar" data-approval-bar data-approval-created="${esc(ap.created_at)}" data-approval-expires-at="${esc(ap.expires_at)}" style="--ttl:${approvalTtlFrac(ap)}" aria-hidden="true"></span>`,
     '</div>',
   ].filter(Boolean).join('\n');
   return {

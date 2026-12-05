@@ -2018,10 +2018,43 @@ test('DSH UI surfaces: engine-neutral composers/config/rules, browser stream & a
       'bs-1': { ...liveAgentState.browserSessions['bs-1'], mode: 'paused_handoff', handoff_reason: 'Please complete 2FA sign-in' },
     },
   });
-  assert.match(handoffHtml, /<span class="browser-status-warn">等待验证<\/span>/);
+  assert.match(handoffHtml, /<span class="browser-status-await"><span class="await-dot" aria-hidden="true"><\/span><span class="shimmer-text">等待验证<\/span><\/span>/);
   assert.match(handoffHtml, /data-testid="browser-handoff-banner"/);
   assert.match(handoffHtml, /Please complete 2FA sign-in/);
   assert.match(handoffHtml, /data-testid="browser-resume-btn"/);
+
+  const browserApprovalStreamHtml = buildDetailStreamItems({
+    ...liveAgentState,
+    pendingApprovals: [
+      {
+        id: 'apr-b1',
+        run_id: 'dsh-ui-1',
+        session_id: 'bs-1',
+        tool_name: 'browser_navigation',
+        reason_code: 'file',
+        command: 'file:///D:/a.html',
+        created_at: '2026-12-05T12:00:00Z',
+        expires_at: '2026-12-05T12:05:00Z',
+      },
+      {
+        id: 'apr-cmd-1',
+        run_id: 'dsh-ui-1',
+        session_id: 's1',
+        tool_name: 'pwsh',
+        reason: 'Run outside sandbox',
+        command: 'whoami',
+        created_at: '2026-12-05T12:00:00Z',
+        expires_at: '2026-12-05T12:05:00Z',
+      },
+    ],
+  }, t).items.map((i) => i.html).join('\n');
+  assert.match(browserApprovalStreamHtml, /data-testid="browser-approval-strip-apr-b1"/);
+  assert.match(browserApprovalStreamHtml, /请求访问本地文件/);
+  assert.match(browserApprovalStreamHtml, /browser-status-await/);
+  assert.match(browserApprovalStreamHtml, /browser-await-veil/);
+  assert.match(browserApprovalStreamHtml, /data-testid="approval-allow-apr-b1"/);
+  assert.doesNotMatch(browserApprovalStreamHtml, /data-testid="approval-card-apr-b1"/);
+  assert.match(browserApprovalStreamHtml, /data-testid="approval-card-apr-cmd-1"/);
 
   // Two separate worked blocks containing browser calls keep 1 single sticky anchor above blocks and 0 inside worked blocks
   const splitBrowserEvents = [
