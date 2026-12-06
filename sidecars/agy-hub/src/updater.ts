@@ -1,5 +1,5 @@
 // Opt-out-safe GitHub Release update checker & verified self-updater for Agy Hub.
-// Pure ESM + Node.js built-ins only, zero external runtime dependencies, 6h local cache in update-cache.json.
+// Pure ESM + Node.js built-ins only, zero external runtime dependencies, 1h local cache in update-cache.json.
 
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import {
@@ -28,7 +28,7 @@ import { expandHome, getUpdateCacheFilePath, resolveDataDir, resolvePluginRoot }
 import { readJsonSafe, withFileLock } from '../../../dist/core/fs-atomic.js';
 
 export const GITHUB_REPO = 'Aoike123/agy-hub';
-export const UPDATE_TTL_MS = 6 * 60 * 60 * 1000;
+export const UPDATE_TTL_MS = 60 * 60 * 1000;
 export const UPDATE_TIMEOUT_MS = 8 * 1000;
 export const UPDATE_DOWNLOAD_TIMEOUT_MS = 60 * 1000;
 export const UPDATE_MAX_BYTES = 1024 * 1024;
@@ -613,17 +613,18 @@ export async function checkForUpdate({
   }
 
   const doFetch = typeof fetchJson === 'function' ? fetchJson : fetchUpdateJson;
+  const forceHeaders: Record<string, string> = force ? { 'Cache-Control': 'no-cache' } : {};
   const attempts: Array<[string, string, Record<string, string>, (raw: unknown) => ParsedRelease | null]> = [
     [
       'github_release',
       GITHUB_LATEST_RELEASE_URL,
-      { Accept: 'application/vnd.github+json', 'User-Agent': `agy-hub/${cached.current_version}` },
+      { Accept: 'application/vnd.github+json', 'User-Agent': `agy-hub/${cached.current_version}`, ...forceHeaders },
       parseGithubRelease,
     ],
     [
       'github_manifest',
       GITHUB_MANIFEST_FALLBACK_URL,
-      { Accept: 'application/json', 'User-Agent': `agy-hub/${cached.current_version}` },
+      { Accept: 'application/json', 'User-Agent': `agy-hub/${cached.current_version}`, ...forceHeaders },
       parseManifestRelease,
     ],
   ];

@@ -192,7 +192,7 @@ const DOCTOR_POLL_MS = 60000;
 const STATS_POLL_MS = 30000;
 const UPDATE_POLL_MS = 30 * 60 * 1000;
 const UPDATE_WAKE_THROTTLE_MS = 10 * 60 * 1000;
-const UPDATE_MANUAL_FORCE_COOLDOWN_MS = 60 * 1000;
+const UPDATE_MANUAL_FORCE_COOLDOWN_MS = 8 * 1000;
 const UPDATE_RELOAD_POLL_MS = 600;
 const UPDATE_RELOAD_MAX_ATTEMPTS = 25;
 const UPDATE_PROGRESS_POLL_MS = 180;
@@ -6323,23 +6323,27 @@ async function boot(): Promise<void> {
       if (target.closest('[data-action="rt-check"]')) {
         state.runtimesChecking = true;
         render(true);
-        void checkRuntimeUpdatesApi()
-          .then(async (res) => {
-            if (res?.backends) {
-              state.runtimes = res.backends;
-              state.runtimesRegistry = res.registry || state.runtimesRegistry;
-            }
-            renderUpdateBanner();
-            await Promise.all([loadEnginesOverview(), loadDoctor(true)]);
-          })
-          .catch((err) => {
-            state.enginesNote = err instanceof Error ? err.message : String(err);
-            state.enginesNoteErr = true;
-          })
-          .finally(() => {
-            state.runtimesChecking = false;
-            render(true);
-          });
+        const forcePluginUpdate = Date.now() - lastManualUpdateForceAt >= UPDATE_MANUAL_FORCE_COOLDOWN_MS;
+        const pluginUpdateCheck = checkUpdate(forcePluginUpdate);
+        void Promise.allSettled([
+          checkRuntimeUpdatesApi()
+            .then(async (res) => {
+              if (res?.backends) {
+                state.runtimes = res.backends;
+                state.runtimesRegistry = res.registry || state.runtimesRegistry;
+              }
+              renderUpdateBanner();
+              await Promise.all([loadEnginesOverview(), loadDoctor(true)]);
+            })
+            .catch((err) => {
+              state.enginesNote = err instanceof Error ? err.message : String(err);
+              state.enginesNoteErr = true;
+            }),
+          pluginUpdateCheck,
+        ]).finally(() => {
+          state.runtimesChecking = false;
+          render(true);
+        });
         return;
       }
 

@@ -1282,6 +1282,47 @@ test('self-update checks write the cache to the requested data directory', async
   assert.equal(existsSync(join(dir, 'default', 'update-cache.json')), false);
 });
 
+test('checkForUpdate force bypasses fresh 1h cache with no-cache headers and expires at UPDATE_TTL_MS', async (t) => {
+  const { checkForUpdate, readUpdateMeta, UPDATE_TTL_MS } = await import('../sidecars/agy-hub/dist/updater.js');
+  assert.equal(UPDATE_TTL_MS, 60 * 60 * 1000);
+  const dir = tempDir(t);
+  const updateCachePath = join(dir, 'update-cache.json');
+  setEnv(t, { AGY_HUB_NO_UPDATE_CHECK: '0' });
+
+  const t0 = Date.parse('2026-12-06T12:00:00Z');
+  writeFileSync(updateCachePath, JSON.stringify({
+    latest_version: '1.8.2',
+    release_url: 'https://github.com/Aoike123/agy-hub/releases/tag/v1.8.2',
+    checked_at: new Date(t0).toISOString(),
+    source: 'github_release',
+  }));
+
+  const freshMeta = readUpdateMeta(updateCachePath, '1.8.2', t0 + 30 * 60 * 1000);
+  assert.equal(freshMeta.stale, false);
+  assert.equal(freshMeta.update_available, false);
+
+  const expiredMeta = readUpdateMeta(updateCachePath, '1.8.2', t0 + UPDATE_TTL_MS + 1000);
+  assert.equal(expiredMeta.stale, true);
+
+  const seenHeaders = [];
+  const forced = await checkForUpdate({
+    updateCachePath,
+    currentVersion: '1.8.2',
+    force: true,
+    now: t0 + 5000,
+    fetchJson: async (_url, opts) => {
+      seenHeaders.push(opts?.headers || {});
+      return { tag_name: 'v1.8.3', html_url: 'https://github.com/Aoike123/agy-hub/releases/tag/v1.8.3' };
+    },
+  });
+  assert.equal(forced.latest_version, '1.8.3');
+  assert.equal(forced.update_available, true);
+  assert.equal(forced.stale, false);
+  assert.equal(seenHeaders[0]['Cache-Control'], 'no-cache');
+  const persisted = JSON.parse(readFileSync(updateCachePath, 'utf8'));
+  assert.equal(persisted.latest_version, '1.8.3');
+});
+
 test('self-update retains the backup when restoring a previous file fails', async (t) => {
   const { installReleaseUpdate } = await import('../sidecars/agy-hub/dist/updater.js');
   const dir = tempDir(t);

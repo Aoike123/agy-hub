@@ -1722,6 +1722,7 @@ export async function startSidecarApp(
 
   // --- Plugin Self-Update API ---
   let updateInFlight: Promise<UpdateStatusPayload> | null = null;
+  let updateInFlightForced = false;
   let updateInstallInFlight: Promise<UpdateInstallResult> | null = null;
   let updateInstallProgress: UpdateProgress | null = null;
 
@@ -1737,16 +1738,22 @@ export async function startSidecarApp(
         return noCheck ? { ...meta, ...mode, disabled: true } : { ...meta, ...mode };
       }
     }
-    if (!updateInFlight) {
-      updateInFlight = checkForUpdate({
+    if (!updateInFlight || (refresh && !updateInFlightForced)) {
+      const forced = Boolean(refresh);
+      updateInFlightForced = forced;
+      const pending = checkForUpdate({
         updateCachePath,
         currentVersion,
-        force: Boolean(refresh),
+        force: forced,
       })
         .then((res) => ({ ...res, ...mode }))
         .finally(() => {
-          updateInFlight = null;
+          if (updateInFlight === pending) {
+            updateInFlight = null;
+            updateInFlightForced = false;
+          }
         });
+      updateInFlight = pending;
     }
     return updateInFlight;
   }
