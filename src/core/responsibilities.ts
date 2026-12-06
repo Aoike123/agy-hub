@@ -818,22 +818,34 @@ export function compileAgentsRoutingBlock(
   const guardResetText = options?.quotaGuard && new Date(options.quotaGuard.resets_at).toLocaleString();
 
   const lines: string[] = [];
-  if (!availability.codexAvailable && hasEnabledRuleForPriority(config.rules, 'codex')) {
-    lines.push(lang === 'en'
-      ? `> **Codex unavailable** (${guardResetText ? `resets ~${guardResetText}` : 'engine disabled'}). Routes marked ↪ are authorized fallbacks and dispatch normally; pause and report Codex rules with no available fallback.`
-      : `> **Codex 暂不可用**（${guardResetText ? `预计 ${guardResetText} 重置` : '引擎已停用'}）。标记为 ↪ 的路由为授权替补，按矩阵正常派发；无可用替补的 Codex 规则暂停派发并向用户报告。`);
+  if (usagePriority !== 'antigravity') {
+    if (!availability.codexAvailable && hasEnabledRuleForPriority(config.rules, 'codex')) {
+      lines.push(lang === 'en'
+        ? `> **Codex unavailable** (${guardResetText ? `resets ~${guardResetText}` : 'engine disabled'}). Routes marked ↪ are authorized fallbacks and dispatch normally; pause and report Codex rules with no available fallback.`
+        : `> **Codex 暂不可用**（${guardResetText ? `预计 ${guardResetText} 重置` : '引擎已停用'}）。标记为 ↪ 的路由为授权替补，按矩阵正常派发；无可用替补的 Codex 规则暂停派发并向用户报告。`);
+    }
+    if (!availability.dshAvailable && hasEnabledRuleForPriority(config.rules, 'dsh')) {
+      lines.push(lang === 'en'
+        ? '> **DSH unavailable** (engine disabled). Routes marked ↪ are authorized fallbacks and dispatch normally; pause and report DSH rules with no available fallback.'
+        : '> **DSH 暂不可用**（引擎已停用）。标记为 ↪ 的路由为授权替补，按矩阵正常派发；无可用替补的 DSH 规则暂停派发并向用户报告。');
+    }
   }
-  if (!availability.dshAvailable && hasEnabledRuleForPriority(config.rules, 'dsh')) {
-    lines.push(lang === 'en'
-      ? '> **DSH unavailable** (engine disabled). Routes marked ↪ are authorized fallbacks and dispatch normally; pause and report DSH rules with no available fallback.'
-      : '> **DSH 暂不可用**（引擎已停用）。标记为 ↪ 的路由为授权替补，按矩阵正常派发；无可用替补的 DSH 规则暂停派发并向用户报告。');
-  }
+
+  const dormantRuleIds = usagePriority === 'antigravity'
+    ? activeRules.filter((r) => r.owner === 'subagent').map((r) => `\`${r.id}\``)
+    : [];
 
   let modeLine = '';
   if (usagePriority === 'antigravity') {
+    const enginesSuffixEn = availableEngines.length > 0
+      ? ` Available engines: ${availableEngines.join(', ')}${dormantRuleIds.length ? ` (optional explicit rule IDs: ${dormantRuleIds.join(', ')})` : ''}.`
+      : '';
+    const enginesSuffixZh = availableEngines.length > 0
+      ? `可用引擎：${availableEngines.join('、')}${dormantRuleIds.length ? `（显式外派可选规则：${dormantRuleIds.join('、')}）` : ''}。`
+      : '';
     modeLine = lang === 'en'
-      ? 'Active mode: **Main Assistant First**. Handle routine work directly in the Antigravity main assistant; load the `agy-hub` skill and dispatch via `delegate_start` only when the user explicitly specifies an engine, gateway, or model.'
-      : '当前模式：**全力主助手（Antigravity 主控）**。常规任务优先由主控直接处理；仅当用户显式指定引擎、网关或模型时，加载 `agy-hub` skill 并通过 `delegate_start` 派发。';
+      ? `Active mode: **Main Assistant First**. Handle routine work directly in the Antigravity main assistant; load the \`agy-hub\` skill and dispatch via \`delegate_start\` only when the user explicitly specifies an engine, gateway, or model.${enginesSuffixEn}`
+      : `当前模式：**全力主助手（Antigravity 主控）**。常规任务优先由主控直接处理；仅当用户显式指定引擎、网关或模型时，加载 \`agy-hub\` skill 并通过 \`delegate_start\` 派发。${enginesSuffixZh}`;
   } else if (usagePriority === 'codex' || usagePriority === 'dsh') {
     const engineLabel = usagePriority === 'codex' ? 'Codex' : 'DSH';
     const otherBackend = usagePriority === 'codex' ? 'dsh' : 'codex';
@@ -864,7 +876,7 @@ export function compileAgentsRoutingBlock(
       : '- **路径门禁**：带 🔒 标记的路径受严格保护，主控不得直接修改，须通过 `delegate_start` 委派对应规则处理。');
   }
   if (mode === 'full') {
-    if (usesExternal || usagePriority === 'antigravity') {
+    if (usagePriority !== 'antigravity' && usesExternal) {
       bullets.push(lang === 'en'
         ? '- **Failure Boundary**: On blocking errors (`stale_mcp`, quota exhaustion, auth/config failure, or unavailable backend), STOP and report to the user—never silently fall back to local edits without explicit approval (read-only inspection may fall back locally after 2 policy declines).'
         : '- **故障边界**：遇 `stale_mcp`、额度耗尽、鉴权/配置错误或引擎不可用等阻断异常时，立即停止并向用户报告；未经明确同意不得回退主控本地修改（只读调研在连续两次策略拒答后可转由主控本地完成）。');
@@ -883,6 +895,9 @@ export function compileAgentsRoutingBlock(
   }
   if (bullets.length) {
     lines.push('', ...bullets);
+  }
+  if (usagePriority === 'antigravity') {
+    return lines.join('\n');
   }
 
   const hasAnyGlobs = activeRules.some((r) => r.path_globs.length > 0);

@@ -33,53 +33,59 @@ const DELEGATE_INPUT_SCHEMA = {
     PROMPT: {
       type: 'string',
       minLength: 1,
-      description: 'Required non-empty concise pointer-style task prompt with file paths, contracts, and local verification commands.',
+      description: 'Concise task prompt (required).',
     },
     cd: {
       type: 'string',
       minLength: 1,
-      description: 'Required non-empty absolute path to an existing workspace or git worktree directory.',
+      description: 'Absolute workspace/worktree path (required).',
     },
     backend: {
       type: 'string',
       enum: ['', 'auto', 'codex', 'dsh'],
-      description: 'Optional engine override: auto | dsh | codex. Omit to follow Responsibility Matrix / priority.',
+      description: 'Engine override (auto|codex|dsh).',
     },
-    gateway: { type: 'string', description: 'Optional gateway ID from gateways.json.' },
-    responsibility_id: { type: 'string', description: 'Optional responsibility rule ID to inherit backend/gateway/sandbox/effort.' },
-    sandbox: { type: 'string', enum: ['read-only', 'workspace-write', 'danger-full-access'], description: 'Sandbox permission.' },
-    SESSION_ID: { type: 'string', description: 'Optional previous SESSION_ID to resume and reuse context cache.' },
-    model: {
-      type: 'string',
-      description: 'Optional model slug override. Omit to use the rule/gateway default model; call delegate_doctor to list user-exposed models when choosing freely. Overridden if the matched responsibility rule specifies a model.',
-    },
+    gateway: { type: 'string', description: 'Gateway ID.' },
+    responsibility_id: { type: 'string', description: 'Role rule ID.' },
+    sandbox: { type: 'string', enum: ['read-only', 'workspace-write', 'danger-full-access'] },
+    SESSION_ID: { type: 'string', description: 'Resume previous session.' },
+    model: { type: 'string', description: 'Model slug override.' },
     reasoning_effort: {
       type: 'string',
       enum: ['', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
-      description: 'Optional reasoning effort override. Omit to inherit from matching responsibility rule or panel default. Overridden if the matched responsibility rule specifies an effort.',
     },
     response_mode: {
       type: 'string',
       enum: ['summary', 'full'],
-      description: 'Inline reply length for this run and its waiters: summary (1500 character preview, default) or full. final_output_path contains the complete answer after completion.',
+      description: 'summary (default) or full.',
     },
-    timeout_seconds: { type: 'number', minimum: 0, maximum: 3600, description: 'Optional idle timeout in seconds with no output (10-3600, or 0 to disable).' },
-    source: { type: 'string', description: 'Origin tag: delegate | dsh | codex | teamwork.' },
-    conversation_id: { type: 'string', description: 'Antigravity conversation ID for dashboard grouping.' },
-    title: { type: 'string', description: 'Short task title (<=40 chars).' },
-    return_all_messages: { type: 'boolean', description: 'Include full intermediate message array.' },
-    image: { type: 'array', items: { type: 'string' }, description: 'Optional image paths.' },
-    browser: { type: 'boolean', description: 'Optional: enable managed Chrome MCP tools for writable browser verification when browser policy is on_demand.' },
-    subagent: { type: 'boolean', description: 'Optional: enable or disable engine built-in subagent tools (overrides auto/rule default unless policy is off).' },
+    timeout_seconds: { type: 'number', minimum: 0, maximum: 3600, description: 'Idle timeout sec (0=off).' },
+    source: { type: 'string', description: 'Origin tag (delegate|teamwork).' },
+    conversation_id: { type: 'string' },
+    title: { type: 'string', description: 'Short title (<=40 chars).' },
+    return_all_messages: { type: 'boolean' },
+    image: { type: 'array', items: { type: 'string' }, description: 'Image paths.' },
+    browser: { type: 'boolean', description: 'Enable Chrome MCP (on_demand).' },
+    subagent: { type: 'boolean', description: 'Override engine subagent tools.' },
   },
   required: ['PROMPT', 'cd'],
+};
+
+const DELEGATE_SYNC_SCHEMA = {
+  ...DELEGATE_INPUT_SCHEMA,
+  properties: Object.fromEntries(
+    Object.entries(DELEGATE_INPUT_SCHEMA.properties).map(([k, v]) => {
+      const { description: _omit, ...rest } = v as Record<string, unknown>;
+      return [k, rest];
+    }),
+  ),
 };
 
 const DELEGATE_WAIT_SCHEMA = {
   type: 'object',
   properties: {
-    run_id: { type: 'string', minLength: 1, description: 'Run ID from delegate_start.' },
-    wait_seconds: { type: 'number', minimum: 1, maximum: 1800, description: 'Max wait seconds (default 120).' },
+    run_id: { type: 'string', minLength: 1 },
+    wait_seconds: { type: 'number', minimum: 1, maximum: 1800, description: 'Default 120.' },
     response_mode: { type: 'string', enum: ['summary', 'full'] },
   },
   required: ['run_id'],
@@ -88,47 +94,47 @@ const DELEGATE_WAIT_SCHEMA = {
 const DELEGATE_DOCTOR_SCHEMA = {
   type: 'object',
   properties: {
-    refresh: { type: 'boolean', description: 'Force refresh upstream version check.' },
+    refresh: { type: 'boolean' },
   },
 };
 
 const DELEGATE_STATS_SCHEMA = {
   type: 'object',
   properties: {
-    limit: { type: 'number', minimum: 1, maximum: 500, description: 'Max recent runs (default 20).' },
-    source: { type: 'string', description: 'Filter by source.' },
-    backend: { type: 'string', enum: ['codex', 'dsh'], description: 'Filter by backend (codex | dsh).' },
-    gateway: { type: 'string', description: 'Filter by gateway_id.' },
+    limit: { type: 'number', minimum: 1, maximum: 500 },
+    source: { type: 'string' },
+    backend: { type: 'string', enum: ['codex', 'dsh'] },
+    gateway: { type: 'string' },
   },
 };
 
 export const MCP_TOOL_DEFINITIONS = [
   {
     name: 'delegate',
-    description: 'Run a synchronous subagent task on Codex or DSH. Required: PROMPT, cd. Optional: responsibility_id, backend, gateway, model, reasoning_effort, sandbox, response_mode, SESSION_ID, timeout_seconds, source, title, image, browser, subagent.',
-    inputSchema: DELEGATE_INPUT_SCHEMA,
+    description: 'Run a synchronous Codex/DSH task (same params as delegate_start).',
+    inputSchema: DELEGATE_SYNC_SCHEMA,
   },
   {
     name: 'delegate_start',
-    description: 'Start a background subagent run on Codex or DSH. Required: PROMPT, cd. Optional: responsibility_id, backend, gateway, model, reasoning_effort, sandbox, response_mode, SESSION_ID, timeout_seconds, source, title, image, browser, subagent. Execute returned wait_command once in host background and read final_output_path on completion.',
+    description: 'Start background Codex/DSH run; run returned wait_command once in background and read final_output_path.',
     inputSchema: DELEGATE_INPUT_SCHEMA,
   },
   {
     name: 'delegate_wait',
-    description: 'Wait on an existing run when the host cannot execute its wait_command. A running response keeps the same run_id. Inline output inherits the response_mode set at start.',
+    description: 'Blocking wait for run_id when host shell cannot run wait_command.',
     inputSchema: DELEGATE_WAIT_SCHEMA,
   },
   {
     name: 'delegate_doctor',
-    description: 'Inspect engine readiness, exposed models, enabled gateways, and installed versions when configuring or diagnosing routing.',
+    description: 'Check engine readiness, models, gateways, and versions.',
     inputSchema: DELEGATE_DOCTOR_SCHEMA,
   },
   {
     name: 'delegate_stats',
-    description: 'Inspect invocation audit stats and recent failures. Optional filters: limit (1-500), source, backend (codex|dsh), gateway.',
+    description: 'Query run stats and recent failures.',
     inputSchema: DELEGATE_STATS_SCHEMA,
   },
-] as const;
+];
 
 function parseAndValidateDelegateArgs(
   args: Record<string, unknown>,

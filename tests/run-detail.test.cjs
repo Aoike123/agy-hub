@@ -1401,6 +1401,14 @@ test('fallback chain helpers, DSH effort filtering, and legacy main-dsh renderin
   assert.equal(noAutoSubStates.get('hard-fix').state, 'paused');
   assert.equal(noAutoSubStates.get('hard-fix-kimi').state, 'standby');
 
+  const mainOnlyStates = computeRuleChainStates(rules, {
+    codexAvailable: true, dshAvailable: true, autoSubstitute: true, usagePriority: 'antigravity',
+  });
+  assert.equal(mainOnlyStates.get('main-daily').state, 'active');
+  assert.equal(mainOnlyStates.get('hard-fix').state, 'dormant');
+  assert.equal(mainOnlyStates.get('hard-fix-kimi').state, 'dormant');
+  assert.equal(mainOnlyStates.get('research-dsh').state, 'dormant');
+
   // 3. DSH effort filtering per model
   const dshState = {
     doctor: null,

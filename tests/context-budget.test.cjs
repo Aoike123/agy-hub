@@ -34,6 +34,8 @@ test('computeContextBudget measures all 3 engines accurately across browser_poli
   assert.equal(onDemand.browser_policy, 'on_demand');
   assert.equal(onDemand.subagent_policy, 'auto');
   assert.ok(onDemand.antigravity.injected_tokens > 0);
+  const mcpSeg = onDemand.antigravity.segments.find(s => s.id === 'mcp_tools');
+  assert.ok(mcpSeg && mcpSeg.tokens < 1300, `Expected compressed mcp_tools < 1300 tokens, got ${mcpSeg?.tokens}`);
   assert.equal(onDemand.antigravity.exposed_tools_count, 5);
   assert.ok((onDemand.antigravity.on_demand_items || []).some(i => i.name === 'skills/agy-hub/SKILL.md'));
   assert.equal(onDemand.codex.browser_enabled, false);
@@ -62,10 +64,23 @@ test('computeContextBudget measures all 3 engines accurately across browser_poli
   const dshScreenshot = always.dsh.tools.find(tool => tool.tool === 'mcp__chrome__take_screenshot');
   assert.equal(dshScreenshot.status, 'unsupported_model');
 
-  // 3. Read-only view under browser_policy='always' + subagent_policy='auto' -> both browser & subagent off
+  // 4. Read-only view under browser_policy='always' + subagent_policy='auto' -> both browser & subagent off
   const ro = computeContextBudget({ dataDir: root, pluginRoot, sandbox: 'read-only' });
   assert.equal(ro.codex.browser_enabled, false);
   assert.equal(ro.codex.subagent_enabled, false);
   assert.equal(ro.dsh.browser_enabled, false);
   assert.equal(ro.dsh.subagent_enabled, false);
+
+  // 5. Antigravity main-first priority compiles slim AGENTS.md with significantly fewer rules tokens than matrix
+  const { buildPresetConfig, saveResponsibilities } = await import('../dist/core/responsibilities.js');
+  const testPluginRoot = path.join(root, 'plugin');
+  fs.mkdirSync(path.join(testPluginRoot, 'rules'), { recursive: true });
+  fs.copyFileSync(path.join(pluginRoot, 'rules', 'AGENTS.md'), path.join(testPluginRoot, 'rules', 'AGENTS.md'));
+  saveResponsibilities(root, testPluginRoot, buildPresetConfig('flagship', { usage_priority: 'matrix' }));
+  const matrixBudget = computeContextBudget({ dataDir: root, pluginRoot: testPluginRoot, sandbox: 'workspace-write' });
+  saveResponsibilities(root, testPluginRoot, buildPresetConfig('flagship', { usage_priority: 'antigravity' }));
+  const agyBudget = computeContextBudget({ dataDir: root, pluginRoot: testPluginRoot, sandbox: 'workspace-write' });
+  const matrixRulesSeg = matrixBudget.antigravity.segments.find(s => s.id === 'rules');
+  const agyRulesSeg = agyBudget.antigravity.segments.find(s => s.id === 'rules');
+  assert.ok(matrixRulesSeg && agyRulesSeg && agyRulesSeg.tokens < matrixRulesSeg.tokens * 0.65);
 });

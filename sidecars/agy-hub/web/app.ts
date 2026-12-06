@@ -34,6 +34,7 @@ import {
   importHostCodexAccountApi,
   installRuntimeApi,
   installUpdateApi,
+  previewResponsibilitiesApi,
   probeGatewayApi,
   resumeQuotaGuardApi,
   saveCustomTemplatesApi,
@@ -1949,11 +1950,14 @@ async function boot(): Promise<void> {
     if (res.codex_available !== undefined) state.respCodexAvailable = res.codex_available;
     if (res.dsh_available !== undefined) state.respDshAvailable = res.dsh_available;
     if (res.codex_unavailable_reason !== undefined) state.respCodexUnavailableReason = res.codex_unavailable_reason;
-    const prevPreview = state.respPreview;
-    state.respPreview = res.compiled_preview || '';
-    if (state.respPreview !== prevPreview) {
-      if (state.activeTab === 'stats') void loadContextBudget().then(() => render());
-      else state.contextBudget = null;
+    const wb = res.config ? resolveWorkbenchState({ ...state, responsibilities: res.config }) : null;
+    if (!state.respPreviewOpen || !wb?.isDifferentFromGlobal) {
+      const prevPreview = state.respPreview;
+      state.respPreview = res.compiled_preview || '';
+      if (state.respPreview !== prevPreview) {
+        if (state.activeTab === 'stats') void loadContextBudget().then(() => render());
+        else state.contextBudget = null;
+      }
     }
     const activeEl = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
     if (opts.syncBaselineDraft || (state.respBaselineDraft === undefined && activeEl?.id !== 'resp-baseline-textarea')) {
@@ -2501,6 +2505,26 @@ async function boot(): Promise<void> {
   }
 
   let respSaveSeq = 0;
+  let respPreviewSeq = 0;
+
+  async function refreshResponsibilitiesPreview(): Promise<void> {
+    if (!state.responsibilities) return;
+    const seq = ++respPreviewSeq;
+    const wb = resolveWorkbenchState(state);
+    try {
+      const res = await previewResponsibilitiesApi({
+        usage_priority: wb.viewingPriority,
+        rules: wb.viewingRules,
+      });
+      if (seq !== respPreviewSeq) return;
+      if (res?.ok && typeof res.compiled_preview === 'string') {
+        state.respPreview = res.compiled_preview;
+        render(true);
+      }
+    } catch {
+      // Ignore transient preview error
+    }
+  }
 
   function hasEnabledInLane(rules: ResponsibilityRule[], priority: UsagePriority): boolean {
     return hasEnabledRuleInLane(rules, priority);
@@ -2539,6 +2563,7 @@ async function boot(): Promise<void> {
       showRespToast('', false, 0);
     }
     render(true);
+    if (state.respPreviewOpen) void refreshResponsibilitiesPreview();
   }
 
   function handleRuleRouteTransfer(rid: string, targetStr: string): void {
@@ -5210,7 +5235,11 @@ async function boot(): Promise<void> {
         state.respPreviewOpen = !state.respPreviewOpen;
         render(true);
         if (state.respPreviewOpen) {
-          void loadResponsibilities().then(() => render(true));
+          if (state.responsibilities && resolveWorkbenchState(state).isDifferentFromGlobal) {
+            void refreshResponsibilitiesPreview();
+          } else {
+            void loadResponsibilities().then(() => render(true));
+          }
         }
         return;
       }
@@ -5324,6 +5353,7 @@ async function boot(): Promise<void> {
         else nextPriMap[wb.viewingKey] = nextPriority;
         state.respDraftPriorityByKey = nextPriMap;
         render(true);
+        if (state.respPreviewOpen) void refreshResponsibilitiesPreview();
         return;
       }
 
@@ -5342,6 +5372,7 @@ async function boot(): Promise<void> {
         state.openHubMenu = '';
         showRespToast(t('respDraftRevertedToast'), false);
         render(true);
+        if (state.respPreviewOpen) void refreshResponsibilitiesPreview();
         return;
       }
 
@@ -5476,6 +5507,7 @@ async function boot(): Promise<void> {
         state.respMigration = null;
         state.openHubMenu = '';
         render(true);
+        if (state.respPreviewOpen) void refreshResponsibilitiesPreview();
         return;
       }
 
@@ -5491,6 +5523,7 @@ async function boot(): Promise<void> {
         state.respMigration = null;
         state.openHubMenu = '';
         render(true);
+        if (state.respPreviewOpen) void refreshResponsibilitiesPreview();
         return;
       }
 
@@ -5525,6 +5558,7 @@ async function boot(): Promise<void> {
         state.respIsNewRule = false;
         state.respMigration = null;
         render(true);
+        if (state.respPreviewOpen) void refreshResponsibilitiesPreview();
         return;
       }
 
@@ -6237,6 +6271,7 @@ async function boot(): Promise<void> {
         state.respEditingRole = null;
         state.respMigration = null;
         render(true);
+        if (state.respPreviewOpen) void refreshResponsibilitiesPreview();
         return;
       }
 

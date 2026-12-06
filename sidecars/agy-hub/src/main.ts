@@ -121,6 +121,7 @@ import {
   setAutoSubstitute,
   setExecutionBaseline,
   syncStoredRoutingPolicy,
+  validateResponsibilityConfig,
   type AvailableModelPool,
 } from '../../../dist/core/responsibilities.js';
 import { checkAllRuntimesStatus } from '../../../dist/core/runtime-updater.js';
@@ -556,6 +557,23 @@ export async function startSidecarApp(
     const config = loadResponsibilities(dataDir);
     return jsonResponse({ ok: true, ...responsibilityPreview(dataDir, config) });
   }, 'GET');
+
+  app.api('/api/responsibilities/preview', async (data, ctx) => {
+    try {
+      const payload = mergePayload(data, ctx);
+      const dataDir = resolveDataDir();
+      const base = loadResponsibilities(dataDir);
+      const draftInput = {
+        ...base,
+        ...(payload.usage_priority !== undefined ? { usage_priority: payload.usage_priority } : {}),
+        ...(Array.isArray(payload.rules) ? { rules: payload.rules } : {}),
+      };
+      const draft = validateResponsibilityConfig(draftInput);
+      return jsonResponse({ ok: true, ...responsibilityPreview(dataDir, draft) });
+    } catch (err) {
+      return jsonResponse({ ok: false, error: 'invalid_responsibilities', message: (err as Error).message }, 400);
+    }
+  }, 'POST');
 
   app.api('/api/responsibilities/auto-substitute', async (data, ctx) => {
     try {

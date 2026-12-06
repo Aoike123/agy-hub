@@ -942,12 +942,17 @@ test('Antigravity dispatch keeps routine work local and describes explicit exter
   assert.match(blockZh, /全力主助手/);
   assert.match(blockZh, /常规任务优先由主控直接处理/);
   assert.match(blockZh, /显式指定引擎、网关或模型时.*delegate_start/);
-  assert.doesNotMatch(blockZh, /路由铁律|工作流联动/);
+  assert.match(blockZh, /可用引擎：`codex`、`dsh`/);
+  assert.match(blockZh, /hard-fix.*code-review.*research-dsh/);
+  assert.doesNotMatch(blockZh, /路由铁律|工作流联动|故障边界|\| ID \|/);
+  const matrixZh = compileAgentsRoutingBlock(buildPresetConfig('flagship', { usage_priority: 'matrix' }));
+  assert.ok(blockZh.length < matrixZh.length * 0.65);
 
   const blockEn = compileAgentsRoutingBlock(buildPresetConfig('flagship', { usage_priority: 'antigravity' }), { lang: 'en' });
   assert.match(blockEn, /routine work directly in (?:the )?Antigravity main assistant/i);
   assert.match(blockEn, /delegate_start.*explicitly specifies an engine, gateway, or model/i);
-  assert.doesNotMatch(blockEn, /Routing Rule|Workflow Integration|MUST be dispatched/);
+  assert.match(blockEn, /Available engines: `codex`, `dsh`/);
+  assert.doesNotMatch(blockEn, /Routing Rule|Workflow Integration|Failure Boundary|MUST be dispatched|\| ID \|/);
 });
 
 test('migration retries when the legacy data arrives after a prior empty check', async (t) => {

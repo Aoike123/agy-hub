@@ -45,7 +45,7 @@ function normalizeBuiltinPresetId(raw: string | undefined): BuiltinPresetId | nu
 }
 
 export interface RuleChainState {
-  state: 'active' | 'standby' | 'promoted' | 'priority' | 'rerouted' | 'paused' | 'disabled';
+  state: 'active' | 'standby' | 'promoted' | 'priority' | 'rerouted' | 'paused' | 'disabled' | 'dormant';
   rank?: number;
   groupSize?: number;
   reroutedTo?: 'codex' | 'dsh';
@@ -127,11 +127,16 @@ export function computeRuleChainStates(
     || (rawPri === 'dsh' && !opts.dshAvailable)
     ? 'matrix'
     : rawPri;
+  const isMainOnly = effectivePriority === 'antigravity';
   const allInTarget = effectivePriority === 'codex' || effectivePriority === 'dsh' ? effectivePriority : null;
 
   for (const rule of standalone) {
     if (!rule.enabled) {
       result.set(rule.id, { state: 'disabled' });
+      continue;
+    }
+    if (isMainOnly && rule.owner === 'subagent') {
+      result.set(rule.id, { state: 'dormant' });
       continue;
     }
     if (allInTarget && rule.owner === 'subagent') {
@@ -149,6 +154,22 @@ export function computeRuleChainStates(
   for (const list of allByGroup.values()) {
     const enabledList = list.filter((r) => r.enabled);
     const groupSize = enabledList.length;
+    if (isMainOnly) {
+      let rankCounter = 0;
+      for (const r of list) {
+        if (!r.enabled) {
+          result.set(r.id, { state: 'disabled', groupSize });
+          continue;
+        }
+        const rank = ++rankCounter;
+        result.set(r.id, {
+          state: r.owner === 'subagent' ? 'dormant' : 'active',
+          rank,
+          groupSize,
+        });
+      }
+      continue;
+    }
     if (allInTarget) {
       const preferred = enabledList.find(
         (r) => r.owner === 'subagent' && r.backend === allInTarget && isRuleAvailableNow(r, opts).available,
@@ -1277,6 +1298,9 @@ function formatChainBadgeHtml(
     const pauseLbl = chain.unavailableReason === 'quota' ? t('respStateQuotaPaused') : t('respStateEngineOff');
     return `<span class="lane-status-pill is-paused" data-testid="resp-paused-${esc(rule.id)}">${esc(pauseLbl)}</span>`;
   }
+  if (chain.state === 'dormant') {
+    return `<span class="lane-status-pill is-dormant" data-testid="resp-dormant-${esc(rule.id)}">${esc(t('respStateDormant'))}</span>`;
+  }
   if (chain.state === 'priority' && chain.reroutedTo) {
     const eng = chain.reroutedTo === 'codex' ? t('laneCodexTitle') : t('laneDshTitle');
     return `<span class="lane-status-pill is-priority" data-testid="resp-priority-${esc(rule.id)}">⚡ ${esc(t('respPriorityHit', eng))}</span>`;
@@ -1475,10 +1499,10 @@ function renderRoleUnitGroupSubRow(
   state: AppState,
   t: Translator,
   chainStates: Map<string, RuleChainState>,
-  opts: { groupId: string; groupIndex: number; groupLen: number; showRowReadOnly: boolean },
+  opts: { groupId: string; groupIndex: number; groupLen: number; showRowReadOnly: boolean; hideDormantBadge?: boolean },
 ): string {
   const chain = chainStates.get(rule.id);
-  const chainBadgeHtml = formatChainBadgeHtml(rule, chain, t);
+  const chainBadgeHtml = opts.hideDormantBadge && chain?.state === 'dormant' ? '' : formatChainBadgeHtml(rule, chain, t);
   const modelText = formatSubagentRouteDetail(rule, state, t, {
     includeDefaultModel: true,
     showReadOnly: opts.showRowReadOnly,
@@ -1498,6 +1522,7 @@ function renderRoleUnitGroupSubRow(
     chain?.state === 'paused' ? 'is-unavailable' : '',
     chain?.state === 'standby' ? 'is-standby' : '',
     chain?.state === 'priority' ? 'is-priority-hit' : '',
+    chain?.state === 'dormant' ? 'is-dormant' : '',
   ].filter(Boolean).join(' ');
 
   const delBtn = `<button type="button" class="row-del-btn lane-del-btn" data-action="resp-delete-rule" data-rule-id="${esc(rule.id)}" aria-label="${esc(t('rolesDeleteRule'))}" title="${esc(t('rolesDeleteRule'))}"${state.respSaving ? ' disabled' : ''}>${CROSS_SVG}</button>`;
@@ -1576,6 +1601,7 @@ function renderSingleRoleUnit(
     'role-unit is-single',
     !rule.enabled ? 'is-disabled' : '',
     chain?.state === 'paused' ? 'is-unavailable' : '',
+    chain?.state === 'dormant' ? 'is-dormant' : '',
   ].filter(Boolean).join(' ');
 
   return [
@@ -1949,12 +1975,14 @@ export function renderRolesPane(state: AppState, t: Translator): string {
     const title = list[0]?.name || newRuleDraft?.name || formatGroupLabel(g, t);
     const activeSandboxes = new Set((list.some((r) => r.enabled) ? list.filter((r) => r.enabled) : list).map((r) => r.sandbox));
     const allReadOnly = activeSandboxes.size === 1 && activeSandboxes.has('read-only');
+    const groupDormant = anyEnabled && list.every((r) => !r.enabled || chainStates.get(r.id)?.state === 'dormant');
     const addingInGroup = Boolean(newRuleDraft && (newRuleDraft.exclusive_group?.trim() || '') === g);
     const subRowsHtml = list.map((r, idx) => renderRoleUnitGroupSubRow(r, slots, state, t, chainStates, {
       groupId: g,
       groupIndex: idx,
       groupLen: list.length,
       showRowReadOnly: !allReadOnly,
+      hideDormantBadge: groupDormant,
     })).join('\n');
 
     if (state.respEditingRole && !state.respEditingRole.isNew && state.respEditingRole.unitKey === unit.key) {
@@ -1970,12 +1998,13 @@ export function renderRolesPane(state: AppState, t: Translator): string {
     });
 
     return [
-      `<div class="role-unit is-group${anyEnabled ? '' : ' is-disabled'}" draggable="${!state.respSaving ? 'true' : 'false'}" data-drag-unit="${esc(unit.key)}" data-group-card="${esc(g)}" data-testid="resp-group-${esc(g)}">`,
+      `<div class="role-unit is-group${anyEnabled ? '' : ' is-disabled'}${groupDormant ? ' is-dormant' : ''}" draggable="${!state.respSaving ? 'true' : 'false'}" data-drag-unit="${esc(unit.key)}" data-group-card="${esc(g)}" data-testid="resp-group-${esc(g)}">`,
       '  <div class="role-unit-head">',
       `    <span class="lane-grip" aria-hidden="true">${GRIP_SVG}</span>`,
       `    ${groupCheckHtml}`,
       `    <button type="button" class="role-head-btn" data-action="resp-edit-unit" data-unit-key="${esc(unit.key)}" data-testid="resp-edit-unit-${esc(g)}"${state.respSaving ? ' disabled' : ''}>`,
       `      <span class="role-name-wrap"><span class="lane-item-name ellipsis">${esc(title)}</span>${allReadOnly ? `<span class="role-ro-tag">${esc(t('respReadOnlyTag'))}</span>` : ''}</span>`,
+      groupDormant ? `      <span class="lane-status-pill is-dormant" data-testid="resp-dormant-group-${esc(g)}">${esc(t('respStateDormant'))}</span>` : '',
       '    </button>',
       `    <div class="role-hover-acts"><button type="button" class="quiet-btn role-add-sub-btn" data-action="resp-add-backup" data-group-id="${esc(g)}" data-testid="resp-add-backup-${esc(g)}" aria-label="${esc(t('respMakeGroupBtn'))}" title="${esc(t('respMakeGroupBtn'))}"${state.respSaving ? ' disabled' : ''}>+</button></div>`,
       '  </div>',

@@ -5249,6 +5249,12 @@ select, option {
 .role-unit.is-unavailable {
   opacity: 0.72;
 }
+.role-unit.is-dormant {
+  opacity: 0.52;
+}
+.role-unit.is-dormant:hover {
+  opacity: 0.82;
+}
 .role-unit.is-dragging,
 .role-sub-row.is-dragging {
   opacity: 0.45;
@@ -5419,6 +5425,9 @@ select, option {
 }
 .role-sub-row.is-standby:hover {
   opacity: 0.88;
+}
+.role-sub-row.is-dormant {
+  opacity: 0.68;
 }
 .role-rank-num {
   text-align: center;
@@ -5858,6 +5867,11 @@ select, option {
   border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
   background: color-mix(in srgb, var(--accent) 8%, transparent);
   color: var(--fg);
+}
+.lane-status-pill.is-dormant {
+  border: 1px solid var(--line);
+  background: var(--raise);
+  color: var(--dim);
 }
 .lane-promote-btn {
   flex: none;

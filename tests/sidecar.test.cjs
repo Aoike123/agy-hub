@@ -942,6 +942,10 @@ test('responsibility API exposes preset rules and saves templates independently 
   await post('config', { engine_enabled: { codex: true } });
   assert.ok(readFileSync(agents, 'utf8').includes(saved.compiled_preview));
   await post('responsibilities/save', { config: { ...saved.config, usage_priority: 'matrix' } });
+  const agyPreview = await post('responsibilities/preview', { usage_priority: 'antigravity' });
+  assert.equal(agyPreview.ok, true);
+  assert.doesNotMatch(agyPreview.compiled_preview, /\| ID \|/);
+  assert.equal((await get('responsibilities')).config.usage_priority, 'matrix');
   await post('config', { engine_enabled: { codex: false } });
   assert.match(readFileSync(agents, 'utf8'), /\| `core-build-kimi` .* ↪ 替补 \|/);
 });

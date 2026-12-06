@@ -457,6 +457,13 @@ export function applyResponsibilityPresetApi(preset: Exclude<ResponsibilityPrese
   return postJson<ResponsibilitiesApiResponse>('/api/responsibilities/preset', { preset });
 }
 
+export function previewResponsibilitiesApi(payload: {
+  usage_priority?: UsagePriority;
+  rules?: ResponsibilityRule[];
+}): Promise<{ ok: boolean; compiled_preview?: string; prompt_lang?: Lang }> {
+  return postJson<{ ok: boolean; compiled_preview?: string; prompt_lang?: Lang }>('/api/responsibilities/preview', payload);
+}
+
 // --- Gateways API ---
 
 export interface GatewaysApiResponse {
