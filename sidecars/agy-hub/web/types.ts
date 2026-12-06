@@ -1172,6 +1172,8 @@ export interface AppState {
   expandedPrompts: Set<string>;
   openKeys: Set<string>;
   closedKeys: Set<string>;
+  reasoningVisibleCounts?: Map<string, number | 'all'>;
+  reasoningUnfollowedKeys?: Set<string>;
   detailCache: Map<string, CachedRunDetail>;
   filesCache: Map<string, CachedRunFiles>;
   diffCache: Map<string, CachedFileDiff>;

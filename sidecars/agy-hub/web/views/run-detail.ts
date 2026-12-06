@@ -58,6 +58,13 @@ import {
   type WorkedBlock,
 } from '../types.js';
 import { findLiveBrowserSession, isBlankBrowserUrl, renderLiveBrowserViewportHtml } from './browser-pane.js';
+import {
+  computeVisibleReasoningWindow,
+  formatHiddenCharsLabel,
+  parseReasoningTextFast,
+  snippetFromReasoningFast,
+  splitReasoningSegments,
+} from '../reasoning-segments.js';
 import { resolveConversationDisplay } from './run-tree.js';
 import { collectReadyModelSlots, type TreeSlotOption } from './responsibilities.js';
 import { collectModelOptions } from './status-strip.js';
@@ -351,32 +358,6 @@ function cmdDetailsAttrs(key: string, state: AppState): string {
   return `data-key="${esc(key)}"${open ? ' open data-rendered-open' : ''}`;
 }
 
-function parseReasoningText(raw: string):
-  | { mode: 'milestones'; titles: string[] }
-  | { mode: 'detailed'; heading: string; body: string } {
-  const lines = String(raw || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  if (lines.length > 0 && lines.every((l) => /^\*\*[^*]+\*\*$/.test(l))) {
-    const titles = lines.map((l) => l.slice(2, -2).trim()).filter(Boolean);
-    if (titles.length > 0) return { mode: 'milestones', titles };
-  }
-  if (lines.length > 1 && /^\*\*[^*]+\*\*$/.test(lines[0])) {
-    const heading = lines[0].slice(2, -2).trim();
-    const firstIdx = raw.indexOf(lines[0]);
-    const rest = firstIdx >= 0 ? raw.slice(firstIdx + lines[0].length).trim() : lines.slice(1).join('\n');
-    if (heading && rest) return { mode: 'detailed', heading, body: rest };
-  }
-  return { mode: 'detailed', heading: '', body: raw };
-}
-
-function snippetFromReasoning(body: string): string {
-  const firstLine = String(body || '')
-    .split(/\r?\n/)
-    .map((l) => l.replace(/^[#>*\-\s]+/, '').replace(/\*\*([^*]+)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1').trim())
-    .find(Boolean) || '';
-  if (!firstLine) return '';
-  return firstLine.length > 64 ? `${firstLine.slice(0, 64)}…` : firstLine;
-}
-
 const THINKING_DOTS_HTML = '<span class="thinking-dots" aria-hidden="true"><span>.</span><span>.</span><span>.</span></span>';
 
 function stripTrailingDots(text: string): string {
@@ -397,7 +378,7 @@ function renderReasoning(
 ): ReconcileItem {
   const key = `reason:${runId}:${ev.seq}`;
   const rawText = String(ev.text || '').trim();
-  const parsed = parseReasoningText(rawText);
+  const parsed = parseReasoningTextFast(rawText);
   const isStreaming = ev.raw_type === 'item.updated' && isRunning;
   const showSheen = isStreaming || (isRunning && isActiveThought);
   const sig = `${ev.seq}:${isStreaming ? 1 : 0}:${showSheen ? 1 : 0}:${state.lang}:${duration}:${rawText.length}:${rawText.slice(0, 64)}:${rawText.slice(-64)}`;
@@ -417,26 +398,75 @@ function renderReasoning(
     ].join('\n');
     return { key, sig: `${sig}:m`, html };
   }
-  const summaryLabel = parsed.heading || (isStreaming ? t('thinkingStreaming') : snippetFromReasoning(parsed.body) || t('thinkingLabel'));
+  const summaryLabel = parsed.heading || (isStreaming ? t('thinkingStreaming') : snippetFromReasoningFast(parsed.body) || t('thinkingLabel'));
   const cleanSummary = stripTrailingDots(summaryLabel);
   const titleHtml = showSheen
     ? `<span class="work-sub-title"><span class="shimmer-text">${esc(cleanSummary)}</span>${THINKING_DOTS_HTML}</span>`
     : `<span class="work-sub-title">${esc(cleanSummary)}.</span>`;
   const autoOpen = isRunning && isLatest;
-  const bodyHtml = parsed.body
-    ? (isStreaming && parsed.body.length > STREAM_PLAIN_TEXT_THRESHOLD
-        ? `  <div class="work-sub-body md-body${isRunning ? ' is-live-scroll' : ''}" style="white-space:pre-wrap;">${esc(parsed.body)}</div>`
-        : `  <div class="work-sub-body md-body${isRunning ? ' is-live-scroll' : ''}">${formatMessageMarkdownHtml(parsed.body, t('copyCmd'))}</div>`)
-    : '';
+  const isOpen = (autoOpen || state.openKeys.has(key)) && !state.closedKeys.has(key);
+  const requestedCount = state.reasoningVisibleCounts?.get(key);
+  const isUnfollowed = isStreaming && Boolean(state.reasoningUnfollowedKeys?.has(key));
+
+  let bodyHtml = '';
+  let followBarHtml = '';
+  let windowSig = '';
+
+  if (isOpen && parsed.body) {
+    const segments = splitReasoningSegments(parsed.body, key);
+    const win = computeVisibleReasoningWindow(segments, requestedCount);
+    const scrollCls = isRunning
+      ? ' is-live-scroll'
+      : (win.hiddenCount > 0 || parsed.body.length > STREAM_PLAIN_TEXT_THRESHOLD ? ' is-bounded-scroll' : '');
+    const segChunks: string[] = [];
+
+    if (win.hiddenCount > 0) {
+      const charsLabel = formatHiddenCharsLabel(win.hiddenChars);
+      segChunks.push([
+        `    <div class="reasoning-lazy-bar" data-seg-key="__lazy__" data-seg-sig="lazy:${win.hiddenCount}:${win.hiddenChars}:${state.lang}" data-testid="reasoning-lazy-bar">`,
+        `      <button type="button" class="reasoning-lazy-btn" data-action="load-more-reasoning" data-reason-key="${esc(key)}" data-testid="reasoning-load-more-btn">${esc(t('reasoningLoadEarlier', win.hiddenCount, charsLabel))}</button>`,
+        `      <button type="button" class="reasoning-lazy-btn is-all" data-action="load-all-reasoning" data-reason-key="${esc(key)}" data-testid="reasoning-load-all-btn">${esc(t('reasoningLoadAll'))}</button>`,
+        '    </div>',
+      ].join('\n'));
+    }
+
+    for (let i = win.startIndex; i < segments.length; i += 1) {
+      const seg = segments[i];
+      const isActiveTail = isStreaming && i === segments.length - 1;
+      if (isActiveTail) {
+        segChunks.push(
+          `    <div class="reasoning-seg is-live-tail" data-seg-key="${seg.id}" data-seg-sig="tail:${seg.text.length}:${seg.hash}"><p class="reasoning-plain">${esc(seg.text)}</p></div>`,
+        );
+      } else {
+        segChunks.push(
+          `    <div class="reasoning-seg" data-seg-key="${seg.id}" data-seg-sig="md:${seg.text.length}:${seg.hash}:${state.lang}">${formatMessageMarkdownHtml(seg.text, t('copyCmd'))}</div>`,
+        );
+      }
+    }
+
+    bodyHtml = [
+      `  <div class="work-sub-body md-body${scrollCls}" data-reason-key="${esc(key)}" data-reason-streaming="${isStreaming ? '1' : '0'}" data-reason-total-segs="${win.totalCount}" data-reason-hidden-segs="${win.hiddenCount}">`,
+      ...segChunks,
+      '  </div>',
+    ].join('\n');
+
+    if (isUnfollowed) {
+      followBarHtml = `  <div class="reasoning-follow-bar"><button type="button" class="reasoning-follow-btn" data-action="follow-reasoning" data-reason-key="${esc(key)}" data-testid="reasoning-follow-btn">${CHEV_DOWN_SVG}<span>${esc(t('reasoningFollowLatest'))}</span></button></div>`;
+    }
+
+    windowSig = `:${win.startIndex}:${win.hiddenCount}:${win.totalCount}:${isUnfollowed ? 1 : 0}:${requestedCount ?? ''}`;
+  }
+
   const html = [
     `<details class="work-sub reasoning-block${isStreaming ? ' is-streaming' : ''}" data-item-key="${ev.seq}" ${detailsAttrs(key, state, autoOpen)} data-testid="reasoning-block">`,
     `  <summary class="work-sub-summary">${CHEV_SVG}${titleHtml}${duration}</summary>`,
     bodyHtml,
+    followBarHtml,
     '</details>',
   ].filter(Boolean).join('\n');
   return {
     key,
-    sig: `${sig}:${autoOpen ? 1 : 0}:${state.openKeys.has(key) ? 1 : 0}:${state.closedKeys.has(key) ? 1 : 0}`,
+    sig: `${sig}:${autoOpen ? 1 : 0}:${isOpen ? 1 : 0}:${state.openKeys.has(key) ? 1 : 0}:${state.closedKeys.has(key) ? 1 : 0}${windowSig}`,
     html,
   };
 }

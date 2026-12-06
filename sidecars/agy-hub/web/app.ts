@@ -182,6 +182,7 @@ import {
 } from './views/stats.js';
 import { renderStatusStrip } from './views/status-strip.js';
 import { buildUpdateBannerState } from './views/update-banner.js';
+import { LOAD_MORE_SEGMENTS } from './reasoning-segments.js';
 import { computeWorkedBlocks, mergeIncomingRunEvents } from './worked-blocks.js';
 
 const TREE_POLL_MS = 3000;
@@ -357,6 +358,8 @@ async function boot(): Promise<void> {
     expandedPrompts: new Set<string>(),
     openKeys: new Set<string>(),
     closedKeys: new Set<string>(),
+    reasoningVisibleCounts: new Map<string, number | 'all'>(),
+    reasoningUnfollowedKeys: new Set<string>(),
     detailCache: new Map(),
     filesCache: new Map(),
     diffCache: new Map(),
@@ -498,6 +501,7 @@ async function boot(): Promise<void> {
   const prevRuntimeActive: Record<BackendId, boolean> = { codex: false, dsh: false };
   let lastUpdateCheckAt = 0;
   let lastManualUpdateForceAt = 0;
+  let manualRefreshCount = 0;
   let deferredEnginesPatch = false;
   const detailInFlight = new Set<string>();
   const queueDispatching = new Set<string>();
@@ -522,6 +526,132 @@ async function boot(): Promise<void> {
   const MAX_DIFF_CACHE_ENTRIES = 30;
   let lastStreamTop = 0;
   let alignedBrowserAnchorKey = '';
+  const reasonLastScrollTop = new Map<string, number>();
+  const reasonExpectedScrollTop = new Map<string, number>();
+  let pendingReasoningAnchor: { key: string; prevScrollHeight: number; prevScrollTop: number } | null = null;
+
+  function pruneReasoningState(): void {
+    const MAX_REASONING_TRACKED = 128;
+    const vis = state.reasoningVisibleCounts;
+    if (vis) {
+      while (vis.size > MAX_REASONING_TRACKED) {
+        const oldest = vis.keys().next().value;
+        if (oldest === undefined) break;
+        vis.delete(oldest);
+      }
+    }
+    const unfollowed = state.reasoningUnfollowedKeys;
+    if (unfollowed) {
+      while (unfollowed.size > MAX_REASONING_TRACKED) {
+        const oldest = unfollowed.values().next().value;
+        if (oldest === undefined) break;
+        unfollowed.delete(oldest);
+      }
+    }
+    while (reasonLastScrollTop.size > MAX_REASONING_TRACKED) {
+      const oldest = reasonLastScrollTop.keys().next().value;
+      if (oldest === undefined) break;
+      reasonLastScrollTop.delete(oldest);
+      reasonExpectedScrollTop.delete(oldest);
+    }
+  }
+
+  function loadMoreReasoningSegments(key: string, bodyEl: HTMLElement | null, loadAll: boolean): void {
+    if (!key) return;
+    if (bodyEl?.dataset.reasonStreaming === '1') {
+      state.reasoningUnfollowedKeys ??= new Set();
+      state.reasoningUnfollowedKeys.add(key);
+    }
+    if (bodyEl) {
+      pendingReasoningAnchor = {
+        key,
+        prevScrollHeight: bodyEl.scrollHeight,
+        prevScrollTop: bodyEl.scrollTop,
+      };
+    }
+    state.reasoningVisibleCounts ??= new Map();
+    if (loadAll) {
+      state.reasoningVisibleCounts.set(key, 'all');
+    } else {
+      const total = Number(bodyEl?.dataset.reasonTotalSegs || '0');
+      const hidden = Number(bodyEl?.dataset.reasonHiddenSegs || '0');
+      const curVisible = Math.max(0, total - hidden);
+      state.reasoningVisibleCounts.set(key, curVisible + LOAD_MORE_SEGMENTS);
+    }
+    pruneReasoningState();
+    render(true);
+  }
+
+  function syncReasoningScrollContainers(streamEl: HTMLElement): void {
+    const bodies = Array.from(streamEl.querySelectorAll<HTMLElement>('.work-sub-body[data-reason-key]'));
+    let anchoredKey = '';
+    if (pendingReasoningAnchor) {
+      const anchor = pendingReasoningAnchor;
+      pendingReasoningAnchor = null;
+      const target = bodies.find((el) => el.dataset.reasonKey === anchor.key);
+      if (target) {
+        const delta = target.scrollHeight - anchor.prevScrollHeight;
+        const targetTop = Math.max(0, anchor.prevScrollTop + delta);
+        reasonExpectedScrollTop.set(anchor.key, targetTop);
+        target.scrollTop = targetTop;
+        reasonLastScrollTop.set(anchor.key, targetTop);
+        anchoredKey = anchor.key;
+      }
+    }
+
+    for (const el of bodies) {
+      if (!el.classList.contains('is-live-scroll')) continue;
+      if (el.dataset.reasonStreaming !== '1') continue;
+      const key = el.dataset.reasonKey || '';
+      if (!key || key === anchoredKey || state.reasoningUnfollowedKeys?.has(key)) continue;
+      const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+      if (maxScroll > 0 && Math.abs(maxScroll - el.scrollTop) > 1) {
+        reasonExpectedScrollTop.set(key, maxScroll);
+        el.scrollTop = maxScroll;
+        reasonLastScrollTop.set(key, maxScroll);
+      }
+    }
+  }
+
+  function handleReasoningBodyScroll(el: HTMLElement): void {
+    const key = el.dataset.reasonKey || '';
+    if (!key) return;
+    const expected = reasonExpectedScrollTop.get(key);
+    if (expected !== undefined) {
+      reasonExpectedScrollTop.delete(key);
+      if (Math.abs(el.scrollTop - expected) <= 4) {
+        reasonLastScrollTop.set(key, el.scrollTop);
+        return;
+      }
+    }
+
+    const prevTop = reasonLastScrollTop.get(key) ?? el.scrollTop;
+    const curTop = el.scrollTop;
+    reasonLastScrollTop.set(key, curTop);
+    pruneReasoningState();
+
+    const distFromBottom = el.scrollHeight - el.clientHeight - curTop;
+    const nearBottom = distFromBottom <= 36;
+    const isStreaming = el.dataset.reasonStreaming === '1';
+
+    if (isStreaming) {
+      state.reasoningUnfollowedKeys ??= new Set();
+      if (!nearBottom && curTop < prevTop - 2) {
+        if (!state.reasoningUnfollowedKeys.has(key)) {
+          state.reasoningUnfollowedKeys.add(key);
+          scheduleRender();
+        }
+      } else if (nearBottom && state.reasoningUnfollowedKeys.has(key)) {
+        state.reasoningUnfollowedKeys.delete(key);
+        scheduleRender();
+      }
+    }
+
+    const hiddenCount = Number(el.dataset.reasonHiddenSegs || '0');
+    if (pendingReasoningAnchor === null && hiddenCount > 0 && curTop <= 48 && curTop < prevTop) {
+      loadMoreReasoningSegments(key, el, false);
+    }
+  }
 
   function isDetailPaneVisible(): boolean {
     return state.mobilePane === 'detail' || (state.fullView && Boolean(getSelectedRunRecord(state)));
@@ -1092,10 +1222,10 @@ async function boot(): Promise<void> {
     }
     const nowMs = Date.now();
     lastUpdateCheckAt = nowMs;
-    if (refresh) lastManualUpdateForceAt = nowMs;
     try {
       const res = await fetchUpdateStatus(refresh);
       if (res && typeof res === 'object' && !res.error) {
+        if (refresh) lastManualUpdateForceAt = Date.now();
         state.updateInfo = res;
         if (state.updateState === 'error' && !res.update_available) {
           state.updateState = 'idle';
@@ -1343,6 +1473,7 @@ async function boot(): Promise<void> {
         streamRenderedKey = `items:${activeStreamId}`;
         streamRenderedRunIds = new Set(currentRunIds);
         reconcileChildren(streamEl, detailRes.items);
+        syncReasoningScrollContainers(streamEl);
         const activeBrowser = resolveActiveSessionBrowser(state);
         if (activeBrowser) {
           if (activeBrowser.session.latest_frame) {
@@ -1933,7 +2064,7 @@ async function boot(): Promise<void> {
         state.doctorError = err instanceof Error ? err.message : String(err);
       }
     } finally {
-      if (seq === doctorSeq) {
+      if (seq === doctorSeq && manualRefreshCount === 0) {
         state.doctorLoading = false;
       }
     }
@@ -4535,13 +4666,42 @@ async function boot(): Promise<void> {
         return;
       }
 
+      const loadMoreBtn = target.closest('[data-action="load-more-reasoning"]') as HTMLElement | null;
+      if (loadMoreBtn) {
+        const key = loadMoreBtn.dataset.reasonKey || '';
+        const bodyEl = loadMoreBtn.closest('.work-sub-body') as HTMLElement | null;
+        loadMoreReasoningSegments(key, bodyEl, false);
+        return;
+      }
+
+      const loadAllBtn = target.closest('[data-action="load-all-reasoning"]') as HTMLElement | null;
+      if (loadAllBtn) {
+        const key = loadAllBtn.dataset.reasonKey || '';
+        const bodyEl = loadAllBtn.closest('.work-sub-body') as HTMLElement | null;
+        loadMoreReasoningSegments(key, bodyEl, true);
+        return;
+      }
+
+      const followReasonBtn = target.closest('[data-action="follow-reasoning"]') as HTMLElement | null;
+      if (followReasonBtn) {
+        const key = followReasonBtn.dataset.reasonKey || '';
+        if (key) {
+          state.reasoningUnfollowedKeys?.delete(key);
+          state.reasoningVisibleCounts?.delete(key);
+          render(true);
+        }
+        return;
+      }
+
       if (target.closest('[data-action="refresh"]')) {
+        manualRefreshCount += 1;
         state.doctorLoading = true;
         render();
         const forceDoctor = state.activeTab === 'engines'
           || state.activeTab === 'config'
           || Boolean(target.closest('[data-testid="recheck-btn"]'));
-        void checkUpdate(forceDoctor && Date.now() - lastManualUpdateForceAt >= UPDATE_MANUAL_FORCE_COOLDOWN_MS);
+        const forceUpdate = Date.now() - lastManualUpdateForceAt >= UPDATE_MANUAL_FORCE_COOLDOWN_MS;
+        const updateRefresh = checkUpdate(forceUpdate);
         const runsRefresh = loadRuns(false, true).then(async () => {
           render();
           if (state.selectedRunId && isRunDetailVisible()) {
@@ -4550,7 +4710,8 @@ async function boot(): Promise<void> {
           }
         });
         const doctorRefresh = loadDoctor(forceDoctor).finally(() => render());
-        void Promise.all([
+        void Promise.allSettled([
+          updateRefresh,
           runsRefresh,
           doctorRefresh,
           loadResponsibilities(),
@@ -4562,7 +4723,11 @@ async function boot(): Promise<void> {
           state.activeTab === 'stats'
             ? loadTabStats(Boolean(state.doctor?.backends?.codex?.authenticated || (state.codexAccounts?.length ?? 0) > 0), true, true)
             : Promise.resolve(),
-        ]).then(() => render());
+        ]).finally(() => {
+          manualRefreshCount = Math.max(0, manualRefreshCount - 1);
+          if (manualRefreshCount === 0) state.doctorLoading = false;
+          render();
+        });
         return;
       }
 
@@ -6948,7 +7113,12 @@ async function boot(): Promise<void> {
 
     root.addEventListener('scroll', (ev: Event) => {
       const target = ev.target as HTMLElement | null;
-      if (!target || target.id !== 'region-detail-stream') return;
+      if (!target) return;
+      if (target.classList?.contains('work-sub-body') && target.dataset?.reasonKey) {
+        handleReasoningBodyScroll(target);
+        return;
+      }
+      if (target.id !== 'region-detail-stream') return;
       const dist = target.scrollHeight - target.clientHeight - target.scrollTop;
       const nearBottom = dist < 48;
       const following = nearBottom || (followTarget !== null && target.scrollTop > lastStreamTop);
@@ -7231,6 +7401,9 @@ async function boot(): Promise<void> {
         state.openKeys.delete(key);
         state.closedKeys.add(key);
       }
+      if (key.startsWith('reason:')) {
+        render(true);
+      }
     }, true);
 
     if (typeof CSS === 'undefined' || typeof CSS.supports !== 'function' || !CSS.supports('selector(::details-content)')) {
@@ -7251,6 +7424,12 @@ async function boot(): Promise<void> {
 
         const isClosing = details.open;
         const startHeight = details.offsetHeight;
+        if (!isClosing && details.dataset.key?.startsWith('reason:')) {
+          const rKey = details.dataset.key;
+          state.openKeys.add(rKey);
+          state.closedKeys.delete(rKey);
+          render(true);
+        }
         details.style.overflow = 'hidden';
         details.style.height = `${startHeight}px`;
         if (!isClosing) details.open = true;

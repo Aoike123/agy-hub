@@ -3315,6 +3315,80 @@ details[open] > summary .chev { transform: rotate(90deg); }
   overflow-y: auto;
   scrollbar-gutter: stable;
 }
+.work-sub-body.is-bounded-scroll {
+  max-height: 440px;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+}
+.reasoning-seg + .reasoning-seg {
+  margin-top: 8px;
+}
+.reasoning-seg > :last-child {
+  margin-bottom: 0;
+}
+.reasoning-plain {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.reasoning-lazy-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px dashed color-mix(in srgb, var(--line) 85%, transparent);
+}
+.reasoning-lazy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--raise);
+  color: color-mix(in srgb, var(--fg) 84%, var(--dim));
+  font-size: var(--fs-micro);
+  line-height: 1.4;
+  cursor: pointer;
+  transition: background-color .15s var(--ease), color .15s var(--ease), border-color .15s var(--ease);
+}
+.reasoning-lazy-btn:hover {
+  background: var(--raise-strong);
+  color: var(--fg);
+}
+.reasoning-lazy-btn.is-all {
+  background: transparent;
+  color: var(--dim);
+}
+.reasoning-lazy-btn.is-all:hover {
+  background: var(--raise);
+  color: var(--fg);
+}
+.reasoning-follow-bar {
+  display: flex;
+  justify-content: flex-end;
+  margin: 4px 0 2px 10px;
+  padding-left: 12px;
+}
+.reasoning-follow-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent, #5ea1ff) 38%, var(--line));
+  background: var(--surface);
+  color: var(--fg);
+  font-size: var(--fs-micro);
+  line-height: 1.4;
+  cursor: pointer;
+  transition: background-color .15s var(--ease), border-color .15s var(--ease);
+}
+.reasoning-follow-btn:hover {
+  background: var(--raise-strong);
+}
 
 .todo-list {
   display: flex;

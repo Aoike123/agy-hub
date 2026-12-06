@@ -2744,7 +2744,7 @@ test('getJson rejects promptly on timeout even when window.sidecar.fetch ignores
   assert.equal(capturedSignal?.aborted, true);
 });
 
-test('buildDetailStreamItems renders large streaming reasoning as plain text and parses Markdown on completion', async () => {
+test('buildDetailStreamItems segments large streaming reasoning with plain tail and lazy-loads collapsed history', async () => {
   const { buildDetailStreamItems } = await import('../sidecars/agy-hub/dist/web/views/run-detail.js');
   const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
 
@@ -2780,8 +2780,11 @@ test('buildDetailStreamItems renders large streaming reasoning as plain text and
   };
 
   const liveHtml = buildDetailStreamItems(state, t).items.map((i) => i.html).join('\n');
-  assert.match(liveHtml, /style="white-space:pre-wrap;"/);
-  assert.doesNotMatch(liveHtml, /<strong>bold<\/strong>/);
+  assert.match(liveHtml, /class="reasoning-seg is-live-tail"/);
+  assert.match(liveHtml, /<p class="reasoning-plain">/);
+  assert.match(liveHtml, /<strong>bold<\/strong>/, 'finalized prefix segments render as Markdown');
+  assert.match(liveHtml, /data-reason-key="reason:stream-md-1:2"/);
+  assert.match(liveHtml, /data-reason-streaming="1"/);
 
   state.detailCache.set('stream-md-1', {
     run: { ...run, status: 'completed' },
@@ -2791,9 +2794,14 @@ test('buildDetailStreamItems renders large streaming reasoning as plain text and
     ],
     workedBlocks: [],
   });
-  const finalHtml = buildDetailStreamItems(state, t).items.map((i) => i.html).join('\n');
-  assert.doesNotMatch(finalHtml, /style="white-space:pre-wrap;"/);
-  assert.match(finalHtml, /<strong>bold<\/strong>/);
+  const collapsedFinalHtml = buildDetailStreamItems(state, t).items.map((i) => i.html).join('\n');
+  assert.doesNotMatch(collapsedFinalHtml, /work-sub-body/, 'collapsed completed reasoning omits body until opened');
+
+  state.openKeys.add('reason:stream-md-1:2');
+  const openedFinalHtml = buildDetailStreamItems(state, t).items.map((i) => i.html).join('\n');
+  assert.doesNotMatch(openedFinalHtml, /is-live-tail/);
+  assert.match(openedFinalHtml, /is-bounded-scroll/);
+  assert.match(openedFinalHtml, /<strong>bold<\/strong>/);
 });
 
 test('renderRolesPane renders prompt preview panel and dynamic execution baseline controls', async () => {
@@ -2963,4 +2971,301 @@ test('Stats pane renders 3-engine Context Budget section while Config pane rende
   const r2 = [{ ...r1[0], subagent: false }];
   assert.equal(areRulesEqual(r1, r2), false);
   assert.equal(areRulesEqual(r1, [...r1]), true);
+});
+
+test('splitReasoningSegments handles paragraphs, headings, long single-newline blocks, code fences, and incremental cache parity', async () => {
+  const {
+    splitReasoningSegments,
+    parseReasoningTextFast,
+    snippetFromReasoningFast,
+    HARD_SEGMENT_CHARS,
+    MAX_FENCE_SEGMENT_CHARS,
+  } = await import('../sidecars/agy-hub/dist/web/reasoning-segments.js');
+
+  // Fast heading / milestone parsing
+  assert.deepEqual(parseReasoningTextFast('**Step 1**\n**Step 2**'), { mode: 'milestones', titles: ['Step 1', 'Step 2'] });
+  const detailedParsed = parseReasoningTextFast('**Audit**\nLine one\n\nLine two');
+  assert.equal(detailedParsed.mode, 'detailed');
+  assert.equal(detailedParsed.heading, 'Audit');
+  assert.equal(detailedParsed.body, 'Line one\n\nLine two');
+  assert.equal(snippetFromReasoningFast('### **Check** `foo`\nSecond line'), 'Check foo');
+
+  // Natural paragraph breaks, heading boundaries without blank lines, and fenced code preservation across blank lines
+  const structured = [
+    'First paragraph line 1.',
+    'First paragraph line 2.',
+    '',
+    'Second paragraph.',
+    '### Next Section',
+    'Under heading.',
+    '```ts',
+    'const a = 1;',
+    '',
+    'const b = 2;',
+    '```',
+    '**Trailing Milestone**',
+    'Final note.',
+  ].join('\n');
+  const structuredSegs = splitReasoningSegments(structured);
+  assert.deepEqual(
+    structuredSegs.map((s) => s.text),
+    [
+      'First paragraph line 1.\nFirst paragraph line 2.',
+      'Second paragraph.',
+      '### Next Section\nUnder heading.',
+      '```ts\nconst a = 1;\n\nconst b = 2;\n```',
+      '**Trailing Milestone**\nFinal note.',
+    ],
+  );
+  assert.equal(structuredSegs[3].isCodeFence, true);
+
+  // Oversized single-newline block splits cleanly at line boundaries (> SOFT_SEGMENT_CHARS = 1200)
+  const manyLines = Array.from({ length: 40 }, (_, i) => `- Bullet item ${i}: ${'detail '.repeat(12)}`).join('\n');
+  const lineSplitSegs = splitReasoningSegments(manyLines);
+  assert.ok(lineSplitSegs.length >= 3, `expected >=3 segments, got ${lineSplitSegs.length}`);
+  assert.ok(lineSplitSegs.every((s) => s.text.length < 2200));
+
+  // Giant single line with emoji surrogate pairs near HARD_SEGMENT_CHARS
+  const prefixPad = 'x'.repeat(HARD_SEGMENT_CHARS - 1);
+  const giantLine = `${prefixPad}🚀${'y'.repeat(800)}`;
+  const giantSegs = splitReasoningSegments(giantLine);
+  assert.equal(giantSegs.length, 2);
+  assert.equal(giantSegs[0].text.length, HARD_SEGMENT_CHARS - 1, 'does not split UTF-16 surrogate pair');
+  assert.ok(giantSegs[1].text.startsWith('🚀'));
+
+  // Oversized code fence splits cleanly with balanced fences
+  const bigCode = ['```rust', ...Array.from({ length: 140 }, (_, i) => `let line_${i} = ${'42 + '.repeat(10)}0;`), '```'].join('\n');
+  const fenceSegs = splitReasoningSegments(bigCode);
+  assert.ok(fenceSegs.length >= 2);
+  for (const seg of fenceSegs) {
+    assert.ok(seg.isCodeFence);
+    assert.ok(seg.text.startsWith('```rust\n'));
+    assert.ok(seg.text.endsWith('\n```'));
+    assert.ok(seg.text.length <= MAX_FENCE_SEGMENT_CHARS + 200);
+  }
+
+  // Incremental prefix-cache parity across 50 streaming appends + 200KB performance check
+  const chunks = Array.from({ length: 50 }, (_, i) =>
+    (i % 7 === 0 ? '\n\n### Phase ' + i + '\n' : '\n') + `Reasoning chunk ${i}: ` + 'analysis '.repeat(60)
+  );
+  let acc = '';
+  const cacheKey = 'test:inc:parity';
+  for (const ch of chunks) {
+    acc += ch;
+    splitReasoningSegments(acc, cacheKey);
+  }
+  const incSegs = splitReasoningSegments(acc, cacheKey);
+  const freshSegs = splitReasoningSegments(acc);
+  assert.deepEqual(
+    incSegs.map((s) => ({ id: s.id, start: s.start, end: s.end, hash: s.hash })),
+    freshSegs.map((s) => ({ id: s.id, start: s.start, end: s.end, hash: s.hash })),
+  );
+
+  const t0 = performance.now();
+  let bigAcc = '';
+  const perfKey = 'test:inc:200kb';
+  const unit = 'Paragraph content line with **markdown** tokens and code `foo`.\n\n';
+  for (let i = 0; i < 80; i += 1) {
+    bigAcc += unit.repeat(40); // ~200KB total across 80 polls
+    splitReasoningSegments(bigAcc, perfKey);
+  }
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 500, `expected 200KB incremental segmentation < 500ms, took ${elapsedMs.toFixed(1)}ms`);
+});
+
+test('buildDetailStreamItems windows long reasoning, lazy-loads earlier segments, and shows follow button when unfollowed', async () => {
+  const { buildDetailStreamItems } = await import('../sidecars/agy-hub/dist/web/views/run-detail.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+
+  const t = createTranslator('zh');
+  const paras = Array.from({ length: 60 }, (_, i) => `Paragraph **P${i}** ` + 'detail '.repeat(35)).join('\n\n');
+  const run = {
+    run_id: 'long-reason-1',
+    timestamp: '2026-12-06T12:00:00Z',
+    status: 'running',
+    duration_ms: 0,
+    session_id: '',
+    title: 'Long reasoning',
+    prompt_preview: 'Go',
+  };
+  const state = {
+    lang: 'zh',
+    selectedRunId: 'long-reason-1',
+    gateways: [],
+    expandedPrompts: new Set(),
+    openKeys: new Set(),
+    closedKeys: new Set(),
+    reasoningVisibleCounts: new Map(),
+    reasoningUnfollowedKeys: new Set(),
+    sessions: [{ session_key: 'run:long-reason-1', latest_run_id: 'long-reason-1', runs: [run], status: 'running' }],
+    detailCache: new Map([
+      ['long-reason-1', {
+        run,
+        events: [
+          { seq: 1, kind: 'prompt', phase_id: '', text: 'Go' },
+          { seq: 2, kind: 'step', phase_id: 'p1', title: 'Reasoning', raw_type: 'item.updated', text: paras },
+        ],
+        workedBlocks: [],
+      }],
+    ]),
+  };
+
+  const initialHtml = buildDetailStreamItems(state, t).items.map((i) => i.html).join('\n');
+  assert.match(initialHtml, /data-testid="reasoning-lazy-bar"/);
+  assert.match(initialHtml, /data-testid="reasoning-load-more-btn"/);
+  assert.match(initialHtml, /data-testid="reasoning-load-all-btn"/);
+  assert.match(initialHtml, /加载更早的/);
+  assert.doesNotMatch(initialHtml, /<strong>P0<\/strong>/, 'earliest paragraphs are omitted from initial window');
+  assert.match(initialHtml, /P59/, 'tail paragraph is visible');
+  assert.doesNotMatch(initialHtml, /data-testid="reasoning-follow-btn"/, 'follow button hidden while following');
+
+  // Unfollowed state shows follow button
+  state.reasoningUnfollowedKeys.add('reason:long-reason-1:2');
+  const unfollowedHtml = buildDetailStreamItems(state, t).items.map((i) => i.html).join('\n');
+  assert.match(unfollowedHtml, /data-testid="reasoning-follow-btn"/);
+  assert.match(unfollowedHtml, /跟随最新思考/);
+
+  // Load all removes lazy bar and renders earliest paragraph
+  state.reasoningVisibleCounts.set('reason:long-reason-1:2', 'all');
+  const allHtml = buildDetailStreamItems(state, t).items.map((i) => i.html).join('\n');
+  assert.doesNotMatch(allHtml, /data-testid="reasoning-lazy-bar"/);
+  assert.match(allHtml, /<strong>P0<\/strong>/);
+
+  // Completed run never shows follow button even if key remained in reasoningUnfollowedKeys
+  state.detailCache.set('long-reason-1', {
+    run: { ...run, status: 'completed' },
+    events: [
+      { seq: 1, kind: 'prompt', phase_id: '', text: 'Go' },
+      { seq: 2, kind: 'step', phase_id: 'p1', title: 'Reasoning', raw_type: 'thinking', text: paras },
+    ],
+    workedBlocks: [],
+  });
+  state.openKeys.add('reason:long-reason-1:2');
+  state.reasoningVisibleCounts.delete('reason:long-reason-1:2');
+  const completedHtml = buildDetailStreamItems(state, t).items.map((i) => i.html).join('\n');
+  assert.doesNotMatch(completedHtml, /data-testid="reasoning-follow-btn"/);
+  assert.match(completedHtml, /is-bounded-scroll/);
+  assert.match(completedHtml, /data-testid="reasoning-lazy-bar"/);
+});
+
+test('dom.ts keyed work-sub-body reuses immutable reasoning-seg elements by data-seg-sig', async (t) => {
+  const { patchTree } = await import('../sidecars/agy-hub/dist/web/dom.js');
+  class MockText {
+    constructor(data) {
+      this.nodeType = 3;
+      this.nodeName = '#text';
+      this.data = data;
+      this.length = data.length;
+      this.parentNode = null;
+    }
+    isEqualNode() { return false; }
+    replaceData(s, _c, ins) {
+      this.data = this.data.slice(0, s) + ins;
+      this.length = this.data.length;
+    }
+  }
+  class MockElement {
+    constructor(tag) {
+      this.nodeType = 1;
+      this.nodeName = tag.toUpperCase();
+      this.tagName = tag.toUpperCase();
+      this.attrs = new Map();
+      this.childNodes = [];
+      this.parentNode = null;
+      this.classList = {
+        contains: (cls) => new Set(String(this.attrs.get('class') || '').split(/\s+/).filter(Boolean)).has(cls),
+      };
+    }
+    get children() { return this.childNodes.filter((n) => n.nodeType === 1); }
+    get firstElementChild() { return this.children[0] || null; }
+    get lastChild() { return this.childNodes[this.childNodes.length - 1] || null; }
+    getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; }
+    setAttribute(k, v) { this.attrs.set(k, String(v)); }
+    removeAttribute(k) { this.attrs.delete(k); }
+    getAttributeNames() { return [...this.attrs.keys()]; }
+    hasAttribute(k) { return this.attrs.has(k); }
+    appendChild(c) { c.parentNode = this; this.childNodes.push(c); return c; }
+    insertBefore(c, ref) {
+      const curIdx = this.childNodes.indexOf(c);
+      if (curIdx >= 0) this.childNodes.splice(curIdx, 1);
+      c.parentNode = this;
+      if (!ref) this.childNodes.push(c);
+      else {
+        const idx = this.childNodes.indexOf(ref);
+        this.childNodes.splice(idx >= 0 ? idx : this.childNodes.length, 0, c);
+      }
+      return c;
+    }
+    remove() {
+      if (!this.parentNode) return;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      if (idx >= 0) this.parentNode.childNodes.splice(idx, 1);
+      this.parentNode = null;
+    }
+    isEqualNode() { return false; }
+  }
+  class MockDetailsElement extends MockElement {}
+
+  function parseSimpleHtml(html) {
+    const root = new MockElement('template-root');
+    const stack = [root];
+    const tagRe = /<\/?([a-z0-9-]+)([^>]*)>|([^<]+)/gi;
+    let m;
+    while ((m = tagRe.exec(html)) !== null) {
+      if (m[3] !== undefined) {
+        if (m[3].trim()) {
+          stack[stack.length - 1].appendChild(new MockText(m[3]));
+        }
+      } else if (m[0].startsWith('</')) {
+        if (stack.length > 1) stack.pop();
+      } else {
+        const el = new MockElement(m[1]);
+        const attrRe = /([a-z0-9-]+)="([^"]*)"/gi;
+        let am;
+        while ((am = attrRe.exec(m[2])) !== null) el.setAttribute(am[1], am[2]);
+        stack[stack.length - 1].appendChild(el);
+        stack.push(el);
+      }
+    }
+    return root;
+  }
+
+  const prevDoc = globalThis.document;
+  const prevEl = globalThis.Element;
+  const prevText = globalThis.Text;
+  const prevDetails = globalThis.HTMLDetailsElement;
+  t.after(() => {
+    if (prevDoc === undefined) delete globalThis.document; else globalThis.document = prevDoc;
+    if (prevEl === undefined) delete globalThis.Element; else globalThis.Element = prevEl;
+    if (prevText === undefined) delete globalThis.Text; else globalThis.Text = prevText;
+    if (prevDetails === undefined) delete globalThis.HTMLDetailsElement; else globalThis.HTMLDetailsElement = prevDetails;
+  });
+
+  globalThis.Element = MockElement;
+  globalThis.Text = MockText;
+  globalThis.HTMLDetailsElement = MockDetailsElement;
+  globalThis.document = {
+    createElement: (tag) => {
+      const el = new MockElement(tag);
+      let _html = '';
+      return Object.defineProperty(el, 'innerHTML', {
+        get: () => _html,
+        set: (v) => { _html = v; el.content = parseSimpleHtml(v); },
+      });
+    },
+  };
+
+  const container = new MockElement('div');
+  const body1 = parseSimpleHtml('<div class="work-sub-body md-body"><div class="reasoning-seg" data-seg-key="0" data-seg-sig="md:5:aaa"><p>First</p></div><div class="reasoning-seg is-live-tail" data-seg-key="1" data-seg-sig="tail:3:bbb"><p class="reasoning-plain">Sec</p></div></div>').firstElementChild;
+  container.appendChild(body1);
+  const immutableNode = body1.children[0];
+  let equalChecksOnImmutable = 0;
+  immutableNode.isEqualNode = () => { equalChecksOnImmutable += 1; return false; };
+
+  const html2 = '<div class="work-sub-body md-body"><div class="reasoning-seg" data-seg-key="0" data-seg-sig="md:5:aaa"><p>First</p></div><div class="reasoning-seg is-live-tail" data-seg-key="1" data-seg-sig="tail:6:ccc"><p class="reasoning-plain">Second</p></div></div>';
+  patchTree(container, html2, 'sig-2');
+
+  assert.equal(body1.children[0], immutableNode, 'immutable reasoning segment node instance is preserved');
+  assert.equal(equalChecksOnImmutable, 0, 'data-seg-sig short-circuits before isEqualNode');
+  assert.equal(body1.children[1].getAttribute('data-seg-sig'), 'tail:6:ccc');
 });

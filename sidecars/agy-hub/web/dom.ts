@@ -40,6 +40,7 @@ export function patchTree(container: HTMLElement | null, html: string, sig: stri
 
 function keyedAttributeFor(el: Element): string {
   if (el.classList.contains('worked-body') || el.classList.contains('work-tool-group-list')) return 'data-item-key';
+  if (el.classList.contains('work-sub-body')) return 'data-seg-key';
   if (el.classList.contains('session-list')) return 'data-session-key';
   if (
     el.classList.contains('conv-groups')
@@ -89,6 +90,10 @@ function patchNode(current: Node, fresh: Node): Node {
     if (wanted.length === fresh.children.length) {
       reconcileKeyed(current, keyedAttr, wanted, (old, item) => {
         if (!old) return item.el;
+        const oldSig = old.getAttribute('data-seg-sig');
+        if (oldSig && old.tagName === item.el.tagName && oldSig === item.el.getAttribute('data-seg-sig')) {
+          return old;
+        }
         return patchNode(old, item.el) as Element;
       });
       return current;
