@@ -1157,6 +1157,21 @@ async function runProcessExecution(
 
   let launch: Awaited<ReturnType<typeof prepareBackendProcess>>;
   let bridge: Awaited<ReturnType<typeof acquireSidecarBrowserBridge>> = null;
+  let resourcesReleased = false;
+  const releaseRunResources = async (): Promise<void> => {
+    if (resourcesReleased) return;
+    resourcesReleased = true;
+    try {
+      await bridge?.release();
+    } catch {
+      // Browser release is best-effort and must not block approval/patch cleanup.
+    }
+    if (launch?.prepared.patchFilePath) removeRunFile(launch.prepared.patchFilePath);
+    if (setup.browserEnabled || (setup.backend === 'dsh' && setup.approvalPolicy === 'ask')) {
+      try { cleanupRunApprovals(dataDir, runId); }
+      catch (err) { console.error('Failed to clean up run approvals:', (err as Error).message); }
+    }
+  };
   async function runAttempt() {
     const { adapter, prepared, stdinText, spec } = launch;
     const sortedSecrets = collectRedactionSecrets(dataDir, prepared.secrets);
@@ -1441,7 +1456,10 @@ async function runProcessExecution(
     }
     launch = await prepareLaunch();
     const gitBefore = setup.reportedSandbox === 'read-only' ? null : await captureGitSnapshot(cdStr);
-    if (options.signal?.aborted || isRunCancelled(dataDir, recorder.runId)) return cancelledFailure();
+    if (options.signal?.aborted || isRunCancelled(dataDir, recorder.runId)) {
+      await releaseRunResources();
+      return cancelledFailure();
+    }
     const triedAccountIds = new Set<string>();
     const maxAttempts = Math.max(1, enabledCount);
     let outcome = await runAttempt();
@@ -1462,7 +1480,10 @@ async function runProcessExecution(
         stoppedAfterSideEffects = authInvalid ? 'auth' : 'quota';
         break;
       }
-      if (options.signal?.aborted || isRunCancelled(dataDir, recorder.runId)) return cancelledFailure();
+      if (options.signal?.aborted || isRunCancelled(dataDir, recorder.runId)) {
+        await releaseRunResources();
+        return cancelledFailure();
+      }
       triedAccountIds.add(currentAccount.id);
       if (triedAccountIds.size >= maxAttempts) break;
       const next = selectCodexAccount(dataDir, { excludeIds: triedAccountIds });
@@ -1483,7 +1504,10 @@ async function runProcessExecution(
       recorder.accountRouting.codex_account_id = currentAccount.id;
       if (launch.prepared.patchFilePath) removeRunFile(launch.prepared.patchFilePath);
       launch = await prepareLaunch(next.homeDir);
-      if (options.signal?.aborted || isRunCancelled(dataDir, recorder.runId)) return cancelledFailure();
+      if (options.signal?.aborted || isRunCancelled(dataDir, recorder.runId)) {
+        await releaseRunResources();
+        return cancelledFailure();
+      }
       outcome = await runAttempt();
     }
     const { status, success, errorMsg, timedOut, cancelled, resolvedSessionId, combinedMessages, allMessages } = outcome;
@@ -1546,6 +1570,7 @@ async function runProcessExecution(
     if (Object.keys(extras).length > 0) {
       writeResultExtras(recorder, extras);
     }
+    await releaseRunResources();
     recorder.finish({
       status,
       sessionId: resolvedSessionId,
@@ -1590,17 +1615,11 @@ async function runProcessExecution(
     };
 
     return finalResult;
-  })().catch((err: Error) => {
+  })().catch(async (err: Error) => {
+    await releaseRunResources();
     if (options.signal?.aborted || isRunCancelled(dataDir, runId)) return cancelledFailure();
     return makeFailure(err.message);
-  }).finally(async () => {
-    await bridge?.release();
-    if (launch?.prepared.patchFilePath) removeRunFile(launch.prepared.patchFilePath);
-    if (setup.browserEnabled || (setup.backend === 'dsh' && setup.approvalPolicy === 'ask')) {
-      try { cleanupRunApprovals(dataDir, runId); }
-      catch (err) { console.error('Failed to clean up run approvals:', (err as Error).message); }
-    }
-  });
+  }).finally(() => releaseRunResources());
 
   return applyResponseMode(await execPromise, responseMode);
 }
