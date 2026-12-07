@@ -4,6 +4,11 @@
 
 ---
 
+## [v1.8.4] - 2026-12-07
+
+- **Codex 工作区沙箱联网开关**：新增 `codex_network_access` 配置项（默认 `true`，支持环境变量 `AGY_HUB_CODEX_NETWORK_ACCESS`）及面板开关，仅在非 `yolo` 的 `workspace-write` 模式下透传 `-c sandbox_workspace_write.network_access=true|false`，保持文件系统写入隔离与 `read-only` / `yolo` 语义不变。
+- **运行收尾幂等修复**：收敛运行取消、完成与异常分支中的 browser bridge、patch watcher 与审批状态释放逻辑为幂等清理，避免重复释放或遗漏。
+
 ## [v1.8.3] - 2026-12-06
 
 - **更新检测及时性与多入口联动优化**：将手动刷新强制更新检测冷却由 60 秒缩短至 8 秒，引擎页「检查更新」按钮同步触发插件本体更新检测；本地更新缓存 TTL 从 6 小时缩短至 1 小时，强制刷新请求附带 `Cache-Control: no-cache` 且不再误复用非强制在途请求，解决新版本刚发布后难以及时拉取更新的问题。
