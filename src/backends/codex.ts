@@ -353,6 +353,9 @@ export const codexAdapter: BackendAdapter = {
       args.push('--dangerously-bypass-approvals-and-sandbox');
     } else {
       args.push('--sandbox', input.sandbox, '-c', 'approval_policy="never"');
+      if (input.sandbox === 'workspace-write') {
+        args.push('-c', `sandbox_workspace_write.network_access=${input.networkAccess === false ? 'false' : 'true'}`);
+      }
       if (prepared.preferWindowsMxc && input.sandbox !== 'danger-full-access') {
         args.push('-c', 'features.prefer_mxc=true');
       }

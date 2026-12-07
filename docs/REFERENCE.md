@@ -106,6 +106,7 @@
 | `AGY_HUB_PARAM_PRIORITY` | 参数优先级后备值（`panel` / `role` / `call`）。 |
 | `AGY_HUB_LOCK_MODEL` / `AGY_HUB_LOCK_EFFORT` | 是否默认锁定全局模型或思考深度。 |
 | `AGY_HUB_AUTO_UPDATE_ENGINES` | 是否自动检查并更新 CLI 运行时（默认 `true`）。 |
+| `AGY_HUB_CODEX_NETWORK_ACCESS` | Codex `workspace-write` 沙箱下是否透传 `sandbox_workspace_write.network_access` 允许联网（默认 `true`，仅作用于非 `yolo` 的 `workspace-write` 运行）。 |
 
 ---
 

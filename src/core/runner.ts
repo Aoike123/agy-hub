@@ -685,6 +685,7 @@ async function prepareBackendProcess(req: ExecuteRequest, setup: ReturnType<type
         reasoningSummary: setup.config.reasoning_summary,
         skipGitRepoCheck: req.skip_git_repo_check !== false,
         yolo: Boolean(req.yolo && setup.reportedSandbox === 'danger-full-access'),
+        networkAccess: setup.config.codex_network_access,
         image: req.image || [],
         approvalPolicy: setup.approvalPolicy,
         gateway: setup.gateway,

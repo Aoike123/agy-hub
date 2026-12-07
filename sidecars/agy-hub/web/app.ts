@@ -3506,6 +3506,7 @@ async function boot(): Promise<void> {
           ...(patch.lock_reasoning_effort !== undefined ? { lock_reasoning_effort: patch.lock_reasoning_effort } : {}),
           ...(patch.param_priority !== undefined ? { param_priority: patch.param_priority } : {}),
           ...(patch.auto_update_engines !== undefined ? { auto_update_engines: patch.auto_update_engines } : {}),
+          ...(patch.codex_network_access !== undefined ? { codex_network_access: patch.codex_network_access } : {}),
           ...(patch.dsh_session_mode !== undefined ? { dsh_session_mode: patch.dsh_session_mode } : {}),
           ...(patch.browser_policy !== undefined ? { browser_policy: patch.browser_policy, dsh_browser_enabled: patch.browser_policy === 'always' } : {}),
           ...(patch.subagent_policy !== undefined ? { subagent_policy: patch.subagent_policy } : {}),
@@ -3552,6 +3553,7 @@ async function boot(): Promise<void> {
               lock_reasoning_effort: res.config.lock_reasoning_effort,
               param_priority: res.config.param_priority,
               auto_update_engines: res.config.auto_update_engines,
+              codex_network_access: res.config.codex_network_access,
               engine_enabled: syncedEngineEnabled,
               dsh_session_mode: res.config.dsh_session_mode ?? state.doctor.defaults.dsh_session_mode,
               browser_policy: res.config.browser_policy ?? state.doctor.defaults.browser_policy,
@@ -3562,11 +3564,12 @@ async function boot(): Promise<void> {
             },
           };
         }
-        if (state.enginesOverview && (mergedEngineEnabled || res.config?.dsh_session_mode)) {
+        if (state.enginesOverview && (mergedEngineEnabled || res.config?.dsh_session_mode || res.config?.codex_network_access !== undefined)) {
           state.enginesOverview = {
             ...state.enginesOverview,
             ...(mergedEngineEnabled ? { engine_enabled: mergedEngineEnabled } : {}),
             ...(res.config?.dsh_session_mode ? { dsh_session_mode: res.config.dsh_session_mode } : {}),
+            ...(res.config?.codex_network_access !== undefined ? { codex_network_access: res.config.codex_network_access } : {}),
           };
           void loadEnginesOverview().then(() => render());
         }
@@ -4825,6 +4828,12 @@ async function boot(): Promise<void> {
       if (target.closest('[data-testid="auto-update-engines-toggle"]')) {
         const cur = state.doctor?.defaults?.auto_update_engines !== false;
         void applyConfigPatch({ auto_update_engines: !cur });
+        return;
+      }
+
+      if (target.closest('[data-testid="codex-network-access-toggle"]')) {
+        const cur = state.doctor?.defaults?.codex_network_access !== false;
+        void applyConfigPatch({ codex_network_access: !cur });
         return;
       }
 

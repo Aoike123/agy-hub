@@ -467,6 +467,7 @@ export async function startSidecarApp(
             lock_reasoning_effort: DEFAULT_RUNTIME_CONFIG.lock_reasoning_effort,
             param_priority: DEFAULT_RUNTIME_CONFIG.param_priority,
             auto_update_engines: DEFAULT_RUNTIME_CONFIG.auto_update_engines,
+            codex_network_access: DEFAULT_RUNTIME_CONFIG.codex_network_access,
             engine_enabled: DEFAULT_RUNTIME_CONFIG.engine_enabled,
             dsh_session_mode: DEFAULT_RUNTIME_CONFIG.dsh_session_mode,
             browser_policy: DEFAULT_RUNTIME_CONFIG.browser_policy,
@@ -902,6 +903,12 @@ export async function startSidecarApp(
       if (typeof payload.auto_update_engines === 'boolean') {
         patch.auto_update_engines = payload.auto_update_engines;
       }
+      if (payload.codex_network_access !== undefined) {
+        if (typeof payload.codex_network_access !== 'boolean') {
+          return jsonResponse({ ok: false, error: 'invalid_config', message: 'codex_network_access must be a boolean' }, 400);
+        }
+        patch.codex_network_access = payload.codex_network_access;
+      }
       if (payload.dsh_session_mode !== undefined) {
         if (typeof payload.dsh_session_mode !== 'string') {
           return jsonResponse({ ok: false, error: 'invalid_config', message: 'dsh_session_mode must be a string' }, 400);
@@ -1040,6 +1047,7 @@ export async function startSidecarApp(
       },
       host_codex_login_available: hasHostCodexLogin(),
       auto_update_engines: config.auto_update_engines,
+      codex_network_access: config.codex_network_access,
       engine_enabled: config.engine_enabled,
       dsh_session_mode: config.dsh_session_mode,
       node_runtime: {

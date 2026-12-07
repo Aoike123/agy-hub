@@ -382,6 +382,35 @@ test('a fresh managed Codex home can select the Windows sandbox while existing p
   assert.ok(!codexAdapter.buildCommand(input, external).args.includes('features.prefer_mxc=true'));
 });
 
+test('Codex adapter forwards sandbox_workspace_write.network_access only in non-yolo workspace-write runs', async t => {
+  const { codexAdapter } = await import('../dist/backends/codex.js');
+  const dataDir = tempDir(t);
+  const baseInput = {
+    gateway: { id: 'codex-native', protocol: 'native-oauth' },
+    prompt: 'build workspace',
+    cd: dataDir,
+    image: [],
+    model: '',
+    reasoningEffort: '',
+    dataDir,
+    baseEnv: {},
+  };
+  const prepared = codexAdapter.prepareIsolation({ ...baseInput, sandbox: 'workspace-write' });
+
+  const wsDefault = codexAdapter.buildCommand({ ...baseInput, sandbox: 'workspace-write', yolo: false }, prepared);
+  assert.ok(wsDefault.args.includes('sandbox_workspace_write.network_access=true'));
+
+  const wsDisabled = codexAdapter.buildCommand({ ...baseInput, sandbox: 'workspace-write', yolo: false, networkAccess: false }, prepared);
+  assert.ok(wsDisabled.args.includes('sandbox_workspace_write.network_access=false'));
+
+  const readOnly = codexAdapter.buildCommand({ ...baseInput, sandbox: 'read-only', yolo: false, networkAccess: true }, prepared);
+  assert.ok(!readOnly.args.some(arg => arg.startsWith('sandbox_workspace_write.network_access=')));
+
+  const yolo = codexAdapter.buildCommand({ ...baseInput, sandbox: 'workspace-write', yolo: true, networkAccess: false }, prepared);
+  assert.ok(yolo.args.includes('--dangerously-bypass-approvals-and-sandbox'));
+  assert.ok(!yolo.args.some(arg => arg.startsWith('sandbox_workspace_write.network_access=')));
+});
+
 test('gateway edits retain shared credentials and colliding display IDs get independent DSH keys', async t => {
   const { saveGatewayProfile, deleteGatewayProfile, resolveGatewaySecret, resolveRoute, syncDshNativeProviders } =
     await import('../dist/core/gateways.js');

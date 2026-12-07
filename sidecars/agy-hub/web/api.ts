@@ -596,6 +596,7 @@ export function cancelCodexLoginApi(): Promise<{ ok: boolean; login?: import('./
 export function saveEngineSettingsApi(payload: {
   engine_enabled?: Partial<Record<BackendId, boolean>>;
   auto_update_engines?: boolean;
+  codex_network_access?: boolean;
   dsh_session_mode?: DshSessionMode;
 }): Promise<{ ok: boolean; message?: string }> {
   return postJson<{ ok: boolean; message?: string }>('/api/engines/model-params', payload);

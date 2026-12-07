@@ -102,6 +102,7 @@ export function renderConfigPane(state: AppState, t: Translator): string {
 
   const currentTimeout = doc?.defaults?.timeout_seconds ?? 600;
   const autoUpdateEngines = doc?.defaults?.auto_update_engines !== false;
+  const codexNetworkAccess = doc?.defaults?.codex_network_access !== false;
   const currentBrowserPolicy = doc?.defaults?.browser_policy || (doc?.defaults?.dsh_browser_enabled ? 'always' : 'on_demand');
   const currentSubagentPolicy = doc?.defaults?.subagent_policy || 'auto';
   const isTimeoutPreset = TIMEOUT_PRESETS.includes(currentTimeout);
@@ -196,6 +197,15 @@ export function renderConfigPane(state: AppState, t: Translator): string {
     `        <span class="ctrl-lbl">${esc(t('subagentPolicyLbl'))}</span>`,
     `        <div class="seg seg-3" role="group" data-testid="subagent-policy-group">${subagentPolicyBtns}</div>`,
     `        <p class="ctrl-hint">${esc(t('subagentPolicyAutoHint'))}</p>`,
+    '      </div>',
+    '      <div class="ctrl-stack">',
+    '        <div class="ctrl-row">',
+    `          <span class="ctrl-lbl">${esc(t('codexNetworkAccessLbl'))}</span>`,
+    `          <button type="button" class="wake-toggle" role="switch" aria-checked="${codexNetworkAccess}" data-testid="codex-network-access-toggle"${disabledAttr}>`,
+    '            <span class="switch-track" aria-hidden="true"></span>',
+    '          </button>',
+    '        </div>',
+    `        <p class="ctrl-hint">${esc(t('codexNetworkAccessHint'))}</p>`,
     '      </div>',
     '      <div class="ctrl-row">',
     `        <span class="ctrl-lbl">${esc(t('autoUpdateEnginesLbl'))}</span>`,

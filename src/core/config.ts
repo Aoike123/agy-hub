@@ -60,6 +60,7 @@ export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = {
   guard_dirs: ['backend', 'server', 'api', 'migrations'],
   param_priority: 'panel',
   auto_update_engines: true,
+  codex_network_access: true,
   engine_enabled: { dsh: true, codex: true },
   dsh_session_mode: 'standard',
   browser_policy: 'on_demand',
@@ -368,6 +369,7 @@ export function loadRuntimeConfig(options: LoadConfigOptions = {}): RuntimeConfi
     guard_dirs,
     param_priority,
     auto_update_engines: parseBool(stored.auto_update_engines, parseBool(env.AGY_HUB_AUTO_UPDATE_ENGINES, true)),
+    codex_network_access: parseBool(stored.codex_network_access, parseBool(env.AGY_HUB_CODEX_NETWORK_ACCESS, true)),
     engine_enabled: normalizeEngineEnabled(stored.engine_enabled),
     dsh_session_mode,
     browser_policy,
@@ -531,6 +533,12 @@ function applyConfigPatch(
   }
   if (patch.auto_update_engines !== undefined) {
     next.auto_update_engines = Boolean(patch.auto_update_engines);
+  }
+  if (patch.codex_network_access !== undefined) {
+    if (typeof patch.codex_network_access !== 'boolean') {
+      throw new Error('codex_network_access must be a boolean');
+    }
+    next.codex_network_access = patch.codex_network_access;
   }
   if (patch.engine_enabled && typeof patch.engine_enabled === 'object') {
     const merged: Record<BackendId, boolean> = { ...next.engine_enabled };

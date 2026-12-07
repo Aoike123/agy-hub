@@ -461,6 +461,7 @@ export interface DoctorDefaultsInfo {
   lock_reasoning_effort?: boolean;
   param_priority?: ParamPriority;
   auto_update_engines?: boolean;
+  codex_network_access?: boolean;
   engine_enabled?: Record<BackendId, boolean>;
   dsh_session_mode?: DshSessionMode;
   browser_policy?: BrowserPolicy;
@@ -661,6 +662,7 @@ export interface RuntimeConfig {
   guard_dirs?: string[];
   param_priority?: ParamPriority;
   auto_update_engines?: boolean;
+  codex_network_access?: boolean;
   engine_enabled?: Partial<Record<BackendId, boolean>>;
   dsh_session_mode?: DshSessionMode;
   browser_policy?: BrowserPolicy;
@@ -688,6 +690,7 @@ export interface ConfigPatch {
   guard_dirs?: string[];
   param_priority?: ParamPriority;
   auto_update_engines?: boolean;
+  codex_network_access?: boolean;
   engine_enabled?: Partial<Record<BackendId, boolean>>;
   dsh_session_mode?: DshSessionMode;
   browser_policy?: BrowserPolicy;
@@ -742,6 +745,7 @@ export interface EnginesOverviewPayload {
   };
   host_codex_login_available: boolean;
   auto_update_engines: boolean;
+  codex_network_access?: boolean;
   engine_enabled: Record<BackendId, boolean>;
   dsh_session_mode?: DshSessionMode;
   dsh_image_models?: Record<string, string[]>;

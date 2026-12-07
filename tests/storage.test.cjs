@@ -262,6 +262,18 @@ test('the browser and subagent policies default cleanly and retain file and envi
   const reloaded = loadRuntimeConfig(freshOpts);
   assert.equal(reloaded.browser_policy, 'always');
   assert.equal(reloaded.dsh_browser_enabled, true);
+
+  const netDir = fixture(t);
+  const netOpts = { dataDir: netDir, pluginRoot: netDir, includeToml: false, env: {} };
+  assert.equal(loadRuntimeConfig(netOpts).codex_network_access, true);
+  netOpts.env.AGY_HUB_CODEX_NETWORK_ACCESS = 'false';
+  assert.equal(loadRuntimeConfig(netOpts).codex_network_access, false);
+  delete netOpts.env.AGY_HUB_CODEX_NETWORK_ACCESS;
+  assert.throws(() => updateRuntimeConfig({ codex_network_access: 'false' }, netOpts), /codex_network_access must be a boolean/);
+  const disabledNet = updateRuntimeConfig({ codex_network_access: false }, netOpts);
+  assert.equal(disabledNet.codex_network_access, false);
+  netOpts.env.AGY_HUB_CODEX_NETWORK_ACCESS = 'true';
+  assert.equal(loadRuntimeConfig(netOpts).codex_network_access, false);
 });
 
 test('overlapping config patches retain both changes', async (t) => {

@@ -69,6 +69,7 @@ export interface AdapterExecutionInput {
   reasoningSummary: ReasoningSummary;
   skipGitRepoCheck: boolean;
   yolo: boolean;
+  networkAccess?: boolean;
   image: string[];
   gateway: GatewayProfile;
   secret: string;

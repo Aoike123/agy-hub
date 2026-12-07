@@ -229,6 +229,7 @@ export interface RuntimeConfig {
   guard_dirs: string[];
   param_priority: ParamPriority;
   auto_update_engines: boolean;
+  codex_network_access: boolean;
   engine_enabled: Record<BackendId, boolean>;
   dsh_session_mode: DshSessionMode;
   model_params: Record<string, ModelParamConfig>;
@@ -258,6 +259,7 @@ export interface ConfigPatch {
   hook_enabled?: boolean;
   param_priority?: ParamPriority;
   auto_update_engines?: boolean;
+  codex_network_access?: boolean;
   engine_enabled?: Partial<Record<BackendId, boolean>>;
   dsh_session_mode?: DshSessionMode;
   model_params?: Record<string, ModelParamConfig | null>;
@@ -535,6 +537,7 @@ export interface DoctorReport {
     wait_mode: WaitMode;
     param_priority?: ParamPriority;
     auto_update_engines?: boolean;
+    codex_network_access?: boolean;
     engine_enabled?: Record<BackendId, boolean>;
     dsh_session_mode?: DshSessionMode;
     browser_policy?: BrowserPolicy;

@@ -683,12 +683,14 @@ test('sidecar describes configured DSH tools and persists gateway, rule and doct
   assert.equal(defaultDoc.defaults.browser_policy, 'on_demand');
   assert.equal(defaultDoc.defaults.subagent_policy, 'auto');
   assert.equal(defaultDoc.defaults.dsh_browser_enabled, false);
+  assert.equal(defaultDoc.defaults.codex_network_access, true);
   assert.ok((await browserRows()).every(row => row.status === 'disabled_by_policy'));
-  const config = { browser_policy: 'always', subagent_policy: 'off', dsh_approval_policy: 'ask', browser_path: 'test/chrome' };
+  const config = { browser_policy: 'always', subagent_policy: 'off', dsh_approval_policy: 'ask', browser_path: 'test/chrome', codex_network_access: false };
   await post('config', config);
   const doctor = await get('doctor');
   for (const [key, value] of Object.entries(config)) assert.equal(doctor.defaults[key], value);
   assert.equal(doctor.defaults.dsh_browser_enabled, true);
+  assert.equal((await get('engines/overview')).codex_network_access, false);
   assert.ok((await browserRows()).some(row => row.status === 'available'));
   assert.ok((await get('tool-surface')).ok);
   const tools = (await get('tool-surface', { backend: 'dsh', gateway_id: 'vision', model: 'camera',
