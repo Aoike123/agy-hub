@@ -15,6 +15,7 @@ import {
 } from '../icons.js';
 import {
   BROWSER_POLICIES,
+  MCP_AUTO_APPROVE_MODES,
   SCOPE_FILTERS,
   SUBAGENT_POLICIES,
   TIMEOUT_PRESETS,
@@ -105,6 +106,7 @@ export function renderConfigPane(state: AppState, t: Translator): string {
   const codexNetworkAccess = doc?.defaults?.codex_network_access !== false;
   const currentBrowserPolicy = doc?.defaults?.browser_policy || (doc?.defaults?.dsh_browser_enabled ? 'always' : 'on_demand');
   const currentSubagentPolicy = doc?.defaults?.subagent_policy || 'auto';
+  const currentMcpAutoApprove = doc?.defaults?.mcp_auto_approve || 'safe';
   const isTimeoutPreset = TIMEOUT_PRESETS.includes(currentTimeout);
   const timeoutCustomVal = state.settingsTimeoutDraft !== null ? state.settingsTimeoutDraft : String(currentTimeout);
 
@@ -172,6 +174,16 @@ export function renderConfigPane(state: AppState, t: Translator): string {
     `<button type="button" class="seg-btn" data-control-subagent-policy="${pol}" data-testid="subagent-policy-${pol}" aria-selected="${currentSubagentPolicy === pol}"${disabledAttr}>${esc(subagentPolicyLabels[pol] || pol)}</button>`
   )).join('');
 
+  const mcpAutoApproveLabels: Record<string, string> = {
+    safe: t('mcpAutoApproveSafe'),
+    readonly: t('mcpAutoApproveReadonly'),
+    off: t('mcpAutoApproveOff'),
+  };
+  const mcpAutoApproveBtns = MCP_AUTO_APPROVE_MODES.map((modeKey) => (
+    `<button type="button" class="seg-btn" data-control-mcp-auto-approve="${modeKey}" data-testid="mcp-auto-approve-${modeKey}" aria-selected="${currentMcpAutoApprove === modeKey}"${disabledAttr}>${esc(mcpAutoApproveLabels[modeKey] || modeKey)}</button>`
+  )).join('');
+  const mcpAllowCopied = state.copiedKey === 'mcp-allow-rule';
+
   return [
     renderRolesPane(state, t),
     '  <section class="pane-sec" data-testid="param-priority-sec">',
@@ -197,6 +209,11 @@ export function renderConfigPane(state: AppState, t: Translator): string {
     `        <span class="ctrl-lbl">${esc(t('subagentPolicyLbl'))}</span>`,
     `        <div class="seg seg-3" role="group" data-testid="subagent-policy-group">${subagentPolicyBtns}</div>`,
     `        <p class="ctrl-hint">${esc(t('subagentPolicyAutoHint'))}</p>`,
+    '      </div>',
+    '      <div class="ctrl-stack">',
+    `        <span class="ctrl-lbl">${esc(t('mcpAutoApproveLbl'))}</span>`,
+    `        <div class="seg seg-3" role="group" data-testid="mcp-auto-approve-group">${mcpAutoApproveBtns}</div>`,
+    `        <p class="ctrl-hint">${esc(t('mcpAutoApproveHint'))} <code>mcp(agy-hub_mcp/*)</code> <button type="button" class="quiet-btn" data-copy-text="mcp(agy-hub_mcp/*)" data-copy-key="mcp-allow-rule" data-testid="copy-mcp-allow-rule">${esc(mcpAllowCopied ? t('copied') : t('mcpAllowRuleCopy'))}</button></p>`,
     '      </div>',
     '      <div class="ctrl-stack">',
     '        <div class="ctrl-row">',

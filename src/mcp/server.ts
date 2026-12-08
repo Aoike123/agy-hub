@@ -110,29 +110,39 @@ const DELEGATE_STATS_SCHEMA = {
 
 export const MCP_TOOL_DEFINITIONS = [
   {
-    name: 'delegate',
-    description: 'Run a synchronous Codex/DSH task (same params as delegate_start).',
+    name: 'run',
+    title: 'Run task',
+    description: 'Run a synchronous Codex/DSH task (same params as start).',
     inputSchema: DELEGATE_SYNC_SCHEMA,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },
   {
-    name: 'delegate_start',
+    name: 'start',
+    title: 'Start background task',
     description: 'Start background Codex/DSH run; run returned wait_command once in background and read final_output_path.',
     inputSchema: DELEGATE_INPUT_SCHEMA,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },
   {
-    name: 'delegate_wait',
+    name: 'wait',
+    title: 'Wait for run',
     description: 'Blocking wait for run_id when host shell cannot run wait_command.',
     inputSchema: DELEGATE_WAIT_SCHEMA,
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   {
-    name: 'delegate_doctor',
+    name: 'doctor',
+    title: 'Check engines & models',
     description: 'Check engine readiness, models, gateways, and versions.',
     inputSchema: DELEGATE_DOCTOR_SCHEMA,
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   {
-    name: 'delegate_stats',
+    name: 'stats',
+    title: 'Query run stats',
     description: 'Query run stats and recent failures.',
     inputSchema: DELEGATE_STATS_SCHEMA,
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
 ];
 
@@ -293,7 +303,7 @@ export function createAgyHubMcpServer(options?: {
           error_code: 'invalid_arguments',
           retryable: true,
           error: 'Invalid arguments: "run_id" is required and must be a non-empty string.',
-          recovery_hint: 'Pass the exact non-empty `run_id` returned by `delegate_start` and retry.',
+          recovery_hint: 'Pass the exact non-empty `run_id` returned by `start` and retry.',
         };
       }
       const waitSeconds = args.wait_seconds ?? 120;
@@ -337,6 +347,13 @@ export function createAgyHubMcpServer(options?: {
       }) as unknown as Record<string, unknown>;
     },
   );
+
+  // Preserve silent legacy aliases for in-flight conversations and external callers.
+  server.registerToolAlias('delegate', 'run');
+  server.registerToolAlias('delegate_start', 'start');
+  server.registerToolAlias('delegate_wait', 'wait');
+  server.registerToolAlias('delegate_doctor', 'doctor');
+  server.registerToolAlias('delegate_stats', 'stats');
 
   return server;
 }

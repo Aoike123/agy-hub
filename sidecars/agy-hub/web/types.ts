@@ -37,6 +37,7 @@ export type DetailMode = 'run' | 'new-session' | 'dsh-provider';
 export type ParamPriority = 'panel' | 'role' | 'call';
 export type ProviderTemplateId = 'deepseek' | 'anthropic' | 'openai-compat' | 'custom';
 export type ApprovalPolicy = 'never' | 'ask';
+export type McpAutoApproveMode = 'safe' | 'readonly' | 'off';
 export type ApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable';
 export type FollowupAction = 'resume' | 'review' | 'retry';
 export type DelegationPreference = 'conservative' | 'balanced' | 'aggressive';
@@ -201,6 +202,7 @@ export const BACKEND_IDS: readonly BackendId[] = ['dsh', 'codex'] as const;
 export const DSH_SESSION_MODES: readonly DshSessionMode[] = ['compact', 'standard', 'ptc'] as const;
 export const BROWSER_POLICIES: readonly BrowserPolicy[] = ['on_demand', 'always', 'off'] as const;
 export const SUBAGENT_POLICIES: readonly SubagentPolicy[] = ['auto', 'always', 'off'] as const;
+export const MCP_AUTO_APPROVE_MODES: readonly McpAutoApproveMode[] = ['safe', 'readonly', 'off'] as const;
 export const GATEWAY_PROTOCOLS: readonly GatewayProtocol[] = [
   'native-oauth',
   'openai-responses',
@@ -462,6 +464,7 @@ export interface DoctorDefaultsInfo {
   param_priority?: ParamPriority;
   auto_update_engines?: boolean;
   codex_network_access?: boolean;
+  mcp_auto_approve?: McpAutoApproveMode;
   engine_enabled?: Record<BackendId, boolean>;
   dsh_session_mode?: DshSessionMode;
   browser_policy?: BrowserPolicy;
@@ -663,6 +666,7 @@ export interface RuntimeConfig {
   param_priority?: ParamPriority;
   auto_update_engines?: boolean;
   codex_network_access?: boolean;
+  mcp_auto_approve?: McpAutoApproveMode;
   engine_enabled?: Partial<Record<BackendId, boolean>>;
   dsh_session_mode?: DshSessionMode;
   browser_policy?: BrowserPolicy;
@@ -691,6 +695,7 @@ export interface ConfigPatch {
   param_priority?: ParamPriority;
   auto_update_engines?: boolean;
   codex_network_access?: boolean;
+  mcp_auto_approve?: McpAutoApproveMode;
   engine_enabled?: Partial<Record<BackendId, boolean>>;
   dsh_session_mode?: DshSessionMode;
   browser_policy?: BrowserPolicy;
@@ -1178,6 +1183,7 @@ export interface AppState {
   closedKeys: Set<string>;
   reasoningVisibleCounts?: Map<string, number | 'all'>;
   reasoningUnfollowedKeys?: Set<string>;
+  streamDisplayLengths?: Map<string, number>;
   detailCache: Map<string, CachedRunDetail>;
   filesCache: Map<string, CachedRunFiles>;
   diffCache: Map<string, CachedFileDiff>;

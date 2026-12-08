@@ -12,6 +12,7 @@ import {
   BACKEND_IDS,
   BROWSER_POLICIES,
   DSH_SESSION_MODES,
+  MCP_AUTO_APPROVE_MODES,
   REASONING_EFFORT_VALUES,
   SANDBOX_MODES,
   SUBAGENT_POLICIES,
@@ -21,6 +22,7 @@ import {
   type ConfigPatch,
   type DelegationModel,
   type DshSessionMode,
+  type McpAutoApproveMode,
   type ModelParamConfig,
   type ParamPriority,
   type PromptLang,
@@ -42,6 +44,7 @@ export const ALLOWED_PARAM_PRIORITIES = new Set<string>(['panel', 'role', 'call'
 export const ALLOWED_DSH_SESSION_MODES = new Set<string>(DSH_SESSION_MODES);
 export const ALLOWED_BROWSER_POLICIES = new Set<string>(BROWSER_POLICIES);
 export const ALLOWED_SUBAGENT_POLICIES = new Set<string>(SUBAGENT_POLICIES);
+export const ALLOWED_MCP_AUTO_APPROVE_MODES = new Set<string>(MCP_AUTO_APPROVE_MODES);
 export const ALLOWED_PROMPT_LANGS = new Set<string>(['zh', 'en']);
 
 export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = {
@@ -61,6 +64,7 @@ export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = {
   param_priority: 'panel',
   auto_update_engines: true,
   codex_network_access: true,
+  mcp_auto_approve: 'safe',
   engine_enabled: { dsh: true, codex: true },
   dsh_session_mode: 'standard',
   browser_policy: 'on_demand',
@@ -346,6 +350,13 @@ export function loadRuntimeConfig(options: LoadConfigOptions = {}): RuntimeConfi
     ? (rawSubagentPolicy as SubagentPolicy)
     : DEFAULT_RUNTIME_CONFIG.subagent_policy;
 
+  const rawMcpAutoApprove = typeof stored.mcp_auto_approve === 'string'
+    ? stored.mcp_auto_approve.trim().toLowerCase()
+    : ((env.AGY_HUB_MCP_AUTO_APPROVE || '').trim().toLowerCase());
+  const mcp_auto_approve: McpAutoApproveMode = ALLOWED_MCP_AUTO_APPROVE_MODES.has(rawMcpAutoApprove)
+    ? (rawMcpAutoApprove as McpAutoApproveMode)
+    : DEFAULT_RUNTIME_CONFIG.mcp_auto_approve;
+
   const rawPromptLang = typeof stored.prompt_lang === 'string'
     ? stored.prompt_lang.trim().toLowerCase()
     : '';
@@ -370,6 +381,7 @@ export function loadRuntimeConfig(options: LoadConfigOptions = {}): RuntimeConfi
     param_priority,
     auto_update_engines: parseBool(stored.auto_update_engines, parseBool(env.AGY_HUB_AUTO_UPDATE_ENGINES, true)),
     codex_network_access: parseBool(stored.codex_network_access, parseBool(env.AGY_HUB_CODEX_NETWORK_ACCESS, true)),
+    mcp_auto_approve,
     engine_enabled: normalizeEngineEnabled(stored.engine_enabled),
     dsh_session_mode,
     browser_policy,
@@ -540,6 +552,16 @@ function applyConfigPatch(
     }
     next.codex_network_access = patch.codex_network_access;
   }
+  if (patch.mcp_auto_approve !== undefined) {
+    if (typeof patch.mcp_auto_approve !== 'string') {
+      throw new Error(`Unsupported mcp_auto_approve: ${patch.mcp_auto_approve}`);
+    }
+    const val = patch.mcp_auto_approve.trim().toLowerCase();
+    if (!ALLOWED_MCP_AUTO_APPROVE_MODES.has(val)) {
+      throw new Error(`Unsupported mcp_auto_approve: ${patch.mcp_auto_approve}`);
+    }
+    next.mcp_auto_approve = val as McpAutoApproveMode;
+  }
   if (patch.engine_enabled && typeof patch.engine_enabled === 'object') {
     const merged: Record<BackendId, boolean> = { ...next.engine_enabled };
     for (const id of BACKEND_IDS) {
@@ -642,10 +664,14 @@ function applyConfigPatch(
   const storedSubagentPolicy = patch.subagent_policy !== undefined
     ? next.subagent_policy
     : existingStored?.subagent_policy;
+  const storedMcpAutoApprove = patch.mcp_auto_approve !== undefined
+    ? next.mcp_auto_approve
+    : existingStored?.mcp_auto_approve;
   atomicWriteJson(configPath, {
     ...next,
     browser_policy: storedBrowserPolicy,
     subagent_policy: storedSubagentPolicy,
+    mcp_auto_approve: storedMcpAutoApprove,
     dsh_browser_enabled: storedBrowser,
   });
 

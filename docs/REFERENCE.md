@@ -11,14 +11,14 @@
 
 ---
 
-## 一、MCP 工具参考（`agy-hub`）
+## 一、MCP 工具参考（`agy-hub_mcp`）
 
-配置文件：[mcp_config.json](../mcp_config.json)，默认启用 `AGY_HUB_DEFAULT_SANDBOX=workspace-write`、`AGY_HUB_TIMEOUT_SECONDS=600`。
+配置文件：[mcp_config.json](../mcp_config.json)（Server 键名为 `mcp`，运行时自动拼接为 `agy-hub_mcp`），默认启用 `AGY_HUB_DEFAULT_SANDBOX=workspace-write`、`AGY_HUB_TIMEOUT_SECONDS=600`。
 
-### 1. `delegate_start` 与 `delegate`
+### 1. `start` 与 `run`（兼容旧别名 `delegate_start` / `delegate`）
 
-- `delegate_start`：立即写入 pending 记录并在后台拉起独立 worker，返回 `run_id`、`wait_command` 与状态摘要；适合所有中长任务与并行调度。
-- `delegate`：同步阻塞直至任务结束；适合极短的本地检查。
+- `start`：立即写入 pending 记录并在后台拉起独立 worker，返回 `run_id`、`wait_command` 与状态摘要；适合所有中长任务与并行调度。
+- `run`：同步阻塞直至任务结束；适合极短的本地检查。
 
 | 参数 | 类型 | 必填 | 可选值 / 默认值 | 说明 |
 | :--- | :--- | :---: | :--- | :--- |
@@ -41,22 +41,22 @@
 | `yolo` | `boolean` | 否 | `false` | 在隔离环境中跳过交互式沙箱审批。 |
 | `image` | `string[]` | 否 | — | 附带本地图片路径数组。 |
 
-> **MCP 版本热感知保护 (`stale_mcp`)**：当磁盘已更新插件版本而当前常驻 MCP 进程仍为旧版本时，`delegate` / `delegate_start` 会拒绝启动新任务并返回 `error_code: "stale_mcp"`；等待当前活跃任务完成后，在 Antigravity 中重载 `agy-hub` MCP 连接或重启 Antigravity 即可加载新版本。
+> **MCP 版本热感知保护 (`stale_mcp`)**：当磁盘已更新插件版本而当前常驻 MCP 进程仍为旧版本时，`run` / `start` 会拒绝启动新任务并返回 `error_code: "stale_mcp"`；等待当前活跃任务完成后，在 Antigravity 中重载 `agy-hub_mcp` 连接或重启 Antigravity 即可加载新版本。
 
-### 2. `delegate_wait`
+### 2. `wait`（兼容旧别名 `delegate_wait`）
 
 仅用于**无宿主终端且尚未启动 `wait_command`** 的场景：
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 | :--- | :--- | :---: | :--- | :--- |
-| `run_id` | `string` | 是 | — | `delegate_start` 返回的 `run_id`。 |
+| `run_id` | `string` | 是 | — | `start` 返回的 `run_id`。 |
 | `wait_seconds` | `number` | 否 | `120`（范围 `1–1800`） | 最长阻塞等待秒数；若超时未完成则返回当前 `running` 状态与相同 `run_id`。 |
 | `response_mode` | `string` | 否 | 继承启动设置 | 可覆盖为 `"summary"` 或 `"full"`。 |
 
-### 3. `delegate_doctor` & `delegate_stats`
+### 3. `doctor` & `stats`（兼容旧别名 `delegate_doctor` / `delegate_stats`）
 
-- `delegate_doctor`：`{ refresh?: boolean }` — 检查双 CLI 就绪度、可用模型目录 (`models_catalog`)、已启用网关、运行中 MCP 版本与磁盘插件版本一致性；`refresh=true` 强制向 npm/GitHub 拉取最新版本检查。
-- `delegate_stats`：`{ limit?: number (1–500, 默认 20), source?: string, backend?: "codex" | "dsh", gateway?: string }` — 查询统计摘要与近期失败记录。
+- `doctor`：`{ refresh?: boolean }` — 检查双 CLI 就绪度、可用模型目录 (`models_catalog`)、已启用网关、运行中 MCP 版本与磁盘插件版本一致性；`refresh=true` 强制向 npm/GitHub 拉取最新版本检查。
+- `stats`：`{ limit?: number (1–500, 默认 20), source?: string, backend?: "codex" | "dsh", gateway?: string }` — 查询统计摘要与近期失败记录。
 
 ---
 
@@ -107,6 +107,7 @@
 | `AGY_HUB_LOCK_MODEL` / `AGY_HUB_LOCK_EFFORT` | 是否默认锁定全局模型或思考深度。 |
 | `AGY_HUB_AUTO_UPDATE_ENGINES` | 是否自动检查并更新 CLI 运行时（默认 `true`）。 |
 | `AGY_HUB_CODEX_NETWORK_ACCESS` | Codex `workspace-write` 沙箱下是否透传 `sandbox_workspace_write.network_access` 允许联网（默认 `true`，仅作用于非 `yolo` 的 `workspace-write` 运行）。 |
+| `AGY_HUB_MCP_AUTO_APPROVE` | 默认模式（Request Review / Auto）下 `PreToolUse` Hook 自动放行 `agy-hub_mcp` 工具调用的策略（`safe` 默认 / `readonly` / `off`；`danger-full-access` 始终保持人工确认）。 |
 
 ---
 
@@ -137,7 +138,7 @@
 ## 五、常见问题排查（FAQ）
 
 <details>
-<summary><strong>1. 调用 delegate_start 提示 <code>stale_mcp</code>（运行版本与磁盘版本不一致）怎么办？</strong></summary>
+<summary><strong>1. 调用 start 提示 <code>stale_mcp</code>（运行版本与磁盘版本不一致）怎么办？</strong></summary>
 
 说明插件刚更新但当前 Antigravity 宿主里的 MCP 进程还是旧版。等手头活跃子任务结束后，在 Antigravity MCP 管理中重载 `agy-hub` 连接，或直接重启 Antigravity 即可恢复。
 

@@ -844,14 +844,14 @@ export function compileAgentsRoutingBlock(
       ? `可用引擎：${availableEngines.join('、')}${dormantRuleIds.length ? `（显式外派可选规则：${dormantRuleIds.join('、')}）` : ''}。`
       : '';
     modeLine = lang === 'en'
-      ? `Active mode: **Main Assistant First**. Handle routine work directly in the Antigravity main assistant; load the \`agy-hub\` skill and dispatch via \`delegate_start\` only when the user explicitly specifies an engine, gateway, or model.${enginesSuffixEn}`
-      : `当前模式：**全力主助手（Antigravity 主控）**。常规任务优先由主控直接处理；仅当用户显式指定引擎、网关或模型时，加载 \`agy-hub\` skill 并通过 \`delegate_start\` 派发。${enginesSuffixZh}`;
+      ? `Active mode: **Main Assistant First**. Handle routine work directly in the Antigravity main assistant; load the \`agy-hub\` skill and dispatch via \`start\` only when the user explicitly specifies an engine, gateway, or model.${enginesSuffixEn}`
+      : `当前模式：**全力主助手（Antigravity 主控）**。常规任务优先由主控直接处理；仅当用户显式指定引擎、网关或模型时，加载 \`agy-hub\` skill 并通过 \`start\` 派发。${enginesSuffixZh}`;
   } else if (usagePriority === 'codex' || usagePriority === 'dsh') {
     const engineLabel = usagePriority === 'codex' ? 'Codex' : 'DSH';
     const otherBackend = usagePriority === 'codex' ? 'dsh' : 'codex';
     modeLine = lang === 'en'
-      ? `Active mode: **${engineLabel} Priority** (\`usage_priority: ${usagePriority}\`). Also route routine tasks via \`delegate_start\` with \`backend="${usagePriority}"\` (\`sandbox="read-only"\` for read-only work); explicit \`backend="${otherBackend}"\`/gateway/model calls remain honored; unmatched tasks stay on ${fallbackEn}.`
-      : `当前模式：**优先消耗 ${engineLabel}**（\`usage_priority: ${usagePriority}\`）。除显式指定 \`backend="${otherBackend}"\`/网关/模型外，常规主控规则也优先通过 \`delegate_start\` 派发 \`backend="${usagePriority}"\`（只读任务使用 \`sandbox="read-only"\`）；未命中规则归 ${fallbackZh}。`;
+      ? `Active mode: **${engineLabel} Priority** (\`usage_priority: ${usagePriority}\`). Also route routine tasks via \`start\` with \`backend="${usagePriority}"\` (\`sandbox="read-only"\` for read-only work); explicit \`backend="${otherBackend}"\`/gateway/model calls remain honored; unmatched tasks stay on ${fallbackEn}.`
+      : `当前模式：**优先消耗 ${engineLabel}**（\`usage_priority: ${usagePriority}\`）。除显式指定 \`backend="${otherBackend}"\`/网关/模型外，常规主控规则也优先通过 \`start\` 派发 \`backend="${usagePriority}"\`（只读任务使用 \`sandbox="read-only"\`）；未命中规则归 ${fallbackZh}。`;
   } else {
     const enginesText = lang === 'en'
       ? (availableEngines.length ? availableEngines.join(', ') : 'none available')
@@ -867,13 +867,13 @@ export function compileAgentsRoutingBlock(
   const bullets: string[] = [];
   if (usagePriority !== 'antigravity' && usesExternal) {
     bullets.push(lang === 'en'
-      ? '- **Routing Rule**: When a task matches an external-engine rule, load the `agy-hub` skill and dispatch via `delegate_start` (uppercase `PROMPT`, absolute `cd`, `responsibility_id`)—never silently edit locally instead; honor explicit user `backend`/model overrides.'
-      : '- **路由铁律**：命中外部引擎规则时，先加载 `agy-hub` skill，再通过 `delegate_start`（必填大写 `PROMPT`、绝对路径 `cd` 与 `responsibility_id`）派发，禁止主控静默改写本地代码替代；用户显式指定引擎或模型时优先遵循。');
+      ? '- **Routing Rule**: When a task matches an external-engine rule, load the `agy-hub` skill and dispatch via `start` (uppercase `PROMPT`, absolute `cd`, `responsibility_id`)—never silently edit locally instead; honor explicit user `backend`/model overrides.'
+      : '- **路由铁律**：命中外部引擎规则时，先加载 `agy-hub` skill，再通过 `start`（必填大写 `PROMPT`、绝对路径 `cd` 与 `responsibility_id`）派发，禁止主控静默改写本地代码替代；用户显式指定引擎或模型时优先遵循。');
   }
   if (hasStrictGuard) {
     bullets.push(lang === 'en'
-      ? '- **Path Guard**: Paths marked 🔒 are strictly guarded; dispatch edits through `delegate_start` instead of editing directly.'
-      : '- **路径门禁**：带 🔒 标记的路径受严格保护，主控不得直接修改，须通过 `delegate_start` 委派对应规则处理。');
+      ? '- **Path Guard**: Paths marked 🔒 are strictly guarded; dispatch edits through `start` instead of editing directly.'
+      : '- **路径门禁**：带 🔒 标记的路径受严格保护，主控不得直接修改，须通过 `start` 委派对应规则处理。');
   }
   if (mode === 'full') {
     if (usagePriority !== 'antigravity' && usesExternal) {
@@ -883,8 +883,8 @@ export function compileAgentsRoutingBlock(
     }
     if (usagePriority !== 'antigravity' && usesExternal) {
       bullets.push(lang === 'en'
-        ? '- **Workflow Integration**: In `/plan`, annotate external waves with `delegate_start`, `responsibility_id`, and local checks; in `/swarm` and `/teamwork`, pass isolated workspace/worktree paths as `cd` with `source="teamwork"`.'
-        : '- **工作流联动**：`/plan` 在外派阶段标明 `delegate_start`、`responsibility_id` 与局部验收命令；`/swarm` 与 `/teamwork` 为并行修改传入隔离工作区/worktree 绝对路径作为 `cd` 并标记 `source="teamwork"`。');
+        ? '- **Workflow Integration**: In `/plan`, annotate external waves with `start`, `responsibility_id`, and local checks; in `/swarm` and `/teamwork`, pass isolated workspace/worktree paths as `cd` with `source="teamwork"`.'
+        : '- **工作流联动**：`/plan` 在外派阶段标明 `start`、`responsibility_id` 与局部验收命令；`/swarm` 与 `/teamwork` 为并行修改传入隔离工作区/worktree 绝对路径作为 `cd` 并标记 `source="teamwork"`。');
     }
     const baselineText = resolveExecutionBaselineText(config, lang);
     if (baselineText) {

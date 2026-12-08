@@ -377,9 +377,13 @@ function renderReasoning(
   isActiveThought = false,
 ): ReconcileItem {
   const key = `reason:${runId}:${ev.seq}`;
-  const rawText = String(ev.text || '').trim();
-  const parsed = parseReasoningTextFast(rawText);
+  const fullRawText = String(ev.text || '').trim();
   const isStreaming = ev.raw_type === 'item.updated' && isRunning;
+  const smoothedLen = isStreaming ? state.streamDisplayLengths?.get(key) : undefined;
+  const rawText = smoothedLen !== undefined && smoothedLen < fullRawText.length
+    ? fullRawText.slice(0, smoothedLen)
+    : fullRawText;
+  const parsed = parseReasoningTextFast(rawText);
   const showSheen = isStreaming || (isRunning && isActiveThought);
   const sig = `${ev.seq}:${isStreaming ? 1 : 0}:${showSheen ? 1 : 0}:${state.lang}:${duration}:${rawText.length}:${rawText.slice(0, 64)}:${rawText.slice(-64)}`;
   if (parsed.mode === 'milestones') {

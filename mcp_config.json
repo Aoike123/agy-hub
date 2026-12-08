@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "agy-hub": {
+    "mcp": {
       "command": "node",
       "args": [
         "${PLUGIN_ROOT}/bin/run-node.cjs",

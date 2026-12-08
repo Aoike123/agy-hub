@@ -42,6 +42,7 @@ export type DshSessionMode = 'compact' | 'standard' | 'ptc';
 export type BrowserPolicy = 'on_demand' | 'always' | 'off';
 export type SubagentPolicy = 'auto' | 'always' | 'off';
 export type ApprovalPolicy = 'never' | 'ask';
+export type McpAutoApproveMode = 'safe' | 'readonly' | 'off';
 export type ApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable';
 
 export interface PendingApproval {
@@ -61,6 +62,7 @@ export const BACKEND_IDS: readonly BackendId[] = ['dsh', 'codex'] as const;
 export const DSH_SESSION_MODES: readonly DshSessionMode[] = ['compact', 'standard', 'ptc'] as const;
 export const BROWSER_POLICIES: readonly BrowserPolicy[] = ['on_demand', 'always', 'off'] as const;
 export const SUBAGENT_POLICIES: readonly SubagentPolicy[] = ['auto', 'always', 'off'] as const;
+export const MCP_AUTO_APPROVE_MODES: readonly McpAutoApproveMode[] = ['safe', 'readonly', 'off'] as const;
 export const GATEWAY_PROTOCOLS: readonly GatewayProtocol[] = [
   'native-oauth',
   'openai-responses',
@@ -230,6 +232,7 @@ export interface RuntimeConfig {
   param_priority: ParamPriority;
   auto_update_engines: boolean;
   codex_network_access: boolean;
+  mcp_auto_approve: McpAutoApproveMode;
   engine_enabled: Record<BackendId, boolean>;
   dsh_session_mode: DshSessionMode;
   model_params: Record<string, ModelParamConfig>;
@@ -260,6 +263,7 @@ export interface ConfigPatch {
   param_priority?: ParamPriority;
   auto_update_engines?: boolean;
   codex_network_access?: boolean;
+  mcp_auto_approve?: McpAutoApproveMode;
   engine_enabled?: Partial<Record<BackendId, boolean>>;
   dsh_session_mode?: DshSessionMode;
   model_params?: Record<string, ModelParamConfig | null>;
@@ -538,6 +542,7 @@ export interface DoctorReport {
     param_priority?: ParamPriority;
     auto_update_engines?: boolean;
     codex_network_access?: boolean;
+    mcp_auto_approve?: McpAutoApproveMode;
     engine_enabled?: Record<BackendId, boolean>;
     dsh_session_mode?: DshSessionMode;
     browser_policy?: BrowserPolicy;

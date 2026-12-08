@@ -49,8 +49,8 @@ interface TapToolEvent {
   };
 }
 
-const FLUSH_INTERVAL_MS = 100;
-const IMMEDIATE_FLUSH_CHARS = 160;
+const FLUSH_INTERVAL_MS = 32;
+const IMMEDIATE_FLUSH_CHARS = 48;
 const MAX_CHUNK_CHARS = 4096;
 
 function writeSlices(sink: (chunk: string) => void, evType: 'thinking_delta' | 'text_delta', text: string): void {

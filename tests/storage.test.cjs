@@ -274,6 +274,19 @@ test('the browser and subagent policies default cleanly and retain file and envi
   assert.equal(disabledNet.codex_network_access, false);
   netOpts.env.AGY_HUB_CODEX_NETWORK_ACCESS = 'true';
   assert.equal(loadRuntimeConfig(netOpts).codex_network_access, false);
+
+  const mcpDir = fixture(t);
+  const mcpOpts = { dataDir: mcpDir, pluginRoot: mcpDir, includeToml: false, env: {} };
+  assert.equal(loadRuntimeConfig(mcpOpts).mcp_auto_approve, 'safe');
+  mcpOpts.env.AGY_HUB_MCP_AUTO_APPROVE = 'readonly';
+  assert.equal(loadRuntimeConfig(mcpOpts).mcp_auto_approve, 'readonly');
+  updateRuntimeConfig({ timeout_seconds: 120 }, mcpOpts);
+  delete mcpOpts.env.AGY_HUB_MCP_AUTO_APPROVE;
+  assert.equal(loadRuntimeConfig(mcpOpts).mcp_auto_approve, 'safe');
+  assert.throws(() => updateRuntimeConfig({ mcp_auto_approve: 'invalid' }, mcpOpts), /Unsupported mcp_auto_approve/);
+  const savedMcp = updateRuntimeConfig({ mcp_auto_approve: 'off' }, mcpOpts);
+  assert.equal(savedMcp.mcp_auto_approve, 'off');
+  assert.equal(loadRuntimeConfig(mcpOpts).mcp_auto_approve, 'off');
 });
 
 test('overlapping config patches retain both changes', async (t) => {
@@ -889,7 +902,7 @@ test('engine usage priority overrides routine Antigravity rules symmetrically', 
 
     const blockEn = compileAgentsRoutingBlock({ ...buildPresetConfig('balanced'), usage_priority: backend }, { lang: 'en' });
     assert.match(blockEn, new RegExp(`\\*\\*${label} Priority\\*\\*`));
-    assert.ok(blockEn.includes('via `delegate_start` with `backend="' + backend + '"`'));
+    assert.ok(blockEn.includes('via `start` with `backend="' + backend + '"`'));
     assert.ok(blockEn.includes('`sandbox="read-only"`'));
     assert.ok(blockEn.includes('explicit `backend="' + other + '"`/gateway/model calls remain honored'));
     assert.match(blockEn, /unmatched tasks stay on Antigravity main assistant/);
@@ -953,7 +966,7 @@ test('Antigravity dispatch keeps routine work local and describes explicit exter
   const blockZh = compileAgentsRoutingBlock(buildPresetConfig('flagship', { usage_priority: 'antigravity' }));
   assert.match(blockZh, /全力主助手/);
   assert.match(blockZh, /常规任务优先由主控直接处理/);
-  assert.match(blockZh, /显式指定引擎、网关或模型时.*delegate_start/);
+  assert.match(blockZh, /显式指定引擎、网关或模型时.*start/);
   assert.match(blockZh, /可用引擎：`codex`、`dsh`/);
   assert.match(blockZh, /hard-fix.*code-review.*research-dsh/);
   assert.doesNotMatch(blockZh, /路由铁律|工作流联动|故障边界|\| ID \|/);
@@ -962,7 +975,7 @@ test('Antigravity dispatch keeps routine work local and describes explicit exter
 
   const blockEn = compileAgentsRoutingBlock(buildPresetConfig('flagship', { usage_priority: 'antigravity' }), { lang: 'en' });
   assert.match(blockEn, /routine work directly in (?:the )?Antigravity main assistant/i);
-  assert.match(blockEn, /delegate_start.*explicitly specifies an engine, gateway, or model/i);
+  assert.match(blockEn, /start.*explicitly specifies an engine, gateway, or model/i);
   assert.match(blockEn, /Available engines: `codex`, `dsh`/);
   assert.doesNotMatch(blockEn, /Routing Rule|Workflow Integration|Failure Boundary|MUST be dispatched|\| ID \|/);
 });
@@ -1473,7 +1486,7 @@ test('compileAgentsRoutingBlock avoids duplicate name: name cells and preserves 
   assert.ok(compiled.includes('| `same-desc` | 非视觉逻辑实现 (局部检查) |'));
   assert.ok(!compiled.includes('非视觉逻辑实现: 非视觉逻辑实现'));
   assert.ok(compiled.includes('| `distinct-desc` | 非视觉逻辑: 所有非界面视觉的功能代码与数据处理 |'));
-  assert.match(compiled, /通过 `delegate_start`（必填大写 `PROMPT`、绝对路径 `cd` 与 `responsibility_id`）派发/);
+  assert.match(compiled, /通过 `start`（必填大写 `PROMPT`、绝对路径 `cd` 与 `responsibility_id`）派发/);
   assert.match(compiled, /立即停止并向用户报告；未经明确同意不得回退主控本地修改/);
 });
 

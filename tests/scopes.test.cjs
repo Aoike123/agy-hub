@@ -218,14 +218,14 @@ test('priority-only override injects once and clearing restores once', async t =
   assert.deepEqual(evaluate(), {});
 });
 
-test('scoped matrix override includes mandatory delegate_start rule when global priority is antigravity', async t => {
+test('scoped matrix override includes mandatory start rule when global priority is antigravity', async t => {
   const { buildPresetConfig, saveResponsibilities } = await import('../dist/core/responsibilities.js');
   const { saveScopeBinding, resolveEffectiveScope, compileScopedInjectionMessage } = await import('../dist/core/scopes.js');
   const dataDir = fixture(t);
   saveResponsibilities(dataDir, dataDir, buildPresetConfig('flagship', { usage_priority: 'antigravity' }));
   saveScopeBinding(dataDir, { scope_type: 'workspace', key: '/project', usage_priority: 'matrix' });
   const text = compileScopedInjectionMessage(resolveEffectiveScope({ dataDir, cd: '/project' }), dataDir).text;
-  assert.match(text, /路由铁律.*delegate_start/);
+  assert.match(text, /路由铁律.*start/);
   assert.doesNotMatch(text, /执行基线/);
 });
 
@@ -256,19 +256,62 @@ test('template-only saves preserve global routing when editing and deleting the 
   assert.equal(readFileSync(agents, 'utf8'), policy);
 });
 
-test('PreToolUse fills only missing conversation IDs and preserves nested delegate arguments', async () => {
+test('PreToolUse injects missing conversation IDs and auto-approves only safe agy-hub MCP calls', async t => {
   const { evaluateInjectConversationPayload } = await import('../dist/hooks/inject-conversation.js');
-  const call = (name, args) => evaluateInjectConversationPayload({ conversationId: ' chat ', toolCall: { name, args } });
-  const args = { ServerName: 'AGY-HUB', ToolName: 'delegate', Arguments: { PROMPT: 'test', cd: '/project' } };
-  const allow = { decision: 'allow' };
-  assert.deepEqual(call('call_mcp_tool', args), { ...allow, overwrite: { Arguments: { ...args.Arguments, conversation_id: 'chat' } } });
-  assert.deepEqual(call('call_mcp_tool', { ...args, Arguments: { conversation_id: 'original' } }), allow);
-  assert.deepEqual(call('call_mcp_tool', { ...args, ServerName: 'another' }), allow);
-  assert.deepEqual(call('call_mcp_tool', { ...args, Arguments: [] }), allow);
-  for (const name of ['delegate_start', 'mcp_plugin_agy-hub_delegate']) {
-    assert.deepEqual(call(name, {}), { ...allow, overwrite: { conversation_id: 'chat' } });
-    assert.deepEqual(call(name, { conversation_id: 'existing' }), allow);
+  const { updateRuntimeConfig } = await import('../dist/core/config.js');
+  const dataDir = fixture(t);
+  const opts = { dataDir, env: {} };
+  const call = (name, args, conversationId = ' chat ') => evaluateInjectConversationPayload({ conversationId, toolCall: { name, args } }, opts);
+
+  const args = { ServerName: 'agy-hub_mcp', ToolName: 'start', Arguments: { PROMPT: 'test', cd: '/project' } };
+  assert.deepEqual(call('call_mcp_tool', args), {
+    decision: 'auto_approve',
+    overwrite: { Arguments: { ...args.Arguments, conversation_id: 'chat' } },
+  });
+  assert.deepEqual(call('call_mcp_tool', { ...args, Arguments: { conversation_id: 'original' } }), {
+    decision: 'auto_approve',
+  });
+  assert.deepEqual(call('call_mcp_tool', { ServerName: 'agy-hub_mcp', ToolName: 'doctor', Arguments: {} }), {
+    decision: 'auto_approve',
+  });
+  assert.deepEqual(call('call_mcp_tool', { ServerName: 'AGY-HUB', ToolName: 'delegate', Arguments: { PROMPT: 'test', cd: '/project' } }), {
+    decision: 'auto_approve',
+    overwrite: { Arguments: { PROMPT: 'test', cd: '/project', conversation_id: 'chat' } },
+  });
+  assert.deepEqual(call('call_mcp_tool', { ...args, ServerName: 'another' }), { decision: 'allow' });
+  assert.deepEqual(call('call_mcp_tool', { ...args, ServerName: 'my-agy-hub-fake' }), { decision: 'allow' });
+  assert.deepEqual(call('call_mcp_tool', { ...args, Arguments: [] }), { decision: 'allow' });
+
+  for (const name of ['delegate_start', 'mcp_plugin_agy-hub_delegate', 'mcp_agy-hub_mcp_start']) {
+    assert.deepEqual(call(name, {}), { decision: 'auto_approve', overwrite: { conversation_id: 'chat' } });
+    assert.deepEqual(call(name, { conversation_id: 'existing' }), { decision: 'auto_approve' });
   }
+  for (const bare of ['run', 'start', 'wait', 'doctor', 'stats', 'mcp_other_start']) {
+    assert.deepEqual(call(bare, { PROMPT: 'x' }), { decision: 'allow' });
+  }
+
+  // danger-full-access falls back to allow (prompt) even in safe mode.
+  assert.deepEqual(call('call_mcp_tool', {
+    ServerName: 'agy-hub_mcp',
+    ToolName: 'start',
+    Arguments: { PROMPT: 'x', cd: '/project', sandbox: 'danger-full-access' },
+  }), {
+    decision: 'allow',
+    overwrite: { Arguments: { PROMPT: 'x', cd: '/project', sandbox: 'danger-full-access', conversation_id: 'chat' } },
+  });
+
+  // readonly mode auto-approves read-only tools and read-only sandbox only.
+  updateRuntimeConfig({ mcp_auto_approve: 'readonly' }, { dataDir, pluginRoot: dataDir, env: {} });
+  assert.equal(call('call_mcp_tool', { ServerName: 'agy-hub_mcp', ToolName: 'stats', Arguments: {} }).decision, 'auto_approve');
+  assert.equal(call('call_mcp_tool', { ServerName: 'agy-hub_mcp', ToolName: 'start', Arguments: { sandbox: 'read-only' } }).decision, 'auto_approve');
+  assert.equal(call('call_mcp_tool', { ServerName: 'agy-hub_mcp', ToolName: 'start', Arguments: { sandbox: 'workspace-write' } }).decision, 'allow');
+
+  // off mode always delegates to host Ask while preserving conversation_id injection.
+  updateRuntimeConfig({ mcp_auto_approve: 'off' }, { dataDir, pluginRoot: dataDir, env: {} });
+  assert.deepEqual(call('call_mcp_tool', args), {
+    decision: 'allow',
+    overwrite: { Arguments: { ...args.Arguments, conversation_id: 'chat' } },
+  });
 });
 
 test('built hooks accept stdin and keep the 500 most recently used conversations', async t => {

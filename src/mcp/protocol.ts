@@ -1,9 +1,19 @@
 import { createInterface } from 'node:readline';
 
+export interface McpToolAnnotations {
+  title?: string;
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+}
+
 export interface McpToolDefinition {
   name: string;
+  title?: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  annotations?: McpToolAnnotations;
 }
 
 export type McpToolHandler = (
@@ -33,6 +43,7 @@ export class StdioMcpServer {
   private readonly stdout: NodeJS.WritableStream;
   private readonly onIdleAfterCall?: () => void;
   private readonly tools = new Map<string, { def: McpToolDefinition; handler: McpToolHandler }>();
+  private readonly aliases = new Map<string, string>();
   private readonly inFlight = new Map<string | number, AbortController>();
 
   constructor(options: McpServerOptions) {
@@ -49,6 +60,12 @@ export class StdioMcpServer {
 
   registerTool(def: McpToolDefinition, handler: McpToolHandler): void {
     this.tools.set(def.name, { def, handler });
+  }
+
+  registerToolAlias(legacyName: string, targetName: string): void {
+    if (legacyName && targetName && legacyName !== targetName) {
+      this.aliases.set(legacyName, targetName);
+    }
   }
 
   private send(msg: Record<string, unknown>): void {
@@ -108,7 +125,8 @@ export class StdioMcpServer {
 
     if (method === 'tools/call') {
       const toolName = typeof params.name === 'string' ? params.name : '';
-      const tool = this.tools.get(toolName);
+      const resolvedName = this.tools.has(toolName) ? toolName : (this.aliases.get(toolName) ?? toolName);
+      const tool = this.tools.get(resolvedName);
       if (!tool) {
         this.sendError(id, -32602, `Unknown tool: ${toolName}`);
         return;

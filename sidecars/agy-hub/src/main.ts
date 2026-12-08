@@ -158,6 +158,7 @@ import {
 } from './actions.js';
 import { resolveAntigravityConversations, resolveAntigravityDir } from './antigravity.js';
 import { browserRoutes, handleBrowserRoute, isBrowserBridgeRoute } from './browser-routes.js';
+import { handleRunStreamRoute } from './run-stream-routes.js';
 import {
   checkForUpdate,
   compareSemver,
@@ -468,6 +469,7 @@ export async function startSidecarApp(
             param_priority: DEFAULT_RUNTIME_CONFIG.param_priority,
             auto_update_engines: DEFAULT_RUNTIME_CONFIG.auto_update_engines,
             codex_network_access: DEFAULT_RUNTIME_CONFIG.codex_network_access,
+            mcp_auto_approve: DEFAULT_RUNTIME_CONFIG.mcp_auto_approve,
             engine_enabled: DEFAULT_RUNTIME_CONFIG.engine_enabled,
             dsh_session_mode: DEFAULT_RUNTIME_CONFIG.dsh_session_mode,
             browser_policy: DEFAULT_RUNTIME_CONFIG.browser_policy,
@@ -1990,13 +1992,22 @@ export async function startSidecarApp(
   };
   try {
     const server = await app.run();
-    if (browserController && server instanceof Server) {
+    if (server instanceof Server) {
       // The SDK buffers SSE and does not expose raw headers for bridge authentication.
       const sdkRequest = server.listeners('request')[0] as RequestListener | undefined;
       if (sdkRequest) server.removeListener('request', sdkRequest);
       server.prependListener('request', (req, res) => {
         const path = req.url?.split('?', 1)[0] ?? '';
-        if (req.url && (isBrowserBridgeRoute(path) || (req.method === 'GET' && path === '/api/browser/stream'))) {
+        if (req.url && req.method === 'GET' && path === '/api/runs/stream') {
+          void handleRunStreamRoute(req, res, new URL(req.url, 'http://localhost'), {
+            dataDir: resolveDataDir(),
+            shutdown: shutdown.signal,
+          });
+        } else if (
+          browserController
+          && req.url
+          && (isBrowserBridgeRoute(path) || (req.method === 'GET' && path === '/api/browser/stream'))
+        ) {
           void handleBrowserRoute(req, res, new URL(req.url, 'http://localhost'), browserContext);
         } else if (sdkRequest) {
           sdkRequest.call(server, req, res);
@@ -2004,6 +2015,8 @@ export async function startSidecarApp(
           res.writeHead(404).end();
         }
       });
+    }
+    if (browserController && server instanceof Server) {
       const publishBridge = () => {
         const address = server.address();
         if (!address || typeof address === 'string' || shutdown.signal.aborted) return;

@@ -550,7 +550,7 @@ function buildRecoveryHint(
     const defaultHint = ctx.defaultModel ? ` or omit model to use "${ctx.defaultModel}"` : ' or omit model for default';
     return {
       retryable: true,
-      recovery_hint: `Retry using an exposed model${exposedHint ? ` (${exposedHint})` : ''}${defaultHint}, or call delegate_doctor to inspect available models.`,
+      recovery_hint: `Retry using an exposed model${exposedHint ? ` (${exposedHint})` : ''}${defaultHint}, or call doctor to inspect available models.`,
     };
   }
   if (/quota|usage\s+limit|rate\s+limit|insufficient[_ ]?(?:quota|balance|credit)|额度已耗尽/i.test(msg)) {
@@ -568,7 +568,7 @@ function buildRecoveryHint(
   if (/Unknown gateway|disabled|no API key configured|Executable for backend .* not found|does not support/i.test(msg)) {
     return {
       retryable: false,
-      recovery_hint: 'Call delegate_doctor to inspect ready engines/gateways or fix configuration in Agy Hub -> Engines before retrying.',
+      recovery_hint: 'Call doctor to inspect ready engines/gateways or fix configuration in Agy Hub -> Engines before retrying.',
     };
   }
   return {

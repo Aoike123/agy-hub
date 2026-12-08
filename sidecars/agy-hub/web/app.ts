@@ -106,6 +106,7 @@ import {
   type HistoryRecord,
   type Lang,
   type LightboxItem,
+  type McpAutoApproveMode,
   type PendingApproval,
   type ProviderTemplateId,
   type QueuedFollowup,
@@ -113,6 +114,7 @@ import {
   type ResponsibilityOwner,
   type ResponsibilityPreset,
   type ResponsibilityRule,
+  type RunDetailResponse,
   type SandboxMode,
   type ScopeFilter,
   type ScopeType,
@@ -121,6 +123,7 @@ import {
   type SourceFilter,
   type StatsEngineFilter,
   type StatsWindow,
+  type StreamEvent,
   type SubagentPolicy,
   type SwimlaneId,
   type UsagePriority,
@@ -182,11 +185,12 @@ import {
 } from './views/stats.js';
 import { renderStatusStrip } from './views/status-strip.js';
 import { buildUpdateBannerState } from './views/update-banner.js';
-import { LOAD_MORE_SEGMENTS } from './reasoning-segments.js';
+import { LOAD_MORE_SEGMENTS, parseReasoningTextFast, splitReasoningSegments } from './reasoning-segments.js';
+import { StreamSmoother } from './stream-smoother.js';
 import { computeWorkedBlocks, mergeIncomingRunEvents } from './worked-blocks.js';
 
 const TREE_POLL_MS = 3000;
-const STREAM_POLL_MS = 280;
+const STREAM_POLL_MS = 120;
 const BROWSER_POLL_MS = 350;
 const DOCTOR_POLL_MS = 60000;
 const STATS_POLL_MS = 30000;
@@ -470,6 +474,7 @@ async function boot(): Promise<void> {
     browserSessions: {},
     browserInteractiveKeys: new Set<string>(),
     browserUrlDrafts: {},
+    streamDisplayLengths: new Map(),
     pendingApprovals: [],
     approvalsDecidingIds: new Set<string>(),
     wakeState: null,
@@ -482,6 +487,12 @@ async function boot(): Promise<void> {
   let stripNoteTimer: ReturnType<typeof setTimeout> | null = null;
   let respToastTimer: ReturnType<typeof setTimeout> | null = null;
   let streamTimer: ReturnType<typeof setTimeout> | null = null;
+  let runStreamSource: EventSource | null = null;
+  let runStreamRunId = '';
+  let runStreamConnected = false;
+  const streamSmoother = new StreamSmoother();
+  let smootherRafId: number | null = null;
+  let smootherLastTs = 0;
   let browserPollTimer: ReturnType<typeof setInterval> | null = null;
   let browserSessionsRequest: ReturnType<typeof fetchBrowserSessionsApi> | null = null;
   let browserStreamSource: EventSource | null = null;
@@ -1370,6 +1381,7 @@ async function boot(): Promise<void> {
     }
 
     if (!isDetailPaneVisible()) {
+      syncRunEventStream();
       scheduleStreamPoll();
       syncBrowserEventStream();
       syncBrowserPoll();
@@ -1733,6 +1745,14 @@ async function boot(): Promise<void> {
     state.selectedRunId = runId;
     state.browserSessions = {};
     browserSessionsRequest = null;
+    streamSmoother.clear();
+    state.streamDisplayLengths?.clear();
+    if (smootherRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(smootherRafId);
+      smootherRafId = null;
+      smootherLastTs = 0;
+    }
+    syncRunEventStream();
     syncBrowserEventStream();
     syncBrowserPoll();
     if (runId && !document.hidden && isRunDetailVisible()) void refreshBrowserSessions(runId);
@@ -1798,6 +1818,137 @@ async function boot(): Promise<void> {
     }
   }
 
+  function isReducedMotion(): boolean {
+    if (typeof document !== 'undefined' && document.hidden) return true;
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      try {
+        return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  function patchTextNodePrefix(el: HTMLElement, nextText: string): void {
+    const first = el.firstChild;
+    if (first && first.nodeType === 3 && el.childNodes.length === 1) {
+      const textNode = first as Text;
+      const cur = textNode.data;
+      let start = 0;
+      while (start < cur.length && start < nextText.length && cur.charCodeAt(start) === nextText.charCodeAt(start)) {
+        start += 1;
+      }
+      textNode.replaceData(start, cur.length - start, nextText.slice(start));
+    } else {
+      el.textContent = nextText;
+    }
+  }
+
+  function tryFastPatchReasoningTail(key: string, prevText: string, nextText: string): boolean {
+    if (!root || typeof document === 'undefined' || !isRunDetailVisible()) return false;
+    const prevParsed = parseReasoningTextFast(prevText);
+    const nextParsed = parseReasoningTextFast(nextText);
+    if (
+      prevParsed.mode !== 'detailed'
+      || nextParsed.mode !== 'detailed'
+      || prevParsed.heading !== nextParsed.heading
+      || !nextParsed.body
+    ) {
+      return false;
+    }
+    const nextSegs = splitReasoningSegments(nextParsed.body, `${key}:smooth`);
+    if (nextSegs.length === 0) return false;
+    const lastSeg = nextSegs[nextSegs.length - 1];
+    const bodyEl = root.querySelector<HTMLElement>(`.work-sub-body[data-reason-key="${CSS.escape(key)}"]`);
+    if (!bodyEl || bodyEl.dataset.reasonStreaming !== '1') return false;
+    const detailsEl = bodyEl.closest('details') as HTMLDetailsElement | null;
+    if (!detailsEl || !detailsEl.open) return false;
+    const tailSegEl = bodyEl.querySelector<HTMLElement>(`.reasoning-seg.is-live-tail[data-seg-key="${lastSeg.id}"]`);
+    const plainEl = tailSegEl?.querySelector<HTMLElement>('.reasoning-plain');
+    if (!tailSegEl || !plainEl) return false;
+
+    patchTextNodePrefix(plainEl, lastSeg.text);
+    tailSegEl.setAttribute('data-seg-sig', `tail:${lastSeg.text.length}:${lastSeg.hash}`);
+
+    if (bodyEl.classList.contains('is-live-scroll') && !state.reasoningUnfollowedKeys?.has(key)) {
+      const maxScroll = Math.max(0, bodyEl.scrollHeight - bodyEl.clientHeight);
+      if (maxScroll > 0 && Math.abs(maxScroll - bodyEl.scrollTop) > 1) {
+        reasonExpectedScrollTop.set(key, maxScroll);
+        bodyEl.scrollTop = maxScroll;
+        reasonLastScrollTop.set(key, maxScroll);
+      }
+    }
+    const streamEl = getElById('region-detail-stream');
+    if (streamEl && state.stickToBottom) {
+      const bottom = Math.max(0, streamEl.scrollHeight - streamEl.clientHeight);
+      if (bottom !== followTarget && Math.abs(bottom - streamEl.scrollTop) > 1) {
+        lastStreamTop = streamEl.scrollTop;
+        followTarget = bottom;
+        streamEl.scrollTo({ top: bottom, behavior: 'auto' });
+      }
+    }
+    return true;
+  }
+
+  function flushAllSmoothing(): void {
+    const flushed = streamSmoother.flush();
+    for (const key of flushed) {
+      state.streamDisplayLengths?.delete(key);
+    }
+    if (smootherRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(smootherRafId);
+      smootherRafId = null;
+      smootherLastTs = 0;
+    }
+  }
+
+  function stepSmootherFrame(ts: number): void {
+    smootherRafId = null;
+    const dt = smootherLastTs > 0 ? ts - smootherLastTs : 16;
+    smootherLastTs = ts;
+    if (isReducedMotion()) {
+      flushAllSmoothing();
+      scheduleRender();
+      return;
+    }
+    const steps = streamSmoother.step(dt);
+    let needsFullRender = false;
+    for (const st of steps) {
+      state.streamDisplayLengths ??= new Map();
+      state.streamDisplayLengths.set(st.key, st.nextLen);
+      const patched = tryFastPatchReasoningTail(
+        st.key,
+        st.targetText.slice(0, st.prevLen),
+        st.targetText.slice(0, st.nextLen),
+      );
+      if (!patched) {
+        needsFullRender = true;
+      }
+    }
+    if (needsFullRender) {
+      scheduleRender();
+    }
+    if (streamSmoother.hasPending() && typeof requestAnimationFrame === 'function') {
+      smootherRafId = requestAnimationFrame(stepSmootherFrame);
+    } else {
+      smootherLastTs = 0;
+    }
+  }
+
+  function startSmootherLoop(): void {
+    if (!streamSmoother.hasPending()) return;
+    if (isReducedMotion() || typeof requestAnimationFrame !== 'function') {
+      flushAllSmoothing();
+      scheduleRender();
+      return;
+    }
+    if (smootherRafId === null) {
+      smootherLastTs = 0;
+      smootherRafId = requestAnimationFrame(stepSmootherFrame);
+    }
+  }
+
   function scheduleStreamPoll(): void {
     if (streamTimer !== null && typeof clearTimeout === 'function') {
       clearTimeout(streamTimer);
@@ -1811,10 +1962,73 @@ async function boot(): Promise<void> {
       if (hasActiveSelectedBrowserSession('agent')) void refreshBrowserSessions(state.selectedRunId);
       return;
     }
+    if (runStreamConnected) return;
     streamTimer = setTimeout(() => {
       streamTimer = null;
       void loadRunDetail(state.selectedRunId, false);
     }, STREAM_POLL_MS);
+  }
+
+  function syncRunEventStream(): void {
+    const shouldStream = Boolean(
+      isRunDetailVisible()
+      && (typeof document === 'undefined' || !document.hidden)
+      && state.selectedRunId
+      && isSelectedRunRunning()
+    );
+    const targetRunId = shouldStream ? state.selectedRunId : '';
+    if (runStreamRunId === targetRunId) return;
+    runStreamSource?.close();
+    runStreamSource = null;
+    runStreamConnected = false;
+    runStreamRunId = targetRunId;
+    if (!targetRunId || typeof EventSource === 'undefined') return;
+    try {
+      const existing = state.detailCache.get(targetRunId);
+      const after = existing ? existing.nextSeq : 0;
+      const rev = after > 0 && existing?.eventsRev !== undefined
+        ? `&rev=${encodeURIComponent(String(existing.eventsRev))}`
+        : '';
+      const es = new EventSource(
+        `/api/runs/stream?id=${encodeURIComponent(targetRunId)}&after=${encodeURIComponent(String(after))}${rev}`,
+      );
+      runStreamSource = es;
+      es.addEventListener('open', () => {
+        if (runStreamSource !== es) return;
+        runStreamConnected = true;
+        scheduleStreamPoll();
+      });
+      es.addEventListener('delta', (ev) => {
+        if (runStreamSource !== es) return;
+        try {
+          const payload = JSON.parse((ev as MessageEvent).data) as RunDetailResponse;
+          applyRunDetailPayload(targetRunId, payload, true);
+        } catch {
+          // Ignore malformed SSE payload
+        }
+      });
+      es.addEventListener('done', () => {
+        if (runStreamSource !== es) return;
+        es.close();
+        runStreamSource = null;
+        runStreamConnected = false;
+        runStreamRunId = '';
+        void loadRuns(true);
+        scheduleStreamPoll();
+        syncLiveTicker();
+      });
+      es.addEventListener('error', () => {
+        if (runStreamSource !== es) return;
+        es.close();
+        runStreamSource = null;
+        runStreamConnected = false;
+        // Keep runStreamRunId so a failed SSE falls back to HTTP polling instead of spinning.
+        scheduleStreamPoll();
+      });
+    } catch {
+      runStreamConnected = false;
+      scheduleStreamPoll();
+    }
   }
 
   function syncBrowserEventStream(): void {
@@ -3289,164 +3503,130 @@ async function boot(): Promise<void> {
     await Promise.all(workers);
   }
 
-  async function loadRunDetail(runId: string, forceFull = false): Promise<void> {
-    if (!runId || detailInFlight.has(runId)) return;
-    detailInFlight.add(runId);
-    try {
-      const existing = forceFull ? undefined : state.detailCache.get(runId);
-      const afterSeq = existing ? existing.nextSeq : 0;
-      const res = await fetchRunDetail(runId, afterSeq, afterSeq > 0 ? existing?.eventsRev : undefined);
+  function syncReasoningSmoothingForRun(
+    runId: string,
+    events: StreamEvent[],
+    isRunning: boolean,
+    allowFastSkip: boolean,
+  ): boolean {
+    const prefix = `reason:${runId}:`;
+    const activeKeys = new Set<string>();
+    const reduced = isReducedMotion();
 
-      if (!res || !res.ok) {
-        setDetailCacheEntry(runId, {
-          events: existing?.events || [],
-          seenSeqs: existing?.seenSeqs || new Set<number>(),
-          nextSeq: existing?.nextSeq || 0,
-          eventsRev: existing?.eventsRev,
-          workedBlocks: existing?.workedBlocks || [],
-          workedSig: existing?.workedSig || '',
-          run: existing?.run,
-          error: res?.message || res?.error || 'Failed to load run detail',
-        });
-        if (isRunInSelectedSession(runId)) scheduleRender();
-        return;
-      }
-
-      const prevStatus = existing?.run?.status;
-      const prevSig = existing?.workedSig || '';
-      const nextRun = res.run ?? existing?.run;
-      const resetEvents = Boolean(res.reset);
-      const nextEventsRev = typeof res.events_rev === 'number' ? res.events_rev : (existing?.eventsRev ?? 0);
-      const nextSeq = resetEvents
-        ? (typeof res.next_seq === 'number' ? res.next_seq : 0)
-        : Math.max(existing?.nextSeq || 0, typeof res.next_seq === 'number' ? res.next_seq : 0);
-      const incoming = res.events || [];
-      let approvalsChanged = false;
-      if (Array.isArray(res.pending_approvals)) {
-        const prevRunApprovals = (state.pendingApprovals || []).filter((ap) => ap.run_id === runId);
-        const nextRunApprovals = res.pending_approvals;
-        if (JSON.stringify(prevRunApprovals) !== JSON.stringify(nextRunApprovals)) {
-          approvalsChanged = true;
-          state.pendingApprovals = [
-            ...(state.pendingApprovals || []).filter((ap) => ap.run_id !== runId),
-            ...nextRunApprovals,
-          ];
+    if (isRunning) {
+      for (const ev of events) {
+        if (!ev.agent_id && (ev.kind === 'reasoning' || ev.title === 'Reasoning') && ev.raw_type === 'item.updated') {
+          const rKey = `${prefix}${ev.seq}`;
+          activeKeys.add(rKey);
+          const target = String(ev.text || '').trim();
+          const displayedLen = streamSmoother.sync(rKey, target, true, reduced);
+          if (!reduced && displayedLen < target.length) {
+            state.streamDisplayLengths ??= new Map();
+            state.streamDisplayLengths.set(rKey, displayedLen);
+          } else {
+            state.streamDisplayLengths?.delete(rKey);
+          }
         }
       }
+    }
 
-      if (resetEvents) {
-        const replaced = mergeIncomingRunEvents([], new Set<number>(), incoming);
-        const nextWorked = res.worked_blocks_omitted
-          ? computeWorkedBlocks(replaced.events)
-          : (Array.isArray(res.worked_blocks) ? res.worked_blocks : []);
-        const nextSig = workedSignature(nextWorked);
-
-        setDetailCacheEntry(runId, {
-          run: nextRun,
-          events: replaced.events,
-          seenSeqs: replaced.seenSeqs,
-          nextSeq,
-          eventsRev: nextEventsRev,
-          workedBlocks: nextWorked,
-          workedSig: nextSig,
-        });
-
-        if (isRunInSelectedSession(runId)) {
-          scheduleRender();
-        }
-        if (
-          nextRun
-          && nextRun.status !== 'running'
-          && (nextRun.changed_files_count > 0 || (nextRun.changed_files?.length ?? 0) > 0)
-          && (runId === getReviewRunRecord(state)?.run_id || (state.reviewDrawerOpen && isRunInSelectedSession(runId)))
-        ) {
-          void loadRunFilesIfNeeded(runId, prevStatus === 'running');
-        }
-        if (prevStatus === 'running' && nextRun?.status !== 'running') {
-          void processFollowupQueue();
-        }
-        return;
-      }
-
-      let hasNewEvents = false;
-      for (const ev of incoming) {
-        if (!existing || !existing.seenSeqs.has(ev.seq)) {
-          hasNewEvents = true;
-          break;
+    if (state.streamDisplayLengths) {
+      for (const k of Array.from(state.streamDisplayLengths.keys())) {
+        if (k.startsWith(prefix) && !activeKeys.has(k)) {
+          state.streamDisplayLengths.delete(k);
+          streamSmoother.delete(k);
         }
       }
+    }
 
-      if (existing && !hasNewEvents) {
-        const statusChanged = nextRun?.status !== prevStatus;
-        const summaryChanged = nextRun?.summary !== existing.run?.summary;
-        const errorChanged = nextRun?.error !== existing.run?.error;
-        const sidChanged = nextRun?.session_id !== existing.run?.session_id;
-        const filesChanged = nextRun?.changed_files_count !== existing.run?.changed_files_count;
-        const clearedError = Boolean(existing.error);
-        let nextWorked = existing.workedBlocks;
-        let nextSig = prevSig;
-        if (!res.worked_blocks_omitted && Array.isArray(res.worked_blocks)) {
-          nextWorked = res.worked_blocks;
-          nextSig = workedSignature(nextWorked);
-        }
-        const sigChanged = nextSig !== prevSig;
+    if (!isRunning || reduced) {
+      return false;
+    }
 
-        if (!statusChanged && !summaryChanged && !errorChanged && !sidChanged && !filesChanged && !sigChanged && !clearedError && !approvalsChanged) {
-          existing.nextSeq = nextSeq;
-          existing.eventsRev = nextEventsRev;
-          if (res.run) existing.run = res.run;
-          return;
-        }
+    const canFastSkip = Boolean(
+      allowFastSkip
+      && activeKeys.size > 0
+      && streamSmoother.hasPending()
+      && root
+      && typeof document !== 'undefined'
+      && isRunDetailVisible()
+      && Array.from(activeKeys).some((k) => {
+        const bodyEl = root!.querySelector<HTMLElement>(`.work-sub-body[data-reason-key="${CSS.escape(k)}"]`);
+        const detailsEl = bodyEl?.closest('details') as HTMLDetailsElement | null;
+        return Boolean(
+          bodyEl
+          && detailsEl?.open
+          && bodyEl.dataset.reasonStreaming === '1'
+          && bodyEl.querySelector('.reasoning-seg.is-live-tail .reasoning-plain'),
+        );
+      })
+    );
 
-        setDetailCacheEntry(runId, {
-          run: nextRun,
-          events: existing.events,
-          seenSeqs: existing.seenSeqs,
-          nextSeq,
-          eventsRev: nextEventsRev,
-          workedBlocks: nextWorked,
-          workedSig: nextSig,
-        });
-        if (isRunInSelectedSession(runId)) {
-          scheduleRender();
-        }
-        if (
-          nextRun
-          && nextRun.status !== 'running'
-          && (nextRun.changed_files_count > 0 || (nextRun.changed_files?.length ?? 0) > 0)
-          && (runId === getReviewRunRecord(state)?.run_id || (state.reviewDrawerOpen && isRunInSelectedSession(runId)))
-        ) {
-          void loadRunFilesIfNeeded(runId, prevStatus === 'running');
-        }
-        if (prevStatus === 'running' && nextRun?.status !== 'running') {
-          void processFollowupQueue();
-        }
-        return;
+    if (streamSmoother.hasPending()) {
+      startSmootherLoop();
+    }
+    return canFastSkip;
+  }
+
+  function applyRunDetailPayload(runId: string, res: RunDetailResponse, useExisting = true): void {
+    const existing = useExisting ? state.detailCache.get(runId) : undefined;
+    if (!res || !res.ok) {
+      setDetailCacheEntry(runId, {
+        events: existing?.events || [],
+        seenSeqs: existing?.seenSeqs || new Set<number>(),
+        nextSeq: existing?.nextSeq || 0,
+        eventsRev: existing?.eventsRev,
+        workedBlocks: existing?.workedBlocks || [],
+        workedSig: existing?.workedSig || '',
+        run: existing?.run,
+        error: res?.message || res?.error || 'Failed to load run detail',
+      });
+      if (isRunInSelectedSession(runId)) scheduleRender();
+      return;
+    }
+
+    const prevStatus = existing?.run?.status;
+    const prevSig = existing?.workedSig || '';
+    const nextRun = res.run ?? existing?.run;
+    const resetEvents = Boolean(res.reset);
+    const nextEventsRev = typeof res.events_rev === 'number' ? res.events_rev : (existing?.eventsRev ?? 0);
+    const nextSeq = resetEvents
+      ? (typeof res.next_seq === 'number' ? res.next_seq : 0)
+      : Math.max(existing?.nextSeq || 0, typeof res.next_seq === 'number' ? res.next_seq : 0);
+    const incoming = res.events || [];
+    let approvalsChanged = false;
+    if (Array.isArray(res.pending_approvals)) {
+      const prevRunApprovals = (state.pendingApprovals || []).filter((ap) => ap.run_id === runId);
+      const nextRunApprovals = res.pending_approvals;
+      if (JSON.stringify(prevRunApprovals) !== JSON.stringify(nextRunApprovals)) {
+        approvalsChanged = true;
+        state.pendingApprovals = [
+          ...(state.pendingApprovals || []).filter((ap) => ap.run_id !== runId),
+          ...nextRunApprovals,
+        ];
       }
+    }
 
-      const merged = mergeIncomingRunEvents(
-        existing ? existing.events : [],
-        existing ? existing.seenSeqs : new Set<number>(),
-        incoming,
-      );
-
+    if (resetEvents) {
+      const replaced = mergeIncomingRunEvents([], new Set<number>(), incoming);
       const nextWorked = res.worked_blocks_omitted
-        ? computeWorkedBlocks(merged.events)
+        ? computeWorkedBlocks(replaced.events)
         : (Array.isArray(res.worked_blocks) ? res.worked_blocks : []);
       const nextSig = workedSignature(nextWorked);
 
       setDetailCacheEntry(runId, {
         run: nextRun,
-        events: merged.events,
-        seenSeqs: merged.seenSeqs,
+        events: replaced.events,
+        seenSeqs: replaced.seenSeqs,
         nextSeq,
         eventsRev: nextEventsRev,
         workedBlocks: nextWorked,
         workedSig: nextSig,
       });
 
-      const changed = !existing || merged.changed || nextSig !== prevSig || nextRun?.status !== prevStatus || approvalsChanged;
-      if (changed && isRunInSelectedSession(runId)) {
+      syncReasoningSmoothingForRun(runId, replaced.events, nextRun?.status === 'running', false);
+      if (isRunInSelectedSession(runId)) {
+        syncRunEventStream();
         scheduleRender();
       }
       if (
@@ -3460,6 +3640,132 @@ async function boot(): Promise<void> {
       if (prevStatus === 'running' && nextRun?.status !== 'running') {
         void processFollowupQueue();
       }
+      return;
+    }
+
+    let hasNewEvents = false;
+    for (const ev of incoming) {
+      if (!existing || !existing.seenSeqs.has(ev.seq)) {
+        hasNewEvents = true;
+        break;
+      }
+    }
+
+    if (existing && !hasNewEvents) {
+      const statusChanged = nextRun?.status !== prevStatus;
+      const summaryChanged = nextRun?.summary !== existing.run?.summary;
+      const errorChanged = nextRun?.error !== existing.run?.error;
+      const sidChanged = nextRun?.session_id !== existing.run?.session_id;
+      const filesChanged = nextRun?.changed_files_count !== existing.run?.changed_files_count;
+      const clearedError = Boolean(existing.error);
+      let nextWorked = existing.workedBlocks;
+      let nextSig = prevSig;
+      if (!res.worked_blocks_omitted && Array.isArray(res.worked_blocks)) {
+        nextWorked = res.worked_blocks;
+        nextSig = workedSignature(nextWorked);
+      }
+      const sigChanged = nextSig !== prevSig;
+
+      if (!statusChanged && !summaryChanged && !errorChanged && !sidChanged && !filesChanged && !sigChanged && !clearedError && !approvalsChanged) {
+        existing.nextSeq = nextSeq;
+        existing.eventsRev = nextEventsRev;
+        if (res.run) existing.run = res.run;
+        return;
+      }
+
+      setDetailCacheEntry(runId, {
+        run: nextRun,
+        events: existing.events,
+        seenSeqs: existing.seenSeqs,
+        nextSeq,
+        eventsRev: nextEventsRev,
+        workedBlocks: nextWorked,
+        workedSig: nextSig,
+      });
+      syncReasoningSmoothingForRun(runId, existing.events, nextRun?.status === 'running', false);
+      if (isRunInSelectedSession(runId)) {
+        syncRunEventStream();
+        scheduleRender();
+      }
+      if (
+        nextRun
+        && nextRun.status !== 'running'
+        && (nextRun.changed_files_count > 0 || (nextRun.changed_files?.length ?? 0) > 0)
+        && (runId === getReviewRunRecord(state)?.run_id || (state.reviewDrawerOpen && isRunInSelectedSession(runId)))
+      ) {
+        void loadRunFilesIfNeeded(runId, prevStatus === 'running');
+      }
+      if (prevStatus === 'running' && nextRun?.status !== 'running') {
+        void processFollowupQueue();
+      }
+      return;
+    }
+
+    const merged = mergeIncomingRunEvents(
+      existing ? existing.events : [],
+      existing ? existing.seenSeqs : new Set<number>(),
+      incoming,
+    );
+
+    const nextWorked = res.worked_blocks_omitted
+      ? computeWorkedBlocks(merged.events)
+      : (Array.isArray(res.worked_blocks) ? res.worked_blocks : []);
+    const nextSig = workedSignature(nextWorked);
+
+    setDetailCacheEntry(runId, {
+      run: nextRun,
+      events: merged.events,
+      seenSeqs: merged.seenSeqs,
+      nextSeq,
+      eventsRev: nextEventsRev,
+      workedBlocks: nextWorked,
+      workedSig: nextSig,
+    });
+
+    const onlyReasoningIncoming = incoming.length > 0 && incoming.every((ev) => (
+      !ev.agent_id
+      && (ev.kind === 'reasoning' || ev.title === 'Reasoning')
+      && (ev.raw_type === 'item.delta' || ev.raw_type === 'item.updated')
+    ));
+    const allowFastSkip = Boolean(
+      existing
+      && onlyReasoningIncoming
+      && !approvalsChanged
+      && nextSig === prevSig
+      && nextRun?.status === prevStatus
+      && nextRun?.status === 'running'
+      && isRunInSelectedSession(runId)
+    );
+    const fastSkipped = syncReasoningSmoothingForRun(runId, merged.events, nextRun?.status === 'running', allowFastSkip);
+
+    const changed = !existing || merged.changed || nextSig !== prevSig || nextRun?.status !== prevStatus || approvalsChanged;
+    if (changed && isRunInSelectedSession(runId)) {
+      syncRunEventStream();
+      if (!fastSkipped) {
+        scheduleRender();
+      }
+    }
+    if (
+      nextRun
+      && nextRun.status !== 'running'
+      && (nextRun.changed_files_count > 0 || (nextRun.changed_files?.length ?? 0) > 0)
+      && (runId === getReviewRunRecord(state)?.run_id || (state.reviewDrawerOpen && isRunInSelectedSession(runId)))
+    ) {
+      void loadRunFilesIfNeeded(runId, prevStatus === 'running');
+    }
+    if (prevStatus === 'running' && nextRun?.status !== 'running') {
+      void processFollowupQueue();
+    }
+  }
+
+  async function loadRunDetail(runId: string, forceFull = false): Promise<void> {
+    if (!runId || detailInFlight.has(runId)) return;
+    detailInFlight.add(runId);
+    try {
+      const existing = forceFull ? undefined : state.detailCache.get(runId);
+      const afterSeq = existing ? existing.nextSeq : 0;
+      const res = await fetchRunDetail(runId, afterSeq, afterSeq > 0 ? existing?.eventsRev : undefined);
+      applyRunDetailPayload(runId, res, !forceFull);
     } catch (err) {
       const existing = state.detailCache.get(runId);
       setDetailCacheEntry(runId, {
@@ -3476,6 +3782,7 @@ async function boot(): Promise<void> {
     } finally {
       detailInFlight.delete(runId);
       if (isRunInSelectedSession(runId)) {
+        syncRunEventStream();
         scheduleStreamPoll();
         syncLiveTicker();
       }
@@ -3507,6 +3814,7 @@ async function boot(): Promise<void> {
           ...(patch.param_priority !== undefined ? { param_priority: patch.param_priority } : {}),
           ...(patch.auto_update_engines !== undefined ? { auto_update_engines: patch.auto_update_engines } : {}),
           ...(patch.codex_network_access !== undefined ? { codex_network_access: patch.codex_network_access } : {}),
+          ...(patch.mcp_auto_approve !== undefined ? { mcp_auto_approve: patch.mcp_auto_approve } : {}),
           ...(patch.dsh_session_mode !== undefined ? { dsh_session_mode: patch.dsh_session_mode } : {}),
           ...(patch.browser_policy !== undefined ? { browser_policy: patch.browser_policy, dsh_browser_enabled: patch.browser_policy === 'always' } : {}),
           ...(patch.subagent_policy !== undefined ? { subagent_policy: patch.subagent_policy } : {}),
@@ -3554,6 +3862,7 @@ async function boot(): Promise<void> {
               param_priority: res.config.param_priority,
               auto_update_engines: res.config.auto_update_engines,
               codex_network_access: res.config.codex_network_access,
+              mcp_auto_approve: res.config.mcp_auto_approve ?? state.doctor.defaults.mcp_auto_approve,
               engine_enabled: syncedEngineEnabled,
               dsh_session_mode: res.config.dsh_session_mode ?? state.doctor.defaults.dsh_session_mode,
               browser_policy: res.config.browser_policy ?? state.doctor.defaults.browser_policy,
@@ -3663,6 +3972,7 @@ async function boot(): Promise<void> {
     syncLiveTicker();
     render();
     if (isRunDetailVisible() && !document.hidden) {
+      syncRunEventStream();
       syncBrowserEventStream();
       syncBrowserPoll();
       if (!changed) void refreshBrowserSessions(targetId);
@@ -3671,6 +3981,7 @@ async function boot(): Promise<void> {
     if (changed || !state.detailCache.has(targetId) || sess?.runs.some(needsTurnDetail)) {
       void loadSessionDetails(targetId, !state.detailCache.has(targetId));
     } else {
+      syncRunEventStream();
       scheduleStreamPoll();
       void loadRunFilesIfNeeded(targetId);
     }
@@ -3681,6 +3992,7 @@ async function boot(): Promise<void> {
     writeStorage('agyHub.fullView', state.fullView ? '1' : '0');
     render();
     if (isRunDetailVisible() && !document.hidden) {
+      syncRunEventStream();
       syncBrowserEventStream();
       syncBrowserPoll();
       scheduleStreamPoll();
@@ -4851,6 +5163,15 @@ async function boot(): Promise<void> {
         const pol = subagentPolicyBtn.dataset.controlSubagentPolicy as SubagentPolicy;
         if (pol === 'auto' || pol === 'always' || pol === 'off') {
           void applyConfigPatch({ subagent_policy: pol });
+        }
+        return;
+      }
+
+      const mcpApproveBtn = target.closest('[data-control-mcp-auto-approve]') as HTMLElement | null;
+      if (mcpApproveBtn && mcpApproveBtn.dataset.controlMcpAutoApprove) {
+        const modeVal = mcpApproveBtn.dataset.controlMcpAutoApprove as McpAutoApproveMode;
+        if (modeVal === 'safe' || modeVal === 'readonly' || modeVal === 'off') {
+          void applyConfigPatch({ mcp_auto_approve: modeVal });
         }
         return;
       }
@@ -7657,12 +7978,16 @@ async function boot(): Promise<void> {
     document.addEventListener('visibilitychange', () => {
       syncBrowserPoll();
       if (document.hidden) {
+        flushAllSmoothing();
+        syncRunEventStream();
         if (streamTimer !== null && typeof clearTimeout === 'function') {
           clearTimeout(streamTimer);
           streamTimer = null;
         }
         return;
       }
+      runStreamRunId = '';
+      syncRunEventStream();
       const nextCid = readSidecarConversationId();
       if (nextCid && nextCid !== state.conversationId) {
         void loadRuns(true, true).then(async (changed) => {

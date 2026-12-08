@@ -1,0 +1,274 @@
+import { existsSync, mkdirSync, statSync, watch, type FSWatcher } from 'node:fs';
+import { type IncomingMessage, type ServerResponse } from 'node:http';
+import { basename, dirname, resolve } from 'node:path';
+import { listPendingApprovals } from '../../../dist/core/approvals.js';
+import { loadRuntimeConfig } from '../../../dist/core/config.js';
+import { applyLiveness, getRunDetail } from '../../../dist/core/history.js';
+import { assertSafeRunId, getRunEventsFilePath } from '../../../dist/core/paths.js';
+import { readPendingRun } from './actions.js';
+
+const MAX_STREAM_BUFFER_BYTES = 4 * 1024 * 1024;
+const WATCH_DEBOUNCE_MS = 24;
+const FALLBACK_POLL_MS = 120;
+const KEEPALIVE_MS = 15000;
+
+export interface RunStreamContext {
+  dataDir: string;
+  shutdown?: AbortSignal;
+}
+
+export async function handleRunStreamRoute(
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  { dataDir, shutdown }: RunStreamContext,
+): Promise<void> {
+  const sendJsonError = (status: number, error: string, message: string) => {
+    if (res.headersSent || res.writableEnded || res.destroyed) return;
+    res.writeHead(status, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+    });
+    res.end(JSON.stringify({ ok: false, error, message }));
+  };
+
+  if (req.method !== 'GET') {
+    sendJsonError(405, 'method_not_allowed', 'Method not allowed');
+    return;
+  }
+
+  let runId: string;
+  try {
+    runId = assertSafeRunId(url.searchParams.get('id') ?? '');
+  } catch (err) {
+    sendJsonError(400, 'invalid_run_id', (err as Error).message);
+    return;
+  }
+
+  const rawAfter = Number(url.searchParams.get('after') ?? '0');
+  let cursorSeq = Number.isFinite(rawAfter) && rawAfter > 0 ? Math.floor(rawAfter) : 0;
+  const rawRevParam = url.searchParams.get('rev');
+  const rawRev = rawRevParam !== null ? Number(rawRevParam) : NaN;
+  let cursorRev: number | undefined = Number.isInteger(rawRev) && rawRev >= 0 ? rawRev : undefined;
+
+  const resolvedDataDir = resolve(dataDir);
+  const eventsPath = getRunEventsFilePath(resolvedDataDir, runId);
+  const runsDir = dirname(eventsPath);
+  const eventsBase = basename(eventsPath);
+
+  const readSnapshot = () => {
+    const pending = readPendingRun(resolvedDataDir, runId);
+    let detail = getRunDetail(resolvedDataDir, runId, cursorSeq, {
+      lite: true,
+      ...(cursorRev !== undefined ? { eventsRev: cursorRev } : {}),
+    });
+    if (!detail.run && pending) {
+      detail = {
+        ok: true,
+        run: pending,
+        events: detail.events,
+        next_seq: detail.next_seq,
+        ...(typeof detail.events_rev === 'number' ? { events_rev: detail.events_rev } : {}),
+        ...(detail.reset ? { reset: true } : {}),
+        worked_blocks: detail.worked_blocks,
+        worked_blocks_omitted: true,
+      };
+    }
+    if (!detail.ok) return { ...detail, pending_approvals: [] as ReturnType<typeof listPendingApprovals> };
+    if (detail.run) {
+      const timeoutSec = loadRuntimeConfig({ dataDir: resolvedDataDir }).timeout_seconds;
+      [detail.run] = applyLiveness([detail.run], resolvedDataDir, timeoutSec);
+    }
+    const pendingApprovals = detail.run?.status === 'running' ? listPendingApprovals(resolvedDataDir, runId) : [];
+    return { ...detail, pending_approvals: pendingApprovals };
+  };
+
+  const initial = readSnapshot();
+  if (!initial.ok) {
+    sendJsonError(
+      initial.error === 'invalid_run_id' ? 400 : 404,
+      initial.error || 'not_found',
+      initial.message || `Run not found: ${runId}`,
+    );
+    return;
+  }
+
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  });
+  res.flushHeaders?.();
+
+  let stopped = false;
+  let watcher: FSWatcher | null = null;
+  let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let fallbackTimer: ReturnType<typeof setInterval> | null = null;
+  let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
+  let lastStatus = '';
+  let lastSummary = '';
+  let lastError = '';
+  let lastSid = '';
+  let lastFilesCount = -1;
+  let lastApprovalsJson = '';
+  let lastFileStamp = '';
+
+  const cleanup = () => {
+    if (stopped) return;
+    stopped = true;
+    if (debounceTimer) {
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
+    if (fallbackTimer) {
+      clearInterval(fallbackTimer);
+      fallbackTimer = null;
+    }
+    if (keepaliveTimer) {
+      clearInterval(keepaliveTimer);
+      keepaliveTimer = null;
+    }
+    if (watcher) {
+      try { watcher.close(); } catch { /* ignore */ }
+      watcher = null;
+    }
+    res.off('close', cleanup);
+    shutdown?.removeEventListener('abort', endStream);
+  };
+
+  const endStream = () => {
+    cleanup();
+    if (!res.destroyed && !res.writableEnded) {
+      res.end();
+    }
+  };
+
+  const writeSse = (chunk: string) => {
+    if (stopped || res.destroyed || res.writableEnded) return false;
+    if (res.writableLength > MAX_STREAM_BUFFER_BYTES) {
+      endStream();
+      res.socket?.destroy();
+      return false;
+    }
+    res.write(chunk);
+    if (res.writableLength > MAX_STREAM_BUFFER_BYTES) {
+      endStream();
+      res.socket?.destroy();
+      return false;
+    }
+    return true;
+  };
+
+  const emitEvent = (name: string, payload: unknown) => {
+    return writeSse(`event: ${name}\ndata: ${JSON.stringify(payload)}\n\n`);
+  };
+
+  const recordRunState = (snap: ReturnType<typeof readSnapshot>, approvalsJson: string) => {
+    if (!snap.ok) return;
+    if (typeof snap.next_seq === 'number') cursorSeq = snap.next_seq;
+    if (typeof snap.events_rev === 'number') cursorRev = snap.events_rev;
+    if (snap.run) {
+      lastStatus = snap.run.status;
+      lastSummary = snap.run.summary || '';
+      lastError = snap.run.error || '';
+      lastSid = snap.run.session_id || '';
+      lastFilesCount = snap.run.changed_files_count ?? 0;
+    }
+    lastApprovalsJson = approvalsJson;
+  };
+
+  const pushSnapshot = (snap: ReturnType<typeof readSnapshot>, isInitial = false) => {
+    if (stopped) return;
+    if (!snap.ok) {
+      emitEvent('error', { ok: false, error: snap.error || 'not_found', message: snap.message || 'Run not found' });
+      endStream();
+      return;
+    }
+    const approvalsJson = JSON.stringify(snap.pending_approvals || []);
+    const runChanged = Boolean(
+      snap.run && (
+        snap.run.status !== lastStatus
+        || (snap.run.summary || '') !== lastSummary
+        || (snap.run.error || '') !== lastError
+        || (snap.run.session_id || '') !== lastSid
+        || (snap.run.changed_files_count ?? 0) !== lastFilesCount
+      ),
+    );
+    const hasDelta = isInitial
+      || Boolean(snap.reset)
+      || (Array.isArray(snap.events) && snap.events.length > 0)
+      || runChanged
+      || approvalsJson !== lastApprovalsJson;
+
+    if (hasDelta) {
+      recordRunState(snap, approvalsJson);
+      if (!emitEvent('delta', snap)) return;
+    }
+
+    if (snap.run && snap.run.status !== 'running') {
+      emitEvent('done', { run_id: runId, status: snap.run.status, next_seq: cursorSeq });
+      endStream();
+    }
+  };
+
+  const checkAndPush = () => {
+    if (stopped) return;
+    try {
+      const st = statSync(eventsPath, { throwIfNoEntry: false });
+      lastFileStamp = st ? `${st.size}:${st.mtimeMs}` : '';
+      pushSnapshot(readSnapshot(), false);
+    } catch (err) {
+      emitEvent('error', { ok: false, error: 'failed', message: (err as Error).message });
+      endStream();
+    }
+  };
+
+  const scheduleCheck = () => {
+    if (stopped || debounceTimer) return;
+    debounceTimer = setTimeout(() => {
+      debounceTimer = null;
+      checkAndPush();
+    }, WATCH_DEBOUNCE_MS);
+    debounceTimer.unref?.();
+  };
+
+  res.once('close', cleanup);
+  shutdown?.addEventListener('abort', endStream, { once: true });
+
+  const initialSt = statSync(eventsPath, { throwIfNoEntry: false });
+  lastFileStamp = initialSt ? `${initialSt.size}:${initialSt.mtimeMs}` : '';
+  pushSnapshot(initial, true);
+  if (stopped) return;
+
+  try {
+    if (!existsSync(runsDir)) mkdirSync(runsDir, { recursive: true });
+    watcher = watch(runsDir, (_eventType, filename) => {
+      if (stopped) return;
+      if (!filename || filename === eventsBase) {
+        scheduleCheck();
+      }
+    });
+    watcher.on('error', () => {
+      // Windows directory watches can emit transient errors; fallback polling stays active.
+    });
+  } catch {
+    watcher = null;
+  }
+
+  let fallbackTick = 0;
+  fallbackTimer = setInterval(() => {
+    if (stopped) return;
+    const st = statSync(eventsPath, { throwIfNoEntry: false });
+    const nextStamp = st ? `${st.size}:${st.mtimeMs}` : '';
+    if (nextStamp !== lastFileStamp || !st || (++fallbackTick % 4 === 0)) {
+      checkAndPush();
+    }
+  }, FALLBACK_POLL_MS);
+  fallbackTimer.unref?.();
+
+  keepaliveTimer = setInterval(() => {
+    writeSse(': keepalive\n\n');
+  }, KEEPALIVE_MS);
+  keepaliveTimer.unref?.();
+}

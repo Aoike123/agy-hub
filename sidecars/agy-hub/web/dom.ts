@@ -53,8 +53,19 @@ function keyedAttributeFor(el: Element): string {
 }
 
 // Apply only the changed suffix so a selection in the streamed prefix stays attached.
-function patchNode(current: Node, fresh: Node): Node {
-  if (current.isEqualNode(fresh)) return current;
+export function patchNode(current: Node, fresh: Node): Node {
+  if (current instanceof Element && fresh instanceof Element) {
+    const curSegSig = current.getAttribute('data-seg-sig');
+    if (curSegSig && current.tagName === fresh.tagName && curSegSig === fresh.getAttribute('data-seg-sig')) {
+      return current;
+    }
+  }
+  const skipEqualCheck = current instanceof Element && (
+    keyedAttributeFor(current) !== ''
+    || current.classList.contains('worked-block')
+    || current.classList.contains('reasoning-block')
+  );
+  if (!skipEqualCheck && current.isEqualNode(fresh)) return current;
   if (current.nodeName !== fresh.nodeName || current.nodeType !== fresh.nodeType) {
     current.parentNode!.replaceChild(fresh, current);
     return fresh;

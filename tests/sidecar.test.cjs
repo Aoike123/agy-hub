@@ -1566,3 +1566,96 @@ test('execution baseline and prompt_lang endpoints update AGENTS.md and previews
   assert.equal(enResp.config.rules[0].name, 'Full-stack daily lead & live check');
   assert.ok(readFileSync(agents, 'utf8').includes(enResp.compiled_preview));
 });
+
+test('sidecar /api/config and /api/doctor roundtrip mcp_auto_approve and /api/runs/stream streams SSE deltas until done', async (t) => {
+  const http = require('node:http');
+  const { get, post } = await scopeSidecar(t);
+
+  const initialDoc = await get('doctor');
+  assert.equal(initialDoc.defaults.mcp_auto_approve, 'safe');
+
+  const updated = await post('config', { mcp_auto_approve: 'readonly' });
+  assert.equal(updated.config.mcp_auto_approve, 'readonly');
+  assert.equal((await get('doctor')).defaults.mcp_auto_approve, 'readonly');
+
+  const dir = tempDir(t);
+  const { RunStreamRecorder } = await import('../dist/core/history.js');
+  const { handleRunStreamRoute } = await import('../sidecars/agy-hub/dist/run-stream-routes.js');
+
+  const runId = '20261208T000001Z-sse00001';
+  const recorder = new RunStreamRecorder({ dataDir: dir, runId });
+  recorder.start({
+    responseMode: 'summary',
+    prompt: 'Stream test',
+    images: [],
+    cd: dir,
+    source: 'delegate',
+    backend: 'dsh',
+    gatewayId: 'gw',
+    protocol: 'openai-completions',
+    mode: 'windows',
+    model: 'deepseek-v4.1-flash',
+    reasoningEffort: 'high',
+    sandbox: 'read-only',
+    parentSessionId: '',
+    isContinuation: false,
+  });
+  recorder.emitEvent({ kind: 'step', title: 'Reasoning', text: 'First', raw_type: 'item.updated' });
+
+  const shutdown = new AbortController();
+  const server = http.createServer((req, res) => {
+    void handleRunStreamRoute(req, res, new URL(req.url, 'http://127.0.0.1'), { dataDir: dir, shutdown: shutdown.signal });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    shutdown.abort();
+    recorder.close();
+    return new Promise((resolve) => server.close(resolve));
+  });
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  const badRes = await fetch(`${baseUrl}/api/runs/stream?id=..%2Fbad`);
+  assert.equal(badRes.status, 400);
+
+  const sseRes = await fetch(`${baseUrl}/api/runs/stream?id=${encodeURIComponent(runId)}&after=0`);
+  assert.equal(sseRes.status, 200);
+  assert.match(sseRes.headers.get('content-type') || '', /text\/event-stream/);
+
+  const reader = sseRes.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = '';
+  const frames = [];
+  async function readUntil(predicate) {
+    const deadline = Date.now() + 4000;
+    while (!predicate()) {
+      if (Date.now() > deadline) throw new Error(`Timed out waiting for SSE frame; got ${JSON.stringify(frames)}`);
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf('\n\n')) !== -1) {
+        const raw = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        const lines = raw.split(/\r?\n/);
+        const evLine = lines.find((l) => l.startsWith('event: '));
+        const dataLine = lines.find((l) => l.startsWith('data: '));
+        if (evLine && dataLine) {
+          frames.push({ event: evLine.slice(7).trim(), data: JSON.parse(dataLine.slice(6)) });
+        }
+      }
+    }
+  }
+
+  await readUntil(() => frames.length >= 1);
+  assert.equal(frames[0].event, 'delta');
+  assert.ok(frames[0].data.events.some((e) => e.text === 'First'));
+
+  recorder.emitEvent({ kind: 'step', title: 'Reasoning', text: ' chunk', raw_type: 'item.delta' });
+  await readUntil(() => frames.some((f, i) => i > 0 && f.event === 'delta' && f.data.events?.some((e) => e.text === ' chunk')));
+
+  recorder.finish({ status: 'completed', sessionId: 's1', changedFiles: [], summary: 'Done' });
+  recorder.close();
+  await readUntil(() => frames.some((f) => f.event === 'done'));
+  const doneFrame = frames.find((f) => f.event === 'done');
+  assert.equal(doneFrame.data.status, 'completed');
+});

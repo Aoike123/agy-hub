@@ -14,9 +14,9 @@
 
 | 模式 | 降级组内成员 | 无配对独立规则 | `AGENTS.md` 派发语义 |
 | :--- | :--- | :--- | :--- |
-| `matrix`（按分工） | 按拖动 `1 → 2` 选首条可用项 | 按自身配置生效 | 命中外部职责须走 `delegate_start` |
-| `codex`（全力 Codex） | 命中组内 `codex` 专属模型；无 Codex 成员则赢家改道 Codex（自动-自动） | 无损改道 `codex`（自动选模 · 默认思考，保留 `sandbox`） | 常规开发也优先 `delegate_start(backend="codex")` |
-| `dsh`（全力 DSH） | 命中组内 `dsh` 专属模型；无 DSH 成员则赢家改道 DSH（自动-自动） | 无损改道 `dsh`（自动选模 · 默认思考，保留 `sandbox`） | 常规开发也优先 `delegate_start(backend="dsh")` |
+| `matrix`（按分工） | 按拖动 `1 → 2` 选首条可用项 | 按自身配置生效 | 命中外部职责须走 `start` |
+| `codex`（全力 Codex） | 命中组内 `codex` 专属模型；无 Codex 成员则赢家改道 Codex（自动-自动） | 无损改道 `codex`（自动选模 · 默认思考，保留 `sandbox`） | 常规开发也优先 `start(backend="codex")` |
+| `dsh`（全力 DSH） | 命中组内 `dsh` 专属模型；无 DSH 成员则赢家改道 DSH（自动-自动） | 无损改道 `dsh`（自动选模 · 默认思考，保留 `sandbox`） | 常规开发也优先 `start(backend="dsh")` |
 | `antigravity`（全力主助手） | 保留矩阵供参考 | 不强制外派 | 常规任务留主助手，仅显式指定引擎/模型时外派 |
 
 ## 3. 硬约束与校验铁律
@@ -29,7 +29,7 @@
 
 ## 4. 配置标准作业流（SOP） & 最小骨架
 
-1. 先查就绪清单：确认可用 Codex 模型、DSH 网关与各模型 `reasoning_effort`（通过 `delegate_doctor` 或 `/api/doctor`）。
+1. 先查就绪清单：确认可用 Codex 模型、DSH 网关与各模型 `reasoning_effort`（通过 `doctor` 或 `/api/doctor`）。
 2. 按职责拆单元：主助手 1 条 + 关键场景配 2~3 级异构降级组（同 `exclusive_group`、相邻 `priority`）+ 轻量场景独立规则。
 3. 保存校验并触发同步（`validateResponsibilityConfig` -> `saveResponsibilities`），确认各组权限与主助手保底通过。
 

@@ -3269,3 +3269,32 @@ test('dom.ts keyed work-sub-body reuses immutable reasoning-seg elements by data
   assert.equal(equalChecksOnImmutable, 0, 'data-seg-sig short-circuits before isEqualNode');
   assert.equal(body1.children[1].getAttribute('data-seg-sig'), 'tail:6:ccc');
 });
+
+test('StreamSmoother reveals deltas smoothly without history replay, preserves UTF-16 surrogates, and flushes on completion', async () => {
+  const { StreamSmoother, advanceRevealLength } = await import('../sidecars/agy-hub/dist/web/stream-smoother.js');
+  const smoother = new StreamSmoother();
+  const key = 'reason:r1:8';
+
+  // Initial sync snaps immediately so historical reasoning is never replayed.
+  assert.equal(smoother.sync(key, 'Hello', true, false), 5);
+  assert.equal(smoother.hasPending(), false);
+
+  // Incoming delta queues smoothing.
+  assert.equal(smoother.sync(key, 'Hello world, testing smooth streaming!', true, false), 5);
+  assert.equal(smoother.hasPending(), true);
+  const firstStep = smoother.step(16);
+  assert.equal(firstStep.length, 1);
+  assert.ok(firstStep[0].nextLen > 5 && firstStep[0].nextLen < 38);
+
+  // Surrogate pair boundary check: '🚀' is 2 UTF-16 code units at indices 2..3.
+  const surrogateText = 'ab🚀cd';
+  const nextLen = advanceRevealLength(1, surrogateText.length, 16, surrogateText);
+  assert.notEqual(nextLen, 3, 'reveal boundary must never land between high and low UTF-16 surrogates');
+
+  // Reduced motion or non-streaming clears and returns full length immediately.
+  assert.equal(smoother.sync(key, 'Hello world, testing smooth streaming!', false, false), 38);
+  assert.equal(smoother.hasPending(), false);
+  smoother.sync(key, 'Start', true, false);
+  assert.equal(smoother.sync(key, 'Start more text', true, true), 15);
+  assert.equal(smoother.hasPending(), false);
+});

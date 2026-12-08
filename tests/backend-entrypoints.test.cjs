@@ -146,10 +146,16 @@ test('MCP rejects incomplete tasks before recording them and refuses new work on
   }
   const call = (name, args) => rpc('tools/call', { name, arguments: args });
   const { tools } = await rpc('tools/list', {});
+  assert.deepEqual(tools.map(tool => tool.name), ['run', 'start', 'wait', 'doctor', 'stats']);
+  assert.equal(tools.find(tool => tool.name === 'doctor').annotations.readOnlyHint, true);
+  assert.equal(tools.find(tool => tool.name === 'stats').annotations.readOnlyHint, true);
+  assert.equal(tools.find(tool => tool.name === 'wait').annotations.readOnlyHint, true);
+  assert.equal(tools.find(tool => tool.name === 'run').annotations.readOnlyHint, false);
+  assert.equal(tools.find(tool => tool.name === 'start').annotations.readOnlyHint, false);
   const delegateFields = ['PROMPT', 'cd', 'backend', 'browser', 'gateway', 'responsibility_id', 'sandbox', 'SESSION_ID',
     'model', 'reasoning_effort', 'response_mode', 'subagent', 'timeout_seconds', 'source', 'conversation_id', 'title',
     'return_all_messages', 'image'].sort();
-  for (const name of ['delegate', 'delegate_start']) {
+  for (const name of ['run', 'start']) {
     const tool = tools.find(tool => tool.name === name);
     assert.deepEqual(Object.keys(tool.inputSchema.properties).sort(), delegateFields, name);
     assert.equal(tool.inputSchema.additionalProperties, false);
@@ -164,13 +170,15 @@ test('MCP rejects incomplete tasks before recording them and refuses new work on
   }
   for (const args of [{ cd: root, title: 'only a title' }, { PROMPT: ' \n ', cd: root },
     { PROMPT: 'read', cd: root, return_all_messages: 'false' }]) {
-    const result = await call('delegate_start', args);
+    const result = await call('start', args);
     assert.equal(result.isError, true);
     assert.equal(result.structuredContent.error_code, 'invalid_arguments');
   }
+  // Legacy aliases remain silently callable in tools/call.
+  assert.equal((await call('delegate_stats', {})).isError, false);
   fs.writeFileSync(manifest, '{"version":"1.0.1"}');
   const valid = { PROMPT: 'read sample.txt', cd: root };
-  for (const name of ['delegate', 'delegate_start']) {
+  for (const name of ['run', 'start', 'delegate', 'delegate_start']) {
     const staleRes = await call(name, valid);
     assert.equal(staleRes.structuredContent.error_code, 'stale_mcp');
     assert.match(staleRes.structuredContent.recovery_hint, /do not fall back to local edits/i);
@@ -221,7 +229,7 @@ test('MCP stays connected after an on-disk plugin upgrade instead of self-exitin
     assert.equal(JSON.parse((await initReply)[0]).result.serverInfo.version, '1.0.0');
 
     fs.writeFileSync(manifest, '{"version":"1.0.1"}');
-    const firstDoc = await call('delegate_doctor', {});
+    const firstDoc = await call('doctor', {});
     assert.equal(firstDoc.defaults.timeout_seconds, 90);
     for (const [key, expected] of Object.entries(engineDefaults)) assert.equal(firstDoc.defaults[key], expected, key);
     assert.equal(firstDoc.running_mcp_version, '1.0.0');
@@ -233,7 +241,7 @@ test('MCP stays connected after an on-disk plugin upgrade instead of self-exitin
 
     const secondDoc = await call('delegate_doctor', {});
     assert.equal(secondDoc.running_mcp_version, '1.0.0');
-    const stale = await call('delegate_start', { PROMPT: 'read sample.txt', cd: root });
+    const stale = await call('start', { PROMPT: 'read sample.txt', cd: root });
     assert.equal(stale.error_code, 'stale_mcp');
     assert.equal(child.exitCode, null);
   } finally {
