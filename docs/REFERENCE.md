@@ -7,7 +7,7 @@
   <a href="RESPONSIBILITY_GROUPS.md">职责配置组指南</a>
 </p>
 
-> **读者说明**：如果你只是日常使用 Agy Hub，直接通过侧边栏「配置」和「引擎」页面可视化操作即可；本页主要面向需要深度定制环境变量、排障或参与本地开发构建的进阶用户与开发者（对应 **`v1.8.5`**）。
+> **读者说明**：如果你只是日常使用 Agy Hub，直接通过侧边栏「配置」和「引擎」页面可视化操作即可；本页主要面向需要深度定制环境变量、排障或参与本地开发构建的进阶用户与开发者（对应 **`v1.9.0`**）。
 
 ---
 
@@ -108,6 +108,8 @@
 | `AGY_HUB_AUTO_UPDATE_ENGINES` | 是否自动检查并更新 CLI 运行时（默认 `true`）。 |
 | `AGY_HUB_CODEX_NETWORK_ACCESS` | Codex `workspace-write` 沙箱下是否透传 `sandbox_workspace_write.network_access` 允许联网（默认 `true`，仅作用于非 `yolo` 的 `workspace-write` 运行）。 |
 | `AGY_HUB_MCP_AUTO_APPROVE` | 默认模式（Request Review / Auto）下 `PreToolUse` Hook 自动放行 `agy-hub_mcp` 工具调用的策略（`safe` 默认 / `readonly` / `off`；`danger-full-access` 始终保持人工确认）。 |
+| `AGY_HUB_DSH_RETRY_BASE_MS` | DSH 瞬态重试基础退避毫秒数（默认 `1500`）。 |
+| `AGY_HUB_DSH_RETRY_MAX_DELAY_MS` | DSH 重试单次退避上限毫秒数（默认 `15000`）。 |
 
 ---
 

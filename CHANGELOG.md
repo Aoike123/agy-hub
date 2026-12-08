@@ -4,6 +4,14 @@
 
 ---
 
+## [v1.9.0] - 2026-12-08
+
+- **DSH 统一服务商池、异名模型关联与 8 次退避重试**：将服务商与号池合二为一展示（对齐 Codex 风格），支持服务商级顺序 `order`、全局并发上限 `max_concurrency`、同名模型自动合池与异名模型自由关联、`session_bindings` 会话粘性锁定、副作用前自动切池与最多 8 次封顶指数退避重试，以及文件锁内稀疏更新 `patchGatewayProfile`。
+- **多协议自定义用量查询与独立只读令牌（`quota_url` / `quota_token`）**：原生适配 OpenCode Go、DeepSeek 官方、`ithtelab/workbuddy-manager`（`/v1/usage`、`/api/accounts/credits-snapshot`、`/api/stats`，过滤禁用/删除账号）与 `new-api`（`/api/usage/token/`）；支持独立加密存储只读管理令牌 `quota_token` 及跨源白名单请求头隔离。
+- **DSH 运行中实时插话（`POST /api/runs/steer`）**：新增 `steer.ts` 与 `dsh-stream-tap` 收件箱支持运行中不中断注入指令（含 `read-only` 初始化期守卫）；前端运行中 DSH 排队项右侧提供纯图标实时插入小箭头与双击/并发防重派保护。
+- **DSH 缓存命中率统计口径与前后端展示修复**：将 DSH 未含缓存的 `inputTokens` 与历史旧记录按总输入归一化（兼容 OpenAI `prompt_tokens` 口径不重复叠加），同步修复详情栏、统计页与 `cache_hit_rate` 超 100% 及总 Token 偏小问题。
+- **流式稳定性与侧边栏交互打磨**：包含运行中详情轮询超时防误阻断与 SSE 连接池上限保护、DSH 模型模糊搜索、自定义分工方案重命名/持久化及胶囊悬浮展开、多行工具折叠锚定防跳底与底部留白、IME `Escape` 防误丢草稿，以及运行中工具旋转加载圈与子代理/通用图标区分。
+
 ## [v1.8.5] - 2026-12-08
 
 - **MCP 服务与工具命名精简及注解补全**：`mcp_config.json` 服务键名由 `agy-hub` 调整为 `mcp`（运行时缩短为 `agy-hub_mcp`），对外暴露工具精简为 `run` / `start` / `wait` / `doctor` / `stats` 并补齐 `readOnlyHint` 等标准 MCP Tool Annotations；`tools/call` 静默兼容旧版 `delegate*` 别名以平滑过渡，同步更新 `AGENTS.md` 规则、技能说明与参考文档。
