@@ -48,7 +48,7 @@ function modelId(slug: string, reserved: Set<string>): string {
 }
 
 export function listUnifiedDshModels(dataDir: string, store = loadDshPoolsStore(dataDir),
-  gateways = loadGatewaysStore(dataDir).gateways, cache = readGatewayModelsCache(dataDir)): UnifiedDshModel[] {
+  gateways = loadGatewaysStore(dataDir).gateways, cache?: ReturnType<typeof readGatewayModelsCache>): UnifiedDshModel[] {
   const byId = new Map(gateways.map(g => [g.id, g]));
   const covered = new Set(store.pools.flatMap(p => [p.id, p.model_alias]));
   const result: UnifiedDshModel[] = store.pools.map(pool => ({
@@ -399,14 +399,13 @@ export function acquireDshPoolMember(dataDir: string, poolId: string, opts: {
   return withFileLock(path, () => {
     const store = loadDshPoolsStore(dataDir);
     const profiles = loadGatewaysStore(dataDir).gateways;
-    const cache = readGatewayModelsCache(dataDir);
     const now = opts.now ?? Date.now();
     const leases = liveLeases(dataDir, now);
     const prior = leases.find(l => l.run_id === runId);
     if (prior && (prior.pool_id !== poolId || prior.pid !== pid)) throw new Error('Run already holds a DSH lease: ' + runId);
     const explicit = store.pools.find(p => p.id === poolId);
     // A provider can be removed mid-run, leaving one provider for a previously merged slug.
-    const pool = explicit ?? listUnifiedDshModels(dataDir, store, profiles, cache).find(p => p.id === poolId);
+    const pool = explicit ?? listUnifiedDshModels(dataDir, store, profiles).find(p => p.id === poolId);
     if (!pool) throw new Error('Unknown DSH pool: ' + poolId);
     const counts = occupancy(leases.filter(l => l !== prior));
     const gateways = new Map(profiles.filter(g => g.protocol !== 'native-oauth' && isHealthy(g, now)).map(g => [g.id, g]));
@@ -417,8 +416,8 @@ export function acquireDshPoolMember(dataDir: string, poolId: string, opts: {
       const g = gateways.get(m.gateway_id);
       if (pool.enabled !== true || !g || excluded.has(m.id) || !isHealthy(m, now)) return false;
       if (g.auth_type !== 'native' && !resolveGatewaySecret(dataDir, g, opts.env)) return false;
-      const declaresModels = g.models.length > 0 || g.default_model || (cache[g.id]?.models?.length ?? 0) > 0;
-      if (declaresModels && !exposedGatewayModels(g, cache).includes(m.model)) return false;
+      const declaresModels = g.models.length > 0 || Boolean(g.default_model);
+      if (declaresModels && !exposedGatewayModels(g).includes(m.model)) return false;
       return opts.supportsModel?.(g.id, m.model) ?? true;
     });
     const binding = opts.sessionId && Object.hasOwn(pool.session_bindings, opts.sessionId) ? pool.session_bindings[opts.sessionId] : undefined;

@@ -33,6 +33,13 @@ function object(value: unknown): value is JsonObject {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+function quotaErrorMessage(err: unknown): string {
+  if (!(err instanceof Error)) return String(err);
+  const cause = err.cause;
+  const detail = object(cause) ? cause.code || cause.message : cause;
+  return detail ? err.message + ' (' + String(detail) + ')' : err.message;
+}
+
 function numeric(value: unknown): number | undefined {
   if (typeof value !== 'number' && !(typeof value === 'string' && value.trim())) return;
   const n = Number(value);
@@ -78,12 +85,16 @@ function newApiTokenQuota(value: JsonObject, redact: Redact): Partial<DshMemberQ
   if (value.unlimited_quota === true) {
     return { is_available: true, summary_text: redact(used && used > 0 ? 'Unlimited · Used ' + used : 'Unlimited') };
   }
-  const total = numeric(value.total_granted);
+  const total = numeric(value.total_granted ?? value.total_credits);
   const remaining = numeric(value.total_available) ?? (total !== undefined && used !== undefined ? Math.max(0, total - used) : undefined);
+  const scoped = typeof value.scope === 'string';
+  const creditUnit = value.object === 'credits' || (value.object === 'token_usage' && scoped);
+  const currency = redact(value.currency ?? value.unit ?? (creditUnit ? 'Credits' : ''));
+  const poolBalanceOnly = scoped && (used === undefined || used === 0) && remaining !== undefined && remaining === total;
   return {
-    balances: remaining === undefined ? [] : [balance(redact(value.currency ?? value.unit), remaining, redact)],
+    balances: remaining === undefined ? [] : [balance(currency, remaining, redact)],
     is_available: remaining === undefined ? undefined : remaining > 0,
-    windows: total !== undefined && total > 0 ? [{
+    windows: total !== undefined && total > 0 && !poolBalanceOnly ? [{
       ...limitWindow('Quota', total, used, remaining), resets_at: resetTime(value.expires_at ?? value.expired_time),
     }] : undefined,
   };
@@ -165,7 +176,7 @@ function workBuddyAccounts(value: unknown, redact: Redact): Partial<DshMemberQuo
   };
 }
 
-function parseQuota(data: unknown, summary: DshMemberQuotaSummary, now: number, redact: Redact): DshMemberQuotaSummary {
+function unwrapQuota(data: unknown) {
   let value = data;
   let peak: unknown;
   while (object(value)) {
@@ -174,6 +185,10 @@ function parseQuota(data: unknown, summary: DshMemberQuotaSummary, now: number, 
     else if (object(value.usage)) value = value.usage;
     else break;
   }
+  return { value, peak };
+}
+
+function parseQuota({ value, peak }: ReturnType<typeof unwrapQuota>, summary: DshMemberQuotaSummary, now: number, redact: Redact): DshMemberQuotaSummary {
   if (Array.isArray(value)) return { ...summary, ...workBuddyAccounts(value, redact) };
   if (!object(value)) return { ...summary, summary_text: redact(value) };
   if (['rolling', 'weekly', 'monthly'].some(key => Object.hasOwn(value, key))) {
@@ -257,16 +272,31 @@ export async function fetchDshGatewayQuota(dataDir: string, gateway: GatewayProf
         ? { 'x-api-key': secret, 'anthropic-version': '2023-06-01', ...gateway.extra_headers }
         : { Authorization: 'Bearer ' + secret, ...gateway.extra_headers };
     }
-    const resp = await (opts.fetchFn ?? fetch)(url, {
+    const get = (target: string) => (opts.fetchFn ?? fetch)(target, {
       method: 'GET', headers, redirect: 'error',
       signal: AbortSignal.timeout(opts.timeoutMs ?? 8000),
     });
+    const resp = await get(url);
     if (!resp.ok) throw new Error('HTTP ' + resp.status + ': ' + await resp.text());
-    return parseQuota(await resp.json(), summary, now, redact);
+    const payload = unwrapQuota(await resp.json());
+    const usage = parseQuota(payload, summary, now, redact);
+    if (endpoint && object(payload.value) && payload.value.object === 'key.usage' && !usage.balances?.length && !usage.windows?.length) {
+      try {
+        const credits = await get(endpoint.origin + '/v1/credits');
+        if (credits.ok) {
+          const pool = parseQuota(unwrapQuota(await credits.json()), summary, now, redact);
+          if (pool.balances?.length && typeof pool.is_available === 'boolean') {
+            return { ...usage, balances: pool.balances, is_available: usage.is_available !== false && pool.is_available };
+          }
+        }
+      } catch {
+        // Pool credits are optional. The key usage summary is still valid.
+      }
+    }
+    return usage;
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
     try {
-      return { ...summary, error: redact(message).slice(0, 400) };
+      return { ...summary, error: redact(quotaErrorMessage(err)).slice(0, 400) };
     } catch {
       // Redaction also reads the secret store, which may be the source of the failure.
       return { ...summary, error: 'Unable to read gateway credentials' };

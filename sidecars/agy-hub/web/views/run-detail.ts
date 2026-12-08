@@ -1912,9 +1912,10 @@ function resolveDirectRouteSelection(state: AppState, t: Translator): {
   }
   if (backend === 'dsh') {
     const multiDshGw = state.gateways.filter((g) => g.enabled && g.protocol !== 'native-oauth').length > 1;
-    const gwName = gatewayId
-      ? (state.gateways.find((g) => g.id === gatewayId)?.name || gatewayId)
-      : '';
+    // A pool target has no gateway row of its own — show the pool name instead of `pool:<id>`.
+    const gwName = gatewayId.startsWith('pool:')
+      ? (state.dshPools.find((p) => `pool:${p.id}` === gatewayId)?.name || 'DSH Pool')
+      : (gatewayId ? (state.gateways.find((g) => g.id === gatewayId)?.name || gatewayId) : '');
     const prefix = multiDshGw && gwName ? gwName : 'DSH';
     return {
       backend: 'dsh',
@@ -1962,11 +1963,11 @@ function renderDirectModelMenuHtml(
   activeGatewayId: string,
   activeModel: string,
 ): string {
-  const { codexModels, dshModels } = collectReadyModelSlots(state);
+  const { codexModels, dshPoolModels, dshModels } = collectReadyModelSlots(state);
   const isAutoSelected = activeBackend === 'auto' && !activeModel;
 
-  const renderSlotBtn = (routeVal: string, label: string, selected: boolean) => (
-    `<button type="button" class="quick-menu-item" role="option" data-direct-route="${esc(routeVal)}" aria-selected="${selected}"><span class="ellipsis">${esc(label)}</span>${selected ? CHECK_SVG : ''}</button>`
+  const renderSlotBtn = (routeVal: string, label: string, selected: boolean, title?: string) => (
+    `<button type="button" class="quick-menu-item" role="option" data-direct-route="${esc(routeVal)}" aria-selected="${selected}"${title ? ` title="${esc(title)}"` : ''}><span class="ellipsis">${esc(label)}</span>${selected ? CHECK_SVG : ''}</button>`
   );
 
   const parts: string[] = [
@@ -1977,30 +1978,34 @@ function renderDirectModelMenuHtml(
   if (codexModels.length > 0) {
     parts.push('<div class="quick-menu-group">Codex</div>');
     for (const s of codexModels) {
-      const selected = activeBackend === 'codex' && activeModel === s.model;
-      parts.push(renderSlotBtn(`codex||${s.model}`, s.model, selected));
+      parts.push(renderSlotBtn(`codex||${s.model}`, s.model, activeBackend === 'codex' && activeModel === s.model));
     }
   }
 
-  if (dshModels.length > 0) {
-    parts.push('<div class="quick-menu-group">DSH</div>');
-    const byGw = new Map<string, TreeSlotOption[]>();
-    for (const s of dshModels) {
-      const list = byGw.get(s.gatewayName) || [];
-      list.push(s);
-      byGw.set(s.gatewayName, list);
+  const isDshSelected = (s: TreeSlotOption) => activeBackend === 'dsh'
+    && activeModel === s.model
+    && (!activeGatewayId || !s.gatewayId || activeGatewayId === s.gatewayId);
+
+  if (dshPoolModels.length > 0) {
+    parts.push(`<div class="quick-menu-group">${esc(t('dshPoolMenuGroup'))}</div>`);
+    for (const s of dshPoolModels) {
+      const count = typeof s.poolMemberCount === 'number' ? s.poolMemberCount : 0;
+      const members = (s.poolMembers || []).join(' · ');
+      const label = count > 1 ? `${s.model} ×${count}` : s.model;
+      parts.push(renderSlotBtn(`dsh|${s.gatewayId}|${s.model}`, label, isDshSelected(s), members ? `${s.model}\n${members}` : s.model));
     }
-    const multiGw = byGw.size > 1;
-    for (const [gwName, list] of byGw.entries()) {
-      if (multiGw) {
-        parts.push(`<div class="quick-menu-subgroup">${esc(gwName)}</div>`);
-      }
-      for (const s of list) {
-        const selected = activeBackend === 'dsh'
-          && activeModel === s.model
-          && (!activeGatewayId || !s.gatewayId || activeGatewayId === s.gatewayId);
-        parts.push(renderSlotBtn(`dsh|${s.gatewayId}|${s.model}`, s.model, selected));
-      }
+  }
+
+  const byProvider = new Map<string, TreeSlotOption[]>();
+  for (const s of dshModels) {
+    const list = byProvider.get(s.gatewayId || s.gatewayName) || [];
+    list.push(s);
+    byProvider.set(s.gatewayId || s.gatewayName, list);
+  }
+  for (const [gwKey, list] of byProvider.entries()) {
+    parts.push(`<div class="quick-menu-group">${esc(list[0]?.gatewayName || gwKey)}</div>`);
+    for (const s of list) {
+      parts.push(renderSlotBtn(`dsh|${s.gatewayId}|${s.model}`, s.model, isDshSelected(s)));
     }
   }
 

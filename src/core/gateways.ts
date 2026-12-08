@@ -733,9 +733,8 @@ function firstPoolGateway(pool: DshPoolEntry, store: GatewaysStore) {
     .map(m => available.get(m.gateway_id)).find(g => g !== undefined);
 }
 
-export function exposedGatewayModels(gateway: GatewayProfile, cache: ReturnType<typeof readGatewayModelsCache>): string[] {
-  const cached = cache[gateway.id]?.models;
-  const models = [...gateway.models, ...(Array.isArray(cached) ? cached : []), gateway.default_model];
+export function exposedGatewayModels(gateway: GatewayProfile, _cache?: ReturnType<typeof readGatewayModelsCache>): string[] {
+  const models = [...gateway.models, gateway.default_model];
   return [...new Set(models.map(m => String(m || '').trim()).filter(Boolean))];
 }
 
@@ -793,11 +792,10 @@ export function resolveRoute(options: {
 
   // Concurrent model-first lookup across all enabled gateways/providers
   if (!gateway && reqModel) {
-    const cache = readGatewayModelsCache(options.dataDir);
     const matching = store.gateways.filter((g) => {
       if (!g.enabled) return false;
       if (effectiveBackend && !isProtocolSupportedByBackend(g.protocol, effectiveBackend)) return false;
-      return exposedGatewayModels(g, cache).includes(reqModel);
+      return exposedGatewayModels(g).includes(reqModel);
     });
     if (matching.length > 0) {
       gateway = matching[0];
@@ -1087,10 +1085,8 @@ export function listAvailableEngineModels(
   const store = loadGatewaysStore(dataDir);
   const out: EngineModelSlot[] = [];
   const seen = new Set<string>();
-  const cache = readGatewayModelsCache(dataDir);
-
   if (config.engine_enabled?.dsh !== false) {
-    for (const pool of listUnifiedDshModels(dataDir, undefined, store.gateways, cache).filter(p => p.enabled && p.is_pool)) {
+    for (const pool of listUnifiedDshModels(dataDir, undefined, store.gateways).filter(p => p.enabled && p.is_pool)) {
       const key = 'dsh:' + pool.model_alias;
       const param = config.model_params?.[key];
       out.push({
@@ -1113,7 +1109,7 @@ export function listAvailableEngineModels(
 
     const rawModels = [
       ...(isCodexNative ? (options.codexCatalogModels || []) : []),
-      ...exposedGatewayModels(gw, cache),
+      ...exposedGatewayModels(gw),
     ];
     for (const m of rawModels) {
       const slug = String(m || '').trim();

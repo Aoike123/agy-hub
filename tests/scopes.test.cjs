@@ -63,7 +63,7 @@ test('session and longest workspace prefix resolve each field independently', as
   assert.throws(() => clearScopeBinding(dataDir, { ...session, key: '  ' }), /key/);
 });
 
-test('legacy presets resolve through the scoped model pool and dispatch the discovered substitute', async t => {
+test('legacy presets resolve through the scoped model pool and dispatch the configured substitute', async t => {
   const { buildPresetConfig, validateResponsibilityConfig } = await import('../dist/core/responsibilities.js');
   const { collectAvailableModelPool } = await import('../dist/core/model-pool.js');
   const { resolveEffectiveScope, saveScopeBinding } = await import('../dist/core/scopes.js');
@@ -75,9 +75,10 @@ test('legacy presets resolve through the scoped model pool and dispatch the disc
   t.after(() => { if (previous === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = previous; });
   mkdirSync(home);
   writeFileSync(join(home, 'models_cache.json'), JSON.stringify({ models: [{ slug: 'test-astra' }, { slug: 'test-sol' }] }));
-  const gateway = { id: 'gw', protocol: 'openai-completions', base_url: 'http://localhost', default_model: 'other', models: ['minimax-m4'] };
+  const gateway = { id: 'gw', protocol: 'openai-completions', base_url: 'http://localhost', default_model: 'other',
+    models: ['minimax-m4', 'kimi-k3.1-pro'] };
   writeFileSync(join(dataDir, 'gateways.json'), JSON.stringify({ gateways: [gateway, { ...gateway, id: 'disabled', enabled: false }] }));
-  writeFileSync(join(dataDir, 'gateway-models-cache.json'), JSON.stringify({ gw: { models: ['minimax-m4', 'kimi-k3.1-pro'] } }));
+  writeFileSync(join(dataDir, 'gateway-models-cache.json'), JSON.stringify({ gw: { models: ['cache-only-unexposed'] } }));
   const pool = collectAvailableModelPool(dataDir);
   assert.deepEqual(pool.codexModels, ['test-astra', 'test-sol']);
   assert.deepEqual(pool.dshGateways, [{ id: 'gw', default_model: 'other', models: ['minimax-m4', 'kimi-k3.1-pro', 'other'] }]);

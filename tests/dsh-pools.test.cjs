@@ -179,10 +179,10 @@ test('unified catalog resolves merged, pinned and explicit models and persists i
   const [proxy, go, ds] = gatewayList;
   write(dir, 'gateways.json', { gateways: [
     { ...proxy, order: 5, models: ['merged', 'vendor/model', 'shared', 'main'] },
-    { ...go, order: 1, default_model: 'merged' }, { ...ds, models: ['solo'] },
+    { ...go, order: 1, default_model: 'merged', models: ['merged', 'vendor/model', 'shared', 'main'] },
+    { ...ds, models: ['solo'] },
     { ...ds, id: 'disabled', enabled: false, models: ['solo', 'merged'] },
   ] });
-  write(dir, 'gateway-models-cache.json', { go: { models: ['vendor/model', 'shared', 'main'] } });
   api.setDshGlobalStrategy(dir, 'round_robin');
   const catalog = api.listUnifiedDshModels(dir);
   assert.deepEqual(catalog.map(m => m.model_alias).sort(), ['merged', 'shared', 'solo', 'vendor/model']);
@@ -212,6 +212,27 @@ test('unified catalog resolves merged, pinned and explicit models and persists i
   api.setDshPoolStrategy(dir, 'main', 'least_busy');
   assert.equal(api.listUnifiedDshModels(dir)[0].effective_strategy, 'least_busy');
   assert.equal(api.isDeepSeekPeakWindow(peak), true);
+});
+
+test('discovery cache cannot expose models or restrict an explicitly configured pool member', async t => {
+  const { dir, api, member } = await fixture(t);
+  const { exposedGatewayModels, listAvailableEngineModels } = await gateways;
+  const discovered = Array.from({ length: 25 }, (_, i) => 'discovered-' + i);
+  const cache = { proxy: { models: discovered } };
+  write(dir, 'gateway-models-cache.json', cache);
+  for (const [models, default_model, exposed] of [
+    [[' discovered-1 ', '', 'discovered-1'], 'discovered-2', ['discovered-1', 'discovered-2']],
+    [[], ' discovered-2 ', ['discovered-2']],
+    [[], '', []],
+  ]) {
+    const gateway = { ...gatewayList[0], models, default_model };
+    write(dir, 'gateways.json', { gateways: [gateway] });
+    assert.deepEqual(exposedGatewayModels(gateway, cache), exposed);
+    const catalog = ['shared', ...exposed];
+    assert.deepEqual(api.listUnifiedDshModels(dir).map(m => m.model_alias), catalog);
+    assert.deepEqual(listAvailableEngineModels(dir, {}).map(s => s.model), catalog);
+  }
+  assert.equal(member('explicit-member'), 'proxy');
 });
 
 test('provider occupancy and health apply across distinct models, explicit pools, auto pools and pins', async t => {
@@ -397,6 +418,23 @@ test('quota fetchers map windows and balances, redact errors and refresh shared 
   }
 });
 
+test('quota fetch errors preserve TLS codes and redact cause messages before truncation', async t => {
+  const { dir } = await fixture(t);
+  const { fetchDshGatewayQuota } = await quotas;
+  const secret = 'diagnostic-test-secret';
+  const masked = (await gateways).maskSecretValue(secret);
+  const code = 'ERR_SSL_TLSV1_ALERT_INTERNAL_ERROR';
+  for (const [cause, expected] of [
+    [{ code }, 'fetch failed (' + code + ')'],
+    [new Error('TLS ' + secret + ' ' + 'x'.repeat(400)), ('fetch failed (TLS ' + masked + ' ' + 'x'.repeat(400) + ')').slice(0, 400)],
+  ]) {
+    const result = await fetchDshGatewayQuota(dir, gatewayList[1], {
+      env: { POOL_KEY: secret }, fetchFn: async () => { throw new TypeError('fetch failed', { cause }); },
+    });
+    assert.equal(result.error, expected);
+  }
+});
+
 test('quota refresh uses the configured Go origin, unwraps usage and redacts all stored provider strings', async t => {
   const { dir, api } = await fixture(t);
   const { fetchDshGatewayQuota, refreshDshPoolQuotas } = await quotas;
@@ -433,21 +471,24 @@ test('quota refresh uses the configured Go origin, unwraps usage and redacts all
 async function fetchQuotaPayload(dir, endpoint, payload) {
   const { fetchDshGatewayQuota } = await quotas;
   const quota_url = 'https://meter.example' + endpoint;
+  const urls = [];
   const result = await fetchDshGatewayQuota(dir, { ...gatewayList[0], quota_url }, {
     env: { POOL_KEY: 'inference-test-key' }, fetchFn: async (url, init) => {
-      assert.equal(url, quota_url);
+      urls.push(url);
       assert.equal(init.method, 'GET');
       return Response.json(payload);
     },
   });
+  assert.deepEqual(urls, [quota_url]);
   assert.equal(result.error, undefined);
   return result;
 }
 
-test('WorkBuddy key usage reports all finite limits, exhaustion and unlimited counters', async t => {
+test('WorkBuddy key usage reports finite limits and exhaustion without fetching pool credits', async t => {
   const { dir } = await fixture(t);
   const fetchUsage = payload => fetchQuotaPayload(dir, '/v1/usage', payload);
   const meters = {
+    object: 'key.usage',
     credits: { used: 15, limit: 20, remaining: 5 }, tokens: { limit: 100, remaining: 25 },
     daily_tokens: { limit: 100, used: 150, remaining: 0 },
   };
@@ -456,16 +497,71 @@ test('WorkBuddy key usage reports all finite limits, exhaustion and unlimited co
   assert.deepEqual(limited.windows.map(w => [w.label, w.used_percent, w.remaining_percent]),
     [['Credits', 75, 25], ['Tokens', 75, 25], ['Daily', 150, 0]]);
   assert.deepEqual(limited.balances, [{ currency: 'Credits', total_balance: '5', granted_balance: '', topped_up_balance: '' }]);
-  const unlimited = { object: 'key.usage', credits: { used: 12, limit: null, remaining: null },
-    tokens: { used: 1500, limit: 0 }, daily_tokens: { used: 1000 } };
-  const result = await fetchUsage(unlimited);
+});
+
+test('WorkBuddy unlimited key usage keeps counters and supplements them with same-origin pool credits', async t => {
+  const { dir } = await fixture(t);
+  const { fetchDshGatewayQuota } = await quotas;
+  const origin = 'http://127.0.0.1:7864';
+  const gateway = { ...gatewayList[0], quota_url: origin + '/v1/usage' };
+  const getUsage = async (creditResponse, key = {}) => {
+    const calls = [];
+    const result = await fetchDshGatewayQuota(dir, gateway, {
+      env: { POOL_KEY: 'fixture-key' }, fetchFn: async (url, init) => {
+        calls.push({ url, init });
+        if (calls.length > 1) return creditResponse();
+        return Response.json({ data: { usage: { object: 'key.usage', key,
+          credits: { used: 12, limit: null, remaining: null }, tokens: { used: 1500, limit: 0 }, daily_tokens: { used: 1000 },
+        } } });
+      },
+    });
+    assert.deepEqual(calls.map(c => c.url), [gateway.quota_url, origin + '/v1/credits']);
+    assert.equal(calls[0].init.headers.Authorization, 'Bearer fixture-key');
+    assert.equal(calls[1].init.headers, calls[0].init.headers);
+    for (const { init } of calls) {
+      assert.equal(init.method, 'GET');
+      assert.equal(init.redirect, 'error');
+      assert.ok(init.signal instanceof AbortSignal);
+    }
+    assert.equal(result.error, undefined);
+    assert.equal(result.windows, undefined);
+    assert.equal(result.summary_text, 'Credits 12 · Tokens 1.5K tok · Daily 1K tok');
+    return result;
+  };
+  const credits = remaining => Response.json({ code: true, data: { object: 'credits', scope: 'cn',
+    total_credits: 5043, total_available: remaining, total_used: 5043 - remaining } });
+  const result = await getUsage(() => credits(5043));
   assert.equal(result.is_available, true);
-  assert.equal(result.windows, undefined);
-  assert.match(result.summary_text, /Credits 12/);
-  assert.match(result.summary_text, /Tokens 1.5K tok/);
-  assert.match(result.summary_text, /Daily 1K tok/);
+  assert.deepEqual(result.balances, [{ currency: 'Credits', total_balance: '5043', granted_balance: '', topped_up_balance: '' }]);
+  assert.equal((await getUsage(() => credits(0))).is_available, false);
   for (const key of [{ enabled: false }, { expired: true }]) {
-    assert.equal((await fetchUsage({ ...unlimited, key })).is_available, false);
+    assert.equal((await getUsage(() => credits(5043), key)).is_available, false);
+  }
+  for (const response of [() => new Response(null, { status: 404 }), () => new Response('invalid JSON'),
+    () => Response.json({}), () => { throw new Error('connection closed'); }]) {
+    const fallback = await getUsage(response);
+    assert.equal(fallback.is_available, true);
+    assert.equal(fallback.balances, undefined);
+  }
+});
+
+test('WorkBuddy scoped pool balances show Credits and only show progress for consumed quotas', async t => {
+  const { dir } = await fixture(t);
+  for (const [endpoint, fields] of [
+    ['/v1/credits', { object: 'credits', total_credits: 5043 }],
+    ['/api/usage/token/', { object: 'token_usage', unlimited_quota: false, total_granted: 5043 }],
+  ]) {
+    const fetchUsage = (used, remaining) => fetchQuotaPayload(dir, endpoint, { code: true,
+      data: { ...fields, scope: 'cn', total_used: used, total_available: remaining } });
+    for (const used of [0, undefined]) {
+      const full = await fetchUsage(used, 5043);
+      assert.deepEqual(full.balances, [{ currency: 'Credits', total_balance: '5043', granted_balance: '', topped_up_balance: '' }]);
+      assert.equal(full.is_available, true);
+      assert.equal(full.windows, undefined);
+    }
+    const limited = await fetchUsage(1000, 4043);
+    assert.equal(limited.windows[0].used_percent, 100 * 1000 / 5043);
+    assert.equal(limited.windows[0].remaining_percent, 100 * 4043 / 5043);
   }
 });
 
@@ -870,14 +966,14 @@ test('runner switches on auth, quota and upstream errors, clears the resumed ses
 test('selection skips gateways with missing credentials or unexposed models before launching the healthy backup', async t => {
   const { dir, api, options, request, attempts, occupancy } = await runnerFixture(t, {});
   const [proxy, go, ds] = gatewayList;
+  const pool = api.loadDshPoolsStore(dir).pools[0];
   write(dir, 'gateways.json', { gateways: [
-    { ...proxy, secret_ref: 'MISSING_KEY' }, { ...go, models: ['different-model'] }, ds,
+    { ...proxy, secret_ref: 'MISSING_KEY' }, { ...go, models: ['different-model'] }, { ...ds, models: [pool.members[2].model] },
   ] });
   delete options.env.MISSING_KEY;
-  const pool = api.loadDshPoolsStore(dir).pools[0];
-  const cached = { id: 'cached', gateway_id: ds.id, model: 'missing-from-cache' };
-  api.saveDshPool(dir, { id: 'main', members: [pool.members[0], pool.members[1], { ...cached, order: 2 }, { ...pool.members[2], order: 3 }] });
-  write(dir, 'gateway-models-cache.json', { ds: { models: [pool.members[2].model] } });
+  const unexposed = { id: 'unexposed', gateway_id: ds.id, model: 'discovered-only', order: 2 };
+  api.saveDshPool(dir, { id: 'main', members: [pool.members[0], pool.members[1], unexposed, { ...pool.members[2], order: 3 }] });
+  write(dir, 'gateway-models-cache.json', { ds: { models: [unexposed.model] } });
   const { executeRun } = await import('../dist/core/runner.js');
   const result = await executeRun(request, options);
   assert.equal(result.status, 'completed', result.error);

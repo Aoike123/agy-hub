@@ -9,6 +9,7 @@ import {
   type ExecutionBaselineConfig,
   type ExecutionBaselinePreset,
   type Lang,
+  type MaskedGatewayProfile,
   type ResponsibilityConfig,
   type ResponsibilityRule,
   type RoleEditDraft,
@@ -739,6 +740,8 @@ export interface TreeSlotOption {
   isPool?: boolean;
   poolMemberCount?: number;
   poolStrategy?: DshPoolStrategy | 'inherit';
+  /** Member provider names backing a pool option (tooltip / subtitle clarity). */
+  poolMembers?: string[];
 }
 
 export function isDshPoolSlot(slot: { gateway_id?: string; is_pool?: boolean } | null | undefined): boolean {
@@ -749,13 +752,27 @@ export function isDshPoolRule(rule: Pick<ResponsibilityRule, 'gateway_id'>): boo
   return String(rule.gateway_id || '').startsWith('pool:');
 }
 
+/** Enabled, non Codex-native DSH providers in backend `order` (stable name fallback). */
+export function orderedDshProviders(state: Pick<AppState, 'gateways'>): MaskedGatewayProfile[] {
+  return (state.gateways || [])
+    .filter((g) => g.enabled && g.protocol !== 'native-oauth')
+    .sort((a, b) => (a.order ?? 999) - (b.order ?? 999) || (a.name || '').localeCompare(b.name || ''));
+}
+
+/** Models a provider actually exposes, falling back to its single default model. */
+function exposedProviderModels(gw: Pick<MaskedGatewayProfile, 'models' | 'default_model'>): string[] {
+  const list = gw.models?.length ? gw.models : (gw.default_model ? [gw.default_model] : []);
+  return [...new Set(list.map((m) => String(m || '').trim()).filter(Boolean))];
+}
+
 /**
- * Collect ready Codex, DSH unified (auto-merged / explicit mapping) and pinned
- * single-provider DSH slots sorted by capability rank.
+ * Collect ready Codex, DSH pool and DSH single-provider slots.
  *
- * `dshPoolModels` holds the unified logical models (pick these first); `dshModels`
- * holds explicit single-gateway pins. The unified models are also mirrored into
- * `dshModels` so existing DSH menus (e.g. run-detail's direct composer) keep working.
+ * `dshPoolModels` holds ONLY real pools (`is_pool`): auto-merged multi-provider
+ * aliases and explicit mappings, targeting `subagent|dsh|pool:<id>|<alias>`.
+ * `dshModels` holds each enabled provider's exposed models, targeting
+ * `subagent|dsh|<gw.id>|<model>` — never the pool targets, so the two never
+ * duplicate each other in a menu.
  */
 export function collectReadyModelSlots(state: AppState): {
   codexModels: TreeSlotOption[];
@@ -777,23 +794,32 @@ export function collectReadyModelSlots(state: AppState): {
   };
   const pushDsh = (gwId: string, gwName: string, model: string) => {
     const m = model.trim();
-    if (!m) return;
     const g = gwId.trim();
+    if (!m || !g || g.startsWith('pool:')) return;
     const target = `subagent|dsh|${g}|${m}`;
     if (seen.has(target)) return;
     seen.add(target);
-    const resolvedGwName = gwName || (g ? (state.gateways.find((x) => x.id === g)?.name || g) : '');
-    const label = resolvedGwName ? `${resolvedGwName} · ${m}` : m;
-    dshModels.push({ target, label, model: m, gatewayId: g, gatewayName: resolvedGwName || 'DSH', group: 'dsh' });
+    const resolvedGwName = gwName || state.gateways.find((x) => x.id === g)?.name || g;
+    dshModels.push({ target, label: `${resolvedGwName} · ${m}`, model: m, gatewayId: g, gatewayName: resolvedGwName, group: 'dsh' });
   };
-  const pushPool = (gwId: string, name: string, alias: string, memberCount?: number, strategy?: DshPoolStrategy) => {
+  const pushPool = (
+    gwId: string,
+    name: string,
+    alias: string,
+    memberCount?: number,
+    strategy?: DshPoolStrategy,
+    memberNames?: string[],
+  ) => {
     const m = alias.trim();
+    let g = gwId.trim();
     if (!m) return;
-    const g = gwId.trim();
+    // Pool targets always use the virtual `pool:<id>` gateway so they stay distinct
+    // from single-provider pins even when the backend reports the first member's id.
+    if (!g.startsWith('pool:')) g = `pool:${g}`;
     const target = `subagent|dsh|${g}|${m}`;
     if (seen.has(target)) return;
     seen.add(target);
-    const option: TreeSlotOption = {
+    dshPoolModels.push({
       target,
       label: m,
       model: m,
@@ -803,110 +829,61 @@ export function collectReadyModelSlots(state: AppState): {
       isPool: true,
       ...(typeof memberCount === 'number' ? { poolMemberCount: memberCount } : {}),
       ...(strategy ? { poolStrategy: strategy } : {}),
-    };
-    dshPoolModels.push({ ...option });
-    // Kept in dshModels as well so existing DSH menus still expose pool aliases.
-    dshModels.push({ ...option });
+      ...(memberNames && memberNames.length > 0 ? { poolMembers: memberNames } : {}),
+    });
   };
 
-  // v2: the backend's unified model list is the source of truth for the picker.
-  const unified = state.dshUnifiedModels || [];
-  for (const m of unified) {
-    if (m.enabled === false) continue;
-    const gwId = m.gateway_id || `pool:${m.id}`;
+  // v2: the backend's unified model list is the source of truth for pools.
+  for (const m of state.dshUnifiedModels || []) {
+    if (m.enabled === false || m.is_pool !== true) continue;
     const strategy = m.effective_strategy || (m.strategy === 'inherit' ? undefined : m.strategy);
-    pushPool(gwId, m.name, m.model_alias, m.members?.length ?? 0, strategy);
+    const memberNames = (m.members || []).map((mem) => mem.gateway_name || mem.gateway_id).filter(Boolean);
+    pushPool(m.gateway_id || `pool:${m.id}`, m.name, m.model_alias, m.members?.length ?? 0, strategy, memberNames);
   }
-
   for (const slot of state.enginesOverview?.engine_models || []) {
-    if (slot.backend === 'codex') pushCodex(slot.model);
-    else if (slot.backend === 'dsh') {
-      if (isDshPoolSlot(slot)) {
-        pushPool(slot.gateway_id, slot.gateway_name, slot.model, slot.pool_member_count, slot.pool_strategy);
-      } else {
-        pushDsh(slot.gateway_id, slot.gateway_name, slot.model);
-      }
+    if (slot.backend === 'codex') {
+      pushCodex(slot.model);
+    } else if (slot.backend === 'dsh' && isDshPoolSlot(slot) && slot.pool_id) {
+      pushPool(`pool:${slot.pool_id}`, slot.gateway_name, slot.model, slot.pool_member_count, slot.pool_strategy);
     }
   }
   for (const pool of state.dshPools || []) {
     if (!pool.enabled) continue;
-    pushPool(`pool:${pool.id}`, pool.name, pool.model_alias, pool.members?.length ?? 0, pool.strategy === 'inherit' ? undefined : pool.strategy);
+    const memberNames = (pool.members || [])
+      .map((mem) => state.gateways.find((g) => g.id === mem.gateway_id)?.name || mem.gateway_id)
+      .filter(Boolean);
+    pushPool(`pool:${pool.id}`, pool.name, pool.model_alias, pool.members?.length ?? 0, pool.strategy === 'inherit' ? undefined : pool.strategy, memberNames);
   }
-  const dshNames = new Set((state.gateways || []).filter((g) => g.protocol !== 'native-oauth').flatMap((g) => [g.default_model, ...(g.models || [])]).filter(Boolean));
+
+  // Single-provider pins: only what an enabled provider actually exposes, kept in
+  // provider `order` so menus list providers the way the Engines pane does.
+  const providers = orderedDshProviders(state);
+  for (const gw of providers) {
+    const models = exposedProviderModels(gw).sort(compareModelSlugs);
+    for (const model of models) pushDsh(gw.id, gw.name, model);
+  }
+
+  const dshNames = new Set(providers.flatMap((g) => [g.default_model, ...(g.models || [])]).filter(Boolean));
   const poolAliases = new Set(dshPoolModels.map((s) => s.model));
   for (const entry of state.doctor?.models_catalog || []) {
     if (entry.slug && !dshNames.has(entry.slug) && !poolAliases.has(entry.slug)) pushCodex(entry.slug);
   }
-  for (const gw of state.gateways || []) {
-    if (!gw.enabled || gw.protocol === 'native-oauth') continue;
-    const ms = gw.models?.length ? gw.models : (gw.default_model ? [gw.default_model] : []);
-    for (const m of ms) pushDsh(gw.id, gw.name, m);
-  }
 
   codexModels.sort((a, b) => compareModelSlugs(a.model, b.model));
   dshPoolModels.sort((a, b) => compareModelSlugs(a.model, b.model));
-  dshModels.sort((a, b) => a.gatewayName.localeCompare(b.gatewayName) || compareModelSlugs(a.model, b.model));
+  // `dshModels` keeps provider order (then model order within a provider).
   return { codexModels, dshPoolModels, dshModels };
 }
 
-function collectNestedTreeSlots(state: AppState, rules: ResponsibilityRule[]): {
+function collectNestedTreeSlots(state: AppState, _rules: ResponsibilityRule[]): {
   codexModels: TreeSlotOption[];
   dshPoolModels: TreeSlotOption[];
   dshModels: TreeSlotOption[];
 } {
-  const { codexModels, dshPoolModels, dshModels } = collectReadyModelSlots(state);
-  const seen = new Set<string>([
-    ...codexModels.map((s) => s.target),
-    ...dshPoolModels.map((s) => s.target),
-    ...dshModels.map((s) => s.target),
-  ]);
-
-  for (const r of rules) {
-    if (r.owner === 'subagent' && r.backend === 'codex' && r.model) {
-      const m = r.model.trim();
-      const target = `subagent|codex||${m}`;
-      if (m && !seen.has(target)) {
-        seen.add(target);
-        codexModels.push({ target, label: m, model: m, gatewayId: '', gatewayName: '', group: 'codex' });
-      }
-    }
-    if (r.owner === 'subagent' && r.backend === 'dsh' && r.model) {
-      const m = r.model.trim();
-      const g = (r.gateway_id || '').trim();
-      if (g.startsWith('pool:')) {
-        const target = `subagent|dsh|${g}|${m}`;
-        if (m && !seen.has(target)) {
-          seen.add(target);
-          const pool = (state.dshPools || []).find((p) => `pool:${p.id}` === g);
-          const option: TreeSlotOption = {
-            target,
-            label: m,
-            model: m,
-            gatewayId: g,
-            gatewayName: pool?.name || g,
-            group: 'dsh',
-            isPool: true,
-            ...(pool ? { poolMemberCount: pool.members?.length ?? 0, poolStrategy: pool.strategy } : {}),
-          };
-          dshPoolModels.push({ ...option });
-          dshModels.push({ ...option });
-        }
-        continue;
-      }
-      if (!g && dshModels.some((s) => s.model === m)) continue;
-      const target = `subagent|dsh|${g}|${m}`;
-      if (m && !seen.has(target)) {
-        seen.add(target);
-        const resolvedGwName = g ? (state.gateways.find((x) => x.id === g)?.name || g) : '';
-        const label = resolvedGwName ? `${resolvedGwName} · ${m}` : m;
-        dshModels.push({ target, label, model: m, gatewayId: g, gatewayName: resolvedGwName || 'DSH', group: 'dsh' });
-      }
-    }
-  }
-  codexModels.sort((a, b) => compareModelSlugs(a.model, b.model));
-  dshPoolModels.sort((a, b) => compareModelSlugs(a.model, b.model));
-  dshModels.sort((a, b) => a.gatewayName.localeCompare(b.gatewayName) || compareModelSlugs(a.model, b.model));
-  return { codexModels, dshPoolModels, dshModels };
+  // The picker only offers currently exposed models and active pools. Saved
+  // rules may still point at retired models or deleted pools; their pills render
+  // those values independently through formatEditorModelLabel.
+  return collectReadyModelSlots(state);
 }
 
 const EFFORT_ORDER = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
@@ -1255,6 +1232,9 @@ function renderPopoverGroupWithOverflow(
   ].join('\n');
 }
 
+/** Overflow collapse limit for the Codex model list inside the route popover. */
+const CODEX_MENU_VISIBLE = 6;
+
 function renderModelPopover(
   rule: ResponsibilityRule,
   slots: { codexModels: TreeSlotOption[]; dshPoolModels: TreeSlotOption[]; dshModels: TreeSlotOption[] },
@@ -1265,66 +1245,74 @@ function renderModelPopover(
     return '';
   }
   const cur = encodeRouteTarget(rule);
-  const item = (target: string, label: string, indent = false, selectedOverride = false) => (
-    `<button type="button" class="hub-menu-item${indent ? ' is-indent' : ''}${selectedOverride || cur === target ? ' is-selected' : ''}" data-action="${esc(pickAction)}" data-rule-id="${esc(rule.id)}" data-target="${esc(target)}">${esc(label)}</button>`
+  const item = (target: string, label: string, selectedOverride = false) => (
+    `<button type="button" class="hub-menu-item${selectedOverride || cur === target ? ' is-selected' : ''}" data-action="${esc(pickAction)}" data-rule-id="${esc(rule.id)}" data-target="${esc(target)}"><span class="ellipsis">${esc(label)}</span></button>`
   );
 
   const codexDefaultLabel = `${t('laneCodexTitle')} · ${t('laneDefaultModel')}`;
   const dshDefaultLabel = `${t('laneDshTitle')} · ${t('laneDefaultModel')}`;
   const autoLabel = `${t('laneAutoTitle')} (${t('laneAutoModelShort')})`;
 
+  // 2. DSH model pools — one row per pool, alias left, `×N` badge right.
   const poolItems = slots.dshPoolModels || [];
   const poolGroupHtml = poolItems.length > 0
     ? [
-      `<div class="hub-menu-subgroup" data-testid="dsh-pool-menu-group">${esc(t('dshUnifiedGroup'))}</div>`,
+      `<div class="hub-menu-group" data-testid="dsh-pool-menu-group">${esc(t('dshPoolMenuGroup'))}</div>`,
       ...poolItems.map((s) => {
-        const badge = typeof s.poolMemberCount === 'number' && s.poolMemberCount > 1
-          ? `<span class="hub-menu-pool-badge num">×${s.poolMemberCount}</span>`
-          : '';
-        return `<button type="button" class="hub-menu-item is-indent is-pool${cur === s.target ? ' is-selected' : ''}" data-action="${esc(pickAction)}" data-rule-id="${esc(rule.id)}" data-target="${esc(s.target)}" data-testid="dsh-pool-menu-item-${esc(s.model)}"><span class="ellipsis">${esc(s.model)}</span>${badge}</button>`;
+        const count = typeof s.poolMemberCount === 'number' ? s.poolMemberCount : 0;
+        const badge = count > 1 ? `<span class="hub-menu-pool-badge num">×${count}</span>` : '';
+        const members = (s.poolMembers || []).join(' · ');
+        const tip = members ? `${s.model}\n${members}` : s.model;
+        return `<button type="button" class="hub-menu-item is-pool${cur === s.target ? ' is-selected' : ''}" data-action="${esc(pickAction)}" data-rule-id="${esc(rule.id)}" data-target="${esc(s.target)}" data-testid="dsh-pool-menu-item-${esc(s.model)}" title="${esc(tip)}"><span class="ellipsis">${esc(s.model)}</span>${badge}</button>`;
       }),
     ].join('\n')
     : '';
 
-  const dshByGw = new Map<string, TreeSlotOption[]>();
+  // 3. One provider group per enabled DSH provider (always headed, even when single).
+  const byProvider = new Map<string, TreeSlotOption[]>();
   for (const s of slots.dshModels) {
     if (s.isPool) continue;
-    const arr = dshByGw.get(s.gatewayName) || [];
+    const key = s.gatewayId || s.gatewayName;
+    const arr = byProvider.get(key) || [];
     arr.push(s);
-    dshByGw.set(s.gatewayName, arr);
+    byProvider.set(key, arr);
   }
+  // A saved rule that pins a model without a gateway highlights its unique provider slot.
   const singleModelSlotTarget = rule.backend === 'dsh' && !rule.gateway_id && rule.model
     ? (() => {
         const matched = slots.dshModels.filter((x) => !x.isPool && x.model === rule.model);
         return matched.length === 1 ? matched[0].target : '';
       })()
     : '';
-  const multiGw = dshByGw.size > 1;
-  const dshGroupsHtml = [...dshByGw.entries()].map(([gwName, list]) => {
-    const renderedList = renderPopoverGroupWithOverflow(
-      list,
-      (s) => item(s.target, multiGw ? s.model : s.label, multiGw, Boolean(singleModelSlotTarget && s.target === singleModelSlotTarget)),
-      t('laneMoreModels'),
-    );
-    return multiGw
-      ? `<div class="hub-menu-subgroup">${esc(gwName)}</div>\n${renderedList}`
-      : renderedList;
+  const providerGroupsHtml = [...byProvider.entries()].map(([gwKey, list]) => {
+    const gwName = list[0]?.gatewayName || gwKey;
+    return [
+      `<div class="hub-menu-group" data-testid="dsh-provider-menu-group-${esc(gwKey)}">${esc(gwName)}</div>`,
+      ...list.map((s) => item(s.target, s.model, Boolean(singleModelSlotTarget && s.target === singleModelSlotTarget))),
+    ].join('\n');
   }).join('\n');
-  const pinGroupHtml = dshGroupsHtml
-    ? `<div class="hub-menu-subgroup" data-testid="dsh-pin-menu-group">${esc(t('dshPinProviderGroup'))}</div>\n${dshGroupsHtml}`
-    : '';
+
+  // 4. Generic routing fallbacks.
+  const routingGroupHtml = [
+    `<div class="hub-menu-group">${esc(t('dshRoutingMenuGroup'))}</div>`,
+    item('subagent|dsh||', dshDefaultLabel),
+    item('subagent|auto||', autoLabel),
+  ].join('\n');
 
   return [
-    `<div class="hub-popover-menu" data-testid="move-menu-${esc(rule.id)}">`,
-    `<div class="hub-menu-subgroup">${esc(t('laneCodexTitle'))}</div>`,
-    item('subagent|codex||', codexDefaultLabel, true),
-    renderPopoverGroupWithOverflow(slots.codexModels, (s) => item(s.target, s.label, true), t('laneMoreModels')),
+    `<div class="hub-popover-menu is-model-menu" data-testid="move-menu-${esc(rule.id)}">`,
+    // 1. Codex
+    `<div class="hub-menu-group">${esc(t('laneCodexTitle'))}</div>`,
+    item('subagent|codex||', codexDefaultLabel),
+    renderPopoverGroupWithOverflow(
+      slots.codexModels,
+      (s) => item(s.target, s.label),
+      t('laneMoreModels'),
+      CODEX_MENU_VISIBLE,
+    ),
     poolGroupHtml,
-    pinGroupHtml,
-    `<div class="hub-menu-subgroup">${esc(t('laneDshTitle'))}</div>`,
-    item('subagent|dsh||', dshDefaultLabel, true),
-    `<div class="hub-menu-subgroup">${esc(t('laneAutoTitle'))}</div>`,
-    item('subagent|auto||', autoLabel, true),
+    providerGroupsHtml,
+    routingGroupHtml,
     '</div>',
   ].filter(Boolean).join('\n');
 }
@@ -1744,6 +1732,9 @@ function renderSingleRoleUnit(
   ].filter(Boolean).join('\n');
 }
 
+/** Max characters accepted by the custom execution-baseline textarea. */
+export const BASELINE_MAX_CHARS = 2000;
+
 export const DEFAULT_WEB_BASELINE_PRESETS: Record<'lean' | 'risk_tested', Record<Lang, string>> = {
   lean: {
     zh: '按任务性质路由并保持最小改动，不擅自重构或增加抽象层；按风险做针对性验证，不弱化已有断言，无关历史失败只报告不越界修改；子代理仅运行分配范围内的局部检查，合流、全量验证与实机验收由主控完成；两轮受阻或返工后暂停并汇报根因与选项。',
@@ -1843,8 +1834,9 @@ function renderExecutionBaselineBox(
         ? state.respBaselineDraft
         : (baseline.custom_text || resolveBaselinePresetText('lean', state));
       detailHtml = [
-        `  <textarea id="resp-baseline-textarea" class="lane-editor-textarea resp-baseline-textarea" rows="4" maxlength="2000" placeholder="${esc(t('respBaselineCustomPh'))}" data-testid="resp-baseline-textarea"${disabledAttr}>${esc(draftVal)}</textarea>`,
+        `  <textarea id="resp-baseline-textarea" class="lane-editor-textarea resp-baseline-textarea" rows="4" maxlength="${BASELINE_MAX_CHARS}" placeholder="${esc(t('respBaselineCustomPh'))}" data-testid="resp-baseline-textarea"${disabledAttr}>${esc(draftVal)}</textarea>`,
         '  <div class="resp-baseline-acts">',
+        `    <span id="resp-baseline-count" class="resp-baseline-count num" data-testid="resp-baseline-count">${draftVal.length} / ${BASELINE_MAX_CHARS}</span>`,
         `    <button type="button" class="quiet-btn" data-action="resp-baseline-reset" data-testid="resp-baseline-reset"${disabledAttr}>${esc(t('respBaselineReset'))}</button>`,
         `    <button type="button" class="btn-xs btn-primary" data-action="resp-baseline-save" data-testid="resp-baseline-save"${disabledAttr}>${esc(t('respBaselineSave'))}</button>`,
         '  </div>',
@@ -1971,7 +1963,13 @@ export function renderRolesPane(state: AppState, t: Translator): string {
     '  </div>',
     '  <div class="scheme-desc-row">',
     activeCustom
-      ? `<p class="scheme-desc">${esc(t('schemeCustomDesc', rules.length))}</p><button type="button" class="quiet-btn scheme-rename-btn" data-action="resp-rename-template" data-template-id="${esc(activeCustom.id)}" data-testid="resp-rename-template-btn"${state.respSaving ? ' disabled' : ''}>${esc(t('schemeRenameBtn'))}</button>`
+      ? [
+          `<p class="scheme-desc">${esc(t('schemeCustomDesc', rules.length))}</p>`,
+          `<span class="scheme-desc-acts">`,
+          `  <button type="button" class="quiet-btn scheme-rename-btn" data-action="resp-rename-template" data-template-id="${esc(activeCustom.id)}" data-testid="resp-rename-template-btn"${state.respSaving ? ' disabled' : ''}>${esc(t('schemeRenameBtn'))}</button>`,
+          `  <button type="button" class="quiet-btn danger-text scheme-delete-btn" data-action="resp-delete-template" data-template-id="${esc(activeCustom.id)}" data-testid="resp-delete-template-btn"${state.respSaving ? ' disabled' : ''}>${esc(t('schemeDeleteBtn'))}</button>`,
+          `</span>`,
+        ].join('')
       : activeBuiltin
         ? `<p class="scheme-desc">${esc(t(activeBuiltin.descKey))}</p>`
         : `<p class="scheme-desc">${esc(t('schemeUnsavedDesc'))}</p><button type="button" class="quiet-btn scheme-save-current-btn" data-action="resp-new-template" data-testid="resp-save-current-scheme-btn"${state.respSaving ? ' disabled' : ''}>${esc(t('schemeSaveCurrentBtn'))}</button>`,
@@ -1999,7 +1997,9 @@ export function renderRolesPane(state: AppState, t: Translator): string {
       ? `<span class="resp-status-badge is-pending" data-testid="resp-pending-badge">${esc(t('respPendingGlobalBadge'))}</span>`
       : '';
   const showRevertBtn = wb.isRulesDirty || wb.isPriorityDirty;
-  const showSaveSchemeBtn = (wb.isRulesDirty || wb.isPriorityDirty) && wb.isViewingCustom;
+  // Editing the active global custom scheme uses Apply/Save-to-Global only, so the
+  // extra per-scheme save button would create a confusing split state.
+  const showSaveSchemeBtn = (wb.isRulesDirty || wb.isPriorityDirty) && wb.isViewingCustom && !wb.isViewingGlobalCustom;
   const showSaveAsBtn = wb.isRulesDirty && !wb.isViewingCustom;
 
   const applyBarStateCls = wb.isRulesDirty

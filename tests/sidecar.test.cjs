@@ -2587,3 +2587,383 @@ test('sidecar /api/config and /api/doctor roundtrip mcp_auto_approve and /api/ru
   const doneFrame = frames.find((f) => f.event === 'done');
   assert.equal(doneFrame.data.status, 'completed');
 });
+
+// --- Track B UI/UX fixes (engines / responsibilities / stats) ---
+
+const TRACK_B_GATEWAYS = [
+  {
+    id: 'gw-go', name: 'OpenCode Go', protocol: 'openai-completions', base_url: 'https://go.example/v1',
+    auth_type: 'bearer', secret_ref: '', default_model: 'deepseek-v4.1-flash', models: ['deepseek-v4.1-flash'],
+    extra_headers: {}, preferred_backend: 'dsh', enabled: true, has_secret: true, secret_masked: 'sk-***', order: 0,
+    last_quota: { provider_kind: 'custom', fetched_at: '2026-01-01T00:00:00Z', is_available: false },
+  },
+  {
+    id: 'gw-wb', name: 'Workbuddy', protocol: 'openai-completions', base_url: 'https://wb.example/v1',
+    auth_type: 'bearer', secret_ref: '', default_model: 'glm-5.3-flash', models: ['glm-5.3-flash', 'step-5'],
+    extra_headers: {}, preferred_backend: 'dsh', enabled: true, has_secret: true, secret_masked: 'wb_***', order: 1,
+    last_quota: {
+      provider_kind: 'generic', fetched_at: '2026-01-01T00:00:00Z',
+      rolling: { status: 'ok', used_percent: 9, remaining_percent: 91, resets_at: Date.now() + 3_600_000 },
+    },
+  },
+];
+
+const TRACK_B_UNIFIED = [
+  {
+    id: 'pool-explicit', name: 'Flash Pool', model_alias: 'shared-flash', strategy: 'sequential',
+    effective_strategy: 'sequential', enabled: true, gateway_id: 'pool:pool-explicit', is_pool: true, is_explicit: true,
+    rr_cursor: 0, created_at: '', updated_at: '',
+    members: [
+      { id: 'gw-go', gateway_id: 'gw-go', gateway_name: 'OpenCode Go', model: 'shared-flash', enabled: true, order: 0, max_concurrency: 0, cooldown_until: null, cooldown_reason: '' },
+      { id: 'gw-wb', gateway_id: 'gw-wb', gateway_name: 'Workbuddy', model: 'shared-flash', enabled: true, order: 1, max_concurrency: 0, cooldown_until: null, cooldown_reason: '' },
+    ],
+  },
+  {
+    // Single-provider unified entry: must NOT land in dshPoolModels.
+    id: 'model-solo', name: 'step-5', model_alias: 'step-5', strategy: 'inherit',
+    effective_strategy: 'sequential', enabled: true, gateway_id: 'gw-wb', is_pool: false, is_explicit: false,
+    rr_cursor: 0, created_at: '', updated_at: '',
+    members: [
+      { id: 'gw-wb', gateway_id: 'gw-wb', gateway_name: 'Workbuddy', model: 'step-5', enabled: true, order: 1, max_concurrency: 0, cooldown_until: null, cooldown_reason: '' },
+    ],
+  },
+];
+
+test('engines pane aligns model tags and flags unavailable custom quota as exhausted', async () => {
+  const { renderEnginesPane } = await import('../sidecars/agy-hub/dist/web/views/engines.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+  const html = renderEnginesPane({
+    gateways: TRACK_B_GATEWAYS,
+    dshUnifiedModels: TRACK_B_UNIFIED,
+    enginesOverview: {
+      ok: true, checked_at: '', registry: '', gateways: TRACK_B_GATEWAYS,
+      engine_models: [{ key: 'codex:gpt-6.2', backend: 'codex', gateway_id: '', gateway_name: '', protocol: 'native-oauth', model: 'gpt-6.2', reasoning_effort: '', override_caller: false, enabled: true }],
+      backends: { codex: { id: 'codex', found: true, installed_version: '1.0.0' }, dsh: { id: 'dsh', found: true, installed_version: '0.2.2' } },
+      running_counts: { total: 0, by_engine: { codex: 0, dsh: 0 }, by_gateway: {}, by_model: {} },
+      host_codex_login_available: false, auto_update_engines: true, engine_enabled: { codex: true, dsh: true },
+    },
+    codexAccounts: [{ id: 'acct-1', email: 'a@example.com', enabled: true, order: 0 }],
+    lang: 'en',
+  }, createTranslator('en'));
+
+  // Problem #3: Codex bottom tags use the DSH-style indented strip.
+  assert.match(html, /<div class="codex-model-strip is-indented">/);
+  // Problem #3: a custom provider reporting is_available === false is exhausted.
+  const gwGo = html.slice(html.indexOf('data-testid="dsh-provider-gw-go"'), html.indexOf('data-testid="dsh-provider-gw-wb"'));
+  assert.match(gwGo, /codex-acct-status is-exhausted/);
+  // A provider without a quota problem keeps no exhausted badge.
+  const gwWb = html.slice(html.indexOf('data-testid="dsh-provider-gw-wb"'));
+  assert.doesNotMatch(gwWb, /codex-acct-status is-exhausted/);
+});
+
+test('provider editor model search box is the bordered row, not the inner input', async () => {
+  const { renderDshProviderDrilldown } = await import('../sidecars/agy-hub/dist/web/views/engines.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+  const html = renderDshProviderDrilldown({
+    isNew: false, id: 'gw-go', template: 'custom', name: 'OpenCode Go', protocol: 'openai-completions',
+    base_url: 'https://go.example/v1', api_key: '', discovered_models: ['deepseek-v4.1-flash', 'step-5'],
+    selected_models: ['deepseek-v4.1-flash'], model_search: '', manual_model_input: '', max_concurrency: 0,
+    enabled: true, quota_token: '', probe_busy: false, probe_ok: null, probe_latency_ms: null, probe_error: '',
+  }, { gatewayNote: '' }, createTranslator('en'));
+
+  // Problem #4: the input must not carry the bordered `ctrl-input` control class.
+  assert.match(html, /<div class="model-search-row">/);
+  assert.match(html, /class="model-search-input mono"/);
+  assert.doesNotMatch(html, /class="ctrl-input mono model-search-input"/);
+});
+
+test('collectReadyModelSlots separates pools from per-provider models', async () => {
+  const { collectReadyModelSlots } = await import('../sidecars/agy-hub/dist/web/views/responsibilities.js');
+  const slots = collectReadyModelSlots({
+    gateways: TRACK_B_GATEWAYS,
+    dshUnifiedModels: TRACK_B_UNIFIED,
+    dshPools: [],
+    enginesOverview: null,
+    doctor: null,
+  });
+
+  // Only real pools land in dshPoolModels; the single-provider unified entry does not.
+  assert.deepEqual(slots.dshPoolModels.map((s) => s.model), ['shared-flash']);
+  assert.ok(slots.dshPoolModels[0].target.startsWith('subagent|dsh|pool:'));
+  assert.equal(slots.dshPoolModels[0].poolMemberCount, 2);
+  assert.deepEqual(slots.dshPoolModels[0].poolMembers, ['OpenCode Go', 'Workbuddy']);
+
+  // Provider models are exposed per provider and never duplicate pool targets.
+  const poolTargets = new Set(slots.dshPoolModels.map((s) => s.target));
+  assert.ok(slots.dshModels.length > 0);
+  assert.ok(slots.dshModels.every((s) => !s.isPool && !poolTargets.has(s.target)));
+  assert.deepEqual(
+    [...new Set(slots.dshModels.map((s) => s.gatewayName))],
+    ['OpenCode Go', 'Workbuddy'],
+  );
+  assert.ok(slots.dshModels.some((s) => s.target === 'subagent|dsh|gw-wb|step-5'));
+});
+
+test('model popover categorizes Codex, pools, each provider and generic routing', async () => {
+  const { renderRolesPane } = await import('../sidecars/agy-hub/dist/web/views/responsibilities.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+  const rule = {
+    id: 'r1', name: 'Route me', enabled: true, priority: 1, match_description: '', path_globs: [],
+    owner: 'subagent', backend: 'dsh', gateway_id: '', model: '', sandbox: 'workspace-write',
+    reasoning_effort: 'high', strict_guard: false, notes: '',
+  };
+  const html = renderRolesPane({
+    responsibilities: {
+      schema_version: 1, preset: 'flagship', rules: [rule], default_delegation_model: 'auto',
+      default_wait_mode: 'blocking', fallback_owner: 'antigravity', updated_at: '',
+      custom_templates: [],
+    },
+    gateways: TRACK_B_GATEWAYS,
+    dshUnifiedModels: TRACK_B_UNIFIED,
+    dshPools: [],
+    enginesOverview: null,
+    doctor: null,
+    openHubMenu: 'edit-route',
+    respEditingRule: rule,
+    respIsNewRule: false,
+    statsEngine: 'all', statsWindow: '7d', scopeFilter: 'all', lang: 'en',
+  }, createTranslator('en'));
+
+  // Problem #6: the menu carries the row-layout class and a pool row with a badge.
+  assert.match(html, /class="hub-popover-menu is-model-menu"/);
+  assert.match(html, /data-testid="dsh-pool-menu-group"/);
+  assert.match(html, /class="hub-menu-item is-pool[^"]*"[^>]*data-testid="dsh-pool-menu-item-shared-flash"/);
+  assert.match(html, /hub-menu-pool-badge num">×2</);
+  // Every enabled DSH provider gets its own group header, even with one provider.
+  assert.match(html, /data-testid="dsh-provider-menu-group-gw-go">OpenCode Go</);
+  assert.match(html, /data-testid="dsh-provider-menu-group-gw-wb">Workbuddy</);
+  // Pool and provider targets never duplicate each other.
+  assert.doesNotMatch(html, /data-target="subagent\|dsh\|pool:pool-explicit\|step-5"/);
+});
+
+test('roles pane exposes rename and delete for the selected custom scheme', async () => {
+  const { renderRolesPane } = await import('../sidecars/agy-hub/dist/web/views/responsibilities.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+  const tpl = { id: 'tpl-1', name: 'My scheme', rules: [] };
+  const html = renderRolesPane({
+    responsibilities: {
+      schema_version: 1, preset: 'flagship', rules: [], active_template_id: 'tpl-1',
+      custom_templates: [tpl], default_delegation_model: 'auto', default_wait_mode: 'blocking',
+      fallback_owner: 'antigravity', updated_at: '',
+    },
+    respViewingKey: 'tpl:tpl-1',
+    gateways: [], dshUnifiedModels: [], dshPools: [], enginesOverview: null, doctor: null,
+    statsEngine: 'all', statsWindow: '7d', scopeFilter: 'all', lang: 'en',
+  }, createTranslator('en'));
+
+  // Problem #7: both actions are reachable from the description row.
+  assert.match(html, /data-action="resp-rename-template"[^>]*data-testid="resp-rename-template-btn"/);
+  assert.match(html, /data-action="resp-delete-template"[^>]*data-testid="resp-delete-template-btn"/);
+  assert.match(html, /class="quiet-btn danger-text scheme-delete-btn"/);
+  // The pill wrap is marked selected so its icons stay visible.
+  assert.match(html, /class="scheme-pill-wrap is-selected"/);
+  // Viewing the active global custom scheme hides the split save-scheme button.
+  assert.doesNotMatch(html, /data-testid="resp-save-scheme-btn"/);
+});
+
+test('execution baseline box shows a live character counter', async () => {
+  const { renderRolesPane, BASELINE_MAX_CHARS } = await import('../sidecars/agy-hub/dist/web/views/responsibilities.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+  assert.equal(BASELINE_MAX_CHARS, 2000);
+  const html = renderRolesPane({
+    responsibilities: {
+      schema_version: 1, preset: 'flagship', rules: [], default_delegation_model: 'auto',
+      default_wait_mode: 'blocking', fallback_owner: 'antigravity', updated_at: '',
+      execution_baseline: { enabled: true, preset: 'custom', custom_text: 'abcde' },
+    },
+    gateways: [], dshUnifiedModels: [], dshPools: [], enginesOverview: null, doctor: null,
+    statsEngine: 'all', statsWindow: '7d', scopeFilter: 'all', lang: 'en',
+  }, createTranslator('en'));
+
+  // Problem #5: styled textarea plus a counter on the left of the action row.
+  assert.match(html, /id="resp-baseline-textarea" class="lane-editor-textarea resp-baseline-textarea"/);
+  assert.match(html, /id="resp-baseline-count" class="resp-baseline-count num"[^>]*>5 \/ 2000</);
+  assert.match(html, /maxlength="2000"/);
+});
+
+test('stats home drops engine internals and surfaces cross-engine overview', async () => {
+  const { renderStatsPane } = await import('../sidecars/agy-hub/dist/web/views/stats.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+  const now = Date.now();
+  const emptyOverview = {
+    today: { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, reasoning_output_tokens: 0, cost_partial: false, total_tokens: 0, sessions: 0, calls: 0, spend_usd: null, weekly_percent: null },
+    '7d': { input_tokens: 1000, cached_input_tokens: 600, output_tokens: 200, reasoning_output_tokens: 0, cost_partial: false, total_tokens: 1200, sessions: 1, calls: 10, spend_usd: 1.5, weekly_percent: 12 },
+    '30d': { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, reasoning_output_tokens: 0, cost_partial: false, total_tokens: 0, sessions: 0, calls: 0, spend_usd: null, weekly_percent: null },
+    all: { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, reasoning_output_tokens: 0, cost_partial: false, total_tokens: 0, sessions: 0, calls: 0, spend_usd: null, weekly_percent: null },
+  };
+  const limit = (remaining) => ({
+    start_at: now - 3_600_000, resets_at: now + 3_600_000, ended_at: null, window_minutes: 300,
+    used_percent: 100 - remaining, remaining_percent: remaining, reset_in_seconds: 3600,
+    spend_usd: 1, capacity_usd: 10, cost_partial: false, previous_change_pct: null, peak_change_pct: null,
+  });
+  const stats = {
+    total_calls: 10, by_source: { codex: 4, teamwork: 0, delegate: 6 }, by_backend: { codex: 4, dsh: 6 },
+    by_gateway: { 'gw-go': 6 }, by_responsibility: { 'rule-1': 7 }, by_model: { 'step-5': 6 },
+    success_count: 8, error_count: 2, cancelled_count: 0, avg_duration_ms: 12_000,
+    usage_totals: { input_tokens: 1000, cached_input_tokens: 600, output_tokens: 200, reasoning_output_tokens: 0 },
+    cache_hit_rate: 0.6, by_effort: {}, tokens_by_backend: { codex: 500, dsh: 700 },
+    tokens_by_model: { 'step-5': 700, 'gpt-6.2': 500 }, daily_tokens: [], hourly_tokens_today: [],
+    recent_runs: [],
+  };
+  const baseState = {
+    stats, tabStats: stats, statsEngine: 'all', statsWindow: '7d', scopeFilter: 'all', lang: 'en',
+    cycleRange: '1m',
+    gateways: TRACK_B_GATEWAYS, dshUnifiedModels: [], dshPools: [],
+    responsibilities: { schema_version: 1, preset: 'flagship', updated_at: '', default_delegation_model: 'auto', default_wait_mode: 'blocking', fallback_owner: 'antigravity', rules: [{ id: 'rule-1', name: 'Contract review', enabled: true, priority: 1, match_description: '', path_globs: [], owner: 'subagent', backend: 'dsh', gateway_id: '', model: '', sandbox: 'workspace-write', reasoning_effort: '', strict_guard: false, notes: '' }] },
+    quota: {
+      logged_in: true, observed_at: now, plan_type: 'prolite', account_id: 'acct-1',
+      credits: { balance: null, unlimited: false, has_credits: false },
+      five_hour: limit(80), weekly: limit(90), cycles: [],
+      overview: emptyOverview, heatmap: { weeks: [], active_days: 0 }, models_catalog: [],
+    },
+    doctor: { backends: { codex: { found: true, authenticated: true } } },
+    codexAccounts: [{ id: 'acct-1', account_id: 'acct-1', email: 'a@example.com', label: '', plan_type: 'prolite', enabled: true, order: 0, cooldown_until: null, cooldown_reason: '', last_quota: null, created_at: '', updated_at: '' }],
+  };
+
+  const home = renderStatsPane(baseState, createTranslator('en'));
+  // Problem #8: general KPIs replace the removed Codex internals.
+  assert.match(home, /data-testid="stats-calls"/);
+  assert.match(home, /data-testid="stats-success-rate"/);
+  assert.match(home, /data-testid="stats-avg-duration"/);
+  assert.match(home, /data-testid="stats-cache-hit"/);
+  assert.match(home, /Top Models/);
+  assert.match(home, /Top Responsibilities/);
+  assert.match(home, /Contract review/);
+  // Cross-engine quota glance replaces the Codex quota/cycle sections.
+  assert.match(home, /data-testid="stats-quota-glance"/);
+  assert.match(home, /data-testid="quota-glance-codex"/);
+  assert.match(home, /data-testid="quota-glance-gw-wb"/);
+  assert.doesNotMatch(home, /Codex Account Limits/);
+  assert.doesNotMatch(home, /Cycle History/);
+  assert.doesNotMatch(home, /data-testid="stats-context-budget"/);
+  assert.doesNotMatch(home, /data-testid="codex-wake-toggle"/);
+
+  // Codex sub-tab keeps its full detail.
+  const codexTab = renderStatsPane({ ...baseState, statsEngine: 'codex' }, createTranslator('en'));
+  assert.match(codexTab, /data-testid="stats-context-budget"/);
+  assert.match(codexTab, /data-testid="codex-wake-toggle"/);
+  assert.match(codexTab, /Account Limits/);
+  assert.match(codexTab, /Cycle History/);
+
+  // DSH sub-tab keeps its own breakdown and DSH-only context budget.
+  const dshTab = renderStatsPane({ ...baseState, statsEngine: 'dsh' }, createTranslator('en'));
+  assert.match(dshTab, /data-testid="stats-context-budget"/);
+  assert.match(dshTab, /By DSH Provider/);
+  assert.match(dshTab, /OpenCode Go/);
+  assert.doesNotMatch(dshTab, /data-testid="quota-glance-codex"/);
+});
+
+test('model popover omits retired models and deleted pools from other rules', async () => {
+  const { renderRolesPane } = await import('../sidecars/agy-hub/dist/web/views/responsibilities.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+  const rule = (overrides) => ({
+    id: 'rule', name: 'Rule', enabled: true, priority: 1, match_description: '', path_globs: [],
+    owner: 'subagent', backend: 'dsh', gateway_id: '', model: '', sandbox: 'workspace-write',
+    reasoning_effort: 'high', strict_guard: false, notes: '', ...overrides,
+  });
+  const editing = rule({ id: 'editing', priority: 1 });
+  const retired = rule({ id: 'retired', priority: 2, backend: 'codex', model: 'retired-codex-model' });
+  const deletedPool = rule({ id: 'deleted-pool', priority: 3, gateway_id: 'pool:deleted-pool', model: 'deleted-pool-alias' });
+
+  const html = renderRolesPane({
+    responsibilities: {
+      schema_version: 1, preset: 'flagship', rules: [editing, retired, deletedPool],
+      default_delegation_model: 'auto', default_wait_mode: 'blocking', fallback_owner: 'antigravity',
+      updated_at: '', custom_templates: [],
+    },
+    gateways: TRACK_B_GATEWAYS,
+    dshUnifiedModels: TRACK_B_UNIFIED,
+    dshPools: [],
+    enginesOverview: null,
+    doctor: null,
+    openHubMenu: 'edit-route',
+    respEditingRule: editing,
+    respIsNewRule: false,
+    respViewingKey: 'preset:flagship',
+    statsEngine: 'all', statsWindow: '7d', scopeFilter: 'all', lang: 'en',
+  }, createTranslator('en'));
+
+  assert.match(html, /data-testid="move-menu-editing"/);
+  assert.match(html, /data-target="subagent\|dsh\|gw-wb\|step-5"/);
+  assert.doesNotMatch(html, /data-target="subagent\|codex\|\|retired-codex-model"/);
+  assert.doesNotMatch(html, /data-target="subagent\|dsh\|pool:deleted-pool\|deleted-pool-alias"/);
+});
+
+test('stats quota glance surfaces custom windows, balances, unavailable and errored providers', async () => {
+  const { renderStatsPane } = await import('../sidecars/agy-hub/dist/web/views/stats.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+  const gateway = (id, name, lastQuota) => ({
+    id, name, enabled: true, protocol: 'openai-completions', last_quota: lastQuota,
+  });
+  const html = renderStatsPane({
+    lang: 'en',
+    statsEngine: 'all',
+    statsWindow: '7d',
+    scopeFilter: 'all',
+    gateways: [
+      gateway('gw-windows', 'Windowed', {
+        provider_kind: 'custom', fetched_at: '', is_available: true,
+        windows: [
+          { label: 'Daily', used_percent: 25, remaining_percent: 75 },
+          { label: 'Burst', used_percent: 100, remaining_percent: 0 },
+        ],
+      }),
+      gateway('gw-mirrored', 'Mirrored', {
+        provider_kind: 'custom', fetched_at: '', is_available: true,
+        rolling: { status: 'ok', used_percent: 9, remaining_percent: 91, resets_at: 0 },
+        windows: [{ label: 'Mirror', used_percent: 9, remaining_percent: 91 }],
+      }),
+      gateway('gw-healthy', 'Healthy', {
+        provider_kind: 'custom', fetched_at: '', is_available: true,
+        balances: [{ currency: 'USD', total_balance: '5', granted_balance: '5', topped_up_balance: '0' }],
+      }),
+      gateway('gw-zero', 'Zero Balance', {
+        provider_kind: 'custom', fetched_at: '', is_available: true,
+        balances: [{ currency: 'USD', total_balance: '0', granted_balance: '0', topped_up_balance: '0' }],
+      }),
+      gateway('gw-negative', 'Negative Balance', {
+        provider_kind: 'custom', fetched_at: '', is_available: true,
+        balances: [{ currency: 'USD', total_balance: '-4.5', granted_balance: '0', topped_up_balance: '-4.5' }],
+      }),
+      gateway('gw-unavailable', 'Unavailable', {
+        provider_kind: 'custom', fetched_at: '', is_available: false,
+        balances: [{ currency: 'USD', total_balance: '12', granted_balance: '12', topped_up_balance: '0' }],
+      }),
+      gateway('gw-error', 'Errored', {
+        provider_kind: 'custom', fetched_at: '', error: 'quota timeout',
+      }),
+    ],
+  }, createTranslator('en'));
+
+  const row = (id) => {
+    const start = html.indexOf(`data-testid="quota-glance-${id}"`);
+    assert.ok(start >= 0, `quota glance row ${id} should render`);
+    return html.slice(start, html.indexOf('</button>', start));
+  };
+
+  const windowsRow = row('gw-windows');
+  assert.match(windowsRow, /Daily 75%/);
+  assert.match(windowsRow, /class="quota-glance-cell num is-err">Burst 0%/);
+
+  const mirroredRow = row('gw-mirrored');
+  assert.match(mirroredRow, /91%/);
+  assert.doesNotMatch(mirroredRow, /Mirror 91%/);
+
+  const healthyRow = row('gw-healthy');
+  assert.match(healthyRow, /class="quota-glance-cell num is-ok">USD 5</);
+
+  const zeroRow = row('gw-zero');
+  assert.match(zeroRow, /class="quota-glance-cell num is-err">USD 0</);
+  assert.doesNotMatch(zeroRow, /is-ok/);
+
+  const negativeRow = row('gw-negative');
+  assert.match(negativeRow, /class="quota-glance-cell num is-err">USD -4\.5</);
+
+  const unavailableRow = row('gw-unavailable');
+  assert.match(unavailableRow, /class="quota-glance-cell num is-err">USD 12</);
+  assert.match(unavailableRow, /class="quota-glance-cell is-err">Exhausted</);
+  assert.doesNotMatch(unavailableRow, /is-ok/);
+
+  const errorRow = row('gw-error');
+  assert.match(errorRow, /class="quota-glance-cell is-err" title="quota timeout">Quota fetch failed</);
+});

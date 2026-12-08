@@ -1,6 +1,7 @@
 import { compareModelSlugs, esc, visibleModelCount } from '../api.js';
 import {
   fmtCompactTokens,
+  fmtDuration,
   localeFor,
   type Translator,
 } from '../i18n.js';
@@ -1243,41 +1244,280 @@ function renderAccountUsageSection(
   ].filter(Boolean).join('\n');
 }
 
+/** Token/cache/usage figures shared by every stats overview variant. */
+interface OverviewFigures {
+  totalTokens: number;
+  uncachedIn: number;
+  outputTok: number;
+  cachedTok: number;
+  cacheHitStr: string;
+}
+
+function computeOverviewFigures(stats: StatsSummary | null): OverviewFigures {
+  const usage = stats?.usage_totals;
+  const rawIn = usage?.input_tokens || 0;
+  const cachedTok = usage?.cached_input_tokens || 0;
+  const totalIn = cachedTok > rawIn ? rawIn + cachedTok : rawIn;
+  const outputTok = usage?.output_tokens || 0;
+  const rawCacheRate = stats?.cache_hit_rate;
+  const cacheRateRaw = typeof rawCacheRate === 'number' && rawCacheRate <= 1
+    ? rawCacheRate
+    : (totalIn > 0 ? cachedTok / totalIn : 0);
+  const cacheRate = Math.max(0, Math.min(1, cacheRateRaw));
+  return {
+    totalTokens: totalIn + outputTok,
+    uncachedIn: Math.max(0, totalIn - cachedTok),
+    outputTok,
+    cachedTok,
+    cacheHitStr: totalIn > 0 ? `${(cacheRate * 100).toFixed(1)}%` : '—',
+  };
+}
+
+/** Success rate over finished runs only (running/cancelled runs are excluded). */
+function successRateLabel(stats: StatsSummary | null): string {
+  if (!stats) return '—';
+  const finished = (stats.success_count || 0) + (stats.error_count || 0);
+  if (finished <= 0) return '—';
+  return `${Math.round(((stats.success_count || 0) / finished) * 100)}%`;
+}
+
+function avgDurationLabel(stats: StatsSummary | null, lang: AppState['lang']): string {
+  const ms = stats?.avg_duration_ms || 0;
+  return ms > 0 ? fmtDuration(ms, lang) : '—';
+}
+
+function renderRankedRows(
+  rows: Array<{ label: string; value: string; title?: string; fraction: number }>,
+  emptyLabel: string,
+): string {
+  if (rows.length === 0) return `<p class="meta">${esc(emptyLabel)}</p>`;
+  return [
+    '<div class="rank-rows">',
+    ...rows.map((row) => {
+      const pct = Math.max(2, Math.min(100, Math.round(row.fraction * 100)));
+      return [
+        `<div class="rank-row"${row.title ? ` title="${esc(row.title)}"` : ''}>`,
+        `  <span class="rank-row-lbl ellipsis">${esc(row.label)}</span>`,
+        `  <span class="rank-row-val num">${esc(row.value)}</span>`,
+        `  <span class="rank-row-bar" aria-hidden="true"><i style="width:${pct}%"></i></span>`,
+        '</div>',
+      ].join('\n');
+    }),
+    '</div>',
+  ].join('\n');
+}
+
+/** Top-N entries of a `{ key: count }` map, sorted descending. */
+function topEntries(map: Record<string, number> | undefined, limit: number): Array<{ key: string; value: number }> {
+  return Object.entries(map || {})
+    .filter(([key, value]) => key && value > 0)
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, limit)
+    .map(([key, value]) => ({ key, value }));
+}
+
+/** Largest positive value in a `{ key: count }` map (at least 1, so fractions stay finite). */
+function maxValue(map: Record<string, number> | undefined): number {
+  let max = 1;
+  for (const value of Object.values(map || {})) if (value > max) max = value;
+  return max;
+}
+
+/** Top 5 models by tokens, with their call counts. */
+function renderTopModelsBlock(stats: StatsSummary | null, t: Translator): string {
+  const tokensByModel = stats?.tokens_by_model || {};
+  const max = maxValue(tokensByModel);
+  const rows = topEntries(tokensByModel, 5).map(({ key, value }) => {
+    const calls = stats?.by_model?.[key] || 0;
+    return {
+      label: key,
+      value: `${fmtCompactTokens(value)}${calls > 0 ? ` · ${calls}` : ''}`,
+      title: `${key} · ${value.toLocaleString('en-US')} tokens${calls > 0 ? ` · ${calls} ${t('callsUnit')}` : ''}`,
+      fraction: value / max,
+    };
+  });
+  return renderRankedRows(rows, t('noStats'));
+}
+
+/** Top 5 responsibilities mapped to human-readable rule names. */
+function renderTopResponsibilitiesBlock(stats: StatsSummary | null, state: AppState, t: Translator): string {
+  const byResp = stats?.by_responsibility || {};
+  const nameById = new Map((state.responsibilities?.rules || []).map((r) => [r.id, r.name]));
+  const top = topEntries(byResp, 5);
+  const max = Math.max(1, ...top.map((e) => e.value));
+  const rows = top.map(({ key, value }) => {
+    const name = nameById.get(key);
+    return {
+      label: name || key,
+      value: `${value}`,
+      title: name ? `${name} (${key})` : key,
+      fraction: value / max,
+    };
+  });
+  return renderRankedRows(rows, t('noStats'));
+}
+
+/** One compact quota row per engine/provider; clicking jumps to the engine sub-tab. */
+function renderQuotaGlanceSection(state: AppState, t: Translator, includeCodex = true): string {
+  const rows: string[] = [];
+  const q = includeCodex ? state.quota : null;
+  if (q && q.logged_in !== false && (q.five_hour || q.weekly)) {
+    const cells: string[] = [];
+    if (q.five_hour) cells.push(`<span class="quota-glance-cell num">${esc(t('shortLimit'))} ${esc(fmtPctNum(Math.max(0, q.five_hour.remaining_percent)))}</span>`);
+    if (q.weekly) cells.push(`<span class="quota-glance-cell num">${esc(t('weeklyLimit'))} ${esc(fmtPctNum(Math.max(0, q.weekly.remaining_percent)))}</span>`);
+    rows.push([
+      `<button type="button" class="quota-glance-row" data-stats-engine="codex" data-testid="quota-glance-codex" title="${esc(t('statsSwitchEngineHint'))}">`,
+      `  <span class="quota-glance-name">Codex</span>`,
+      `  <span class="quota-glance-cells">${cells.join('')}</span>`,
+      '</button>',
+    ].join('\n'));
+  }
+
+  for (const gw of state.gateways || []) {
+    if (!gw.enabled || gw.protocol === 'native-oauth') continue;
+    const lq = gw.last_quota;
+    if (!lq) continue;
+    const cells: string[] = [];
+    let exhaustedWindow = false;
+
+    // Prefer the concrete rolling/weekly/monthly windows. Only fall back to
+    // custom `windows` so a provider that mirrors them in both shapes never
+    // renders duplicate labels.
+    const windows: Array<{ label?: string; used_percent: number; remaining_percent: number }> = [];
+    for (const win of [lq.rolling, lq.weekly, lq.monthly]) {
+      if (win) windows.push(win);
+    }
+    if (windows.length === 0 && Array.isArray(lq.windows)) {
+      windows.push(...lq.windows);
+    }
+    for (const win of windows) {
+      if (typeof win.remaining_percent !== 'number') continue;
+      const isErr = win.remaining_percent <= 0 || win.used_percent >= 100;
+      exhaustedWindow = exhaustedWindow || isErr;
+      const label = String(win.label || '').trim();
+      const pct = fmtPctNum(Math.max(0, win.remaining_percent));
+      cells.push(`<span class="quota-glance-cell num${isErr ? ' is-err' : ''}">${esc(`${label ? `${label} ` : ''}${pct}`)}</span>`);
+    }
+
+    const balance = lq.balances?.find((b) => String(b.total_balance ?? '').trim() !== '');
+    if (balance) {
+      const balanceOk = lq.is_available !== false && Number(balance.total_balance) > 0;
+      cells.push(`<span class="quota-glance-cell num ${balanceOk ? 'is-ok' : 'is-err'}">${esc(`${balance.currency} ${balance.total_balance}`)}</span>`);
+    }
+
+    if (lq.is_available === false && !exhaustedWindow) {
+      cells.push(`<span class="quota-glance-cell is-err">${esc(t('dshPoolExhausted'))}</span>`);
+    }
+    if (lq.error) {
+      cells.push(`<span class="quota-glance-cell is-err" title="${esc(lq.error)}">${esc(t('dshPoolQuotaError'))}</span>`);
+    }
+
+    if (cells.length === 0 && lq.summary_text) {
+      cells.push(`<span class="quota-glance-cell">${esc(lq.summary_text)}</span>`);
+    }
+    if (cells.length === 0) continue;
+    rows.push([
+      `<button type="button" class="quota-glance-row" data-stats-engine="dsh" data-testid="quota-glance-${esc(gw.id)}" title="${esc(t('statsSwitchEngineHint'))}">`,
+      `  <span class="quota-glance-name ellipsis">${esc(gw.name)}</span>`,
+      `  <span class="quota-glance-cells">${cells.join('')}</span>`,
+      '</button>',
+    ].join('\n'));
+  }
+
+  if (rows.length === 0) return '';
+  return [
+    '<section class="stats-sec quota-glance-sec" data-testid="stats-quota-glance">',
+    '  <div class="stats-sec-head">',
+    `    <div class="pool-label">${esc(t('quotaGlanceTitle'))}</div>`,
+    '  </div>',
+    `  <div class="quota-glance-list">${rows.join('\n')}</div>`,
+    '</section>',
+  ].join('\n');
+}
+
+/** Compact DSH-only provider/model breakdown for the DSH sub-tab. */
+function renderDshBreakdownBlock(stats: StatsSummary | null, state: AppState, t: Translator): string {
+  const nameById = new Map((state.gateways || []).map((g) => [g.id, g.name]));
+  const gatewayMax = maxValue(stats?.by_gateway);
+  const gwRows = topEntries(stats?.by_gateway, 6).map(({ key, value }) => ({
+    label: nameById.get(key) || key,
+    value: `${value}`,
+    title: key,
+    fraction: value / gatewayMax,
+  }));
+  const tokensByModel = stats?.tokens_by_model || {};
+  const modelMax = maxValue(tokensByModel);
+  const modelRows = topEntries(tokensByModel, 6).map(({ key, value }) => {
+    const calls = stats?.by_model?.[key] || 0;
+    return {
+      label: key,
+      value: `${fmtCompactTokens(value)}${calls > 0 ? ` · ${calls}` : ''}`,
+      title: key,
+      fraction: value / modelMax,
+    };
+  });
+  return [
+    `  <div class="stats-sub-block"><h3 class="stats-sub-title">${esc(t('distGateway'))}</h3>${renderRankedRows(gwRows, t('noStats'))}</div>`,
+    `  <div class="stats-sub-block"><h3 class="stats-sub-title">${esc(t('volByModel'))}</h3>${renderRankedRows(modelRows, t('noStats'))}</div>`,
+  ].join('\n');
+}
+
 function renderLocalOverviewSection(
   title: string,
   stats: StatsSummary | null,
   state: AppState,
   scopeBtns: string,
   winBtns: string,
-  showEngineBreakdown: boolean,
+  variant: 'home' | 'engine',
   t: Translator,
 ): string {
-  const usage = stats?.usage_totals;
-  const rawIn = usage?.input_tokens || 0;
-  const cachedTok = usage?.cached_input_tokens || 0;
-  const totalIn = cachedTok > rawIn ? rawIn + cachedTok : rawIn;
-  const outputTok = usage?.output_tokens || 0;
-  const totalTokens = totalIn + outputTok;
-  const uncachedIn = Math.max(0, totalIn - cachedTok);
-  const rawCacheRate = stats?.cache_hit_rate;
-  const cacheRateRaw = typeof rawCacheRate === 'number' && rawCacheRate <= 1
-    ? rawCacheRate
-    : (totalIn > 0 ? cachedTok / totalIn : 0);
-  const cacheRate = Math.max(0, Math.min(1, cacheRateRaw));
-  const cacheHitStr = totalIn > 0
-    ? `${(cacheRate * 100).toFixed(1)}%`
-    : '—';
+  const { totalTokens, uncachedIn, outputTok, cachedTok, cacheHitStr } = computeOverviewFigures(stats);
+  const loc = localeFor(state.lang);
+  const localActivityHtml = renderStatsActivityBody(stats, state.statsWindow, t, state.lang);
+  const isHome = variant === 'home';
 
-  const backendTokenMap = stats?.tokens_by_backend || {};
-  const backendVolEntries = showEngineBreakdown
+  const backendVolEntries = isHome
     ? (['codex', 'dsh'] as const)
-        .map((k) => ({ backend: k, label: k === 'dsh' ? 'DSH' : 'Codex', tokens: backendTokenMap[k] || 0 }))
+        .map((k) => ({ backend: k, label: k === 'dsh' ? 'DSH' : 'Codex', tokens: stats?.tokens_by_backend?.[k] || 0 }))
         .filter((e) => e.tokens > 0)
         .sort((a, b) => b.tokens - a.tokens)
     : [];
 
-  const loc = localeFor(state.lang);
-  const localActivityHtml = renderStatsActivityBody(stats, state.statsWindow, t, state.lang);
+  const bodyBlocks: string[] = [];
+  if (totalTokens === 0 && (stats?.total_calls ?? 0) === 0) {
+    bodyBlocks.push(`  <p class="stats-empty-inline">${esc(t('noStats'))}</p>`);
+  } else {
+    bodyBlocks.push([
+      '  <div class="hero">',
+      `    <div class="fig num" title="${esc(totalTokens.toLocaleString(loc))}"><span data-testid="stats-tokens">${esc(fmtCompactTokens(totalTokens))}</span><span class="unit">tokens</span></div>`,
+      `    <div class="sub num">${esc(t('exclCache'))}</div>`,
+      '  </div>',
+      '  <div class="hero-stats local-kpis">',
+      `    <div><div class="lbl">${esc(t('statTotal'))}</div><div class="v num" data-testid="stats-calls">${esc(String(stats?.total_calls ?? 0))}</div></div>`,
+      `    <div><div class="lbl">${esc(t('statSuccessRate'))}</div><div class="v num" data-testid="stats-success-rate">${esc(successRateLabel(stats))}</div></div>`,
+      `    <div><div class="lbl">${esc(t('statAvg'))}</div><div class="v num" data-testid="stats-avg-duration">${esc(avgDurationLabel(stats, state.lang))}</div></div>`,
+      `    <div><div class="lbl">${esc(t('statCacheHit'))}</div><div class="v num" data-testid="stats-cache-hit">${esc(cacheHitStr)}</div></div>`,
+      '  </div>',
+      '  <div class="hero-stats local-kpis is-tokens">',
+      `    <div><div class="lbl">${esc(t('volInput'))}</div><div class="v num">${esc(uncachedIn > 0 ? fmtCompactTokens(uncachedIn) : '—')}</div></div>`,
+      `    <div><div class="lbl">${esc(t('volOutput'))}</div><div class="v num">${esc(outputTok > 0 ? fmtCompactTokens(outputTok) : '—')}</div></div>`,
+      `    <div><div class="lbl">${esc(t('volCache'))}</div><div class="v num">${esc(cachedTok > 0 ? fmtCompactTokens(cachedTok) : '—')}</div></div>`,
+      '  </div>',
+    ].join('\n'));
+
+    if (backendVolEntries.length > 0) {
+      bodyBlocks.push(`  <div class="stats-sub-block"><h3 class="stats-sub-title">${esc(t('volByEngine'))}</h3>${renderVolumeDotRows(backendVolEntries, totalTokens, t('noStats'), state.lang, t('statsSwitchEngineHint'))}</div>`);
+    }
+    if (isHome) {
+      bodyBlocks.push(`  <div class="stats-sub-block"><h3 class="stats-sub-title">${esc(t('topModelsTitle'))}</h3>${renderTopModelsBlock(stats, t)}</div>`);
+      bodyBlocks.push(`  <div class="stats-sub-block"><h3 class="stats-sub-title">${esc(t('topRespTitle'))}</h3>${renderTopResponsibilitiesBlock(stats, state, t)}</div>`);
+    } else if (state.statsEngine === 'dsh') {
+      bodyBlocks.push(renderDshBreakdownBlock(stats, state, t));
+    }
+    if (localActivityHtml) {
+      bodyBlocks.push(`  <div class="stats-sub-block"><h3 class="stats-sub-title">${esc(t('heatTitle'))}</h3>${localActivityHtml}</div>`);
+    }
+  }
 
   return [
     `<section class="stats-sec stats-sec-first stats-local-sec" aria-label="${esc(title)}">`,
@@ -1286,26 +1526,7 @@ function renderLocalOverviewSection(
     `    <div class="period-bar" role="group" aria-label="${esc(t('activeScopeLabel'))}">${scopeBtns}</div>`,
     '  </div>',
     `  <div class="period-bar stats-local-win" role="tablist">${winBtns}</div>`,
-    totalTokens === 0 && (stats?.total_calls ?? 0) === 0
-      ? `<p class="stats-empty-inline">${esc(t('noStats'))}</p>`
-      : [
-          '  <div class="hero">',
-          `    <div class="fig num" title="${esc(totalTokens.toLocaleString(loc))}"><span data-testid="stats-tokens">${esc(fmtCompactTokens(totalTokens))}</span><span class="unit">tokens</span></div>`,
-          `    <div class="sub num">${esc(t('exclCache'))}</div>`,
-          '  </div>',
-          '  <div class="hero-stats local-kpis">',
-          `    <div><div class="lbl">${esc(t('volInput'))}</div><div class="v num">${esc(uncachedIn > 0 ? fmtCompactTokens(uncachedIn) : '—')}</div></div>`,
-          `    <div><div class="lbl">${esc(t('volOutput'))}</div><div class="v num">${esc(outputTok > 0 ? fmtCompactTokens(outputTok) : '—')}</div></div>`,
-          `    <div><div class="lbl">${esc(t('volCache'))}</div><div class="v num">${esc(cachedTok > 0 ? fmtCompactTokens(cachedTok) : '—')}</div></div>`,
-          `    <div><div class="lbl">${esc(t('statCacheHit'))}</div><div class="v num" data-testid="stats-cache-hit">${esc(cacheHitStr)}</div></div>`,
-          '  </div>',
-          backendVolEntries.length > 0
-            ? `  <div class="stats-sub-block"><h3 class="stats-sub-title">${esc(t('volByEngine'))}</h3>${renderVolumeDotRows(backendVolEntries, totalTokens, t('noStats'), state.lang, t('statsSwitchEngineHint'))}</div>`
-            : '',
-          localActivityHtml
-            ? `  <div class="stats-sub-block"><h3 class="stats-sub-title">${esc(t('heatTitle'))}</h3>${localActivityHtml}</div>`
-            : '',
-        ].filter(Boolean).join('\n'),
+    ...bodyBlocks,
     '</section>',
   ].filter(Boolean).join('\n');
 }
@@ -1575,7 +1796,7 @@ export function renderStatsPane(state: AppState, t: Translator): string {
     }
     return [
       engSwitchHtml,
-      renderLocalOverviewSection(t('statsCodexTitle'), stats, state, scopeBtns, winBtns, false, t),
+      renderLocalOverviewSection(t('statsCodexTitle'), stats, state, scopeBtns, winBtns, 'engine', t),
       codexCtxHtml,
       state.quotaFailed ? `<p class="meta" style="padding:8px 14px;">${esc(t('quotaFailed'))}</p>` : '',
     ].filter(Boolean).join('\n');
@@ -1584,23 +1805,18 @@ export function renderStatsPane(state: AppState, t: Translator): string {
   if (state.statsEngine === 'dsh') {
     return [
       engSwitchHtml,
-      renderLocalOverviewSection(t('statsDshTitle'), stats, state, scopeBtns, winBtns, false, t),
+      renderLocalOverviewSection(t('statsDshTitle'), stats, state, scopeBtns, winBtns, 'engine', t),
+      renderQuotaGlanceSection(state, t, false),
       renderContextBudgetSection(state, ['dsh'], t),
     ].join('\n');
   }
 
-  // 'all' — Always place Agy Hub cross-engine dispatch stats on top (compact 1-line when 0 runs),
-  // followed by Injected Context & Tool Exposure, then Codex account limits & cycle history.
-  const localOverviewHtml = renderLocalOverviewSection(t('localRuns'), stats, state, scopeBtns, winBtns, true, t);
-
+  // 'all' — Stats Home: general cross-engine dispatch info only. Codex-specific
+  // quota/cycle internals and per-engine context budgets live in their sub-tabs.
   return [
     engSwitchHtml,
-    localOverviewHtml,
-    renderContextBudgetSection(state, ['antigravity', 'codex', 'dsh'], t),
+    renderLocalOverviewSection(t('localRuns'), stats, state, scopeBtns, winBtns, 'home', t),
+    renderQuotaGlanceSection(state, t),
     codexAuthed && state.quotaFailed ? `<p class="meta" style="padding:8px 14px;">${esc(t('quotaFailed'))}</p>` : '',
-    hasQuota && state.quota ? [
-      renderQuotaSection(state.quota, state, t, state.lang, false, undefined, true),
-      renderCyclesSection(state.quota, state, t),
-    ].join('\n') : '',
   ].filter(Boolean).join('\n');
 }

@@ -186,6 +186,7 @@ import { getFilteredSessions, renderSessionTree } from './views/run-tree.js';
 import {
   applyTargetToRule,
   areRulesEqual,
+  BASELINE_MAX_CHARS,
   buildRoleEditDraft,
   collectReadyModelSlots,
   collectRuleEffortChoices,
@@ -1046,11 +1047,13 @@ async function boot(): Promise<void> {
   function ensureDirectDefaults(): void {
     syncDirectWorkspace();
     if (state.directBackend === 'auto' && !state.directModel) {
-      const { codexModels, dshModels } = collectReadyModelSlots(state);
+      const { codexModels, dshPoolModels, dshModels } = collectReadyModelSlots(state);
+      // Pools first: a pool alias routes across providers, a pin routes to one.
+      const dshCandidates = [...dshPoolModels, ...dshModels];
       const defaultModel = (state.doctor?.defaults?.model || '').trim();
       const codexReady = state.doctor?.backends?.codex?.found && state.doctor?.backends?.codex?.authenticated;
       const defaultCodex = defaultModel ? codexModels.find((s) => s.model === defaultModel) : undefined;
-      const defaultDsh = defaultModel ? dshModels.find((s) => s.model === defaultModel) : undefined;
+      const defaultDsh = defaultModel ? dshCandidates.find((s) => s.model === defaultModel) : undefined;
       if (defaultCodex && codexReady) {
         state.directBackend = 'codex';
         state.directGatewayId = '';
@@ -1063,10 +1066,10 @@ async function boot(): Promise<void> {
         state.directBackend = 'codex';
         state.directGatewayId = '';
         state.directModel = codexModels[0].model;
-      } else if (dshModels.length > 0) {
+      } else if (dshCandidates.length > 0) {
         state.directBackend = 'dsh';
-        state.directGatewayId = dshModels[0].gatewayId;
-        state.directModel = dshModels[0].model;
+        state.directGatewayId = dshCandidates[0].gatewayId;
+        state.directModel = dshCandidates[0].model;
       }
     }
   }
@@ -6756,16 +6759,21 @@ async function boot(): Promise<void> {
       if (delTplBtn && delTplBtn.dataset.templateId && state.responsibilities && !state.respSaving) {
         const tid = delTplBtn.dataset.templateId;
         const nextTemplates = (state.responsibilities.custom_templates || []).filter((item) => item.id !== tid);
+        const deletedKey = `tpl:${tid}`;
+        // Resolve the workbench BEFORE mutating so a delete of the active global
+        // custom scheme still resets the viewing key instead of leaving a dangling view.
+        const wb = resolveWorkbenchState(state);
+        const deletingViewed = wb.viewingKey === deletedKey || state.respViewingKey === deletedKey;
         if (state.respTemplateRenamingId === tid) {
           state.respTemplateRenamingId = '';
           state.respSchemeNameDraft = '';
         }
-        const deletedKey = `tpl:${tid}`;
+        state.respTemplateCreating = false;
         const nextPriMap = { ...state.respDraftPriorityByKey };
         delete nextPriMap[deletedKey];
         state.respDraftPriorityByKey = nextPriMap;
         void saveTemplatesOnly(nextTemplates, {
-          ...(state.respViewingKey === deletedKey ? { nextViewingKey: '' } : {}),
+          ...(deletingViewed ? { nextViewingKey: '' } : {}),
           clearDraftKey: deletedKey,
           customNote: t('schemeDeletedToast'),
         });
@@ -8598,7 +8606,14 @@ async function boot(): Promise<void> {
         return;
       }
       if (target.id === 'resp-baseline-textarea') {
-        state.respBaselineDraft = (target as HTMLTextAreaElement).value;
+        const nextVal = (target as HTMLTextAreaElement).value;
+        state.respBaselineDraft = nextVal;
+        const countEl = getElById('resp-baseline-count');
+        if (countEl) {
+          countEl.textContent = `${nextVal.length} / ${BASELINE_MAX_CHARS}`;
+          countEl.classList.toggle('is-near', nextVal.length >= BASELINE_MAX_CHARS * 0.9 && nextVal.length < BASELINE_MAX_CHARS);
+          countEl.classList.toggle('is-full', nextVal.length >= BASELINE_MAX_CHARS);
+        }
         return;
       }
       if (target.id === 'scheme-name-input') {

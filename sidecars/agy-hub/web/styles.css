@@ -2106,6 +2106,100 @@ h2 .hint {
   grid-template-columns: repeat(4, minmax(0, 1fr));
   margin-top: 14px;
 }
+/* Second KPI row (Input / Output / Cache read) sits tighter under the first. */
+.hero-stats.local-kpis.is-tokens {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+/* Compact ranked rows (Top Models / Top Responsibilities / DSH breakdown). */
+.rank-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.rank-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 4px 8px;
+  font-size: var(--fs-sub);
+}
+.rank-row-lbl {
+  min-width: 0;
+  color: var(--fg);
+}
+.rank-row-val {
+  color: var(--dim);
+  white-space: nowrap;
+}
+.rank-row-bar {
+  grid-column: 1 / -1;
+  display: block;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--raise-strong);
+  overflow: hidden;
+}
+.rank-row-bar > i {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+}
+/* Cross-engine quota glance: one concise row per engine / provider. */
+.quota-glance-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 10px;
+}
+.quota-glance-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  margin: 0 -8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font-size: var(--fs-sub);
+  text-align: left;
+  cursor: pointer;
+}
+.quota-glance-row:hover {
+  background: var(--raise);
+}
+.quota-glance-row:hover .quota-glance-name {
+  color: var(--accent);
+}
+.quota-glance-name {
+  min-width: 0;
+  flex: 1 1 auto;
+  color: var(--fg);
+}
+.quota-glance-cells {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.quota-glance-cell {
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  line-height: 18px;
+  font-size: var(--fs-micro);
+  color: var(--dim);
+  white-space: nowrap;
+}
+.quota-glance-cell.is-ok {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 45%, var(--line));
+}
 .rate-track {
   margin-top: 14px;
   height: 3px;
@@ -2302,6 +2396,14 @@ h2 .hint {
   font-size: var(--fs-sub);
 }
 .ctrl-input { flex: 1 1 auto; }
+/* `textarea.ctrl-input` must not inherit the single-line 27px control height. */
+textarea.ctrl-input {
+  height: auto;
+  min-height: 80px;
+  padding: 8px 10px;
+  line-height: 1.45;
+  resize: vertical;
+}
 .ctrl-select { min-width: 132px; max-width: 190px; }
 .ctrl-select-wide { flex: 1 1 auto; max-width: none; }
 .ctrl-input:focus, .ctrl-select:focus, .quick-select:focus {
@@ -4696,6 +4798,23 @@ select, option {
   gap: 5px;
   margin-top: 7px;
 }
+/* Provider rows indent their body past the drag grip; keep model tags on the same axis. */
+.codex-acct-item > .eng-model-tags {
+  padding-left: 20px;
+  margin-top: 6px;
+}
+/* Codex bottom model tags mirror `.dsh-unified-strip` so both engines align the same way. */
+.codex-model-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 7px;
+}
+.codex-model-strip.is-indented {
+  margin-top: 8px;
+  padding-left: 11px;
+  border-left: 1px solid var(--line);
+}
 .eng-model-tag {
   display: inline-flex;
   align-items: center;
@@ -4942,11 +5061,23 @@ select, option {
   gap: 8px;
   min-width: 0;
 }
+/* The row itself is the bordered box so its edges align flush with `.model-check-row`. */
 .model-search-row {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
   margin-bottom: 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--raise);
+  transition: border-color .15s var(--ease), box-shadow .15s var(--ease);
+}
+.model-search-row:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 70%, var(--line));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 16%, transparent);
 }
 .model-search-ico {
   display: inline-flex;
@@ -4958,8 +5089,14 @@ select, option {
 .model-search-input {
   flex: 1 1 auto;
   min-width: 0;
-  height: 30px;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  outline: none;
   font-size: var(--fs-sub);
+  color: var(--fg);
 }
 .model-search-input::-webkit-search-cancel-button {
   -webkit-appearance: none;
@@ -5208,10 +5345,10 @@ select, option {
   position: absolute;
   top: calc(100% + 4px);
   left: 0;
-  z-index: 80;
+  z-index: 120;
   min-width: 170px;
   max-width: 260px;
-  max-height: 280px;
+  max-height: 300px;
   overflow-y: auto;
   scrollbar-gutter: stable;
   padding: 4px;
@@ -5280,6 +5417,36 @@ select, option {
 .hub-menu-item.is-selected {
   background: color-mix(in srgb, var(--accent) 18%, transparent);
   color: var(--accent);
+}
+/*
+ * Model-selector menus are single-line rows: `.hub-menu-item`'s default column
+ * layout would stack `step-5` above its `×2` badge into a tall broken block.
+ */
+.hub-popover-menu.is-model-menu .hub-menu-item {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 26px;
+  padding: 4px 10px;
+}
+.hub-popover-menu.is-model-menu .hub-menu-item.is-indent {
+  padding-left: 10px;
+}
+.hub-popover-menu.is-model-menu .hub-menu-group {
+  margin-top: 2px;
+  padding: 7px 10px 3px;
+}
+.hub-popover-menu.is-model-menu .hub-menu-group:not(:first-child) {
+  margin-top: 4px;
+  border-top: 1px solid var(--line);
+}
+.hub-popover-menu.is-model-menu .hub-menu-more-sum {
+  padding-left: 10px;
+}
+.role-unit:has(.hub-popover-menu) {
+  position: relative;
+  z-index: 65;
 }
 .hub-menu-more {
   margin-top: 2px;
@@ -6281,6 +6448,39 @@ select, option {
   line-height: 1.45;
   font-family: inherit;
 }
+/* User-editable free-text areas (execution baseline, lane notes) share one surface. */
+.lane-editor-textarea,
+.resp-baseline-textarea {
+  display: block;
+  width: 100%;
+  min-height: 112px;
+  max-height: 280px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--fg);
+  font-family: var(--sans);
+  font-size: var(--fs-sub);
+  line-height: 1.55;
+  resize: vertical;
+  transition: border-color .15s var(--ease), box-shadow .15s var(--ease);
+}
+.lane-editor-textarea:hover,
+.resp-baseline-textarea:hover {
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--line));
+}
+.lane-editor-textarea:focus,
+.resp-baseline-textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+.lane-editor-textarea::placeholder,
+.resp-baseline-textarea::placeholder {
+  color: var(--dim);
+  opacity: 0.75;
+}
 .lane-editor-lbl {
   font-size: var(--fs-micro);
   color: var(--dim);
@@ -6731,13 +6931,27 @@ select, option {
   pointer-events: auto;
   transform: translateY(-50%) scale(1);
 }
+/* The selected custom scheme must stay editable/deletable without hovering. */
+.scheme-pill-wrap.is-selected .scheme-pill.is-custom {
+  padding-right: 44px;
+}
+.scheme-pill-wrap.is-selected .scheme-pill-edit,
+.scheme-pill-wrap.is-selected .scheme-pill-del {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateY(-50%) scale(1);
+  z-index: 2;
+  color: color-mix(in srgb, var(--btn-accent-fg) 76%, transparent);
+}
 .scheme-pill-del:hover:not(:disabled) {
   background: color-mix(in srgb, var(--crit) 18%, transparent);
   color: var(--crit);
+  z-index: 2;
 }
 .scheme-pill-edit:hover:not(:disabled) {
   background: color-mix(in srgb, var(--accent) 18%, transparent);
   color: var(--accent);
+  z-index: 2;
 }
 .scheme-pill-del svg,
 .scheme-pill-edit svg {
@@ -6776,11 +6990,18 @@ select, option {
   color: var(--dim);
 }
 .scheme-rename-btn,
-.scheme-save-current-btn {
+.scheme-save-current-btn,
+.scheme-delete-btn {
   flex: none;
   padding: 2px 6px;
   line-height: 1.4;
   font-size: var(--fs-micro);
+}
+.scheme-desc-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
 }
 .scheme-name-form {
   margin-top: 2px;
@@ -7042,12 +7263,6 @@ select, option {
   font-size: var(--fs-micro);
   font-weight: 600;
   letter-spacing: 0.03em;
-  color: var(--dim);
-}
-.quick-menu-subgroup {
-  padding: 4px 8px 2px 12px;
-  font-size: var(--fs-micro);
-  font-weight: 600;
   color: var(--dim);
 }
 
@@ -7406,6 +7621,12 @@ select, option {
   flex: none;
   font-size: var(--fs-micro);
   color: var(--dim);
+}
+.hub-popover-menu.is-model-menu .hub-menu-item.is-pool .hub-menu-pool-badge {
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  line-height: 16px;
 }
 .resp-pool-badge {
   flex: none;
@@ -8667,13 +8888,9 @@ select, option {
   line-height: 1.45;
   color: var(--dim);
 }
+/* Spacing only — the shared editable-textarea surface lives with `.lane-editor-textarea`. */
 .resp-baseline-textarea {
-  width: 100%;
   margin-top: 7px;
-  resize: vertical;
-  min-height: 68px;
-  font-size: var(--fs-micro);
-  line-height: 1.45;
 }
 .resp-baseline-acts {
   display: flex;
@@ -8681,6 +8898,18 @@ select, option {
   justify-content: flex-end;
   gap: 6px;
   margin-top: 6px;
+}
+.resp-baseline-count {
+  margin-right: auto;
+  font-size: var(--fs-micro);
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+}
+.resp-baseline-count.is-near {
+  color: var(--warn);
+}
+.resp-baseline-count.is-full {
+  color: var(--crit);
 }
 
 .ctrl-hint {

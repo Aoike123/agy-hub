@@ -894,9 +894,9 @@ test('session tree renders active workspace/conversation scope bindings & popove
       models_catalog: [],
     },
   }, t);
-  assert.match(statsHtml, /data-testid="stats-codex-account-switcher"/);
-  assert.match(statsHtml, /class="scheme-pills stats-acct-pills"/);
-  assert.match(statsHtml, /data-action="select-quota-account" data-account-id="acct-1" aria-pressed="true"/);
+  assert.match(statsHtml, /data-testid="stats-quota-glance"/);
+  assert.match(statsHtml, /data-testid="quota-glance-codex"/);
+  assert.doesNotMatch(statsHtml, /data-testid="stats-codex-account-switcher"/);
 
   const codexStatsHtml = renderStatsPane({
     lang: 'zh',
@@ -929,6 +929,9 @@ test('session tree renders active workspace/conversation scope bindings & popove
       models_catalog: [],
     },
   }, t);
+  assert.match(codexStatsHtml, /data-testid="stats-codex-account-switcher"/);
+  assert.match(codexStatsHtml, /class="scheme-pills stats-acct-pills"/);
+  assert.match(codexStatsHtml, /data-action="select-quota-account" data-account-id="acct-1" aria-pressed="true"/);
   assert.match(codexStatsHtml, /class="stats-acct-strip"/);
   assert.match(codexStatsHtml, /class="scheme-pill stats-acct-pill"/);
 });
@@ -3184,14 +3187,18 @@ test('Stats pane renders 3-engine Context Budget section while Config pane rende
   };
 
   const statsAllHtml = renderStatsPane(state, t);
-  assert.match(statsAllHtml, /data-testid="stats-context-budget"/);
-  assert.match(statsAllHtml, /data-testid="ctx-card-antigravity"/);
-  assert.match(statsAllHtml, /data-testid="ctx-card-codex"/);
-  assert.match(statsAllHtml, /data-testid="ctx-card-dsh"/);
-  assert.match(statsAllHtml, /data-testid="ctx-detail-antigravity"/);
-  assert.match(statsAllHtml, /skills\/agy-hub\/SKILL\.md/);
+  assert.doesNotMatch(statsAllHtml, /data-testid="stats-context-budget"/);
+  assert.doesNotMatch(statsAllHtml, /data-testid="ctx-card-antigravity"/);
+  assert.doesNotMatch(statsAllHtml, /data-testid="ctx-card-codex"/);
+  assert.doesNotMatch(statsAllHtml, /data-testid="ctx-card-dsh"/);
+  assert.doesNotMatch(statsAllHtml, /data-testid="ctx-detail-antigravity"/);
 
-  const statsDshHtml = renderStatsPane({ ...state, statsEngine: 'dsh', contextBudgetExpanded: 'dsh' }, t);
+  const statsCodexHtml = renderStatsPane({ ...state, statsEngine: 'codex' }, t);
+  assert.match(statsCodexHtml, /data-testid="stats-context-budget"/);
+  assert.match(statsCodexHtml, /data-testid="ctx-card-codex"/);
+
+  const statsDshHtml = renderStatsPane({ ...state, statsEngine: 'dsh' }, t);
+  assert.match(statsDshHtml, /data-testid="stats-context-budget"/);
   assert.doesNotMatch(statsDshHtml, /data-testid="ctx-card-codex"/);
   assert.match(statsDshHtml, /data-testid="ctx-card-dsh"/);
 
@@ -3203,8 +3210,9 @@ test('Stats pane renders 3-engine Context Budget section while Config pane rende
   assert.doesNotMatch(enginesHtml, /data-testid="stats-context-budget"/);
 
   // Mismatched-sandbox snapshot must never be rendered under the newly clicked sandbox pill
-  const mismatchedHtml = renderStatsPane({ ...state, contextBudgetSandbox: 'read-only' }, t);
-  assert.doesNotMatch(mismatchedHtml, /data-testid="ctx-card-antigravity"/);
+  const mismatchedHtml = renderStatsPane({ ...state, statsEngine: 'codex', contextBudgetSandbox: 'read-only' }, t);
+  assert.match(mismatchedHtml, /data-testid="stats-context-budget"/);
+  assert.doesNotMatch(mismatchedHtml, /data-testid="ctx-card-codex"/);
   assert.match(mismatchedHtml, /data-testid="ctx-sandbox-readonly"[^>]*aria-selected="true"/);
 
   // areRulesEqual detects subagent-only edits
@@ -3574,7 +3582,7 @@ test('DSH provider drilldown renders fuzzy model search, filtered rows, hidden s
   draft.has_quota_token = false;
   draft.quota_token_masked = '';
   assert.match(html, /class="model-search-row"/);
-  assert.match(html, /id="dsh-model-search" type="search" class="ctrl-input mono model-search-input"/);
+  assert.match(html, /id="dsh-model-search" type="search" class="(?:model-search-input mono|mono model-search-input)"/);
   assert.match(html, /data-dsh-field="model_search"/);
   assert.match(html, /data-testid="dsh-model-search-input"/);
   assert.match(html, /value="ds flash"/);
@@ -3927,7 +3935,7 @@ test('custom scheme pill actions stay hidden until hover or focus expansion', as
 
   const customRule = /\.scheme-pill\.is-custom\s*\{([^}]*)\}/.exec(css);
   assert.ok(customRule, 'custom scheme pill rule should exist');
-  assert.doesNotMatch(customRule[1], /padding-right:\s*42px;/, 'custom pills must not reserve action space by default');
+  assert.doesNotMatch(customRule[1], /padding-right:/, 'unselected custom pills must stay compact by default');
   assert.match(customRule[1], /transition:\s*padding-right 160ms cubic-bezier\(0\.22, 1, 0\.36, 1\),/);
 
   const actionsRule = /\.scheme-pill-del,\s*\.scheme-pill-edit\s*\{([^}]*)\}/.exec(css);
@@ -3945,7 +3953,16 @@ test('custom scheme pill actions stay hidden until hover or focus expansion', as
     css,
     /\.scheme-pill-wrap:hover \.scheme-pill-del,[\s\S]*?\.scheme-pill-wrap:focus-within \.scheme-pill-edit[\s\S]*?\{[^}]*opacity:\s*1;[^}]*pointer-events:\s*auto;[^}]*transform:\s*translateY\(-50%\)\s*scale\(1\);/s
   );
-  assert.doesNotMatch(css, /\.scheme-pill-wrap\.is-selected\s+\.scheme-pill-(?:del|edit)/, 'selected custom pills must not stay expanded');
+  assert.match(
+    css,
+    /\.scheme-pill-wrap\.is-selected \.scheme-pill\.is-custom\s*\{[^}]*padding-right:\s*44px;/s,
+    'selected custom pills must keep action space reserved'
+  );
+  assert.match(
+    css,
+    /\.scheme-pill-wrap\.is-selected \.scheme-pill-edit,\s*\.scheme-pill-wrap\.is-selected \.scheme-pill-del\s*\{[^}]*opacity:\s*1;[^}]*pointer-events:\s*auto;[^}]*z-index:\s*2;/s,
+    'selected custom pill actions must stay visible and clickable'
+  );
 });
 
 test('running tool rows spin with the dedicated spinner while completed subagent tools stay static', async () => {

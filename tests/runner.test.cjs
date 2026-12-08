@@ -539,7 +539,7 @@ test('DSH effort uses the accepted levels for each known model', async () => {
   assert.equal(clampDshEffort('other', ' ULTRA '), 'ultra');
 });
 
-test('runner accepts cache-only gateway models and records the effort sent to DSH', async t => {
+test('runner rejects cache-only models and records the effort sent to DSH after model configuration', async t => {
   const { root, options } = fixture(t);
   const pkg = path.join(options.dataDir, 'runtimes', 'dsh', 'node_modules', '@deepseek-ai', 'dsh');
   fs.mkdirSync(pkg, { recursive: true });
@@ -554,21 +554,31 @@ test('runner accepts cache-only gateway models and records the effort sent to DS
     });
   `);
   Object.assign(options.env, { AGY_HUB_DSH_BIN: '', DSH_BIN: '', AGY_FIXTURE_KEY: 'fixture' });
-  fs.writeFileSync(path.join(options.dataDir, 'gateways.json'), JSON.stringify({ gateways: [{
+  const local = {
     id: 'local', protocol: 'openai-completions', base_url: 'http://localhost',
     auth_type: 'env', secret_ref: 'AGY_FIXTURE_KEY', models: ['other'], default_model: 'other',
-  }, { id: 'search', protocol: 'openai-completions', base_url: 'https://api.deepseek.com',
-    auth_type: 'env', secret_ref: 'SEARCH_FIXTURE_KEY', deepseek_official: true }] }));
+  };
+  const search = { id: 'search', protocol: 'openai-completions', base_url: 'https://api.deepseek.com',
+    auth_type: 'env', secret_ref: 'SEARCH_FIXTURE_KEY', deepseek_official: true };
+  const saveGateways = () => fs.writeFileSync(path.join(options.dataDir, 'gateways.json'), JSON.stringify({ gateways: [local, search] }));
+  saveGateways();
   options.env.SEARCH_FIXTURE_KEY = 'private-search-fixture';
   fs.writeFileSync(path.join(options.dataDir, 'gateway-models-cache.json'), JSON.stringify({ local: { models: ['kimi-k3.1-pro'] } }));
   const cd = path.join(root, 'workspace');
   fs.mkdirSync(cd);
-  const result = await (await runner).executeRun({ prompt: 'test', cd, backend: 'dsh', gateway: 'local',
-    model: 'kimi-k3.1-pro', image: ['sample.png'], browser: true, reasoning_effort: 'xhigh' }, options);
+  const request = { prompt: 'test', cd, backend: 'dsh', gateway: 'local',
+    model: 'kimi-k3.1-pro', image: ['sample.png'], browser: true, reasoning_effort: 'xhigh' };
+  const { executeRun } = await runner;
+  const cacheOnly = await executeRun(request, options);
+  assert.equal(cacheOnly.status, 'error');
+  assert.match(cacheOnly.error, /Model "kimi-k3\.1-pro" is not exposed on DSH gateway "local"/);
+  local.models.push('kimi-k3.1-pro');
+  saveGateways();
+  const result = await executeRun(request, options);
   assert.equal(result.status, 'completed', result.error);
   assert.equal(result.reasoning_effort, 'max');
   const records = fs.readFileSync(path.join(options.dataDir, 'history.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
-  assert.deepEqual(records.map(r => r.reasoning_effort), ['max', 'max']);
+  assert.deepEqual(records.filter(r => r.run_id === result.run_id).map(r => r.reasoning_effort), ['max', 'max']);
   for (const file of [result.events_path, result.final_output_path, path.join(options.dataDir, 'history.jsonl')]) {
     assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /private-search-fixture/);
   }

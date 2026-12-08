@@ -212,7 +212,7 @@ function renderDshProviderRow(gw: MaskedGatewayProfile, state: AppState, t: Tran
   const kind = getDshGatewayQuotaKind(gw);
   const inCooldown = Boolean(gw.cooldown_until && gw.cooldown_until > now);
   const authInvalid = Boolean(gw.auth_invalid_at);
-  const exhausted = q?.provider_kind === 'deepseek-official'
+  const exhausted = q?.provider_kind === 'deepseek-official' || q?.provider_kind === 'custom'
     ? q.is_available === false
     : (q?.provider_kind === 'opencode-go'
       ? [q.rolling, q.weekly, q.monthly].some((w) => w && w.resets_at > now && (w.used_percent >= 100 || w.remaining_percent <= 0))
@@ -591,7 +591,7 @@ export function renderEnginesPane(state: AppState, t: Translator): string {
     codexStrategyBarHtml,
     codexPoolListHtml,
     codexModels.length > 0
-      ? `<div class="eng-model-tags">${codexModels.map((m) => `<span class="eng-model-tag">${esc(m)}</span>`).join('')}</div>`
+      ? `<div class="codex-model-strip${codexAccounts.length > 0 ? ' is-indented' : ''}">${codexModels.map((m) => `<span class="eng-model-tag">${esc(m)}</span>`).join('')}</div>`
       : '',
     '  </section>',
     // Engine 2: DSH + Nested Providers
@@ -710,7 +710,7 @@ export function renderDshProviderDrilldown(draft: DshProviderDraft, state: AppSt
     ? [
       '<div class="model-search-row">',
       `  <span class="model-search-ico" aria-hidden="true">${SEARCH_SVG}</span>`,
-      `  <input id="dsh-model-search" type="search" class="ctrl-input mono model-search-input" value="${esc(draft.model_search || '')}" data-dsh-field="model_search" data-testid="dsh-model-search-input" placeholder="${esc(t('dshModelSearchPh'))}" autocomplete="off">`,
+      `  <input id="dsh-model-search" type="search" class="model-search-input mono" value="${esc(draft.model_search || '')}" data-dsh-field="model_search" data-testid="dsh-model-search-input" placeholder="${esc(t('dshModelSearchPh'))}" autocomplete="off">`,
       `  <span id="dsh-model-search-meta" class="model-search-meta">${renderDshModelSearchMetaHtml(draft, t)}</span>`,
       '</div>',
     ].join('\n')
