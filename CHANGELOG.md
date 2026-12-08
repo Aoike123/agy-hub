@@ -4,6 +4,12 @@
 
 ---
 
+## [v1.8.5] - 2026-12-08
+
+- **MCP 服务与工具命名精简及注解补全**：`mcp_config.json` 服务键名由 `agy-hub` 调整为 `mcp`（运行时缩短为 `agy-hub_mcp`），对外暴露工具精简为 `run` / `start` / `wait` / `doctor` / `stats` 并补齐 `readOnlyHint` 等标准 MCP Tool Annotations；`tools/call` 静默兼容旧版 `delegate*` 别名以平滑过渡，同步更新 `AGENTS.md` 规则、技能说明与参考文档。
+- **默认模式 MCP 智能免弹窗（`mcp_auto_approve`）**：新增 `mcp_auto_approve` 配置项（支持 `safe` 默认 / `readonly` / `off` 及环境变量 `AGY_HUB_MCP_AUTO_APPROVE`）与侧边栏设置分段开关（附一键复制 `mcp(agy-hub_mcp/*)` 规则）；在 Antigravity 默认审阅模式下，`PreToolUse` Hook 严格校验 `agy-hub_mcp` 归属与生效沙箱后自动返回 `auto_approve`，仅 `danger-full-access` 继续弹出人工确认。
+- **思考流式输出四层顺滑优化**：将 DSH 流式采样的刷盘阈值由 `100ms / 160字` 降至 `32ms / 48字`；侧边栏服务端新增 `GET /api/runs/stream` SSE 事件推送（`fs.watch` + Windows 定时兜底与背压保护）；前端引入 `StreamSmoother` 60fps 自适应字符节奏控制（支持就地更新 `.reasoning-plain` 文本节点、首屏不重放历史与 UTF-16 代理对安全），并在 `dom.ts` 对带 `data-seg-sig` 与容器节点短路 `isEqualNode`，消除长思考流式输出卡顿与跳帧。
+
 ## [v1.8.4] - 2026-12-07
 
 - **Codex 工作区沙箱联网开关**：新增 `codex_network_access` 配置项（默认 `true`，支持环境变量 `AGY_HUB_CODEX_NETWORK_ACCESS`）及面板开关，仅在非 `yolo` 的 `workspace-write` 模式下透传 `-c sandbox_workspace_write.network_access=true|false`，保持文件系统写入隔离与 `read-only` / `yolo` 语义不变。
