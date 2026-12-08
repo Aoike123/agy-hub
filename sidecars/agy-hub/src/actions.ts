@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:
 import { join } from 'node:path';
 import { ALLOWED_REASONING_EFFORTS, ALLOWED_SANDBOXES } from '../../../dist/core/config.js';
 import { atomicWriteText } from '../../../dist/core/fs-atomic.js';
+import { listUnifiedDshModels, parseDshPoolId, toDshPoolGatewayId } from '../../../dist/core/dsh-pools.js';
 import { makeRunId, readHistoryRuns, readHistorySnapshot, readPendingRun, readRunEvents } from '../../../dist/core/history.js';
 import { validateAttachmentImagePaths } from '../../../dist/core/media.js';
 import { assertSafeRunId } from '../../../dist/core/paths.js';
@@ -205,7 +206,9 @@ async function dispatchDirectRun(request: DirectRequest, pluginRoot: string, dat
     conversation_id: request.conversation_id,
     source: request.source,
     backend: setup?.backend || (request.backend === 'dsh' ? 'dsh' : 'codex'),
-    gateway_id: setup?.gateway.id || request.gateway_id || '',
+    gateway_id: setup?.dshPool
+      ? toDshPoolGatewayId(setup.dshPool.id)
+      : (setup?.gateway.id || request.gateway_id || ''),
     protocol: setup?.gateway.protocol || (request.backend === 'dsh' ? 'openai-completions' : 'native-oauth'),
     ...(setup?.effectiveDshSessionMode
       ? { dsh_session_mode: setup.effectiveDshSessionMode }
@@ -291,7 +294,17 @@ export async function followup(
   if (note) prompt = action === 'resume' ? note : prompt + '\n\n' + note;
 
   const effectiveBackend = (fields.backend || run.backend || 'auto') as DirectRequest['backend'];
-  const effectiveGateway = fields.gateway_id || run.gateway_id || '';
+  const effectiveGateway = fields.gateway_id
+    || (run.dsh_pool_id ? toDshPoolGatewayId(run.dsh_pool_id) : (run.gateway_id || ''));
+  const effectivePoolId = parseDshPoolId(effectiveGateway);
+  const effectivePool = effectivePoolId
+    ? listUnifiedDshModels(dataDir).find(pool => (
+      pool.id === effectivePoolId && pool.enabled && pool.members.some(m => m.enabled)
+    ))
+    : undefined;
+  const effectiveModel = fields.model || (effectivePoolId
+    ? (effectivePool?.model_alias || effectivePool?.members.find(m => m.enabled)?.model || run.model || '')
+    : (run.model || ''));
   const request: DirectRequest = {
     run_id: makeRunId(),
     prompt,
@@ -310,7 +323,7 @@ export async function followup(
     session_id: action === 'retry' ? '' : run.session_id,
     sandbox: action === 'review' ? 'read-only' : fields.sandbox || run.sandbox || '',
     source: run.source || 'direct',
-    model: fields.model || run.model || '',
+    model: effectiveModel,
     reasoning_effort: fields.effort || run.reasoning_effort || '',
     conversation_id: run.conversation_id || '',
     title: run.title,

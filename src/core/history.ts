@@ -54,6 +54,8 @@ export interface WorkedBlock {
 
 export interface SessionTurnNode {
   codex_account_id?: string;
+  dsh_pool_id?: string;
+  dsh_pool_member_id?: string;
   account_switched?: boolean;
   previous_session_id?: string;
   run_id: string;
@@ -271,6 +273,13 @@ export function emptyUsage(): UsageTotals {
   return { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, reasoning_output_tokens: 0 };
 }
 
+function normalizeUsageTotals(usage: UsageTotals): UsageTotals {
+  // Legacy DSH records stored uncached input and cache reads separately.
+  return usage.cached_input_tokens > usage.input_tokens
+    ? { ...usage, input_tokens: usage.input_tokens + usage.cached_input_tokens }
+    : usage;
+}
+
 export function normalizeUsage(raw: unknown): UsageTotals | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const usage = emptyUsage();
@@ -282,7 +291,7 @@ export function normalizeUsage(raw: unknown): UsageTotals | null {
       hasValue = true;
     }
   }
-  return hasValue ? usage : null;
+  return hasValue ? normalizeUsageTotals(usage) : null;
 }
 
 function sumUsage(runs: { usage?: UsageTotals | null }[]): UsageTotals | null {
@@ -290,7 +299,8 @@ function sumUsage(runs: { usage?: UsageTotals | null }[]): UsageTotals | null {
   for (const { usage } of runs) {
     if (!usage) continue;
     total ??= emptyUsage();
-    for (const key of USAGE_KEYS) total[key] += usage[key];
+    const normalized = normalizeUsageTotals(usage);
+    for (const key of USAGE_KEYS) total[key] += normalized[key];
   }
   return total;
 }
@@ -344,6 +354,8 @@ function normalizeHistoryRecord(raw: Record<string, unknown>): HistoryRecord {
     gateway_id: normalizeString(raw.gateway_id, 'codex-native').trim() || 'codex-native',
     protocol: normalizeProtocol(raw.protocol),
     codex_account_id: normalizeString(raw.codex_account_id) || undefined,
+    dsh_pool_id: normalizeString(raw.dsh_pool_id) || undefined,
+    dsh_pool_member_id: normalizeString(raw.dsh_pool_member_id) || undefined,
     account_switched: raw.account_switched === true || undefined,
     previous_session_id: normalizeString(raw.previous_session_id) || undefined,
     ...(dshSessionMode ? { dsh_session_mode: dshSessionMode } : {}),
@@ -397,6 +409,8 @@ function mergeHistoryRecords(prev: HistoryRecord, next: HistoryRecord): HistoryR
     gateway_id: pickNonEmpty(prev.gateway_id, next.gateway_id),
     protocol: next.protocol || prev.protocol,
     codex_account_id: next.codex_account_id ?? prev.codex_account_id,
+    dsh_pool_id: next.dsh_pool_id ?? prev.dsh_pool_id,
+    dsh_pool_member_id: next.dsh_pool_member_id ?? prev.dsh_pool_member_id,
     account_switched: next.account_switched ?? prev.account_switched,
     previous_session_id: next.previous_session_id ?? prev.previous_session_id,
     ...(next.dsh_session_mode ?? prev.dsh_session_mode ? { dsh_session_mode: next.dsh_session_mode ?? prev.dsh_session_mode } : {}),
@@ -801,6 +815,8 @@ export function buildSessionTree(runs: HistoryRecord[], limit: number = 100, lit
       gateway_id: r.gateway_id,
       protocol: r.protocol,
       codex_account_id: r.codex_account_id,
+      dsh_pool_id: r.dsh_pool_id,
+      dsh_pool_member_id: r.dsh_pool_member_id,
       account_switched: r.account_switched,
       previous_session_id: r.previous_session_id,
       ...(r.dsh_session_mode ? { dsh_session_mode: r.dsh_session_mode } : {}),
@@ -1525,7 +1541,8 @@ export function computeStats(
     byModel.set(model, (byModel.get(model) ?? 0) + 1);
     byEffort.set(effort, (byEffort.get(effort) ?? 0) + 1);
 
-    const runTok = run.usage ? Math.max(0, (run.usage.input_tokens || 0) + (run.usage.output_tokens || 0)) : 0;
+    const runUsage = run.usage && normalizeUsageTotals(run.usage);
+    const runTok = runUsage ? Math.max(0, (runUsage.input_tokens || 0) + (runUsage.output_tokens || 0)) : 0;
     tokensByBackend.set(run.backend, (tokensByBackend.get(run.backend) ?? 0) + runTok);
     if (model || runTok > 0) {
       const mKey = model || 'auto';
@@ -1599,6 +1616,8 @@ export function computeStats(
 }
 
 export interface RunStartParams {
+  dsh_pool_id?: string;
+  dsh_pool_member_id?: string;
   images?: StreamImageRef[];
   prompt: string;
   cd: string;
@@ -1642,7 +1661,7 @@ export class RunStreamRecorder {
   protocol: GatewayProtocol = 'native-oauth';
   dshSessionMode?: DshSessionMode;
   responsibilityId = '';
-  accountRouting: Pick<HistoryRecord, 'codex_account_id' | 'account_switched' | 'previous_session_id'> = {};
+  accountRouting: Pick<HistoryRecord, 'codex_account_id' | 'account_switched' | 'previous_session_id' | 'dsh_pool_id' | 'dsh_pool_member_id'> = {};
   title = 'Delegate run';
   titleSource = 'prompt';
   promptPreview = '';
@@ -1701,6 +1720,8 @@ export class RunStreamRecorder {
     this.responseMode = params.responseMode;
     this.backend = params.backend;
     this.gatewayId = params.gatewayId;
+    if (params.dsh_pool_id) this.accountRouting.dsh_pool_id = params.dsh_pool_id;
+    if (params.dsh_pool_member_id) this.accountRouting.dsh_pool_member_id = params.dsh_pool_member_id;
     this.protocol = params.protocol;
     this.dshSessionMode = params.dshSessionMode;
     this.responsibilityId = params.responsibilityId || '';

@@ -87,6 +87,15 @@ export const REASONING_EFFORT_VALUES: readonly ReasoningEffort[] = [
 ] as const;
 
 export interface GatewayProfile {
+  order?: number;
+  max_concurrency?: number;
+  quota_url?: string;
+  quota_token_ref?: string;
+  last_quota?: DshMemberQuotaSummary | null;
+  cooldown_until?: number | null;
+  cooldown_reason?: string;
+  auth_invalid_at?: string;
+  auth_invalid_reason?: string;
   deepseek_official?: boolean;
   id: string;
   name: string;
@@ -103,7 +112,9 @@ export interface GatewayProfile {
   updated_at?: string;
 }
 
-export interface MaskedGatewayProfile extends GatewayProfile {
+export interface MaskedGatewayProfile extends Omit<GatewayProfile, 'quota_token_ref'> {
+  has_quota_token?: boolean;
+  quota_token_masked?: string;
   has_secret: boolean;
   secret_masked: string;
 }
@@ -363,7 +374,84 @@ export interface CodexAccountsStore {
   updated_at: string;
 }
 
+export type DshPoolStrategy = 'sequential' | 'least_busy' | 'round_robin' | 'most_remaining' | 'off_peak';
+
+export interface DshMemberQuotaWindow {
+  status: string;
+  used_percent: number;
+  remaining_percent: number;
+  resets_at: number;
+}
+
+export interface DshMemberQuotaSummary {
+  provider_kind: 'opencode-go' | 'deepseek-official' | 'custom' | 'generic';
+  windows?: Array<{ label: string; used_percent: number; remaining_percent: number; resets_at?: number | null }>;
+  summary_text?: string;
+  fetched_at: string;
+  error?: string;
+  rolling?: DshMemberQuotaWindow | null;
+  weekly?: DshMemberQuotaWindow | null;
+  monthly?: DshMemberQuotaWindow | null;
+  is_peak_2x?: boolean;
+  is_available?: boolean;
+  balances?: Array<{ currency: string; total_balance: string; granted_balance: string; topped_up_balance: string }>;
+}
+
+export interface DshPoolMember {
+  id: string;
+  gateway_id: string;
+  model: string;
+  label?: string;
+  enabled: boolean;
+  order: number;
+  max_concurrency: number;
+  cooldown_until: number | null;
+  cooldown_reason: string;
+  auth_invalid_at?: string;
+  auth_invalid_reason?: string;
+  last_used_at?: string;
+  last_quota?: DshMemberQuotaSummary | null;
+}
+
+export interface DshPoolSessionBinding {
+  member_id: string;
+  gateway_id: string;
+  model: string;
+  updated_at: string;
+}
+
+export interface DshPoolEntry {
+  id: string;
+  name: string;
+  model_alias: string;
+  strategy: DshPoolStrategy | 'inherit';
+  enabled: boolean;
+  members: DshPoolMember[];
+  rr_cursor: number;
+  session_bindings: Record<string, DshPoolSessionBinding>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DshPoolsStore {
+  default_strategy?: DshPoolStrategy;
+  implicit_runtime?: Record<string, Pick<DshPoolEntry, 'rr_cursor' | 'session_bindings'>>;
+  schema_version: 1;
+  pools: DshPoolEntry[];
+  updated_at: string;
+}
+
+export interface UnifiedDshModel extends DshPoolEntry {
+  gateway_id: string;
+  is_pool: boolean;
+  is_explicit: boolean;
+  effective_strategy: DshPoolStrategy;
+  members: Array<DshPoolMember & { gateway_name: string }>;
+}
+
 export interface HistoryRecord {
+  dsh_pool_id?: string;
+  dsh_pool_member_id?: string;
   codex_account_id?: string;
   account_switched?: boolean;
   previous_session_id?: string;
@@ -517,6 +605,8 @@ export interface BackendDoctorInfo {
 }
 
 export interface DoctorReport {
+  dsh_pools: DshPoolEntry[];
+  dsh_unified_models: UnifiedDshModel[];
   ok: boolean;
   checked_at: string;
   latency_ms: number;

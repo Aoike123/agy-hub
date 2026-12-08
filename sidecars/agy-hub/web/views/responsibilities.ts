@@ -1,10 +1,11 @@
 import { compareModelSlugs, esc } from '../api.js';
 import { fmtEffort, fmtSandbox, type Translator } from '../i18n.js';
-import { CHECK_SVG, CHEV_DOWN_SVG, CROSS_SVG, GRIP_SVG, SWAP_SVG } from '../icons.js';
+import { CHECK_SVG, CHEV_DOWN_SVG, CROSS_SVG, EDIT_SVG, GRIP_SVG, SWAP_SVG } from '../icons.js';
 import {
   SANDBOX_MODES,
   type AppState,
   type BuiltinPresetId,
+  type DshPoolStrategy,
   type ExecutionBaselineConfig,
   type ExecutionBaselinePreset,
   type Lang,
@@ -735,14 +736,34 @@ export interface TreeSlotOption {
   gatewayId: string;
   gatewayName: string;
   group: 'codex' | 'dsh';
+  isPool?: boolean;
+  poolMemberCount?: number;
+  poolStrategy?: DshPoolStrategy | 'inherit';
 }
 
-/** Collect ready Codex and DSH Engine-Model slots sorted by capability rank. */
+export function isDshPoolSlot(slot: { gateway_id?: string; is_pool?: boolean } | null | undefined): boolean {
+  return Boolean(slot?.is_pool) || String(slot?.gateway_id || '').startsWith('pool:');
+}
+
+export function isDshPoolRule(rule: Pick<ResponsibilityRule, 'gateway_id'>): boolean {
+  return String(rule.gateway_id || '').startsWith('pool:');
+}
+
+/**
+ * Collect ready Codex, DSH unified (auto-merged / explicit mapping) and pinned
+ * single-provider DSH slots sorted by capability rank.
+ *
+ * `dshPoolModels` holds the unified logical models (pick these first); `dshModels`
+ * holds explicit single-gateway pins. The unified models are also mirrored into
+ * `dshModels` so existing DSH menus (e.g. run-detail's direct composer) keep working.
+ */
 export function collectReadyModelSlots(state: AppState): {
   codexModels: TreeSlotOption[];
+  dshPoolModels: TreeSlotOption[];
   dshModels: TreeSlotOption[];
 } {
   const codexModels: TreeSlotOption[] = [];
+  const dshPoolModels: TreeSlotOption[] = [];
   const dshModels: TreeSlotOption[] = [];
   const seen = new Set<string>();
 
@@ -765,33 +786,78 @@ export function collectReadyModelSlots(state: AppState): {
     const label = resolvedGwName ? `${resolvedGwName} · ${m}` : m;
     dshModels.push({ target, label, model: m, gatewayId: g, gatewayName: resolvedGwName || 'DSH', group: 'dsh' });
   };
+  const pushPool = (gwId: string, name: string, alias: string, memberCount?: number, strategy?: DshPoolStrategy) => {
+    const m = alias.trim();
+    if (!m) return;
+    const g = gwId.trim();
+    const target = `subagent|dsh|${g}|${m}`;
+    if (seen.has(target)) return;
+    seen.add(target);
+    const option: TreeSlotOption = {
+      target,
+      label: m,
+      model: m,
+      gatewayId: g,
+      gatewayName: name || 'DSH Pool',
+      group: 'dsh',
+      isPool: true,
+      ...(typeof memberCount === 'number' ? { poolMemberCount: memberCount } : {}),
+      ...(strategy ? { poolStrategy: strategy } : {}),
+    };
+    dshPoolModels.push({ ...option });
+    // Kept in dshModels as well so existing DSH menus still expose pool aliases.
+    dshModels.push({ ...option });
+  };
+
+  // v2: the backend's unified model list is the source of truth for the picker.
+  const unified = state.dshUnifiedModels || [];
+  for (const m of unified) {
+    if (m.enabled === false) continue;
+    const gwId = m.gateway_id || `pool:${m.id}`;
+    const strategy = m.effective_strategy || (m.strategy === 'inherit' ? undefined : m.strategy);
+    pushPool(gwId, m.name, m.model_alias, m.members?.length ?? 0, strategy);
+  }
 
   for (const slot of state.enginesOverview?.engine_models || []) {
     if (slot.backend === 'codex') pushCodex(slot.model);
-    else if (slot.backend === 'dsh') pushDsh(slot.gateway_id, slot.gateway_name, slot.model);
+    else if (slot.backend === 'dsh') {
+      if (isDshPoolSlot(slot)) {
+        pushPool(slot.gateway_id, slot.gateway_name, slot.model, slot.pool_member_count, slot.pool_strategy);
+      } else {
+        pushDsh(slot.gateway_id, slot.gateway_name, slot.model);
+      }
+    }
   }
-  const dshNames = new Set(state.gateways.filter((g) => g.protocol !== 'native-oauth').flatMap((g) => [g.default_model, ...(g.models || [])]).filter(Boolean));
+  for (const pool of state.dshPools || []) {
+    if (!pool.enabled) continue;
+    pushPool(`pool:${pool.id}`, pool.name, pool.model_alias, pool.members?.length ?? 0, pool.strategy === 'inherit' ? undefined : pool.strategy);
+  }
+  const dshNames = new Set((state.gateways || []).filter((g) => g.protocol !== 'native-oauth').flatMap((g) => [g.default_model, ...(g.models || [])]).filter(Boolean));
+  const poolAliases = new Set(dshPoolModels.map((s) => s.model));
   for (const entry of state.doctor?.models_catalog || []) {
-    if (entry.slug && !dshNames.has(entry.slug)) pushCodex(entry.slug);
+    if (entry.slug && !dshNames.has(entry.slug) && !poolAliases.has(entry.slug)) pushCodex(entry.slug);
   }
-  for (const gw of state.gateways) {
+  for (const gw of state.gateways || []) {
     if (!gw.enabled || gw.protocol === 'native-oauth') continue;
     const ms = gw.models?.length ? gw.models : (gw.default_model ? [gw.default_model] : []);
     for (const m of ms) pushDsh(gw.id, gw.name, m);
   }
 
   codexModels.sort((a, b) => compareModelSlugs(a.model, b.model));
+  dshPoolModels.sort((a, b) => compareModelSlugs(a.model, b.model));
   dshModels.sort((a, b) => a.gatewayName.localeCompare(b.gatewayName) || compareModelSlugs(a.model, b.model));
-  return { codexModels, dshModels };
+  return { codexModels, dshPoolModels, dshModels };
 }
 
 function collectNestedTreeSlots(state: AppState, rules: ResponsibilityRule[]): {
   codexModels: TreeSlotOption[];
+  dshPoolModels: TreeSlotOption[];
   dshModels: TreeSlotOption[];
 } {
-  const { codexModels, dshModels } = collectReadyModelSlots(state);
+  const { codexModels, dshPoolModels, dshModels } = collectReadyModelSlots(state);
   const seen = new Set<string>([
     ...codexModels.map((s) => s.target),
+    ...dshPoolModels.map((s) => s.target),
     ...dshModels.map((s) => s.target),
   ]);
 
@@ -807,6 +873,26 @@ function collectNestedTreeSlots(state: AppState, rules: ResponsibilityRule[]): {
     if (r.owner === 'subagent' && r.backend === 'dsh' && r.model) {
       const m = r.model.trim();
       const g = (r.gateway_id || '').trim();
+      if (g.startsWith('pool:')) {
+        const target = `subagent|dsh|${g}|${m}`;
+        if (m && !seen.has(target)) {
+          seen.add(target);
+          const pool = (state.dshPools || []).find((p) => `pool:${p.id}` === g);
+          const option: TreeSlotOption = {
+            target,
+            label: m,
+            model: m,
+            gatewayId: g,
+            gatewayName: pool?.name || g,
+            group: 'dsh',
+            isPool: true,
+            ...(pool ? { poolMemberCount: pool.members?.length ?? 0, poolStrategy: pool.strategy } : {}),
+          };
+          dshPoolModels.push({ ...option });
+          dshModels.push({ ...option });
+        }
+        continue;
+      }
       if (!g && dshModels.some((s) => s.model === m)) continue;
       const target = `subagent|dsh|${g}|${m}`;
       if (m && !seen.has(target)) {
@@ -818,8 +904,9 @@ function collectNestedTreeSlots(state: AppState, rules: ResponsibilityRule[]): {
     }
   }
   codexModels.sort((a, b) => compareModelSlugs(a.model, b.model));
+  dshPoolModels.sort((a, b) => compareModelSlugs(a.model, b.model));
   dshModels.sort((a, b) => a.gatewayName.localeCompare(b.gatewayName) || compareModelSlugs(a.model, b.model));
-  return { codexModels, dshModels };
+  return { codexModels, dshPoolModels, dshModels };
 }
 
 const EFFORT_ORDER = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
@@ -979,9 +1066,24 @@ function laneTitleForId(lane: SwimlaneId, t: Translator): string {
   return t('laneAutoTitle');
 }
 
+function formatPoolBadgeHtml(
+  rule: ResponsibilityRule,
+  state: Pick<AppState, 'dshPools'>,
+  t: Translator,
+): string {
+  if (rule.owner !== 'subagent' || rule.backend !== 'dsh' || !isDshPoolRule(rule)) return '';
+  const pool = (state.dshPools || []).find((p) => `pool:${p.id}` === rule.gateway_id);
+  const count = pool?.members?.length;
+  const countTxt = typeof count === 'number' ? ` · ${t('dshPoolsMemberCount', count)}` : '';
+  return `<span class="resp-pool-badge" data-testid="resp-pool-badge-${esc(rule.id)}">${esc(`${t('dshPoolNoteGroup')}${countTxt}`)}</span>`;
+}
+
 function formatEditorModelLabel(rule: ResponsibilityRule, state: AppState, t: Translator): string {
   if (rule.owner !== 'subagent' || (rule.backend !== 'codex' && rule.backend !== 'dsh')) return '';
   if (rule.model) {
+    if (rule.backend === 'dsh' && isDshPoolRule(rule)) {
+      return rule.model;
+    }
     if (rule.backend === 'dsh' && rule.gateway_id && state.gateways.filter((g) => g.protocol !== 'native-oauth' && g.enabled).length > 1) {
       const gwName = state.gateways.find((g) => g.id === rule.gateway_id)?.name || rule.gateway_id;
       return `${gwName} · ${rule.model}`;
@@ -1023,7 +1125,7 @@ function renderMigrationBanner(
 
 function renderRuleEditor(
   rule: ResponsibilityRule,
-  slots: { codexModels: TreeSlotOption[]; dshModels: TreeSlotOption[] },
+  slots: { codexModels: TreeSlotOption[]; dshPoolModels: TreeSlotOption[]; dshModels: TreeSlotOption[] },
   state: AppState,
   t: Translator,
   canDelete = true,
@@ -1155,7 +1257,7 @@ function renderPopoverGroupWithOverflow(
 
 function renderModelPopover(
   rule: ResponsibilityRule,
-  slots: { codexModels: TreeSlotOption[]; dshModels: TreeSlotOption[] },
+  slots: { codexModels: TreeSlotOption[]; dshPoolModels: TreeSlotOption[]; dshModels: TreeSlotOption[] },
   t: Translator,
   pickAction = 'edit-rule-route',
 ): string {
@@ -1171,15 +1273,29 @@ function renderModelPopover(
   const dshDefaultLabel = `${t('laneDshTitle')} · ${t('laneDefaultModel')}`;
   const autoLabel = `${t('laneAutoTitle')} (${t('laneAutoModelShort')})`;
 
+  const poolItems = slots.dshPoolModels || [];
+  const poolGroupHtml = poolItems.length > 0
+    ? [
+      `<div class="hub-menu-subgroup" data-testid="dsh-pool-menu-group">${esc(t('dshUnifiedGroup'))}</div>`,
+      ...poolItems.map((s) => {
+        const badge = typeof s.poolMemberCount === 'number' && s.poolMemberCount > 1
+          ? `<span class="hub-menu-pool-badge num">×${s.poolMemberCount}</span>`
+          : '';
+        return `<button type="button" class="hub-menu-item is-indent is-pool${cur === s.target ? ' is-selected' : ''}" data-action="${esc(pickAction)}" data-rule-id="${esc(rule.id)}" data-target="${esc(s.target)}" data-testid="dsh-pool-menu-item-${esc(s.model)}"><span class="ellipsis">${esc(s.model)}</span>${badge}</button>`;
+      }),
+    ].join('\n')
+    : '';
+
   const dshByGw = new Map<string, TreeSlotOption[]>();
   for (const s of slots.dshModels) {
+    if (s.isPool) continue;
     const arr = dshByGw.get(s.gatewayName) || [];
     arr.push(s);
     dshByGw.set(s.gatewayName, arr);
   }
   const singleModelSlotTarget = rule.backend === 'dsh' && !rule.gateway_id && rule.model
     ? (() => {
-        const matched = slots.dshModels.filter((x) => x.model === rule.model);
+        const matched = slots.dshModels.filter((x) => !x.isPool && x.model === rule.model);
         return matched.length === 1 ? matched[0].target : '';
       })()
     : '';
@@ -1194,15 +1310,19 @@ function renderModelPopover(
       ? `<div class="hub-menu-subgroup">${esc(gwName)}</div>\n${renderedList}`
       : renderedList;
   }).join('\n');
+  const pinGroupHtml = dshGroupsHtml
+    ? `<div class="hub-menu-subgroup" data-testid="dsh-pin-menu-group">${esc(t('dshPinProviderGroup'))}</div>\n${dshGroupsHtml}`
+    : '';
 
   return [
     `<div class="hub-popover-menu" data-testid="move-menu-${esc(rule.id)}">`,
     `<div class="hub-menu-subgroup">${esc(t('laneCodexTitle'))}</div>`,
     item('subagent|codex||', codexDefaultLabel, true),
     renderPopoverGroupWithOverflow(slots.codexModels, (s) => item(s.target, s.label, true), t('laneMoreModels')),
+    poolGroupHtml,
+    pinGroupHtml,
     `<div class="hub-menu-subgroup">${esc(t('laneDshTitle'))}</div>`,
     item('subagent|dsh||', dshDefaultLabel, true),
-    dshGroupsHtml,
     `<div class="hub-menu-subgroup">${esc(t('laneAutoTitle'))}</div>`,
     item('subagent|auto||', autoLabel, true),
     '</div>',
@@ -1273,7 +1393,9 @@ function formatSubagentRouteDetail(
   const parts: string[] = [];
   if (opts.includeBackend) parts.push(backendShortLabel(rule.backend, t));
   if (rule.model) {
-    if (rule.backend === 'dsh' && rule.gateway_id && state.gateways.filter((g) => g.protocol !== 'native-oauth' && g.enabled).length > 1) {
+    if (rule.backend === 'dsh' && isDshPoolRule(rule)) {
+      parts.push(rule.model);
+    } else if (rule.backend === 'dsh' && rule.gateway_id && state.gateways.filter((g) => g.protocol !== 'native-oauth' && g.enabled).length > 1) {
       const gwName = state.gateways.find((g) => g.id === rule.gateway_id)?.name || rule.gateway_id;
       parts.push(`${gwName} · ${rule.model}`);
     } else {
@@ -1350,7 +1472,7 @@ function renderRoleSwitchHtml(opts: {
 
 function renderRoleUnitEditor(
   draft: RoleEditDraft,
-  slots: { codexModels: TreeSlotOption[]; dshModels: TreeSlotOption[] },
+  slots: { codexModels: TreeSlotOption[]; dshPoolModels: TreeSlotOption[]; dshModels: TreeSlotOption[] },
   state: AppState,
   t: Translator,
   canDelete = true,
@@ -1495,7 +1617,7 @@ function renderRoleUnitEditor(
 
 function renderRoleUnitGroupSubRow(
   rule: ResponsibilityRule,
-  _slots: { codexModels: TreeSlotOption[]; dshModels: TreeSlotOption[] },
+  _slots: { codexModels: TreeSlotOption[]; dshPoolModels: TreeSlotOption[]; dshModels: TreeSlotOption[] },
   state: AppState,
   t: Translator,
   chainStates: Map<string, RuleChainState>,
@@ -1507,6 +1629,7 @@ function renderRoleUnitGroupSubRow(
     includeDefaultModel: true,
     showReadOnly: opts.showRowReadOnly,
   });
+  const poolBadgeHtml = formatPoolBadgeHtml(rule, state, t);
 
   const rankNum = chain?.rank || (opts.groupIndex + 1);
   const engLabel = backendShortLabel(rule.backend, t);
@@ -1543,6 +1666,7 @@ function renderRoleUnitGroupSubRow(
     `  <div class="role-sub-info">`,
     `    <span class="role-eng-cell"><span class="conc-dot ${routeDotClass(rule)}" aria-hidden="true"></span><span class="ellipsis">${esc(engLabel)}</span></span>`,
     `    <span class="role-model-cell ellipsis">${esc(modelText)}</span>`,
+    poolBadgeHtml ? `    ${poolBadgeHtml}` : '',
     '  </div>',
     '  <div class="role-sub-trail">',
     chainBadgeHtml ? `    ${chainBadgeHtml}` : '',
@@ -1555,7 +1679,7 @@ function renderRoleUnitGroupSubRow(
 
 function renderSingleRoleUnit(
   rule: ResponsibilityRule,
-  slots: { codexModels: TreeSlotOption[]; dshModels: TreeSlotOption[] },
+  slots: { codexModels: TreeSlotOption[]; dshPoolModels: TreeSlotOption[]; dshModels: TreeSlotOption[] },
   state: AppState,
   t: Translator,
   guards: LaneGuardInfo,
@@ -1589,6 +1713,7 @@ function renderSingleRoleUnit(
     includeBackend: true,
     includeDefaultModel: true,
   });
+  const poolBadgeHtml = formatPoolBadgeHtml(rule, state, t);
   const isReadOnly = rule.owner === 'subagent' && rule.sandbox === 'read-only';
   const makeGroupBtn = rule.owner === 'subagent'
     ? `<button type="button" class="quiet-btn role-add-sub-btn" data-action="resp-make-group" data-rule-id="${esc(rule.id)}" data-testid="resp-make-group-${esc(rule.id)}" aria-label="${esc(t('respMakeGroupBtn'))}" title="${esc(t('respMakeGroupBtn'))}"${state.respSaving ? ' disabled' : ''}>+</button>`
@@ -1611,7 +1736,7 @@ function renderSingleRoleUnit(
     `    ${wrappedToggle}`,
     `    <button type="button" class="role-main-btn" data-action="resp-edit-unit" data-unit-key="${esc(unitKey)}"${state.respSaving ? ' disabled' : ''}>`,
     `      <span class="role-name-wrap"><span class="lane-item-name ellipsis">${esc(rule.name)}</span>${isReadOnly ? `<span class="role-ro-tag">${esc(t('respReadOnlyTag'))}</span>` : ''}</span>`,
-    `      <span class="role-single-trail">${chainBadgeHtml}<span class="role-route-summary"><span class="conc-dot ${routeDotClass(rule)}" aria-hidden="true"></span><span class="ellipsis">${esc(routeText)}</span></span></span>`,
+    `      <span class="role-single-trail">${chainBadgeHtml}<span class="role-route-summary"><span class="conc-dot ${routeDotClass(rule)}" aria-hidden="true"></span><span class="ellipsis">${esc(routeText)}</span></span>${poolBadgeHtml}</span>`,
     '    </button>',
     (makeGroupBtn || delBtn) ? `    <div class="role-hover-acts">${makeGroupBtn}${delBtn}</div>` : '',
     '  </div>',
@@ -1834,6 +1959,7 @@ export function renderRolesPane(state: AppState, t: Translator): string {
       return [
         `<span class="scheme-pill-wrap${selected ? ' is-selected' : ''}">`,
         `  <button type="button" class="scheme-pill is-custom${isGlobal ? ' is-global-active' : ''}" role="tab" data-action="resp-select-template" data-template-id="${esc(tpl.id)}" data-testid="resp-template-${esc(tpl.id)}" aria-selected="${selected}"${state.respSaving ? ' disabled' : ''}>${isGlobal ? `<span class="scheme-global-dot" title="${esc(t('respGlobalBadge'))}" aria-hidden="true"></span>` : ''}<span>${esc(tpl.name)}</span>${isDirty ? `<span class="scheme-dirty-dot" title="${esc(t('respDraftDirtyBadge'))}" aria-hidden="true"></span>` : ''}</button>`,
+        `  <button type="button" class="scheme-pill-edit" data-action="resp-rename-template" data-template-id="${esc(tpl.id)}" data-testid="resp-rename-pill-${esc(tpl.id)}" aria-label="${esc(t('schemeRenameAria'))}" title="${esc(t('schemeRenameAria'))}"${state.respSaving ? ' disabled' : ''}>${EDIT_SVG}</button>`,
         `  <button type="button" class="scheme-pill-del" data-action="resp-delete-template" data-template-id="${esc(tpl.id)}" data-testid="resp-delete-template-${esc(tpl.id)}" aria-label="${esc(t('schemeDeleteAria'))}" title="${esc(t('schemeDeleteAria'))}"${state.respSaving ? ' disabled' : ''}>${CROSS_SVG}</button>`,
         '</span>',
       ].join('');
@@ -1848,12 +1974,12 @@ export function renderRolesPane(state: AppState, t: Translator): string {
       ? `<p class="scheme-desc">${esc(t('schemeCustomDesc', rules.length))}</p><button type="button" class="quiet-btn scheme-rename-btn" data-action="resp-rename-template" data-template-id="${esc(activeCustom.id)}" data-testid="resp-rename-template-btn"${state.respSaving ? ' disabled' : ''}>${esc(t('schemeRenameBtn'))}</button>`
       : activeBuiltin
         ? `<p class="scheme-desc">${esc(t(activeBuiltin.descKey))}</p>`
-        : `<p class="scheme-desc">${esc(t('schemeUnsavedDesc'))}</p>`,
+        : `<p class="scheme-desc">${esc(t('schemeUnsavedDesc'))}</p><button type="button" class="quiet-btn scheme-save-current-btn" data-action="resp-new-template" data-testid="resp-save-current-scheme-btn"${state.respSaving ? ' disabled' : ''}>${esc(t('schemeSaveCurrentBtn'))}</button>`,
     '  </div>',
     showNameForm
       ? [
           `<form id="scheme-name-form" class="lane-quick-form scheme-name-form" data-mode="${renamingTpl ? 'rename' : 'create'}" data-template-id="${esc(renamingTpl?.id || '')}">`,
-          `  <input id="scheme-name-input" type="text" class="ctrl-input lane-quick-input" required maxlength="40" value="${esc(renamingTpl?.name || '')}" placeholder="${esc(t('schemeNamePh'))}" data-testid="scheme-name-input">`,
+          `  <input id="scheme-name-input" type="text" class="ctrl-input lane-quick-input" required maxlength="40" value="${esc(state.respSchemeNameDraft ?? (renamingTpl?.name || ''))}" placeholder="${esc(t('schemeNamePh'))}" data-testid="scheme-name-input">`,
           `  <button type="submit" class="btn-xs btn-primary lane-quick-submit" data-testid="scheme-name-submit">${esc(t('schemeSaveConfirm'))}</button>`,
           `  <button type="button" class="quiet-btn lane-quick-cancel" data-action="resp-template-cancel" aria-label="${esc(t('close'))}">${CROSS_SVG}</button>`,
           '</form>',
@@ -1873,7 +1999,7 @@ export function renderRolesPane(state: AppState, t: Translator): string {
       ? `<span class="resp-status-badge is-pending" data-testid="resp-pending-badge">${esc(t('respPendingGlobalBadge'))}</span>`
       : '';
   const showRevertBtn = wb.isRulesDirty || wb.isPriorityDirty;
-  const showSaveSchemeBtn = wb.isRulesDirty && wb.isViewingCustom;
+  const showSaveSchemeBtn = (wb.isRulesDirty || wb.isPriorityDirty) && wb.isViewingCustom;
   const showSaveAsBtn = wb.isRulesDirty && !wb.isViewingCustom;
 
   const applyBarStateCls = wb.isRulesDirty

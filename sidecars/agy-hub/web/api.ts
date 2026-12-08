@@ -16,6 +16,11 @@ import type {
   ContextBudgetReport,
   CustomResponsibilityTemplate,
   DoctorReport,
+  DshGatewayOccupancy,
+  DshPoolEntry,
+  DshPoolMember,
+  DshPoolOccupancy,
+  DshPoolStrategy,
   DshSessionMode,
   EnginesOverviewPayload,
   ExecutionBaselineConfig,
@@ -42,6 +47,7 @@ import type {
   UpdateInstallResponse,
   UpdateProgressResponse,
   UpdateStatusResponse,
+  UnifiedDshModel,
   UsagePriority,
 } from './types.js';
 
@@ -370,6 +376,14 @@ export function sendFollowupApi(payload: {
   return postJson<FollowupResponse>('/api/action/followup', payload);
 }
 
+export function steerRunApi(payload: {
+  run_id: string;
+  note: string;
+  images?: string[];
+}): Promise<{ ok: boolean; injected?: boolean; id?: string; error?: string; message?: string }> {
+  return postJson<{ ok: boolean; injected?: boolean; id?: string; error?: string; message?: string }>('/api/runs/steer', payload);
+}
+
 export function updateConfigApi(patch: ConfigPatch): Promise<ConfigApiResponse> {
   return postJson<ConfigApiResponse>('/api/config', patch);
 }
@@ -472,6 +486,43 @@ export interface GatewaysApiResponse {
   default_gateway_id: string;
   gateways: MaskedGatewayProfile[];
   saved?: MaskedGatewayProfile;
+  dsh_unified_models?: UnifiedDshModel[];
+  dsh_gateway_occupancy?: DshGatewayOccupancy;
+  dsh_pool_strategy?: DshPoolStrategy;
+  is_peak_2x?: boolean;
+}
+
+/** v2 unified provider-pool payload shared by the reorder / quota / health endpoints. */
+export interface UnifiedPoolStatePayload {
+  ok: boolean;
+  gateways?: MaskedGatewayProfile[];
+  dsh_pools?: DshPoolEntry[];
+  dsh_unified_models?: UnifiedDshModel[];
+  unified_models?: UnifiedDshModel[];
+  dsh_gateway_occupancy?: DshGatewayOccupancy;
+  gateway_occupancy?: DshGatewayOccupancy;
+  dsh_pool_occupancy?: DshPoolOccupancy;
+  dsh_pool_strategy?: DshPoolStrategy;
+  pool_strategy?: DshPoolStrategy;
+  is_peak_2x?: boolean;
+  error?: string;
+  message?: string;
+}
+
+export interface GatewaysReorderResponse extends UnifiedPoolStatePayload {
+  gateways: MaskedGatewayProfile[];
+}
+
+export interface GatewaysQuotaRefreshResponse extends UnifiedPoolStatePayload {
+  gateways: MaskedGatewayProfile[];
+}
+
+export interface GatewaysHealthClearResponse extends UnifiedPoolStatePayload {
+  gateways: MaskedGatewayProfile[];
+}
+
+export interface DshGlobalStrategyResponse extends UnifiedPoolStatePayload {
+  strategy: DshPoolStrategy;
 }
 
 export interface GatewayTestApiResponse {
@@ -486,7 +537,11 @@ export function fetchGateways(): Promise<GatewaysApiResponse> {
   return getJson<GatewaysApiResponse>('/api/gateways');
 }
 
-export function saveGatewayApi(gateway: Partial<MaskedGatewayProfile> & { api_key?: string }): Promise<GatewaysApiResponse> {
+export function saveGatewayApi(gateway: Partial<MaskedGatewayProfile> & {
+  api_key?: string;
+  quota_token?: string;
+  clear_quota_token?: boolean;
+}): Promise<GatewaysApiResponse> {
   return postJson<GatewaysApiResponse>('/api/gateways/save', gateway);
 }
 
@@ -511,6 +566,29 @@ export function probeGatewayApi(payload: {
   api_key?: string;
 }): Promise<GatewayTestApiResponse> {
   return postJson<GatewayTestApiResponse>('/api/gateways/probe', payload);
+}
+
+export function reorderGatewaysApi(ids: string[]): Promise<GatewaysReorderResponse> {
+  return postJson<GatewaysReorderResponse>('/api/gateways/reorder', { ids });
+}
+
+export function refreshGatewayQuotasApi(gatewayId?: string): Promise<GatewaysQuotaRefreshResponse> {
+  return postJson<GatewaysQuotaRefreshResponse>(
+    '/api/gateways/quota/refresh',
+    gatewayId ? { gateway_id: gatewayId } : {},
+  );
+}
+
+export function clearGatewayHealthApi(payload: {
+  gateway_id: string;
+  clear_cooldown?: boolean;
+  clear_auth_invalid?: boolean;
+}): Promise<GatewaysHealthClearResponse> {
+  return postJson<GatewaysHealthClearResponse>('/api/gateways/health/clear', payload);
+}
+
+export function setGlobalDshPoolStrategyApi(strategy: DshPoolStrategy): Promise<DshGlobalStrategyResponse> {
+  return postJson<DshGlobalStrategyResponse>('/api/dsh/pool-strategy', { strategy });
 }
 
 export function fetchEnginesOverviewApi(refresh = false): Promise<EnginesOverviewPayload> {
@@ -601,6 +679,82 @@ export function saveEngineSettingsApi(payload: {
   dsh_session_mode?: DshSessionMode;
 }): Promise<{ ok: boolean; message?: string }> {
   return postJson<{ ok: boolean; message?: string }>('/api/engines/model-params', payload);
+}
+
+// --- DSH Model Pools API ---
+
+export interface DshPoolsStatePayload {
+  ok: boolean;
+  pools: DshPoolEntry[];
+  occupancy: DshPoolOccupancy;
+  is_peak_2x: boolean;
+  error?: string;
+  message?: string;
+}
+
+export interface DshPoolSaveMemberInput {
+  id?: string;
+  gateway_id: string;
+  model: string;
+  label?: string;
+  enabled?: boolean;
+  max_concurrency?: number;
+}
+
+export interface DshPoolSavePayload {
+  id: string;
+  name?: string;
+  model_alias?: string;
+  strategy?: DshPoolStrategy | 'inherit';
+  enabled?: boolean;
+  members?: DshPoolSaveMemberInput[];
+}
+
+export interface DshPoolSaveResponse extends DshPoolsStatePayload {
+  saved: DshPoolEntry;
+}
+
+export interface DshPoolStrategyResponse extends DshPoolsStatePayload {
+  pool: DshPoolEntry;
+}
+
+export interface DshPoolMemberResponse extends DshPoolsStatePayload {
+  member: DshPoolMember;
+}
+
+export function fetchDshPools(): Promise<DshPoolsStatePayload> {
+  return getJson<DshPoolsStatePayload>('/api/dsh/pools', undefined, SLOW_GET_TIMEOUT_MS);
+}
+
+export function saveDshPool(payload: DshPoolSavePayload): Promise<DshPoolSaveResponse> {
+  return postJson<DshPoolSaveResponse>('/api/dsh/pools/save', payload);
+}
+
+export function deleteDshPool(id: string): Promise<DshPoolsStatePayload> {
+  return postJson<DshPoolsStatePayload>('/api/dsh/pools/delete', { id });
+}
+
+export function setDshPoolStrategy(id: string, strategy: DshPoolStrategy | 'inherit'): Promise<DshPoolStrategyResponse> {
+  return postJson<DshPoolStrategyResponse>('/api/dsh/pools/strategy', { id, strategy });
+}
+
+export function reorderDshPoolMembers(id: string, member_ids: string[]): Promise<DshPoolStrategyResponse> {
+  return postJson<DshPoolStrategyResponse>('/api/dsh/pools/reorder', { id, member_ids });
+}
+
+export function updateDshPoolMember(payload: {
+  pool_id: string;
+  member_id: string;
+  enabled?: boolean;
+  max_concurrency?: number;
+  clear_cooldown?: boolean;
+  clear_auth_invalid?: boolean;
+}): Promise<DshPoolMemberResponse> {
+  return postJson<DshPoolMemberResponse>('/api/dsh/pools/member', payload);
+}
+
+export function refreshDshPoolQuotas(poolId?: string): Promise<DshPoolsStatePayload> {
+  return postJson<DshPoolsStatePayload>('/api/dsh/pools/quota/refresh', poolId ? { pool_id: poolId } : {});
 }
 
 // --- Runtimes API ---

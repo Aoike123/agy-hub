@@ -1282,6 +1282,123 @@ test('dual scope capsules enforce template rule guard and roles workbench separa
   assert.match(deletedSessionTplHtml, /data-action="scope-bind-priority"[^>]*data-priority="dsh"[^>]*>\s*<span class="hub-menu-item-title/s);
 });
 
+test('custom scheme pills expose inline rename and preserve the in-progress name draft', async () => {
+  const { renderRolesPane } = await import('../sidecars/agy-hub/dist/web/views/responsibilities.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+  const t = createTranslator('zh');
+  const agyRule = {
+    id: 'main-daily', name: '主控日常', enabled: true, priority: 10,
+    match_description: '日常开发', path_globs: [], owner: 'antigravity',
+    backend: '', gateway_id: '', model: '', sandbox: 'workspace-write', reasoning_effort: '', strict_guard: false, notes: '',
+  };
+  const baseState = {
+    lang: 'zh',
+    doctor: { ok: true, mode: 'windows', defaults: { model: 'gpt-6.2-astra' }, models_catalog: [], issues: [] },
+    gateways: [],
+    enginesOverview: { engine_models: [] },
+    openHubMenu: '',
+    respSaving: false,
+    respIsNewRule: false,
+    respQuickAddLane: null,
+    respQuickAddTarget: '',
+    respTemplateCreating: false,
+    respTemplateRenamingId: '',
+    respSchemeNameDraft: '',
+    respEditingRule: null,
+    respMigration: null,
+    respBuiltinPresets: { flagship: [agyRule], balanced: [agyRule], budget: [agyRule] },
+    respViewingKey: 'tpl:tpl-selected',
+    respDraftRulesByKey: {},
+    respDraftPriorityByKey: {},
+    responsibilities: {
+      schema_version: 1,
+      preset: 'flagship',
+      usage_priority: 'matrix',
+      default_delegation_model: 'flash_lite',
+      default_wait_mode: 'native_wait',
+      fallback_owner: 'antigravity',
+      rules: [agyRule],
+      custom_templates: [
+        { id: 'tpl-selected', name: '前端方案', rules: [agyRule] },
+        { id: 'tpl-other', name: '后端方案', rules: [agyRule] },
+      ],
+      updated_at: '',
+    },
+  };
+
+  const html = renderRolesPane(baseState, t);
+  assert.match(html, /data-testid="resp-template-tpl-other"[^>]*aria-selected="false"/);
+  assert.match(html, /class="scheme-pill-edit"[^>]*data-action="resp-rename-template"[^>]*data-testid="resp-rename-pill-tpl-other"/);
+
+  const renameHtml = renderRolesPane({
+    ...baseState,
+    respTemplateRenamingId: 'tpl-selected',
+    respSchemeNameDraft: '正在输入的新名字',
+  }, t);
+  assert.match(renameHtml, /id="scheme-name-input"[^>]*value="正在输入的新名字"/);
+  assert.doesNotMatch(renameHtml, /id="scheme-name-input"[^>]*value="前端方案"/);
+
+  const unsavedHtml = renderRolesPane({
+    ...baseState,
+    respViewingKey: 'custom:unsaved',
+    responsibilities: {
+      ...baseState.responsibilities,
+      preset: 'custom',
+      custom_templates: [],
+      rules: [agyRule],
+    },
+  }, t);
+  assert.match(unsavedHtml, /data-action="resp-new-template"[^>]*data-testid="resp-save-current-scheme-btn"[^>]*>存为方案</);
+});
+
+test('save scheme button appears when only the scheme priority draft differs from global', async () => {
+  const { renderRolesPane } = await import('../sidecars/agy-hub/dist/web/views/responsibilities.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+  const t = createTranslator('zh');
+  const agyRule = {
+    id: 'main-daily', name: '主控日常', enabled: true, priority: 10,
+    match_description: '日常开发', path_globs: [], owner: 'antigravity',
+    backend: '', gateway_id: '', model: '', sandbox: 'workspace-write', reasoning_effort: '', strict_guard: false, notes: '',
+  };
+  const state = {
+    lang: 'zh',
+    doctor: { ok: true, mode: 'windows', defaults: { model: 'gpt-6.2-astra' }, models_catalog: [], issues: [] },
+    gateways: [],
+    enginesOverview: { engine_models: [] },
+    openHubMenu: '',
+    respSaving: false,
+    respIsNewRule: false,
+    respQuickAddLane: null,
+    respQuickAddTarget: '',
+    respTemplateCreating: false,
+    respTemplateRenamingId: '',
+    respEditingRule: null,
+    respMigration: null,
+    respBuiltinPresets: { flagship: [agyRule], balanced: [agyRule], budget: [agyRule] },
+    respViewingKey: 'tpl:tpl-priority',
+    respDraftRulesByKey: {},
+    respDraftPriorityByKey: { 'tpl:tpl-priority': 'dsh' },
+    responsibilities: {
+      schema_version: 1,
+      preset: 'flagship',
+      usage_priority: 'matrix',
+      default_delegation_model: 'flash_lite',
+      default_wait_mode: 'native_wait',
+      fallback_owner: 'antigravity',
+      rules: [agyRule],
+      custom_templates: [{ id: 'tpl-priority', name: '优先级方案', rules: [agyRule] }],
+      updated_at: '',
+    },
+  };
+
+  const html = renderRolesPane(state, t);
+  assert.match(html, /data-testid="resp-save-scheme-btn"/);
+  assert.match(html, /data-testid="usage-priority-dsh" aria-selected="true"/);
+
+  const syncedHtml = renderRolesPane({ ...state, respDraftPriorityByKey: {} }, t);
+  assert.doesNotMatch(syncedHtml, /data-testid="resp-save-scheme-btn"/);
+});
+
 test('responsibility rule equality ignores property insertion order and detects each field change', async () => {
   const { areRulesEqual } = await import('../sidecars/agy-hub/dist/web/views/responsibilities.js');
   const rule = {
@@ -3394,6 +3511,102 @@ test('dom.ts keyed work-sub-body reuses immutable reasoning-seg elements by data
   assert.equal(body1.children[1].getAttribute('data-seg-sig'), 'tail:6:ccc');
 });
 
+test('DSH model search matches every whitespace token by substring or ordered subsequence and ranks literal hits first', async () => {
+  const { matchesModelFuzzy, filterDshDraftModels } = await import('../sidecars/agy-hub/dist/web/views/engines.js');
+
+  assert.equal(matchesModelFuzzy('deepseek-v4.1-flash', ''), true);
+  assert.equal(matchesModelFuzzy('deepseek-v4.1-flash', '  \t '), true);
+  assert.equal(matchesModelFuzzy('deepseek-v4.1-flash', 'DS Flash'), true);
+  assert.equal(matchesModelFuzzy('deepseek-v4.1-flash', 'dsv4f'), true);
+  assert.equal(matchesModelFuzzy('deepseek-v4.1-flash', 'flash ds'), true);
+  assert.equal(matchesModelFuzzy('deepseek-v4.1-flash', 'ds nope'), false);
+  assert.equal(matchesModelFuzzy('deepseek-v4.1-flash', 'dsv4fx'), false);
+  assert.equal(matchesModelFuzzy('claude-sonnet-4', 'ds flash'), false);
+
+  const models = ['d-s-v-4-f', 'xdsv4f', 'deepseek-v4.1-flash', 'claude-sonnet-4'];
+  assert.deepEqual(filterDshDraftModels(models, ''), models);
+  assert.deepEqual(filterDshDraftModels(models, '   '), models);
+  assert.deepEqual(
+    filterDshDraftModels(models, 'dsv4f'),
+    ['xdsv4f', 'd-s-v-4-f', 'deepseek-v4.1-flash'],
+    'literal matches keep source order and rank ahead of subsequence-only matches'
+  );
+  assert.deepEqual(filterDshDraftModels(models, 'ds flash'), ['deepseek-v4.1-flash']);
+  assert.deepEqual(filterDshDraftModels(['b-dsv4f', 'a-dsv4f'], 'dsv4f'), ['b-dsv4f', 'a-dsv4f']);
+});
+
+test('DSH provider drilldown renders fuzzy model search, filtered rows, hidden selection count, and empty state', async () => {
+  const { renderDshProviderDrilldown } = await import('../sidecars/agy-hub/dist/web/views/engines.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+  const t = createTranslator('en');
+  const state = { gatewayNote: '', gatewayNoteErr: false };
+  const draft = {
+    isNew: true,
+    template: 'deepseek',
+    name: 'DeepSeek',
+    protocol: 'openai-completions',
+    base_url: 'https://api.deepseek.com/v1',
+    api_key: '',
+    quota_token: '',
+    discovered_models: ['deepseek-v4.1-flash', 'deepseek-chat', 'claude-sonnet-4'],
+    selected_models: ['deepseek-v4.1-flash', 'claude-sonnet-4'],
+    model_search: 'ds flash',
+    manual_model_input: '',
+    enabled: true,
+    deepseek_official: false,
+    probe_busy: false,
+    probe_ok: null,
+    probe_latency_ms: null,
+    probe_error: '',
+  };
+
+  const html = renderDshProviderDrilldown(draft, state, t);
+  assert.match(html, /for="dsh-prov-quota-token"/);
+  assert.match(
+    html,
+    /id="dsh-prov-quota-token" type="password"[^>]*autocomplete="off"[^>]*data-dsh-field="quota_token"[^>]*data-testid="gw-edit-quota-token"[^>]*placeholder="Leave empty to reuse API key \(for read-only admin tokens\)"/
+  );
+  draft.has_quota_token = true;
+  draft.quota_token_masked = 'sk-admin...abcd';
+  const maskedHtml = renderDshProviderDrilldown(draft, state, t);
+  assert.match(maskedHtml, /placeholder="Configured \(leave empty to keep\)"/);
+  assert.match(maskedHtml, /data-testid="gw-quota-token-masked">sk-admin\.\.\.abcd</);
+  draft.has_quota_token = false;
+  draft.quota_token_masked = '';
+  assert.match(html, /class="model-search-row"/);
+  assert.match(html, /id="dsh-model-search" type="search" class="ctrl-input mono model-search-input"/);
+  assert.match(html, /data-dsh-field="model_search"/);
+  assert.match(html, /data-testid="dsh-model-search-input"/);
+  assert.match(html, /value="ds flash"/);
+  assert.match(html, /id="dsh-model-check-list" class="model-check-list" data-testid="dsh-model-check-list"/);
+  assert.match(html, /data-testid="dsh-model-search-count">1\/3</);
+  assert.match(html, /data-testid="dsh-model-search-clear"/);
+  assert.match(html, /data-action="dsh-clear-model-search"/);
+  assert.equal((html.match(/class="model-check-row/g) || []).length, 1);
+  assert.match(html, /data-dsh-model-check="deepseek-v4\.1-flash" checked/);
+  assert.doesNotMatch(html, /data-dsh-model-check="claude-sonnet-4"/);
+  assert.match(html, /2 models selected/);
+
+  draft.model_search = '';
+  const cleared = renderDshProviderDrilldown(draft, state, t);
+  assert.equal((cleared.match(/class="model-check-row/g) || []).length, 3);
+  assert.match(cleared, /data-dsh-model-check="claude-sonnet-4" checked/);
+  assert.doesNotMatch(cleared, /data-testid="dsh-model-search-count"/);
+  assert.doesNotMatch(cleared, /data-testid="dsh-model-search-clear"/);
+
+  draft.model_search = 'zzz';
+  const empty = renderDshProviderDrilldown(draft, state, t);
+  assert.match(empty, /data-testid="dsh-model-search-empty"/);
+  assert.match(empty, /No models match &quot;zzz&quot;/);
+  assert.match(empty, /data-testid="dsh-model-search-count">0\/3</);
+  assert.equal((empty.match(/class="model-check-row/g) || []).length, 0);
+  assert.match(empty, /2 models selected/);
+
+  const zh = renderDshProviderDrilldown(draft, state, createTranslator('zh'));
+  assert.match(zh, /placeholder="模糊搜索模型（如 ds flash、claude）…"/);
+  assert.match(zh, /未找到匹配“zzz”的模型/);
+});
+
 test('StreamSmoother reveals deltas smoothly without history replay, preserves UTF-16 surrogates, and flushes on completion', async () => {
   const { StreamSmoother, advanceRevealLength } = await import('../sidecars/agy-hub/dist/web/stream-smoother.js');
   const smoother = new StreamSmoother();
@@ -3422,3 +3635,375 @@ test('StreamSmoother reveals deltas smoothly without history replay, preserves U
   assert.equal(smoother.sync(key, 'Start more text', true, true), 15);
   assert.equal(smoother.hasPending(), false);
 });
+
+test('detail stream keeps drilldown compact while conversation stream reserves collapse breathing room', async () => {
+  const { readFileSync } = require('node:fs');
+  const { join } = require('node:path');
+  const css = readFileSync(join(__dirname, '../sidecars/agy-hub/web/styles.css'), 'utf8');
+
+  assert.match(css, /\.detail-stream\s*\{[^}]*padding:\s*2px 10px 28px 16px;/s);
+  assert.match(
+    css,
+    /\.detail-stream:not\(\.is-drilldown\)\s*\{[^}]*padding:\s*2px 10px clamp\(120px,\s*30vh,\s*280px\) 16px;/s,
+    'conversation stream must reserve a responsive mid-lower viewport collapse buffer'
+  );
+  const drilldownRule = /\.detail-stream\.is-drilldown\s*\{([^}]*)\}/.exec(css);
+  assert.ok(drilldownRule, 'drilldown padding rule should exist');
+  assert.match(drilldownRule[1], /padding-bottom:\s*28px;/, 'engine/pool/provider drilldowns keep compact bottom padding');
+});
+
+test('multi-line tool collapse anchors the toggled summary and suppresses re-sticking to bottom', async () => {
+  const { readFileSync } = require('node:fs');
+  const { join } = require('node:path');
+  const appSrc = readFileSync(join(__dirname, '../sidecars/agy-hub/web/app.ts'), 'utf8');
+
+  assert.match(appSrc, /let collapseAnchorUntil = 0;/);
+  assert.match(appSrc, /let imeEndedAt = 0;/);
+  assert.match(
+    appSrc,
+    /document\.addEventListener\('click', \(ev: Event\) => \{[\s\S]*?collapseAnchorUntil = Date\.now\(\) \+ 340;[\s\S]*?\}, true\);/,
+    'a capture-phase click listener must arm the anchor before the native details toggle'
+  );
+  assert.match(appSrc, /const beforeTop = summary\.getBoundingClientRect\(\)\.top;/);
+  assert.match(appSrc, /details\.matches\('details\.worked-block, details\.work-tool-group, details\.work-sub, details\.work-cmd, details\.turn-changes-card'\)/);
+  assert.match(appSrc, /streamEl\.scrollTop \+= delta;/);
+  assert.match(appSrc, /requestAnimationFrame\(\(\) => \{\s*compensate\(\);\s*requestAnimationFrame\(compensate\);\s*\}\);/);
+  assert.match(appSrc, /details\.addEventListener\('transitionend', compensate, \{ once: true \}\);/);
+  assert.match(appSrc, /setTimeout\(compensate, 220\);/);
+  assert.match(appSrc, /if \(isClosing\) \{[\s\S]*?collapseCompensators\.get\(details\)\?\.\(\)/);
+  assert.match(appSrc, /if \(ev\.isComposing \|\| state\.imeComposing \|\| ev\.keyCode === 229 \|\| Date\.now\(\) - imeEndedAt < 80\) return;/);
+  assert.match(appSrc, /imeEndedAt = Date\.now\(\);/);
+
+  const followingExpr = /const following = (inCollapseAnchor \? false : [^\n]+);/.exec(appSrc);
+  assert.ok(followingExpr, 'the scroll handler must gate re-follow on the collapse anchor window');
+  const computeFollowing = new Function(
+    'inCollapseAnchor', 'nearBottom', 'followTarget', 'target', 'lastStreamTop',
+    `return ${followingExpr[1]};`
+  );
+  assert.equal(
+    computeFollowing(true, true, 10, { scrollTop: 500 }, 0),
+    false,
+    'scrollHeight shrinking while the anchor window is active must not re-enable stick-to-bottom'
+  );
+  assert.equal(computeFollowing(false, false, 10, { scrollTop: 500 }, 100), true);
+  assert.equal(computeFollowing(false, true, null, { scrollTop: 0 }, 0), true);
+});
+
+test('running DSH queued followups expose a pure-icon steer control while other states do not', async () => {
+  const { renderDetailFooter } = await import('../sidecars/agy-hub/dist/web/views/run-detail.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+  const t = createTranslator('zh');
+
+  const makeRun = (overrides = {}) => ({
+    run_id: 'steer-run',
+    timestamp: '2026-12-06T08:00:00Z',
+    status: 'running',
+    duration_ms: 0,
+    session_id: 'sid-steer',
+    backend: 'dsh',
+    mode: 'dsh',
+    title: 'Steer run',
+    prompt_preview: 'Steer',
+    error: '',
+    model: 'deepseek-v4.1-flash',
+    ...overrides,
+  });
+  const makeState = (run) => {
+    const sessionKey = `session:${run.backend}:${run.session_id}`;
+    return {
+      lang: 'zh',
+      selectedRunId: run.run_id,
+      gateways: [],
+      expandedPrompts: new Set(),
+      followupDraft: '',
+      followupModel: '',
+      followupEffort: '',
+      followupSandbox: '',
+      followupQueue: [{
+        sessionKey,
+        runId: run.run_id,
+        note: '实时补充一条方向说明',
+        model: '',
+        effort: '',
+        images: [{ id: 'img-1', path: 'media/steer.png', name: 'steer.png', mime: 'image/png', bytes: 10, previewUrl: '' }],
+        queuedAt: '2026-12-06T08:00:05Z',
+      }],
+      sessions: [{ session_key: sessionKey, latest_run_id: run.run_id, runs: [run] }],
+      detailCache: new Map([[run.run_id, { run, events: [], workedBlocks: [] }]]),
+    };
+  };
+
+  const dshFooter = renderDetailFooter(makeState(makeRun()), t);
+  const queueRow = /<div class="composer-queue-row"[\s\S]*?<\/div>/.exec(dshFooter);
+  assert.ok(queueRow, 'queued DSH followup should render a composer queue row');
+  const steerButton = /<button[^>]*data-action="steer-queued-followup"[^>]*>([\s\S]*?)<\/button>/.exec(queueRow[0]);
+  assert.ok(steerButton, 'running DSH queued items should render the steer arrow');
+  assert.match(steerButton[0], /data-testid="steer-queued-followup-btn"/);
+  assert.match(steerButton[0], /class="mini-copy-btn composer-queue-steer"/);
+  assert.match(steerButton[0], /data-queue-idx="0"/);
+  assert.match(steerButton[0], /data-queue-key="2026-12-06T08:00:05Z"/);
+  assert.match(steerButton[0], /data-run-id="steer-run"/);
+  assert.match(steerButton[0], /title="实时插入当前轮次（不中断）"/);
+  assert.match(steerButton[0], /aria-label="实时插入当前轮次（不中断）"/);
+  assert.match(steerButton[1], /^<svg/);
+  assert.doesNotMatch(steerButton[1], /排队|插队/, 'the steer control must be icon-only');
+  assert.doesNotMatch(queueRow[0], /<button[^>]*>\s*(?:排队|插队)\s*<\/button>/, 'no text queue/inject button inside the queue row');
+
+  assert.doesNotMatch(
+    renderDetailFooter(makeState(makeRun({ run_id: 'codex-run', backend: 'codex', mode: 'codex', session_id: 'sid-codex' })), t),
+    /steer-queued-followup-btn/,
+    'Codex runs never expose DSH mid-turn steering'
+  );
+  assert.doesNotMatch(
+    renderDetailFooter(makeState(makeRun({ status: 'completed' })), t),
+    /steer-queued-followup-btn/,
+    'non-running DSH sessions must not expose mid-turn steering'
+  );
+});
+
+test('queue steer guards double clicks and excludes in-flight or steered items from auto-dispatch', async () => {
+  const { canStartQueueSteer, filterQueueItemsForAutoDispatch, isQueueItemSteerLocked } =
+    await import('../sidecars/agy-hub/dist/web/app.js');
+  const { selectFollowupQueueBatch } = await import('../sidecars/agy-hub/dist/web/api.js');
+  const makeItem = (queuedAt, note) => ({
+    sessionKey: 'session:dsh:sid-steer',
+    runId: 'steer-run',
+    note,
+    model: '',
+    effort: '',
+    queuedAt,
+  });
+  const first = makeItem('2026-12-06T08:00:05Z', 'first');
+  const second = makeItem('2026-12-06T08:00:06Z', 'second');
+  const third = makeItem('2026-12-06T08:00:07Z', 'third');
+  const steering = new Set();
+  const steered = new WeakSet();
+
+  assert.equal(canStartQueueSteer(first, first.queuedAt, steering, steered), true);
+  steering.add(first);
+  assert.equal(
+    canStartQueueSteer(first, first.queuedAt, steering, steered),
+    false,
+    'a double click while the steer request is in flight must be rejected'
+  );
+  assert.equal(
+    canStartQueueSteer(second, first.queuedAt, steering, steered),
+    false,
+    'a shifted queue index whose data-queue-key no longer matches must be rejected'
+  );
+  assert.equal(canStartQueueSteer(second, second.queuedAt, steering, steered), true);
+  assert.equal(canStartQueueSteer(second, second.queuedAt, steering, steered, true), false, 'disabled buttons are rejected');
+  assert.equal(canStartQueueSteer(undefined, undefined, steering, steered), false);
+
+  steering.delete(first);
+  steered.add(first);
+  assert.equal(
+    canStartQueueSteer(first, first.queuedAt, steering, steered),
+    false,
+    'a succeeded steer must not be steerable or auto-dispatched again'
+  );
+  assert.equal(isQueueItemSteerLocked({ ...first }, steering, steered), false, 'tracking is by object identity');
+
+  steering.add(second);
+  assert.deepEqual(
+    filterQueueItemsForAutoDispatch([first, second, third], steering, steered),
+    [third],
+    'in-flight and already-steered items are excluded before processFollowupQueue groups or batches them'
+  );
+  const batch = selectFollowupQueueBatch(
+    filterQueueItemsForAutoDispatch([first, second, third], steering, steered),
+    8
+  );
+  assert.deepEqual(batch.batch, [third]);
+  assert.equal(batch.mergedNote, 'third');
+
+  steering.delete(second);
+  assert.deepEqual(
+    filterQueueItemsForAutoDispatch([first, second, third], steering, steered).map((item) => item.note),
+    ['second', 'third']
+  );
+  assert.equal(
+    canStartQueueSteer(third, undefined, steering, steered),
+    true,
+    'missing data-queue-key keeps legacy behavior'
+  );
+});
+
+test('failed steer only redispatches on definitive run_not_running and stale batches skip removed items', async () => {
+  const { filterQueueItemsStillQueued, shouldRedispatchAfterFailedSteer } =
+    await import('../sidecars/agy-hub/dist/web/app.js');
+
+  assert.equal(
+    shouldRedispatchAfterFailedSteer(false, true, true),
+    true,
+    'a definitive run_not_running after the run finished can be auto-dispatched'
+  );
+  assert.equal(
+    shouldRedispatchAfterFailedSteer(false, false, true),
+    false,
+    'steer_timeout/504 is ambiguous: injection may have happened before the run exited'
+  );
+  assert.equal(
+    shouldRedispatchAfterFailedSteer(false, true, false),
+    false,
+    'a run that is still running must keep the queued item'
+  );
+  assert.equal(shouldRedispatchAfterFailedSteer(true, true, true), false);
+
+  const makeItem = (queuedAt, note) => ({
+    sessionKey: 'session:dsh:sid-stale',
+    runId: 'stale-run',
+    note,
+    model: '',
+    effort: '',
+    queuedAt,
+  });
+  const first = makeItem('2026-12-07T08:00:01Z', 'first');
+  const second = makeItem('2026-12-07T08:00:02Z', 'second');
+  const third = makeItem('2026-12-07T08:00:03Z', 'third');
+
+  // An overlapping processFollowupQueue() already dispatched `first`.
+  const liveQueue = [second, third];
+  const currentMatched = filterQueueItemsStillQueued([first, second, third], liveQueue, new Set(), new WeakSet());
+  assert.deepEqual(currentMatched, [second, third], 'items removed by an overlapping dispatch are skipped');
+
+  // A later overlap removes `second` after this loop selected its batch.
+  assert.deepEqual(
+    filterQueueItemsStillQueued(currentMatched, [third], new Set(), new WeakSet()),
+    [third],
+    'the pre-send re-check skips an item removed while awaiting an earlier group'
+  );
+
+  // Steer ownership is still enforced alongside live-queue membership.
+  assert.deepEqual(
+    filterQueueItemsStillQueued([second, third], [second, third], new Set([second]), new WeakSet()),
+    [third]
+  );
+});
+
+test('usage totals normalize cached input and clamp the cache hit percentage', async () => {
+  const { fmtUsageTotalsLine } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+  const line = fmtUsageTotalsLine(
+    { input_tokens: 203300, cached_input_tokens: 6400000, output_tokens: 64700 },
+    'zh'
+  );
+  assert.equal(line, '输入 6.6M · 缓存 6.4M (97%) · 输出 64.7k');
+  assert.doesNotMatch(line, /3148%/);
+
+  const enLine = fmtUsageTotalsLine(
+    { input_tokens: 203300, cached_input_tokens: 6400000, output_tokens: 64700 },
+    'en'
+  );
+  assert.equal(enLine, '6.6M in · 6.4M cached (97%) · 64.7k out');
+});
+
+test('stats pane normalizes inflated cached tokens and rejects percent-scale cache rates', async () => {
+  const { renderStatsPane } = await import('../sidecars/agy-hub/dist/web/views/stats.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+  const t = createTranslator('zh');
+  const html = renderStatsPane({
+    lang: 'zh',
+    statsEngine: 'dsh',
+    statsWindow: '7d',
+    scopeFilter: 'all',
+    gateways: [],
+    stats: {
+      total_calls: 3,
+      usage_totals: { input_tokens: 203300, cached_input_tokens: 6400000, output_tokens: 64700 },
+      tokens_by_backend: { dsh: 6668000 },
+      cache_hit_rate: 31.48,
+      daily_tokens: [],
+    },
+  }, t);
+  assert.match(html, /data-testid="stats-cache-hit">96\.9%</);
+  assert.doesNotMatch(html, /3148%/);
+  assert.match(html, /data-testid="stats-tokens">6\.7M</);
+});
+
+test('custom scheme pill actions stay hidden until hover or focus expansion', async () => {
+  const { readFileSync } = require('node:fs');
+  const { join } = require('node:path');
+  const css = readFileSync(join(__dirname, '../sidecars/agy-hub/web/styles.css'), 'utf8');
+
+  const customRule = /\.scheme-pill\.is-custom\s*\{([^}]*)\}/.exec(css);
+  assert.ok(customRule, 'custom scheme pill rule should exist');
+  assert.doesNotMatch(customRule[1], /padding-right:\s*42px;/, 'custom pills must not reserve action space by default');
+  assert.match(customRule[1], /transition:\s*padding-right 160ms cubic-bezier\(0\.22, 1, 0\.36, 1\),/);
+
+  const actionsRule = /\.scheme-pill-del,\s*\.scheme-pill-edit\s*\{([^}]*)\}/.exec(css);
+  assert.ok(actionsRule, 'scheme pill action rule should exist');
+  assert.match(actionsRule[1], /opacity:\s*0;/);
+  assert.match(actionsRule[1], /pointer-events:\s*none;/);
+  assert.match(actionsRule[1], /transform:\s*translateY\(-50%\)\s*scale\(0\.85\);/);
+  assert.match(actionsRule[1], /transition:\s*opacity 140ms ease, transform 160ms cubic-bezier\(0\.22, 1, 0\.36, 1\)/);
+
+  assert.match(
+    css,
+    /\.scheme-pill-wrap:hover \.scheme-pill\.is-custom,\s*\.scheme-pill-wrap:focus-within \.scheme-pill\.is-custom\s*\{[^}]*padding-right:\s*44px;/s
+  );
+  assert.match(
+    css,
+    /\.scheme-pill-wrap:hover \.scheme-pill-del,[\s\S]*?\.scheme-pill-wrap:focus-within \.scheme-pill-edit[\s\S]*?\{[^}]*opacity:\s*1;[^}]*pointer-events:\s*auto;[^}]*transform:\s*translateY\(-50%\)\s*scale\(1\);/s
+  );
+  assert.doesNotMatch(css, /\.scheme-pill-wrap\.is-selected\s+\.scheme-pill-(?:del|edit)/, 'selected custom pills must not stay expanded');
+});
+
+test('running tool rows spin with the dedicated spinner while completed subagent tools stay static', async () => {
+  const { readFileSync } = require('node:fs');
+  const { join } = require('node:path');
+  const { buildDetailStreamItems } = await import('../sidecars/agy-hub/dist/web/views/run-detail.js');
+  const { computeWorkedBlocks } = await import('../sidecars/agy-hub/dist/web/worked-blocks.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+  const t = createTranslator('en');
+
+  const build = (run, events) => {
+    const state = {
+      lang: 'en',
+      selectedRunId: run.run_id,
+      gateways: [],
+      expandedPrompts: new Set(),
+      openKeys: new Set(),
+      closedKeys: new Set(),
+      sessions: [{ session_key: `session:codex:${run.session_id}`, latest_run_id: run.run_id, runs: [run] }],
+      detailCache: new Map([[run.run_id, { run, events, workedBlocks: computeWorkedBlocks(events) }]]),
+    };
+    return buildDetailStreamItems(state, t).items.map((item) => item.html).join('\n');
+  };
+
+  const runningRun = {
+    run_id: 'spin-run',
+    timestamp: '2026-12-06T10:00:00Z',
+    status: 'running',
+    duration_ms: 0,
+    session_id: 'sid-spin',
+    title: 'Spin',
+    prompt_preview: 'Run a tool',
+    error: '',
+  };
+  const runningHtml = build(runningRun, [
+    { seq: 1, kind: 'prompt', phase_id: '', text: 'Run a tool' },
+    { seq: 2, kind: 'command', phase_id: 'p1', title: 'Command', raw_type: 'command_execution', command: 'node check.mjs' },
+  ]);
+  assert.match(runningHtml, /class="tool-cat-ico is-cmd is-spinning"/);
+  assert.match(runningHtml, /class="tool-spinner-svg"/);
+  assert.match(runningHtml, /title="Running" aria-label="Running"/);
+
+  const doneRun = { ...runningRun, run_id: 'spin-done', session_id: 'sid-spin-done', status: 'completed' };
+  const doneHtml = build(doneRun, [
+    { seq: 1, kind: 'prompt', phase_id: '', text: 'Wait for agent' },
+    { seq: 2, kind: 'command', phase_id: 'p1', title: 'Command', tool: 'wait_agent', command: 'wait_agent', exit_code: 0, duration_ms: 12 },
+  ]);
+  assert.match(doneHtml, /class="tool-cat-ico is-subagent"/);
+  assert.doesNotMatch(doneHtml, /is-spinning/);
+  assert.doesNotMatch(doneHtml, /tool-spinner-svg/);
+
+  const css = readFileSync(join(__dirname, '../sidecars/agy-hub/web/styles.css'), 'utf8');
+  assert.match(css, /\.tool-cat-ico\.is-spinning\s*\{[^}]*color:\s*var\(--accent\);[^}]*opacity:\s*\.92;/s);
+  assert.match(css, /\.tool-cat-ico\.is-spinning svg\s*\{[^}]*animation:\s*spin \.9s linear infinite;[^}]*transform-origin:\s*center;/s);
+  assert.match(css, /@media \(prefers-reduced-motion: reduce\)\s*\{[\s\S]*?\.tool-cat-ico\.is-spinning svg\s*\{\s*animation:\s*none;/s);
+
+  const icons = readFileSync(join(__dirname, '../sidecars/agy-hub/web/icons.ts'), 'utf8');
+  assert.match(icons, /M8 1\.8L9\.6 6\.4L14\.2 8L9\.6 9\.6L8 14\.2L6\.4 9\.6L1\.8 8L6\.4 6\.4Z/);
+  assert.match(icons, /class="tool-spinner-svg"/);
+});
+

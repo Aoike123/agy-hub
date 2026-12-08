@@ -1,6 +1,8 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { applyGatewayQuotas, clearDshPoolMembersAuthInvalid, isDshPoolGatewayId, listUnifiedDshModels, parseDshPoolId } from './dsh-pools.js';
+import { detectGatewayQuotaKind } from './dsh-quota.js';
 import {
   atomicWriteJson,
   atomicWriteText,
@@ -11,6 +13,7 @@ import {
 import {
   assertNoGatewayIdCaseCollision,
   assertSafeId,
+  getDshPoolsFilePath,
   getGatewaysFilePath,
   getGatewayModelsCachePath,
   getSecretsFilePath,
@@ -19,6 +22,9 @@ import {
 import type {
   BackendId,
   BackendSelection,
+  DshPoolEntry,
+  DshPoolStrategy,
+  DshMemberQuotaSummary,
   GatewayAuthType,
   GatewayProfile,
   GatewayProtocol,
@@ -26,9 +32,14 @@ import type {
   MaskedGatewayProfile,
   ResponsibilityRule,
   RuntimeConfig,
+  UnifiedDshModel,
 } from './types.js';
 
 export const BUILTIN_CODEX_GATEWAY_ID = 'codex-native';
+
+function quotaTokenKey(id: string): string {
+  return `gw:${id}:quota_token`;
+}
 
 export function makeDefaultGatewaysStore(): GatewaysStore {
   const now = new Date().toISOString();
@@ -134,6 +145,18 @@ function normalizeGatewayProfile(raw: unknown): GatewayProfile {
   }
   const g = raw as Record<string, unknown>;
   const id = assertSafeId(String(g.id || '').trim(), 'gateway id');
+  if (g.enabled !== undefined && typeof g.enabled !== 'boolean') throw new Error('Invalid enabled flag for gateway: ' + id);
+  for (const key of ['order', 'max_concurrency']) {
+    const value = g[key];
+    if (value !== undefined && (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0)) {
+      throw new Error('Invalid gateway ' + key + ': ' + id);
+    }
+  }
+  const quotaUrl = typeof g.quota_url === 'string' ? g.quota_url.trim() : '';
+  if ((g.quota_url !== undefined && typeof g.quota_url !== 'string') ||
+      (quotaUrl && (!URL.canParse(quotaUrl) || !['http:', 'https:'].includes(new URL(quotaUrl).protocol)))) {
+    throw new Error('Invalid gateway quota_url: ' + id);
+  }
   const name = String(g.name || id).trim();
   const protocol = String(g.protocol || 'openai-completions').trim() as GatewayProtocol;
   if (!['native-oauth', 'openai-responses', 'openai-completions', 'anthropic-messages'].includes(protocol)) {
@@ -161,6 +184,9 @@ function normalizeGatewayProfile(raw: unknown): GatewayProfile {
   }
 
   const secret_ref = String(g.secret_ref || (authRaw === 'secret' ? `gw:${id}` : '')).trim();
+  if (authRaw === 'secret' && /^gw:[^:]+:quota_token$/.test(secret_ref)) {
+    throw new Error('Cannot use a quota token as an inference secret reference');
+  }
   const default_model = String(g.default_model || '').trim();
   const models = Array.isArray(g.models)
     ? [...new Set(g.models.map((m) => String(m || '').trim()).filter(Boolean))]
@@ -191,7 +217,16 @@ function normalizeGatewayProfile(raw: unknown): GatewayProfile {
     extra_headers,
     preferred_backend,
     ...(g.deepseek_official !== undefined ? { deepseek_official: g.deepseek_official === true } : {}),
-    enabled: g.enabled === undefined ? true : Boolean(g.enabled),
+    enabled: g.enabled !== false,
+    order: g.order as number | undefined,
+    max_concurrency: g.max_concurrency as number | undefined,
+    quota_url: quotaUrl || undefined,
+    quota_token_ref: g.quota_token_ref === 'secret:' + quotaTokenKey(id) ? g.quota_token_ref : undefined,
+    last_quota: g.last_quota as DshMemberQuotaSummary | null | undefined,
+    cooldown_until: typeof g.cooldown_until === 'number' || g.cooldown_until === null ? g.cooldown_until : undefined,
+    cooldown_reason: typeof g.cooldown_reason === 'string' ? g.cooldown_reason : undefined,
+    auth_invalid_at: typeof g.auth_invalid_at === 'string' ? g.auth_invalid_at : undefined,
+    auth_invalid_reason: typeof g.auth_invalid_reason === 'string' ? g.auth_invalid_reason : undefined,
     created_at: typeof g.created_at === 'string' ? g.created_at : undefined,
     updated_at: typeof g.updated_at === 'string' ? g.updated_at : undefined,
   };
@@ -300,12 +335,16 @@ export function maskGateway(
   } else if (gateway.auth_type === 'env' && gateway.secret_ref) {
     rawSecret = env[gateway.secret_ref] || '';
   }
+  const { quota_token_ref, ...profile } = gateway;
+  const quotaToken = quota_token_ref === 'secret:' + quotaTokenKey(gateway.id) ? secrets[quotaTokenKey(gateway.id)] : '';
   const extra_headers = { ...gateway.extra_headers };
   for (const [name, value] of sensitiveHeaders(extra_headers)) extra_headers[name] = maskSecretValue(value);
   return {
-    ...gateway,
+    ...profile,
     extra_headers,
     has_secret: gateway.auth_type === 'native' || Boolean(rawSecret),
+    has_quota_token: Boolean(quotaToken),
+    quota_token_masked: maskSecretValue(quotaToken),
     secret_masked: gateway.auth_type === 'native' ? 'native' : maskSecretValue(rawSecret),
   };
 }
@@ -335,11 +374,39 @@ export function resolveGatewaySecret(
   return gateway.secret_ref ? String(secrets[gateway.secret_ref] || '').trim() : '';
 }
 
+export function resolveDedicatedGatewayQuotaToken(dataDir: string, gateway: GatewayProfile): string {
+  const key = quotaTokenKey(gateway.id);
+  return gateway.quota_token_ref === 'secret:' + key ? readSecretsMap(dataDir)[key] || '' : '';
+}
+
+export function resolveGatewayQuotaSecret(
+  dataDir: string, gateway: GatewayProfile, env: NodeJS.ProcessEnv = process.env,
+  dedicatedToken = resolveDedicatedGatewayQuotaToken(dataDir, gateway),
+): string {
+  return dedicatedToken || resolveGatewaySecret(dataDir, gateway, env);
+}
+
 export function saveGatewayProfile(
   dataDir: string,
-  input: Record<string, unknown> & { api_key?: string; set_default?: boolean },
+  input: Record<string, unknown> & { api_key?: string; quota_token?: string; clear_quota_token?: boolean; set_default?: boolean },
 ): { store: GatewaysStore; gateway: MaskedGatewayProfile } {
-  return withFileLock(getGatewaysFilePath(dataDir), () => saveProfile(dataDir, input));
+  return persistGatewayProfile(dataDir, input);
+}
+
+export { saveGatewayProfile as upsertGateway };
+
+export function patchGatewayProfile(dataDir: string, gatewayId: string, patch: Record<string, unknown>) {
+  return persistGatewayProfile(dataDir, patch, assertSafeId(gatewayId, 'gateway id'));
+}
+
+function persistGatewayProfile(dataDir: string, input: Record<string, unknown>, patchId?: string) {
+  const { store, gateway, apiKeyReplaced, syncQuota } = withFileLock(getGatewaysFilePath(dataDir), () => {
+    const store = migrateGatewaySecretRefsUnlocked(dataDir);
+    return saveProfile(dataDir, store, input, patchId);
+  });
+  if (apiKeyReplaced) clearDshPoolMembersAuthInvalid(dataDir, gateway.id);
+  if (syncQuota && existsSync(getDshPoolsFilePath(dataDir))) applyGatewayQuotas(dataDir, undefined, new Set([gateway.id]));
+  return { store, gateway };
 }
 
 export function resolveOfficialDeepSeekSearch(
@@ -358,18 +425,37 @@ export function resolveOfficialDeepSeekSearch(
   }
 }
 
-function saveProfile(dataDir: string, input: Record<string, unknown>) {
-  const store = migrateGatewaySecretRefsUnlocked(dataDir);
-  const normalized = normalizeGatewayProfile(input);
+function saveProfile(dataDir: string, store: GatewaysStore, input: Record<string, unknown>, patchId?: string) {
+  const id = patchId ?? String(input.id || '').trim();
+  const idx = store.gateways.findIndex(g => g.id === id);
+  const existing = store.gateways[idx];
+  let profile = input;
+  if (patchId) {
+    if (!existing) throw new Error('Unknown gateway: ' + patchId);
+    if (input.id !== undefined && input.id !== patchId) throw new Error('Cannot change gateway id');
+    const fields = Object.fromEntries(Object.entries(input).filter(([, value]) => value !== undefined));
+    profile = { ...existing, ...fields, id: patchId };
+    if (profile.auth_type !== existing.auth_type && fields.secret_ref === undefined) delete profile.secret_ref;
+  }
+  const normalized = normalizeGatewayProfile(profile);
   assertNoGatewayIdCaseCollision(normalized.id, store.gateways.map(g => g.id));
   if (normalized.auth_type === 'secret' && (!normalized.secret_ref || normalized.secret_ref === normalized.id)) {
     normalized.secret_ref = `gw:${normalized.id}`;
   }
   const now = new Date().toISOString();
   const secrets = readSecretsMap(dataDir);
-  const idx = store.gateways.findIndex((g) => g.id === normalized.id);
-  if (idx >= 0) {
-    const existing = store.gateways[idx];
+  normalized.quota_token_ref = existing?.quota_token_ref;
+  if (existing) {
+    if (input.order === undefined) normalized.order = existing.order;
+    if (input.max_concurrency === undefined) normalized.max_concurrency = existing.max_concurrency;
+    if (input.quota_url === undefined) normalized.quota_url = existing.quota_url;
+    if (!patchId) {
+      normalized.last_quota = existing.last_quota;
+      normalized.cooldown_until = existing.cooldown_until;
+      normalized.cooldown_reason = existing.cooldown_reason;
+      normalized.auth_invalid_at = existing.auth_invalid_at;
+      normalized.auth_invalid_reason = existing.auth_invalid_reason;
+    }
     normalized.extra_headers = restoreMaskedHeaders(normalized.extra_headers, existing.extra_headers);
     if (input.deepseek_official === undefined) normalized.deepseek_official = existing.deepseek_official;
     const hasExplicitSecretRef = typeof input.secret_ref === 'string' && input.secret_ref.trim().length > 0;
@@ -385,24 +471,107 @@ function saveProfile(dataDir: string, input: Record<string, unknown>) {
     store.gateways.push(normalized);
   }
 
-  if (normalized.auth_type === 'secret' && typeof input.api_key === 'string' && input.api_key.trim()) {
+  const quotaKind = detectGatewayQuotaKind(normalized);
+  const invalidateQuota = quotaKind === 'generic' || (existing !== undefined && (
+    existing.base_url !== normalized.base_url || existing.quota_url !== normalized.quota_url ||
+    detectGatewayQuotaKind(existing) !== quotaKind
+  ));
+  if (invalidateQuota) normalized.last_quota = undefined;
+  const syncQuota = invalidateQuota || (patchId !== undefined && input.last_quota !== undefined);
+
+  const tokenKey = quotaTokenKey(normalized.id);
+  const quotaToken = typeof input.quota_token === 'string' ? input.quota_token.trim() : '';
+  let secretsChanged = false;
+  if (input.clear_quota_token === true) {
+    delete normalized.quota_token_ref;
+  } else if (quotaToken) {
+    normalized.quota_token_ref = 'secret:' + tokenKey;
+    secrets[tokenKey] = quotaToken;
+    secretsChanged = true;
+  }
+  const apiKey = typeof input.api_key === 'string' ? input.api_key.trim() : '';
+  const apiKeyReplaced = normalized.auth_type === 'secret' && Boolean(apiKey);
+  if (apiKeyReplaced) {
     if (idx >= 0) {
       // Readers may still hold the old endpoint and its secret ref.
       do {
         normalized.secret_ref = `gw:${normalized.id}:${randomBytes(4).toString('hex')}`;
       } while (Object.hasOwn(secrets, normalized.secret_ref));
     }
-    secrets[normalized.secret_ref] = input.api_key.trim();
-    writeSecretsMap(dataDir, secrets);
+    secrets[normalized.secret_ref] = apiKey;
+    delete normalized.auth_invalid_at;
+    delete normalized.auth_invalid_reason;
+    secretsChanged = true;
   }
+  if (secretsChanged) writeSecretsMap(dataDir, secrets);
 
   if (input.set_default === true || !store.default_gateway_id) {
     store.default_gateway_id = normalized.id;
   }
   store.updated_at = now;
   atomicWriteJson(getGatewaysFilePath(dataDir), store);
+  if (input.clear_quota_token === true && Object.hasOwn(secrets, tokenKey)) {
+    delete secrets[tokenKey];
+    writeSecretsMap(dataDir, secrets);
+  }
   try { syncDshNativeProvidersWithStore(dataDir, store); } catch { /* non-fatal */ }
-  return { store, gateway: maskGateway(normalized, secrets) };
+  return { store, gateway: maskGateway(normalized, secrets), apiKeyReplaced, syncQuota };
+}
+
+function modifyGateways<T>(dataDir: string, change: (store: GatewaysStore) => T) {
+  const path = getGatewaysFilePath(dataDir);
+  return withFileLock(path, () => {
+    const store = migrateGatewaySecretRefsUnlocked(dataDir);
+    const result = change(store);
+    store.updated_at = new Date().toISOString();
+    atomicWriteJson(path, store);
+    return result;
+  });
+}
+
+export function reorderGateways(dataDir: string, ids: readonly string[]) {
+  return modifyGateways(dataDir, store => {
+    const ordered = new Set<GatewayProfile>();
+    for (const id of ids) {
+      const gateway = store.gateways.find(g => g.id === id);
+      if (!gateway) throw new Error('Unknown gateway: ' + id);
+      ordered.add(gateway);
+    }
+    for (const g of store.gateways.sort((a, b) => (a.order ?? 999) - (b.order ?? 999))) ordered.add(g);
+    store.gateways = [...ordered];
+    store.gateways.forEach((gateway, index) => { gateway.order = index; });
+    return store;
+  });
+}
+
+function sameGatewayTarget(g: GatewayProfile, snapshot?: GatewayProfile) {
+  return !snapshot || (g.base_url === snapshot.base_url && g.secret_ref === snapshot.secret_ref &&
+    g.auth_type === snapshot.auth_type && g.protocol === snapshot.protocol);
+}
+
+type GatewayHealthPatch = Partial<Pick<GatewayProfile, 'cooldown_until' | 'cooldown_reason' | 'auth_invalid_at' | 'auth_invalid_reason'>>;
+export function updateGatewayRuntimeHealth(dataDir: string, gatewayId: string, patch: GatewayHealthPatch, snapshot?: GatewayProfile) {
+  return modifyGateways(dataDir, store => {
+    const gateway = store.gateways.find(g => g.id === gatewayId);
+    if (!gateway || !sameGatewayTarget(gateway, snapshot)) return;
+    // A successful sibling run must not erase a newer cooldown on this provider.
+    if (patch.cooldown_until === null && snapshot && gateway.cooldown_until !== snapshot.cooldown_until) return;
+    if ('cooldown_until' in patch) gateway.cooldown_until = patch.cooldown_until;
+    if ('cooldown_reason' in patch) gateway.cooldown_reason = patch.cooldown_reason;
+    if ('auth_invalid_at' in patch) gateway.auth_invalid_at = patch.auth_invalid_at;
+    if ('auth_invalid_reason' in patch) gateway.auth_invalid_reason = patch.auth_invalid_reason;
+    return gateway;
+  });
+}
+
+export function updateGatewayQuota(dataDir: string, gatewayId: string, quota: DshMemberQuotaSummary | null, snapshot?: GatewayProfile) {
+  return modifyGateways(dataDir, store => {
+    const gateway = store.gateways.find(g => g.id === gatewayId);
+    if (!gateway || !sameGatewayTarget(gateway, snapshot) ||
+        (snapshot && (snapshot.quota_url !== gateway.quota_url || snapshot.quota_token_ref !== gateway.quota_token_ref))) return;
+    if (!quota || !gateway.last_quota || quota.fetched_at >= gateway.last_quota.fetched_at) gateway.last_quota = quota;
+    return gateway;
+  });
 }
 
 export function deleteGatewayProfile(dataDir: string, gatewayId: string): GatewaysStore {
@@ -430,7 +599,7 @@ function deleteProfile(dataDir: string, gatewayId: string): GatewaysStore {
   const secrets = readSecretsMap(dataDir);
   const defaultRef = `gw:${id}`;
   const retired = Object.keys(secrets).filter(ref => !referenced.has(ref) && (
-    ref === defaultRef || (removed.auth_type === 'secret' && ref === removed.secret_ref)
+    ref === quotaTokenKey(id) || ref === defaultRef || (removed.auth_type === 'secret' && ref === removed.secret_ref)
     || (ref.startsWith(defaultRef + ':') && /^[0-9a-f]{8}$/.test(ref.slice(defaultRef.length + 1)))
   ));
   if (retired.length) {
@@ -555,6 +724,13 @@ export function isProtocolSupportedByBackend(protocol: GatewayProtocol, backend:
 export interface RouteResolution {
   backend: BackendId;
   gateway: GatewayProfile;
+  dshPool?: UnifiedDshModel;
+}
+
+function firstPoolGateway(pool: DshPoolEntry, store: GatewaysStore) {
+  const available = new Map(store.gateways.filter(g => g.enabled && isProtocolSupportedByBackend(g.protocol, 'dsh')).map(g => [g.id, g]));
+  return pool.members.filter(m => m.enabled).sort((a, b) => a.order - b.order)
+    .map(m => available.get(m.gateway_id)).find(g => g !== undefined);
 }
 
 export function exposedGatewayModels(gateway: GatewayProfile, cache: ReturnType<typeof readGatewayModelsCache>): string[] {
@@ -579,12 +755,34 @@ export function resolveRoute(options: {
   const explicitBackend = reqBackendRaw === 'codex' || reqBackendRaw === 'dsh'
     ? (reqBackendRaw as BackendId)
     : undefined;
+  const ruleBackend = options.responsibility?.backend === 'codex' || options.responsibility?.backend === 'dsh'
+    ? options.responsibility.backend : undefined;
+  const effectiveBackend = explicitBackend ?? ruleBackend;
 
   let gateway: GatewayProfile | undefined;
-  const candidateGatewayId =
-    reqGatewayRaw
-    || options.responsibility?.gateway_id
-    || '';
+  let candidateGatewayId = reqGatewayRaw || options.responsibility?.gateway_id || '';
+  if (explicitBackend === 'codex' && !reqGatewayRaw && candidateGatewayId) {
+    const inherited = store.gateways.find(g => g.id === candidateGatewayId);
+    if (!inherited || !isProtocolSupportedByBackend(inherited.protocol, 'codex')) candidateGatewayId = '';
+  }
+
+  const virtual = isDshPoolGatewayId(candidateGatewayId);
+  if (virtual || (!candidateGatewayId && reqModel && effectiveBackend !== 'codex')) {
+    const pools = listUnifiedDshModels(options.dataDir, undefined, store.gateways);
+    const id = parseDshPoolId(candidateGatewayId);
+    const pool = virtual ? pools.find(p => p.id === id) : pools.find(p => p.is_pool && p.enabled && (p.model_alias === reqModel || p.id === reqModel));
+    if (virtual && !pool?.enabled) throw new Error('Unknown or disabled DSH pool: ' + candidateGatewayId);
+    if (pool) {
+      if (effectiveBackend === 'codex') throw new Error('DSH pool requires the DSH backend: ' + pool.id);
+      const member = pool.members.find(m => m.enabled);
+      if (!member) throw new Error('No enabled members in DSH pool: ' + pool.id);
+      const initial = firstPoolGateway(pool, store) ?? {
+        id: member.gateway_id, name: pool.name, protocol: 'openai-completions', base_url: '', auth_type: 'secret',
+        secret_ref: '', default_model: member.model, models: [], extra_headers: {}, preferred_backend: 'dsh', enabled: true,
+      };
+      return { backend: 'dsh', gateway: initial, dshPool: pool };
+    }
+  }
 
   if (candidateGatewayId) {
     gateway = store.gateways.find((g) => g.id === candidateGatewayId);
@@ -598,7 +796,7 @@ export function resolveRoute(options: {
     const cache = readGatewayModelsCache(options.dataDir);
     const matching = store.gateways.filter((g) => {
       if (!g.enabled) return false;
-      if (explicitBackend && !isProtocolSupportedByBackend(g.protocol, explicitBackend)) return false;
+      if (effectiveBackend && !isProtocolSupportedByBackend(g.protocol, effectiveBackend)) return false;
       return exposedGatewayModels(g, cache).includes(reqModel);
     });
     if (matching.length > 0) {
@@ -617,12 +815,13 @@ export function resolveRoute(options: {
     throw new Error(`Gateway "${gateway.id}" is disabled.`);
   }
 
-  // If caller explicitly requests a backend without requesting a gateway, auto-pick compatible gateway if default isn't compatible
-  if (explicitBackend && !reqGatewayRaw && !isProtocolSupportedByBackend(gateway.protocol, explicitBackend)) {
-    const compat = store.gateways.find((g) => g.enabled && isProtocolSupportedByBackend(g.protocol, explicitBackend));
+  // A model-only role may fall back to a default gateway with an incompatible protocol.
+  const requiredBackend = candidateGatewayId ? explicitBackend : effectiveBackend;
+  if (requiredBackend && !reqGatewayRaw && !isProtocolSupportedByBackend(gateway.protocol, requiredBackend)) {
+    const compat = store.gateways.find((g) => g.enabled && isProtocolSupportedByBackend(g.protocol, requiredBackend));
     if (compat) {
       gateway = compat;
-    } else if (explicitBackend === 'dsh') {
+    } else if (requiredBackend === 'dsh') {
       throw new Error(
         `DSH does not support protocol "${gateway.protocol}" on gateway "${gateway.id}". Configure an openai-completions, openai-responses, or anthropic-messages gateway for DSH.`,
       );
@@ -865,6 +1064,10 @@ export async function probeGatewayEndpoint(
 }
 
 export interface EngineModelSlot {
+  is_pool?: boolean;
+  pool_id?: string;
+  pool_member_count?: number;
+  pool_strategy?: DshPoolStrategy;
   key: string;
   backend: BackendId;
   gateway_id: string;
@@ -884,6 +1087,21 @@ export function listAvailableEngineModels(
   const store = loadGatewaysStore(dataDir);
   const out: EngineModelSlot[] = [];
   const seen = new Set<string>();
+  const cache = readGatewayModelsCache(dataDir);
+
+  if (config.engine_enabled?.dsh !== false) {
+    for (const pool of listUnifiedDshModels(dataDir, undefined, store.gateways, cache).filter(p => p.enabled && p.is_pool)) {
+      const key = 'dsh:' + pool.model_alias;
+      const param = config.model_params?.[key];
+      out.push({
+        key, backend: 'dsh', gateway_id: pool.gateway_id, gateway_name: pool.name,
+        protocol: firstPoolGateway(pool, store)?.protocol ?? 'openai-completions', model: pool.model_alias,
+        reasoning_effort: param?.reasoning_effort || '', override_caller: param?.override_caller !== false, enabled: true,
+        is_pool: true, pool_id: pool.id, pool_member_count: pool.members.length, pool_strategy: pool.effective_strategy,
+      });
+      seen.add(key);
+    }
+  }
 
   for (const gw of store.gateways) {
     if (!gw.enabled) continue;
@@ -895,8 +1113,7 @@ export function listAvailableEngineModels(
 
     const rawModels = [
       ...(isCodexNative ? (options.codexCatalogModels || []) : []),
-      ...(gw.models || []),
-      ...(gw.default_model ? [gw.default_model] : []),
+      ...exposedGatewayModels(gw, cache),
     ];
     for (const m of rawModels) {
       const slug = String(m || '').trim();

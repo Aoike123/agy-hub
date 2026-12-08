@@ -350,6 +350,47 @@ test('parallel workers append each history record exactly once', async (t) => {
   assert.equal(new Set(records.map(record => record.pid + ':' + record.i)).size, 96);
 });
 
+test('DSH stream usage includes separate cache reads and writes in input tokens', async () => {
+  const { dshAdapter } = await import('../dist/backends/dsh.js');
+  const parse = usage => dshAdapter.parseStreamLine(JSON.stringify({ usage }), {}).usage;
+  assert.deepEqual(parse({ inputTokens: 203300, cacheReadTokens: 6400000, outputTokens: 64700, totalTokens: 6668000 }), {
+    input_tokens: 6603300, cached_input_tokens: 6400000, output_tokens: 64700, reasoning_output_tokens: 0,
+  });
+  assert.equal(parse({ input_tokens: 100, cached_input_tokens: 30, cache_creation_input_tokens: 20,
+    output_tokens: 10, total_tokens: 162 }).input_tokens, 150);
+  assert.equal(parse({ inputTokens: 100, cacheWriteTokens: 20 }).input_tokens, 120);
+});
+
+test('DSH stream usage preserves OpenAI prompt tokens that include cache reads', async () => {
+  const { dshAdapter } = await import('../dist/backends/dsh.js');
+  const usage = { prompt_tokens: 1000, prompt_cache_hit_tokens: 600, completion_tokens: 100, total_tokens: 1100 };
+  assert.deepEqual(dshAdapter.parseStreamLine(JSON.stringify({ usage }), {}).usage, {
+    input_tokens: 1000, cached_input_tokens: 600, output_tokens: 100, reasoning_output_tokens: 0,
+  });
+});
+
+test('legacy DSH history counts cache reads in session totals and every stats breakdown', async t => {
+  const { buildSessionTree, computeStats, readHistoryRuns } = await import('../dist/core/history.js');
+  const dir = fixture(t);
+  const now = new Date();
+  const usage = { input_tokens: 203300, cached_input_tokens: 6400000, output_tokens: 64700, reasoning_output_tokens: 0 };
+  const record = { run_id: 'legacy-run', session_id: 'legacy-session', event: 'run.finished',
+    timestamp: now.toISOString(), backend: 'dsh', model: 'legacy-model', usage };
+  writeFileSync(join(dir, 'history.jsonl'), JSON.stringify(record) + '\n');
+  const [run] = readHistoryRuns(dir);
+  const legacyRuns = [{ ...run, usage }];
+  const expected = { ...usage, input_tokens: 6603300 };
+  assert.deepEqual(buildSessionTree(legacyRuns)[0].usage_totals, expected);
+  for (const stats of [computeStats(dir), computeStats(legacyRuns)]) {
+    assert.deepEqual(stats.usage_totals, expected);
+    assert.equal(stats.tokens_by_backend.dsh, 6668000);
+    assert.equal(stats.tokens_by_model['legacy-model'], 6668000);
+    assert.equal(stats.daily_tokens[0].tokens, 6668000);
+    assert.equal(stats.hourly_tokens_today[now.getHours()].tokens, 6668000);
+    assert.equal(stats.cache_hit_rate, 6400000 / 6603300);
+  }
+});
+
 test('history keeps append order for same-second turns and sorts mixed timestamp precision', async (t) => {
   const { buildSessionTree, computeStats, readHistoryRuns } = await import('../dist/core/history.js');
   const dir = fixture(t);
@@ -1189,6 +1230,17 @@ test('custom responsibility templates persist across saves, edits, and preset sw
   assert.equal(loadResponsibilities(dir).custom_templates[0].rules.some((r) => r.id === 'extra-dsh'), true);
 });
 
+test('applying unchanged global rules updates the selected named template', async t => {
+  const { applyResponsibilityPreset, loadResponsibilities, saveCustomTemplates, saveResponsibilities } = await import('../dist/core/responsibilities.js');
+  const dir = fixture(t);
+  const global = applyResponsibilityPreset(dir, dir, 'balanced');
+  saveCustomTemplates(dir, [{ id: 'team', name: 'Team', rules: global.rules.slice(0, 1) }]);
+  saveResponsibilities(dir, dir, { ...global, preset: 'custom', active_template_id: 'team', preserve_templates: true });
+  const saved = loadResponsibilities(dir);
+  assert.equal(saved.active_template_id, 'team');
+  assert.deepEqual(saved.custom_templates[0].rules.map(rule => rule.id), global.rules.map(rule => rule.id));
+});
+
 test('auto-substitute toggle preserves the latest stored rules and template edits', async t => {
   const { applyResponsibilityPreset, loadResponsibilities, saveCustomTemplates, setAutoSubstitute } = await import('../dist/core/responsibilities.js');
   const dir = fixture(t);
@@ -1200,14 +1252,14 @@ test('auto-substitute toggle preserves the latest stored rules and template edit
 });
 
 test('global apply preserves template changes made after the client snapshot', async (t) => {
-  const { buildPresetConfig, loadResponsibilities, saveCustomTemplates, saveResponsibilities } = await import('../dist/core/responsibilities.js');
+  const { buildPresetConfig, loadResponsibilities, saveCustomTemplates, saveResponsibilities, setAutoSubstitute } = await import('../dist/core/responsibilities.js');
   const dir = fixture(t);
   const base = buildPresetConfig('balanced');
   const active = { id: 'active', name: 'Original', rules: base.rules };
   const snapshot = saveResponsibilities(dir, dir, { ...base, custom_templates: [active], active_template_id: active.id });
   const added = { id: 'added', name: 'Added elsewhere', rules: base.rules };
   const concurrent = saveCustomTemplates(dir, [{ ...active, name: 'Renamed elsewhere', rules: added.rules.slice(0, 1), updated_at: '2026-01-01' }, added]);
-  const toggled = saveResponsibilities(dir, dir, { ...snapshot, preserve_templates: true, auto_substitute: false });
+  const toggled = setAutoSubstitute(dir, dir, false);
   assert.equal(toggled.auto_substitute, false);
   assert.deepEqual(toggled.custom_templates, concurrent.custom_templates);
   const edit = { ...snapshot, preserve_templates: true, usage_priority: 'codex', fallback_owner: 'subagent', rules: buildPresetConfig('flagship').rules };

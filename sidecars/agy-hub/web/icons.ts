@@ -39,6 +39,11 @@ export const TERMINAL_SVG =
 
 export const SPARK_SVG =
   '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+  + '<path d="M8 1.8L9.6 6.4L14.2 8L9.6 9.6L8 14.2L6.4 9.6L1.8 8L6.4 6.4Z"/>'
+  + '</svg>';
+
+export const SPINNER_SVG =
+  '<svg class="tool-spinner-svg" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
   + '<path d="M8 2v2.5M8 11.5V14M2 8h2.5M11.5 8H14M4 4l1.5 1.5M10.5 10.5L12 12M12 4l-1.5 1.5M5.5 10.5L4 12"/>'
   + '</svg>';
 

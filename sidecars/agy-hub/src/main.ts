@@ -63,10 +63,25 @@ import {
 } from '../../../dist/core/config.js';
 import { compareModelSlugs, invalidateDoctorCache, patchCachedDoctor, readCodexModelsCatalog, runDoctor } from '../../../dist/core/doctor.js';
 import { approvalDirForRun, assertApprovalId, listPendingApprovals, writeApprovalDecision } from '../../../dist/core/approvals.js';
+import { enqueueSteerMessage, waitForSteerAck } from '../../../dist/core/steer.js';
 import type { BrowserSessionController } from '../../../dist/core/browser-types.js';
 import { BrowserSessionManager } from '../../../dist/core/browser-session.js';
 import { atomicWriteJson, readJsonSafe, withFileLock } from '../../../dist/core/fs-atomic.js';
 import { describeToolSurface } from '../../../dist/core/dsh-capabilities.js';
+import {
+  deleteDshPool,
+  getDshGatewayLiveOccupancy,
+  getDshPoolLiveOccupancy,
+  isDeepSeekPeakWindow,
+  listUnifiedDshModels,
+  loadDshPoolsStore,
+  reorderDshPoolMembers,
+  saveDshPool,
+  setDshGlobalStrategy,
+  setDshPoolStrategy,
+  updateDshPoolMember,
+} from '../../../dist/core/dsh-pools.js';
+import { refreshAllDshGatewayQuotas, refreshDshPoolQuotas } from '../../../dist/core/dsh-quota.js';
 import { computeContextBudget } from '../../../dist/core/context-budget.js';
 import { collectAvailableModelPool, dshImageModels } from '../../../dist/core/model-pool.js';
 import {
@@ -74,15 +89,18 @@ import {
   listAvailableEngineModels,
   listMaskedGateways,
   loadGatewaysStore,
+  patchGatewayProfile,
   probeGatewayEndpoint,
+  reorderGateways,
   resolveRoute,
   saveGatewayProfile,
   setDefaultGateway,
   testGateway,
+  updateGatewayRuntimeHealth,
   type GatewayProbeInput,
 } from '../../../dist/core/gateways.js';
 import { runDiff, runFiles } from '../../../dist/core/git.js';
-import { readAllowedImageAsDataUrl, saveUploadedImage } from '../../../dist/core/media.js';
+import { readAllowedImageAsDataUrl, saveUploadedImage, validateAttachmentImagePaths } from '../../../dist/core/media.js';
 import {
   applyLiveness,
   buildSessionTree,
@@ -362,7 +380,10 @@ function isChoice<T extends string>(choices: readonly T[], value: unknown): valu
 export async function startSidecarApp(
   launcher?: DirectLauncher,
   sdk?: typeof import('sidecar_sdk'),
-  { browserController = null }: { browserController?: BrowserSessionController | null } = {},
+  { browserController = null, readAccountQuota = readCodexAccountQuota }: {
+    browserController?: BrowserSessionController | null;
+    readAccountQuota?: typeof readCodexAccountQuota;
+  } = {},
 ) {
   await recoverPendingUpdate(PLUGIN_ROOT, resolveDataDir());
   const { Response, SidecarApp } = sdk ?? await import('sidecar_sdk');
@@ -655,18 +676,69 @@ export async function startSidecarApp(
     return jsonResponse({ ok: true, ...listMaskedGateways(dataDir) });
   }, 'GET');
 
+  const gatewayError = (err: unknown) => jsonResponse({
+    ok: false,
+    error: 'invalid_gateway',
+    message: err instanceof Error ? err.message : String(err),
+  }, 400);
+
   app.api('/api/gateways/save', async (data, ctx) => {
     try {
       const payload = mergePayload(data, ctx);
       const dataDir = resolveDataDir();
-      const res = saveGatewayProfile(dataDir, payload);
+      if (payload.enabled !== undefined && typeof payload.enabled !== 'boolean') {
+        throw new Error('enabled must be a boolean.');
+      }
+      if (payload.max_concurrency !== undefined && (
+        typeof payload.max_concurrency !== 'number'
+        || !Number.isSafeInteger(payload.max_concurrency)
+        || payload.max_concurrency < 0
+      )) {
+        throw new Error('max_concurrency must be a non-negative integer.');
+      }
+      if (payload.quota_url !== undefined && typeof payload.quota_url !== 'string') {
+        throw new Error('quota_url must be a string.');
+      }
+      if (payload.quota_token !== undefined && typeof payload.quota_token !== 'string') {
+        throw new Error('quota_token must be a string.');
+      }
+      if (payload.clear_quota_token !== undefined && typeof payload.clear_quota_token !== 'boolean') {
+        throw new Error('clear_quota_token must be a boolean.');
+      }
+      if (payload.order !== undefined && (
+        typeof payload.order !== 'number'
+        || !Number.isFinite(payload.order)
+        || !Number.isInteger(payload.order)
+      )) {
+        throw new Error('order must be a finite integer.');
+      }
+      // The engines UI posts sparse updates (for example { id, enabled } to
+      // toggle a provider). Patch existing profiles inside the gateways.json
+      // lock so a concurrent base_url/secret_ref update is never clobbered by
+      // a stale read-modify-write snapshot. The existence read below is only a
+      // create-vs-update discriminator; it is never used as a merge source.
+      const gatewayId = String(payload.id ?? '').trim();
+      const patchExisting = Boolean(gatewayId)
+        && loadGatewaysStore(dataDir).gateways.some(gateway => gateway.id === gatewayId);
+      const res = patchExisting
+        ? patchGatewayProfile(dataDir, gatewayId, { ...payload, id: gatewayId })
+        : saveGatewayProfile(dataDir, payload as Parameters<typeof saveGatewayProfile>[1]);
       if (payload.set_default === true) {
         updateRuntimeConfig({ default_gateway_id: res.store.default_gateway_id }, { dataDir, pluginRoot: PLUGIN_ROOT });
       }
       invalidateDoctorCache();
-      return jsonResponse({ ok: true, ...listMaskedGateways(dataDir), saved: res.gateway });
+      const snap = buildPoolsSnapshot(dataDir);
+      return jsonResponse({
+        ok: true,
+        ...listMaskedGateways(dataDir),
+        saved: res.gateway,
+        dsh_unified_models: snap.unified_models,
+        dsh_gateway_occupancy: snap.gateway_occupancy,
+        dsh_pool_strategy: snap.pool_strategy,
+        is_peak_2x: snap.is_peak_2x,
+      });
     } catch (err) {
-      return jsonResponse({ ok: false, error: 'invalid_gateway', message: (err as Error).message }, 400);
+      return gatewayError(err);
     }
   }, 'POST');
 
@@ -711,6 +783,285 @@ export async function startSidecarApp(
     const payload = mergePayload(data, ctx);
     const res = await probeGatewayEndpoint(resolveDataDir(), payload as unknown as GatewayProbeInput);
     return jsonResponse(res, 200);
+  }, 'POST');
+
+  app.api('/api/gateways/reorder', async (data, ctx) => {
+    try {
+      const payload = mergePayload(data, ctx);
+      const dataDir = resolveDataDir();
+      const ids = payload.ids;
+      if (!Array.isArray(ids) || !ids.every(id => typeof id === 'string')) {
+        throw new Error('ids must be an array of gateway IDs.');
+      }
+      reorderGateways(dataDir, ids as string[]);
+      invalidateDoctorCache();
+      const snap = buildPoolsSnapshot(dataDir);
+      return jsonResponse({
+        ok: true,
+        ...listMaskedGateways(dataDir),
+        dsh_unified_models: snap.unified_models,
+        dsh_gateway_occupancy: snap.gateway_occupancy,
+        dsh_pool_strategy: snap.pool_strategy,
+        is_peak_2x: snap.is_peak_2x,
+      });
+    } catch (err) {
+      return gatewayError(err);
+    }
+  }, 'POST');
+
+  app.api('/api/gateways/quota/refresh', async (data, ctx) => {
+    try {
+      const payload = mergePayload(data, ctx);
+      const dataDir = resolveDataDir();
+      const rawGatewayId = typeof payload.gateway_id === 'string' ? payload.gateway_id.trim() : '';
+      await refreshAllDshGatewayQuotas(dataDir, rawGatewayId || undefined);
+      invalidateDoctorCache();
+      const snap = buildPoolsSnapshot(dataDir);
+      return jsonResponse({
+        ok: true,
+        ...listMaskedGateways(dataDir),
+        dsh_pools: snap.pools,
+        dsh_unified_models: snap.unified_models,
+        dsh_gateway_occupancy: snap.gateway_occupancy,
+        dsh_pool_occupancy: snap.occupancy,
+        dsh_pool_strategy: snap.pool_strategy,
+        is_peak_2x: snap.is_peak_2x,
+      });
+    } catch (err) {
+      return gatewayError(err);
+    }
+  }, 'POST');
+
+  app.api('/api/gateways/health/clear', async (data, ctx) => {
+    try {
+      const payload = mergePayload(data, ctx);
+      const dataDir = resolveDataDir();
+      const gatewayId = String(payload.gateway_id ?? '').trim();
+      if (!gatewayId) throw new Error('gateway_id is required.');
+      const clearCooldown = payload.clear_cooldown === true;
+      const clearAuthInvalid = payload.clear_auth_invalid === true;
+      const gatewayPatch: Parameters<typeof updateGatewayRuntimeHealth>[2] = {};
+      const memberPatch: Parameters<typeof updateDshPoolMember>[3] = {};
+      if (clearCooldown) {
+        gatewayPatch.cooldown_until = null;
+        gatewayPatch.cooldown_reason = '';
+        memberPatch.cooldown_until = null;
+        memberPatch.cooldown_reason = '';
+      }
+      if (clearAuthInvalid) {
+        gatewayPatch.auth_invalid_at = undefined;
+        gatewayPatch.auth_invalid_reason = undefined;
+        memberPatch.auth_invalid_at = undefined;
+        memberPatch.auth_invalid_reason = undefined;
+      }
+      updateGatewayRuntimeHealth(dataDir, gatewayId, gatewayPatch);
+      if (clearCooldown || clearAuthInvalid) {
+        for (const pool of loadDshPoolsStore(dataDir).pools) {
+          for (const member of pool.members) {
+            if (member.gateway_id === gatewayId) updateDshPoolMember(dataDir, pool.id, member.id, memberPatch);
+          }
+        }
+      }
+      invalidateDoctorCache();
+      const snap = buildPoolsSnapshot(dataDir);
+      return jsonResponse({
+        ok: true,
+        ...listMaskedGateways(dataDir),
+        dsh_pools: snap.pools,
+        dsh_unified_models: snap.unified_models,
+        dsh_gateway_occupancy: snap.gateway_occupancy,
+      });
+    } catch (err) {
+      return gatewayError(err);
+    }
+  }, 'POST');
+
+  // --- DSH Model Pools API ---
+  function buildPoolsSnapshot(dataDir: string) {
+    const store = loadDshPoolsStore(dataDir);
+    const pools = store.pools;
+    const occupancy = Object.fromEntries(pools.map((pool): [string, Record<string, number>] => (
+      [pool.id, getDshPoolLiveOccupancy(dataDir, pool.id)]
+    )));
+    const gateway_occupancy = getDshGatewayLiveOccupancy(dataDir);
+    const unified_models = listUnifiedDshModels(dataDir);
+    const pool_strategy = store.default_strategy ?? 'sequential';
+    const is_peak_2x = isDeepSeekPeakWindow(Date.now());
+    return { pools, occupancy, gateway_occupancy, unified_models, pool_strategy, is_peak_2x };
+  }
+
+  // Pool members are normally created with client-side IDs, but accept a missing
+  // one so the endpoint mirrors the optional id in its request contract.
+  function assignMissingMemberIds(members: unknown): unknown {
+    if (!Array.isArray(members)) return members;
+    const used = new Set<string>();
+    for (const raw of members) {
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        const id = (raw as Record<string, unknown>).id;
+        if (typeof id === 'string' && id.trim()) used.add(id.trim());
+      }
+    }
+    return members.map((raw, index) => {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+      const member = { ...(raw as Record<string, unknown>) };
+      const currentId = member.id;
+      if (typeof currentId !== 'string' || !currentId.trim()) {
+        let id = `member-${index + 1}`;
+        for (let suffix = 2; used.has(id); suffix += 1) id = `member-${index + 1}-${suffix}`;
+        used.add(id);
+        member.id = id;
+      }
+      return member;
+    });
+  }
+
+  const poolsError = (err: unknown) => jsonResponse({
+    ok: false,
+    error: 'invalid_dsh_pool',
+    message: err instanceof Error ? err.message : String(err),
+  }, 400);
+
+  app.api('/api/dsh/pools', () => {
+    const dataDir = resolveDataDir();
+    return jsonResponse({ ok: true, ...buildPoolsSnapshot(dataDir) });
+  }, 'GET');
+
+  app.api('/api/dsh/pools/save', (data, ctx) => {
+    try {
+      const dataDir = resolveDataDir();
+      const payload = mergePayload(data, ctx);
+      if (payload.enabled !== undefined && typeof payload.enabled !== 'boolean') {
+        throw new Error('enabled must be a boolean.');
+      }
+      if (Array.isArray(payload.members)) {
+        for (const member of payload.members) {
+          if (!member || typeof member !== 'object' || Array.isArray(member)) continue;
+          const memberEnabled = (member as Record<string, unknown>).enabled;
+          if (memberEnabled !== undefined && typeof memberEnabled !== 'boolean') {
+            throw new Error('member enabled must be a boolean.');
+          }
+        }
+      }
+      if (payload.members !== undefined) payload.members = assignMissingMemberIds(payload.members);
+      const saved = saveDshPool(dataDir, payload as unknown as Parameters<typeof saveDshPool>[1]);
+      invalidateDoctorCache();
+      return jsonResponse({ ok: true, saved, ...buildPoolsSnapshot(dataDir) });
+    } catch (err) {
+      return poolsError(err);
+    }
+  }, 'POST');
+
+  app.api('/api/dsh/pools/delete', (data, ctx) => {
+    try {
+      const dataDir = resolveDataDir();
+      const payload = mergePayload(data, ctx);
+      deleteDshPool(dataDir, String(payload.id ?? '').trim());
+      invalidateDoctorCache();
+      return jsonResponse({ ok: true, ...buildPoolsSnapshot(dataDir) });
+    } catch (err) {
+      return poolsError(err);
+    }
+  }, 'POST');
+
+  app.api('/api/dsh/pools/strategy', (data, ctx) => {
+    try {
+      const dataDir = resolveDataDir();
+      const payload = mergePayload(data, ctx);
+      const pool = setDshPoolStrategy(
+        dataDir,
+        String(payload.id ?? '').trim(),
+        payload.strategy as Parameters<typeof setDshPoolStrategy>[2],
+      );
+      invalidateDoctorCache();
+      return jsonResponse({ ok: true, pool, ...buildPoolsSnapshot(dataDir) });
+    } catch (err) {
+      return poolsError(err);
+    }
+  }, 'POST');
+
+  app.api('/api/dsh/pools/reorder', (data, ctx) => {
+    try {
+      const dataDir = resolveDataDir();
+      const payload = mergePayload(data, ctx);
+      const memberIds = payload.member_ids;
+      if (!Array.isArray(memberIds) || !memberIds.every(id => typeof id === 'string')) {
+        throw new Error('member_ids must be an array of member IDs.');
+      }
+      const pool = reorderDshPoolMembers(
+        dataDir,
+        String(payload.id ?? '').trim(),
+        memberIds as string[],
+      );
+      invalidateDoctorCache();
+      return jsonResponse({ ok: true, pool, ...buildPoolsSnapshot(dataDir) });
+    } catch (err) {
+      return poolsError(err);
+    }
+  }, 'POST');
+
+  app.api('/api/dsh/pools/member', (data, ctx) => {
+    try {
+      const dataDir = resolveDataDir();
+      const payload = mergePayload(data, ctx);
+      const patch: Parameters<typeof updateDshPoolMember>[3] = {};
+      if (typeof payload.enabled === 'boolean') patch.enabled = payload.enabled;
+      if (typeof payload.max_concurrency === 'number') patch.max_concurrency = payload.max_concurrency;
+      if (payload.clear_cooldown === true) {
+        patch.cooldown_until = null;
+        patch.cooldown_reason = '';
+      }
+      if (payload.clear_auth_invalid === true) {
+        // Explicit undefined keys override the previous member in normalizeMember's
+        // spread and disappear from the persisted JSON, clearing stale auth failures.
+        patch.auth_invalid_at = undefined;
+        patch.auth_invalid_reason = undefined;
+      }
+      const member = updateDshPoolMember(
+        dataDir,
+        String(payload.pool_id ?? '').trim(),
+        String(payload.member_id ?? '').trim(),
+        patch,
+      );
+      invalidateDoctorCache();
+      return jsonResponse({ ok: true, member, ...buildPoolsSnapshot(dataDir) });
+    } catch (err) {
+      return poolsError(err);
+    }
+  }, 'POST');
+
+  app.api('/api/dsh/pools/quota/refresh', async (data, ctx) => {
+    try {
+      const dataDir = resolveDataDir();
+      const payload = mergePayload(data, ctx);
+      const rawPoolId = typeof payload.pool_id === 'string' ? payload.pool_id.trim() : '';
+      await refreshDshPoolQuotas(dataDir, rawPoolId || undefined);
+      invalidateDoctorCache();
+      return jsonResponse({ ok: true, ...buildPoolsSnapshot(dataDir) });
+    } catch (err) {
+      return poolsError(err);
+    }
+  }, 'POST');
+
+  app.api('/api/dsh/pool-strategy', (data, ctx) => {
+    try {
+      const dataDir = resolveDataDir();
+      const payload = mergePayload(data, ctx);
+      const store = setDshGlobalStrategy(dataDir, payload.strategy as Parameters<typeof setDshGlobalStrategy>[1]);
+      invalidateDoctorCache();
+      const snap = buildPoolsSnapshot(dataDir);
+      return jsonResponse({
+        ok: true,
+        strategy: store.default_strategy,
+        dsh_pools: snap.pools,
+        dsh_unified_models: snap.unified_models,
+        dsh_gateway_occupancy: snap.gateway_occupancy,
+        dsh_pool_occupancy: snap.occupancy,
+        dsh_pool_strategy: snap.pool_strategy,
+        is_peak_2x: snap.is_peak_2x,
+      });
+    } catch (err) {
+      return poolsError(err);
+    }
   }, 'POST');
 
   function accountPoolPayload(dataDir: string) {
@@ -1002,6 +1353,7 @@ export async function startSidecarApp(
     });
     const config = loadRuntimeConfig({ dataDir });
     const gw = listMaskedGateways(dataDir);
+    const gateways = [...gw.gateways].sort((a, b) => (a.order ?? 999) - (b.order ?? 999));
     const codexCatalog = readCodexModelsCatalog(getCodexModelsCachePath(process.env, dataDir));
     const engineModels = listAvailableEngineModels(dataDir, config, {
       codexCatalogModels: codexCatalog.map((m) => m.slug),
@@ -1028,6 +1380,7 @@ export async function startSidecarApp(
     }
     const nodeInfo = resolveModernNodeAndNpm(PLUGIN_ROOT, dataDir);
     const pool = loadCodexAccountsStore(dataDir);
+    const dshPoolSnapshot = buildPoolsSnapshot(dataDir);
     return jsonResponse({
       ok: true,
       ...rt,
@@ -1037,8 +1390,14 @@ export async function startSidecarApp(
       codex_accounts: pool.accounts,
       codex_accounts_strategy: pool.strategy,
       codex_active_account_id: pool.active_account_id,
-      gateways: gw.gateways,
-      dsh_image_models: Object.fromEntries(gw.gateways.filter(g => g.protocol !== 'native-oauth')
+      gateways,
+      dsh_pools: dshPoolSnapshot.pools,
+      dsh_pool_occupancy: dshPoolSnapshot.occupancy,
+      dsh_gateway_occupancy: dshPoolSnapshot.gateway_occupancy,
+      dsh_unified_models: dshPoolSnapshot.unified_models,
+      dsh_pool_strategy: dshPoolSnapshot.pool_strategy,
+      dsh_pool_is_peak_2x: dshPoolSnapshot.is_peak_2x,
+      dsh_image_models: Object.fromEntries(gateways.filter(g => g.protocol !== 'native-oauth')
         .map(g => [g.id, [...dshImageModels(dataDir, g.id)]])),
       engine_models: engineModels,
       running_counts: {
@@ -1258,6 +1617,8 @@ export async function startSidecarApp(
   let quotaRefreshPromise: Promise<CodexQuota> | null = null;
   const wakeInFlightKeys = new Set<string>();
   const lastPoolQuotas = new Map<string, CodexQuota>();
+  const lastPoolQuotaAt = new Map<string, number>();
+  const poolQuotaInFlight = new Map<string, Promise<CodexQuota>>();
   let resumedAt = -Infinity;
 
   const isCodexAuthedFast = () => (
@@ -1365,6 +1726,31 @@ export async function startSidecarApp(
     return p;
   }
 
+  function cachePoolQuota(id: string, quota: CodexQuota) {
+    lastPoolQuotas.set(id, quota);
+    lastPoolQuotaAt.set(id, Date.now());
+    return quota;
+  }
+
+  function refreshPoolQuota(id: string, forceRefresh: boolean): Promise<CodexQuota> {
+    const pending = poolQuotaInFlight.get(id);
+    if (pending) return pending;
+    const refresh = (async () => {
+      let quota: CodexQuota;
+      try {
+        quota = await readAccountQuota(quotaDataDir, id, { pluginRoot: PLUGIN_ROOT, forceRefresh });
+      } catch (err) {
+        const cached = lastPoolQuotas.get(id);
+        if (!cached) throw err;
+        return cachePoolQuota(id, { ...cached, live_synced: false });
+      }
+      const cached = lastPoolQuotas.get(id);
+      return cachePoolQuota(id, quota.live_synced === false && cached ? { ...cached, live_synced: false } : quota);
+    })().finally(() => poolQuotaInFlight.delete(id));
+    poolQuotaInFlight.set(id, refresh);
+    return refresh;
+  }
+
   app.api('/api/quota', async (data) => {
     const pool = process.env.CODEX_HOME?.trim() ? undefined : loadCodexAccountsStore(quotaDataDir);
     const force = truthy(data?.refresh);
@@ -1374,15 +1760,29 @@ export async function startSidecarApp(
       if (!pool.accounts.some(a => a.id === id)) {
         return jsonResponse({ ok: false, error: 'unknown_account', message: 'Unknown Codex account.' }, 404);
       }
-      const quota = await readCodexAccountQuota(quotaDataDir, id, { pluginRoot: PLUGIN_ROOT, forceRefresh: force });
-      lastPoolQuotas.set(id, quota);
+      const cached = lastPoolQuotas.get(id);
+      let quota: CodexQuota;
+      if (!force && cached && Date.now() - (lastPoolQuotaAt.get(id) ?? 0) < 60_000) {
+        quota = cached;
+      } else if (!force && !cached) {
+        const snapshot = await readAccountQuota(quotaDataDir, id, { pluginRoot: PLUGIN_ROOT, skipLive: true });
+        const concurrent = lastPoolQuotas.get(id);
+        if (concurrent) {
+          quota = concurrent;
+        } else {
+          quota = cachePoolQuota(id, snapshot);
+          void refreshPoolQuota(id, false).catch(() => {});
+        }
+      } else {
+        quota = await refreshPoolQuota(id, force);
+      }
       const previous = readQuotaGuard(quotaDataDir, -Infinity);
       const quota_guard = syncPoolQuotaGuard(quotaDataDir, PLUGIN_ROOT);
       if (!isDeepStrictEqual(previous, quota_guard)) invalidateDoctorCache();
       scheduleCodexAutoWake(quota, {
         accountId: id,
         codexHome: getCodexAccountHomeDir(quotaDataDir, id),
-        refreshQuota: (forceRefresh) => readCodexAccountQuota(quotaDataDir, id, { pluginRoot: PLUGIN_ROOT, forceRefresh }),
+        refreshQuota: (forceRefresh) => refreshPoolQuota(id, forceRefresh),
       });
       return { ...quota, account_id: id, logged_in: true, quota_guard };
     }
@@ -1440,7 +1840,7 @@ export async function startSidecarApp(
             scheduleCodexAutoWake(q, {
               accountId: account.id,
               codexHome: getCodexAccountHomeDir(quotaDataDir, account.id),
-              refreshQuota: (forceRefresh) => readCodexAccountQuota(quotaDataDir, account.id, { pluginRoot: PLUGIN_ROOT, forceRefresh }),
+              refreshQuota: (forceRefresh) => refreshPoolQuota(account.id, forceRefresh),
             });
           }
         }
@@ -1679,6 +2079,52 @@ export async function startSidecarApp(
     return mediaResponse(readAllowedImageAsDataUrl({ dataDir: resolveDataDir(), rawSrc }));
   }, 'GET');
 
+  app.api('/api/runs/steer', (data, ctx) => {
+    const { run_id, note, images } = mergePayload(data, ctx);
+    const text = typeof note === 'string' ? note.trim() : '';
+    if (!text && !(Array.isArray(images) && images.length)) {
+      return failure(400, 'empty_message', 'A note or at least one image is required.');
+    }
+    return withRun(run_id, async (run, dataDir) => {
+      if (applyLiveness([run], dataDir, timeoutSecondsFor(dataDir))[0].status !== 'running') {
+        return failure(409, 'run_not_running', 'Run is not currently running.');
+      }
+      if (run.backend !== 'dsh') {
+        return failure(400, 'unsupported_backend', 'Live mid-turn steering is currently supported for running DSH sessions only.');
+      }
+      if (run.sandbox === 'read-only') {
+        // A read-only DSH run cannot accept steering until its permission setup
+        // has produced a live turn/stream; otherwise the injected message is lost.
+        const events = readRunEvents(dataDir, run.run_id);
+        let lastReconnectIdx = -1;
+        for (let i = events.length - 1; i >= 0; i--) {
+          if (events[i].kind === 'reconnect') {
+            lastReconnectIdx = i;
+            break;
+          }
+        }
+        const currentAttemptEvents = lastReconnectIdx >= 0 ? events.slice(lastReconnectIdx + 1) : events;
+        const active = currentAttemptEvents.some((event) => (
+          event.kind === 'thinking'
+          || event.kind === 'message'
+          || event.kind === 'command'
+          || event.kind === 'command_output'
+          || event.kind === 'tool'
+          || (event.kind === 'status' && event.raw_type === 'turn.started')
+        ));
+        if (!active) {
+          return failure(409, 'steer_initializing', 'Run is still initializing read-only permissions; please retry in a moment.');
+        }
+      }
+      const attachments = validateAttachmentImagePaths(dataDir, run.cd, images);
+      if (!attachments.ok) return jsonResponse(attachments, 400);
+      const { dir, id } = enqueueSteerMessage(dataDir, run.run_id, { text, images: attachments.paths });
+      const res = await waitForSteerAck(dir, id, 4000);
+      return res.ok ? jsonResponse({ ok: true, injected: true, id })
+        : failure(504, res.error || 'steer_timeout', 'DSH did not confirm message injection.');
+    });
+  }, 'POST');
+
   app.api('/api/runs/cancel', (data, ctx) => {
     const body = ctx?.body;
     const id = body && typeof body === 'object' && 'id' in body ? body.id : data?.id;
@@ -1895,12 +2341,11 @@ export async function startSidecarApp(
           for (const account of pool.accounts) {
             if (!account.enabled || account.auth_invalid_at) continue;
             try {
-              const fresh = await readCodexAccountQuota(quotaDataDir, account.id, { pluginRoot: PLUGIN_ROOT, forceRefresh: false });
-              lastPoolQuotas.set(account.id, fresh);
+              const fresh = await refreshPoolQuota(account.id, false);
               scheduleCodexAutoWake(fresh, {
                 accountId: account.id,
                 codexHome: getCodexAccountHomeDir(quotaDataDir, account.id),
-                refreshQuota: (force) => readCodexAccountQuota(quotaDataDir, account.id, { pluginRoot: PLUGIN_ROOT, forceRefresh: force }),
+                refreshQuota: (force) => refreshPoolQuota(account.id, force),
               });
             } catch (err) {
               console.error(`Could not refresh quota for account ${account.id}:`, err);

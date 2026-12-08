@@ -1253,17 +1253,19 @@ function renderLocalOverviewSection(
   t: Translator,
 ): string {
   const usage = stats?.usage_totals;
-  const totalTokens = usage
-    ? (usage.input_tokens || 0) + (usage.output_tokens || 0)
-    : 0;
-  const uncachedIn = usage ? Math.max(0, (usage.input_tokens || 0) - (usage.cached_input_tokens || 0)) : 0;
-  const outputTok = usage?.output_tokens || 0;
+  const rawIn = usage?.input_tokens || 0;
   const cachedTok = usage?.cached_input_tokens || 0;
-  const cacheRateRaw = typeof stats?.cache_hit_rate === 'number'
-    ? stats.cache_hit_rate
-    : (usage && usage.input_tokens > 0 ? usage.cached_input_tokens / usage.input_tokens : 0);
-  const cacheHitStr = usage && usage.input_tokens > 0
-    ? `${(cacheRateRaw * 100).toFixed(1)}%`
+  const totalIn = cachedTok > rawIn ? rawIn + cachedTok : rawIn;
+  const outputTok = usage?.output_tokens || 0;
+  const totalTokens = totalIn + outputTok;
+  const uncachedIn = Math.max(0, totalIn - cachedTok);
+  const rawCacheRate = stats?.cache_hit_rate;
+  const cacheRateRaw = typeof rawCacheRate === 'number' && rawCacheRate <= 1
+    ? rawCacheRate
+    : (totalIn > 0 ? cachedTok / totalIn : 0);
+  const cacheRate = Math.max(0, Math.min(1, cacheRateRaw));
+  const cacheHitStr = totalIn > 0
+    ? `${(cacheRate * 100).toFixed(1)}%`
     : '—';
 
   const backendTokenMap = stats?.tokens_by_backend || {};

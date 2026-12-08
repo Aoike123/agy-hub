@@ -8,8 +8,13 @@ import { createAdapterStreamState, getBackendAdapter } from '../backends/index.j
 import { dshImageError } from '../backends/dsh.js';
 import { ensureChromeMcpInstalled } from '../backends/chrome-mcp.js';
 import { approvalTimeoutMs, cleanupRunApprovals, listPendingApprovals } from './approvals.js';
+import { cleanupRunSteerDir } from './steer.js';
 import { BrowserSessionOwnershipError } from './browser-types.js';
 import { dshImageModels, isDshImageModel } from './model-pool.js';
+import {
+  acquireDirectDshLease, acquireDshPoolMember, bindSessionToDshPoolMember, markDshPoolMemberAuthInvalid,
+  markDshPoolMemberCooldown, releaseDshPoolLease, toDshPoolGatewayId,
+} from './dsh-pools.js';
 import {
   bindSessionToCodexAccount, loadCodexAccountsStore, markCodexAccountAuthInvalid, markCodexAccountCooldown, selectCodexAccount,
 } from './codex-accounts.js';
@@ -17,7 +22,7 @@ import { ALLOWED_DSH_SESSION_MODES, loadRuntimeConfig } from './config.js';
 import { atomicWriteJson, atomicWriteText, readJsonSafe } from './fs-atomic.js';
 import {
   collectRedactionSecrets, exposedGatewayModels, maskSecretValue, readGatewayModelsCache,
-  redactSecrets, redactWithSecrets, resolveGatewaySecret, resolveRoute,
+  redactSecrets, redactWithSecrets, resolveGatewaySecret, resolveRoute, updateGatewayRuntimeHealth,
 } from './gateways.js';
 import { clampDshEffort } from './model-efforts.js';
 import { captureGitSnapshot, diffGitSnapshots } from './git.js';
@@ -122,6 +127,28 @@ function browserJobSpec(spec: ReturnType<typeof buildBackendSpawnSpec>, cd: stri
 
 export const SUMMARY_MAX_CHARS = 1500;
 const QUOTA_ERROR_RE = /\b(?:usage\s+limit|rate\s+limit\s+reached|quota\s+exceeded)\b/i;
+const DSH_MAX_BACKOFF_RETRIES = 8;
+
+function classifyDshFailure(reason: string) {
+  // The outer response or transport failure precedes any status quoted from upstream.
+  const outer = /(?:^\s*|\b(?:http(?:\/[\d.]+)?|status|error|code)[:=\s]+)5\d{2}\b|\b(?:401|403|429|402|500|502|503|504|520|521|522|524)\b|overloaded|bad gateway|service unavailable|upstream request failed|proxy (?:error|failure)|hosted outside Europe and the United States|ECONNRESET|ETIMEDOUT|EAI_AGAIN|fetch failed|socket hang up|connection reset/i.exec(reason)?.[0];
+  if (outer === '401' || outer === '403') return 'auth';
+  if (outer === '429' || outer === '402') return 'quota';
+  if (outer) return 'transient';
+  if (/invalid[ _]api[ _]key|unauthorized/i.test(reason)) return 'auth';
+  if (/rate[ -]?limit|quota|insufficient[ _]?(?:balance|credit|quota)|FreeUsageLimitError|too many requests/i.test(reason)) return 'quota';
+  if (/trains on request data/i.test(reason)) return 'policy';
+}
+
+function dshRetryBaseMs(env: NodeJS.ProcessEnv): number {
+  const ms = Number(env.AGY_HUB_DSH_RETRY_BASE_MS?.trim() || 1500);
+  return Number.isSafeInteger(ms) && ms >= 0 ? ms : 1500;
+}
+
+function dshRetryMaxDelayMs(env: NodeJS.ProcessEnv): number {
+  const ms = Number(env.AGY_HUB_DSH_RETRY_MAX_DELAY_MS?.trim() || 15000);
+  return Number.isSafeInteger(ms) && ms >= 0 ? ms : 15000;
+}
 
 function isCodexOAuthError(message: string): boolean {
   const text = message.replace(/[_-]/g, ' ');
@@ -160,6 +187,8 @@ export interface ExecuteRequest {
 }
 
 export interface ExecutionResult {
+  dsh_pool_id?: string;
+  dsh_pool_member_id?: string;
   codex_account_id?: string;
   account_switched?: boolean;
   previous_session_id?: string;
@@ -249,12 +278,13 @@ function isRunCancelled(dataDir: string, runId: string): boolean {
   return existsSync(join(getActiveDirPath(dataDir), `${runId}.cancel`));
 }
 
-function registerActiveMarker(dataDir: string, runId: string, pid: number, startedAt: string,
+function registerActiveMarker(dataDir: string, runId: string, pid: number | null, startedAt: string,
   accountRouting: RunStreamRecorder['accountRouting']): string {
   const activeDir = getActiveDirPath(dataDir);
   mkdirSync(activeDir, { recursive: true });
   const markerPath = join(activeDir, `${runId}.json`);
-  atomicWriteJson(markerPath, { run_id: runId, pid, owner_pid: process.pid, started_at: startedAt, ...accountRouting });
+  atomicWriteJson(markerPath, { run_id: runId, pid, owner_pid: process.pid, started_at: startedAt,
+    ...(pid === null ? { retry_backoff: true } : {}), ...accountRouting });
   return markerPath;
 }
 
@@ -407,7 +437,7 @@ export function prepareRunSetup(
 
   const requestedModel = String(req.model || '').trim();
   const requestedEffort = req.reasoning_effort ?? undefined;
-  const effectiveModel = pinnedRuleModel || requestedModel || route.gateway.default_model || config.default_model;
+  const effectiveModel = route.dshPool?.model_alias || pinnedRuleModel || requestedModel || route.gateway.default_model || config.default_model;
 
   const overridesApplied: string[] = [];
   if (pinnedRuleModel && requestedModel && requestedModel !== pinnedRuleModel) {
@@ -427,7 +457,7 @@ export function prepareRunSetup(
     || modelEffort
     || inferredEffort
     || '';
-  const effectiveEffort = route.backend === 'dsh'
+  const effectiveEffort = route.backend === 'dsh' && !route.dshPool
     ? clampDshEffort(effectiveModel, selectedEffort) as ReasoningEffort
     : selectedEffort;
 
@@ -489,6 +519,7 @@ export function prepareRunSetup(
       ? req.approval_policy ?? effectiveResponsibility?.approval_policy ?? config.dsh_approval_policy ?? 'never'
       : 'never' as const,
     gateway: route.gateway,
+    dshPool: route.dshPool,
     effectiveSandbox,
     reportedSandbox,
     effectiveTimeout,
@@ -727,7 +758,7 @@ async function launchDetachedWorker(
     subagent: setup.subagentEnabled,
     approval_policy: setup.approvalPolicy,
     backend: setup.backend,
-    gateway_id: setup.gateway.id,
+    gateway_id: setup.dshPool ? toDshPoolGatewayId(setup.dshPool.id) : setup.gateway.id,
     sandbox: setup.effectiveSandbox,
     yolo: Boolean(req.yolo && setup.reportedSandbox === 'danger-full-access'),
     model: setup.effectiveModel,
@@ -977,6 +1008,8 @@ async function runProcessExecution(
 
   let currentAccount = selection?.account;
   let effectiveSessionId = cleanedSession;
+  const pool = setup.dshPool;
+  if (pool) recorder.accountRouting.dsh_pool_id = pool.id;
   if (currentAccount) {
     recorder.accountRouting.codex_account_id = currentAccount.id;
     if (selection?.stickyExhausted) {
@@ -992,7 +1025,7 @@ async function runProcessExecution(
     cd: cdStr,
     source: resolvedSource,
     backend: setup.backend,
-    gatewayId: setup.gateway.id,
+    gatewayId: pool ? toDshPoolGatewayId(pool.id) : setup.gateway.id,
     protocol: setup.gateway.protocol,
     dshSessionMode: setup.effectiveDshSessionMode,
     responsibilityId: setup.responsibility?.id || req.responsibility_id,
@@ -1006,9 +1039,9 @@ async function runProcessExecution(
     title: req.title,
   };
   const pending = options.background ? recorder.stage(startParams) : undefined;
-  if (!pending) recorder.start(startParams);
+  if (!pending && !pool) recorder.start(startParams);
 
-  const dshExposedModels = setup.backend === 'dsh' && setup.gateway.protocol !== 'native-oauth'
+  let dshExposedModels = setup.backend === 'dsh' && setup.gateway.protocol !== 'native-oauth'
     ? exposedGatewayModels(setup.gateway, readGatewayModelsCache(dataDir))
     : [];
 
@@ -1078,6 +1111,17 @@ async function runProcessExecution(
   const cancelledFailure = () => makeFailure('Run cancelled by user.', 'cancelled', { cancelled: true });
   const prepareLaunch = (homeDir = selection?.account ? selection.homeDir : undefined) =>
     prepareBackendProcess({ ...req, run_id: runId, session_id: effectiveSessionId }, setup, homeDir);
+  function validateDshModel() {
+    if (req.image?.length && !isDshImageModel(dataDir, setup.gateway.id, setup.effectiveModel)) {
+      throw new Error(dshImageError(setup.effectiveModel, dshImageModels(dataDir, setup.gateway.id)));
+    }
+    if (dshExposedModels.length && setup.effectiveModel && !dshExposedModels.includes(setup.effectiveModel)) {
+      const defaultHint = setup.gateway.default_model || dshExposedModels[0];
+      throw new Error(
+        `Model "${setup.effectiveModel}" is not exposed on DSH gateway "${setup.gateway.name}" (${setup.gateway.id}). Exposed models: ${dshExposedModels.join(', ')} (or omit \`model\` to use default "${defaultHint}").`,
+      );
+    }
+  }
   try {
     if (!prompt.trim()) {
       return makeFailure('`PROMPT` must be a non-empty task description.');
@@ -1117,17 +1161,7 @@ async function runProcessExecution(
       return makeFailure(`Engine "${setup.backend}" is currently disabled in Agy Hub settings.`);
     }
 
-    if (setup.backend === 'dsh' && setup.gateway.protocol !== 'native-oauth') {
-      if (req.image?.length && !isDshImageModel(dataDir, setup.gateway.id, setup.effectiveModel)) {
-        return makeFailure(dshImageError(setup.effectiveModel, dshImageModels(dataDir, setup.gateway.id)));
-      }
-      if (dshExposedModels.length > 0 && setup.effectiveModel && !dshExposedModels.includes(setup.effectiveModel)) {
-        const defaultHint = setup.gateway.default_model || dshExposedModels[0];
-        return makeFailure(
-          `Model "${setup.effectiveModel}" is not exposed on DSH gateway "${setup.gateway.name}" (${setup.gateway.id}). Exposed models: ${dshExposedModels.join(', ')} (or omit \`model\` to use default "${defaultHint}").`,
-        );
-      }
-    }
+    if (setup.backend === 'dsh' && !pool) validateDshModel();
 
     if (options.signal?.aborted || isRunCancelled(dataDir, recorder.runId)) return cancelledFailure();
   } catch (err) {
@@ -1136,8 +1170,10 @@ async function runProcessExecution(
   }
   if (pending) {
     try {
-      const launch = await prepareLaunch();
-      if (launch.prepared.patchFilePath) removeRunFile(launch.prepared.patchFilePath);
+      if (!pool) {
+        const launch = await prepareLaunch();
+        if (launch.prepared.patchFilePath) removeRunFile(launch.prepared.patchFilePath);
+      }
       await launchDetachedWorker({ ...req, run_id: runId, cd: resolve(cdStr), source: resolvedSource, response_mode: responseMode }, setup, pending);
     } catch (err) {
       if (options.signal?.aborted || isRunCancelled(dataDir, runId)) return cancelledFailure();
@@ -1145,7 +1181,7 @@ async function runProcessExecution(
     }
     return {
       success: true, run_id: runId, status: 'running',
-      backend: setup.backend, gateway_id: setup.gateway.id, protocol: setup.gateway.protocol,
+      backend: setup.backend, gateway_id: startParams.gatewayId, protocol: setup.gateway.protocol,
       ...(setup.effectiveDshSessionMode ? { dsh_session_mode: setup.effectiveDshSessionMode } : {}),
       ...(pending.responsibility_id ? { responsibility_id: pending.responsibility_id } : {}),
       ...recorder.accountRouting,
@@ -1158,9 +1194,11 @@ async function runProcessExecution(
 
   let launch: Awaited<ReturnType<typeof prepareBackendProcess>>;
   let bridge: Awaited<ReturnType<typeof acquireSidecarBrowserBridge>> = null;
+  let holdsPoolLease = false;
   let resourcesReleased = false;
   const releaseRunResources = async (): Promise<void> => {
     if (resourcesReleased) return;
+    if (holdsPoolLease) releaseDshPoolLease(dataDir, recorder.runId);
     resourcesReleased = true;
     try {
       await bridge?.release();
@@ -1168,6 +1206,7 @@ async function runProcessExecution(
       // Browser release is best-effort and must not block approval/patch cleanup.
     }
     if (launch?.prepared.patchFilePath) removeRunFile(launch.prepared.patchFilePath);
+    if (setup.backend === 'dsh') cleanupRunSteerDir(dataDir, runId);
     if (setup.browserEnabled || (setup.backend === 'dsh' && setup.approvalPolicy === 'ask')) {
       try { cleanupRunApprovals(dataDir, runId); }
       catch (err) { console.error('Failed to clean up run approvals:', (err as Error).message); }
@@ -1447,7 +1486,48 @@ async function runProcessExecution(
     return { status, success, errorMsg, timedOut, cancelled, resolvedSessionId, hadAttemptSideEffects, combinedMessages, allMessages, redact };
   }
 
+  const triedMembers = new Set<string>();
+  const poolEffort = setup.effectiveEffort;
+  function selectPoolMember(poolId: string) {
+    const selected = acquireDshPoolMember(dataDir, poolId, {
+      runId: recorder.runId, pid: process.pid, sessionId: effectiveSessionId, excludeMemberIds: triedMembers,
+      env: setup.env,
+      supportsModel: req.image?.length ? (gatewayId, model) => isDshImageModel(dataDir, gatewayId, model) : undefined,
+    });
+    if (!selected.member) return false;
+    holdsPoolLease = true;
+    const { member, gateway } = selected;
+    setup.gateway = gateway;
+    setup.effectiveModel = member.model;
+    setup.effectiveEffort = clampDshEffort(member.model, poolEffort) as ReasoningEffort;
+    if (selected.stickyExhausted || triedMembers.size) {
+      if (cleanedSession) recorder.accountRouting.previous_session_id = cleanedSession;
+      recorder.accountRouting.account_switched = true;
+      effectiveSessionId = '';
+      recorder.parentSessionId = '';
+      recorder.isContinuation = false;
+    }
+    triedMembers.add(member.id);
+    recorder.accountRouting.dsh_pool_member_id = member.id;
+    recorder.gatewayId = gateway.id;
+    recorder.protocol = gateway.protocol;
+    recorder.model = member.model;
+    recorder.reasoningEffort = setup.effectiveEffort;
+    if (!recorder.started) recorder.start({
+      ...startParams, gatewayId: gateway.id, protocol: gateway.protocol, model: member.model,
+      reasoningEffort: setup.effectiveEffort, parentSessionId: effectiveSessionId, isContinuation: Boolean(effectiveSessionId),
+    });
+    dshExposedModels = exposedGatewayModels(gateway, readGatewayModelsCache(dataDir));
+    validateDshModel();
+    return true;
+  }
+
   const execPromise = (async (): Promise<ExecutionResult> => {
+    if (pool && !selectPoolMember(pool.id)) return makeFailure('No healthy members in DSH pool: ' + pool.id);
+    if (!pool && setup.backend === 'dsh') {
+      acquireDirectDshLease(dataDir, runId, setup.gateway.id, setup.effectiveModel);
+      holdsPoolLease = true;
+    }
     if (setup.browserEnabled && !env.AGY_HUB_BROWSER_URL?.trim()) {
       bridge = await acquireSidecarBrowserBridge(dataDir, runId, browserSessionId, req.browser_source_run_id, setup.reportedSandbox);
       if (bridge) {
@@ -1464,9 +1544,56 @@ async function runProcessExecution(
     const triedAccountIds = new Set<string>();
     const maxAttempts = Math.max(1, enabledCount);
     let outcome = await runAttempt();
+    let backoffRetries = 0;
+    while (setup.backend === 'dsh' && outcome.status === 'error' && !outcome.hadAttemptSideEffects) {
+      registerActiveMarker(dataDir, runId, null, recorder.startedAt, recorder.accountRouting);
+      if (outcome.cancelled || options.signal?.aborted || isRunCancelled(dataDir, runId)) return cancelledFailure();
+      const reason = outcome.errorMsg;
+      const failure = classifyDshFailure(reason);
+      if (!failure) break;
+      let switched = false;
+      if (pool) {
+        const failed = recorder.accountRouting.dsh_pool_member_id!;
+        const target = { gateway_id: setup.gateway.id, model: setup.effectiveModel };
+        if (failure === 'auth') {
+          const failedGateway = updateGatewayRuntimeHealth(dataDir, setup.gateway.id, {
+            auth_invalid_at: new Date().toISOString(), auth_invalid_reason: reason.slice(0, 200),
+          }, setup.gateway);
+          if (pool.is_explicit && failedGateway) {
+            markDshPoolMemberAuthInvalid(dataDir, pool.id, failed, reason.slice(0, 200), { ...target, secret_ref: setup.gateway.secret_ref });
+          }
+        } else {
+          const until = failure === 'quota' ? parseQuotaResetMs(reason) : Date.now() + 60_000;
+          updateGatewayRuntimeHealth(dataDir, setup.gateway.id, { cooldown_until: until, cooldown_reason: reason.slice(0, 200) }, setup.gateway);
+          setup.gateway.cooldown_until = until;
+          if (pool.is_explicit) markDshPoolMemberCooldown(dataDir, pool.id, failed, until, reason.slice(0, 200), target);
+        }
+        // Acquire replaces this run's lease only when an untried member is available.
+        switched = selectPoolMember(pool.id);
+        if (switched) recorder.emitEvent({ kind: 'reconnect', title: 'Switching DSH pool member',
+          text: failed + ' → ' + recorder.accountRouting.dsh_pool_member_id });
+      }
+      if (!switched) {
+        if (failure !== 'transient' || backoffRetries >= DSH_MAX_BACKOFF_RETRIES) break;
+        const waitMs = Math.min(dshRetryMaxDelayMs(env), dshRetryBaseMs(env) * 2 ** backoffRetries);
+        backoffRetries++;
+        recorder.emitEvent({ kind: 'reconnect', title: `Retrying DSH request (${backoffRetries}/${DSH_MAX_BACKOFF_RETRIES})...` });
+        const deadline = performance.now() + waitMs;
+        for (let remaining = waitMs; remaining > 0; remaining = deadline - performance.now()) {
+          if (isRunCancelled(dataDir, runId)) return cancelledFailure();
+          await delay(Math.min(remaining, 250), undefined, { signal: options.signal });
+        }
+      }
+      if (options.signal?.aborted || isRunCancelled(dataDir, runId)) return cancelledFailure();
+      if (launch.prepared.patchFilePath) removeRunFile(launch.prepared.patchFilePath);
+      launch = await prepareLaunch();
+      if (options.signal?.aborted || isRunCancelled(dataDir, runId)) return cancelledFailure();
+      outcome = await runAttempt();
+    }
     let poolReset: number | null = null;
     let stoppedAfterSideEffects: 'quota' | 'auth' | undefined;
     while (currentAccount && outcome.status === 'error') {
+      registerActiveMarker(dataDir, runId, null, recorder.startedAt, recorder.accountRouting);
       const reason = outcome.errorMsg;
       const authInvalid = isCodexOAuthError(reason);
       if (authInvalid) {
@@ -1512,6 +1639,15 @@ async function runProcessExecution(
       outcome = await runAttempt();
     }
     const { status, success, errorMsg, timedOut, cancelled, resolvedSessionId, combinedMessages, allMessages } = outcome;
+    if (success && setup.backend === 'dsh' && (pool || setup.gateway.cooldown_until != null)) {
+      updateGatewayRuntimeHealth(dataDir, setup.gateway.id, { cooldown_until: null, cooldown_reason: '' }, setup.gateway);
+    }
+    if (pool && success && recorder.accountRouting.dsh_pool_member_id) {
+      const memberId = recorder.accountRouting.dsh_pool_member_id;
+      const target = { gateway_id: setup.gateway.id, model: setup.effectiveModel };
+      if (pool.is_explicit) markDshPoolMemberCooldown(dataDir, pool.id, memberId, null, '', target);
+      if (resolvedSessionId) bindSessionToDshPoolMember(dataDir, pool.id, resolvedSessionId, memberId, target);
+    }
     const quotaExtras = {
       ...(poolReset || stoppedAfterSideEffects === 'quota' ? { quota_exhausted: true } : {}),
       ...(poolReset ? { resets_at: new Date(poolReset).toISOString() } : {}),
@@ -1683,7 +1819,6 @@ export async function waitForRun(
   while (true) {
     // Read the staging record first so its removal cannot race publication to history.
     const pending = readPendingRun(dataDir, safeId);
-    const active = readJsonSafe<RunStreamRecorder['accountRouting'] & { started_at?: string }>(activePath);
     let record = readHistoryRuns(dataDir).find((r) => r.run_id === safeId) || pending;
     if (record?.status === 'running') {
       timeoutSeconds ??= loadRuntimeConfig({ dataDir, env: options.env, includeToml: false }).timeout_seconds;
@@ -1718,6 +1853,7 @@ export async function waitForRun(
         status: record.status,
         backend: record.backend,
         gateway_id: record.gateway_id,
+        ...(record.dsh_pool_id ? { dsh_pool_id: record.dsh_pool_id, dsh_pool_member_id: record.dsh_pool_member_id } : {}),
         protocol: record.protocol,
         ...(record.dsh_session_mode ? { dsh_session_mode: record.dsh_session_mode } : {}),
         ...(record.responsibility_id ? { responsibility_id: record.responsibility_id } : {}),
@@ -1750,6 +1886,10 @@ export async function waitForRun(
       return applyResponseMode(res, options.responseMode ?? record.response_mode ?? 'summary');
     }
 
+    // The worker may be deleting its active marker just as it publishes a terminal receipt.
+    const deadlineReached = Date.now() >= deadline;
+    const active = !record || deadlineReached
+      ? readJsonSafe<RunStreamRecorder['accountRouting'] & { started_at?: string }>(activePath) : null;
     if (!active && !record) {
       return {
         success: false,
@@ -1759,13 +1899,14 @@ export async function waitForRun(
       };
     }
 
-    if (Date.now() >= deadline) {
+    if (deadlineReached) {
       const startedMs = Date.parse(active?.started_at || record?.timestamp || '') || Date.now();
-      const routing = active?.codex_account_id ? active : record;
+      const routing = active?.codex_account_id || active?.dsh_pool_member_id ? active : record;
       return {
         success: true,
         run_id: safeId,
         status: 'running',
+        ...(routing?.dsh_pool_id ? { dsh_pool_id: routing.dsh_pool_id, dsh_pool_member_id: routing.dsh_pool_member_id } : {}),
         ...(routing?.codex_account_id ? { codex_account_id: routing.codex_account_id } : {}),
         ...(routing?.account_switched ? { account_switched: true } : {}),
         ...(routing?.previous_session_id ? { previous_session_id: routing.previous_session_id } : {}),
@@ -1793,15 +1934,16 @@ export async function cancelRun(
   }
   const activePath = join(getActiveDirPath(dataDir), `${safeId}.json`);
   const activeExists = existsSync(activePath);
-  const activeMarker = readJsonSafe<{ pid?: number }>(activePath);
+  const activeMarker = readJsonSafe<{ pid?: number | null; retry_backoff?: boolean }>(activePath);
   const pendingMarker = readJsonSafe<{ status?: string }>(join(getPendingDirPath(dataDir), `${safeId}.json`));
   const pid = activeMarker?.pid;
+  const inBackoff = activeMarker?.retry_backoff === true && pid === null;
 
-  if (activeExists && (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0)) {
+  if (activeExists && !inBackoff && (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0)) {
     return { ok: false, error: 'invalid_pid', message: 'Invalid active process id.' };
   }
 
-  if (!pid && pendingMarker?.status !== 'running') {
+  if (!pid && !inBackoff && pendingMarker?.status !== 'running') {
     return { ok: false, error: 'not_running', message: 'Run is not currently active.' };
   }
 

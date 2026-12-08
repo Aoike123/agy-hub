@@ -2,6 +2,7 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { ALLOWED_REASONING_EFFORTS, loadRuntimeConfig, readHooksState } from './config.js';
 import { loadCodexAccountsStore } from './codex-accounts.js';
+import { listUnifiedDshModels, loadDshPoolsStore } from './dsh-pools.js';
 import { readJsonSafe } from './fs-atomic.js';
 import { listMaskedGateways, redactSecrets } from './gateways.js';
 import {
@@ -437,6 +438,7 @@ async function collectDoctorReport(
   const anyEngineReady = (config.engine_enabled?.codex !== false && codexInfo.found && backends.codex.authenticated)
     || (config.engine_enabled?.dsh !== false && dshInfo.found && dshAuthed);
 
+  const dshPools = loadDshPoolsStore(dataDir);
   const report: DoctorReport = {
     ok: anyEngineReady,
     checked_at: new Date().toISOString(),
@@ -458,6 +460,8 @@ async function collectDoctorReport(
       status_text: activeGateway?.protocol === 'native-oauth' ? codexAuthText : (dshAuthed ? dshAuthText : codexAuthText),
     },
     active_gateway: activeGateway,
+    dsh_pools: dshPools.pools,
+    dsh_unified_models: listUnifiedDshModels(dataDir, dshPools),
     gateways_count: gwList.gateways.length,
     responsibilities_count: respConfig.rules.filter((r) => r.enabled).length,
     defaults: {

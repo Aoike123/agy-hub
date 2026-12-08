@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
-const { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } = require('node:fs');
+const { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { dirname, join } = require('node:path');
 const test = require('node:test');
@@ -157,7 +157,7 @@ test('SDK-only conversations resolve nested ancestors and retain their root titl
   }
 });
 
-async function scopeSidecar(t, explicitHome = false, launcher, { browserController, server, conversationId, rootDir, dataDir } = {}) {
+async function scopeSidecar(t, explicitHome = false, launcher, { browserController, readAccountQuota, server, conversationId, rootDir, dataDir } = {}) {
   const dir = dataDir ?? tempDir(t);
   setEnv(t, {
     AGY_HUB_NO_SERVER: '1', AGY_HUB_DISABLE_UPSTREAM_CHECK: '1', AGY_HUB_NO_LIVE_QUOTA: '1',
@@ -178,7 +178,7 @@ async function scopeSidecar(t, explicitHome = false, launcher, { browserControll
   class Response {
     constructor(body, { status }) { this.body = JSON.parse(body); this.status = status; }
   }
-  await startSidecarApp(launcher, { SidecarApp, Response }, { browserController });
+  await startSidecarApp(launcher, { SidecarApp, Response }, { browserController, readAccountQuota });
   async function request(method, path, payload = {}) {
     const route = routes.get(method + ' /api/' + path);
     assert.ok(route, path);
@@ -832,6 +832,36 @@ test('approval decisions update runs polling immediately and only live requests 
   assert.deepEqual((await get('approvals')).approvals, []);
 });
 
+test('pool quota serves a cold snapshot, shares live refreshes and retains cached quota on failure', async t => {
+  const pending = Promise.withResolvers();
+  const readAccountQuota = t.mock.fn(async (_dir, _id, options) => {
+    if (options.skipLive) return { plan_type: 'local', live_synced: false };
+    return pending.promise;
+  });
+  const { get, post } = await scopeSidecar(t, false, undefined, { readAccountQuota });
+  setEnv(t, { AGY_HUB_NO_AUTO_WAKE: '1' });
+  await post('codex/accounts/import-json', { auth_json: { tokens: { account_id: 'first', access_token: 'fixture' } } });
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  assert.equal((await get('quota')).plan_type, 'local');
+  assert.equal((await get('quota')).plan_type, 'local');
+  const refresh = get('quota', { refresh: '1' });
+  assert.equal(readAccountQuota.mock.callCount(), 2);
+  assert.equal(readAccountQuota.mock.calls[1].arguments[2].forceRefresh, false);
+  pending.resolve({ plan_type: 'live', live_synced: true });
+  assert.equal((await refresh).plan_type, 'live');
+  readAccountQuota.mock.mockImplementation(async () => { throw new Error('quota unavailable'); });
+  now += 59_999;
+  assert.equal((await get('quota')).live_synced, true);
+  now++;
+  const stale = await get('quota');
+  assert.equal(stale.plan_type, 'live');
+  assert.equal(stale.live_synced, false);
+  assert.equal(readAccountQuota.mock.callCount(), 3);
+  assert.deepEqual(await get('quota', { refresh: '1' }), stale);
+  assert.equal(readAccountQuota.mock.callCount(), 4);
+});
+
 test('sidecar manages scope bindings, account imports, pool settings and per-account quota', async t => {
   const { routes, get, post } = await scopeSidecar(t);
   const scope = { scope_type: 'workspace', key: '/mnt/D/Project' };
@@ -863,6 +893,684 @@ test('sidecar manages scope bindings, account imports, pool settings and per-acc
   assert.equal((await get('quota')).account_id, 'second');
   assert.equal((await get('quota', { accountId: 'first' })).account_id, 'first');
   assert.deepEqual((await post('codex/accounts/delete', { id: 'second' })).accounts.map(a => a.id), ['first']);
+});
+
+test('sidecar manages DSH model pools and publishes their snapshot in the engines overview', async t => {
+  const { dir, get, post, routes } = await scopeSidecar(t);
+  const poolsApi = await import('../dist/core/dsh-pools.js');
+
+  const empty = await get('dsh/pools');
+  assert.deepEqual(empty.pools, []);
+  assert.deepEqual(empty.occupancy, {});
+  assert.equal(typeof empty.is_peak_2x, 'boolean');
+
+  const invalid = await routes.get('POST /api/dsh/pools/save')({}, { body: { id: '../bad' } });
+  assert.equal(invalid.status, 400);
+  assert.equal(invalid.body.ok, false);
+
+  for (const gateway of [
+    { id: 'pool-a', protocol: 'openai-completions', base_url: 'https://pool-a.example/v1', default_model: 'model-a' },
+    { id: 'pool-b', protocol: 'openai-completions', base_url: 'https://pool-b.example/v1', default_model: 'model-b' },
+  ]) {
+    assert.equal((await post('gateways/save', gateway)).ok, true);
+  }
+
+  for (const body of [
+    { id: 'main', enabled: 'true" onclick="alert(1)' },
+    {
+      id: 'main',
+      members: [{
+        id: 'member-a', gateway_id: 'pool-a', model: 'model-a',
+        enabled: 'true" onclick="alert(1)',
+      }],
+    },
+  ]) {
+    const rejected = await routes.get('POST /api/dsh/pools/save')({}, { body });
+    assert.equal(rejected.status, 400);
+    assert.equal(rejected.body.ok, false);
+  }
+  assert.deepEqual((await get('dsh/pools')).pools, []);
+
+  const created = await post('dsh/pools/save', {
+    id: 'main',
+    name: 'Main pool',
+    model_alias: 'shared-model',
+    strategy: 'sequential',
+    members: [
+      { id: 'member-a', gateway_id: 'pool-a', model: 'model-a', label: 'A', max_concurrency: 1 },
+      { gateway_id: 'pool-b', model: 'model-b', label: 'B' },
+    ],
+  });
+  assert.equal(created.ok, true);
+  assert.equal(created.saved.id, 'main');
+  assert.equal(created.saved.model_alias, 'shared-model');
+  assert.deepEqual(created.saved.members.map(member => member.id), ['member-a', 'member-2']);
+  const [memberA, memberB] = created.saved.members;
+  assert.deepEqual(
+    [memberA.enabled, memberA.order, memberA.max_concurrency, memberA.cooldown_until, memberA.cooldown_reason],
+    [true, 0, 1, null, ''],
+  );
+  assert.deepEqual(
+    [memberB.enabled, memberB.order, memberB.max_concurrency, memberB.cooldown_until, memberB.cooldown_reason],
+    [true, 1, 0, null, ''],
+  );
+  assert.deepEqual(created.occupancy, { main: {} });
+  assert.equal(typeof created.is_peak_2x, 'boolean');
+  assert.deepEqual((await get('dsh/pools')).pools, created.pools);
+
+  const updated = await post('dsh/pools/save', { id: 'main', name: 'Renamed pool', enabled: true });
+  assert.equal(updated.saved.name, 'Renamed pool');
+  assert.deepEqual(updated.saved.members, created.saved.members);
+
+  const strategy = await post('dsh/pools/strategy', { id: 'main', strategy: 'least_busy' });
+  assert.equal(strategy.pool.strategy, 'least_busy');
+  assert.equal(strategy.pools[0].strategy, 'least_busy');
+  assert.equal((await routes.get('POST /api/dsh/pools/strategy')({}, { body: { id: 'main', strategy: 'bogus' } })).status, 400);
+
+  const reordered = await post('dsh/pools/reorder', { id: 'main', member_ids: [memberB.id] });
+  assert.deepEqual(reordered.pool.members.map(member => member.id), [memberB.id, memberA.id]);
+  assert.deepEqual(reordered.pool.members.map(member => member.order), [0, 1]);
+
+  poolsApi.markDshPoolMemberCooldown(dir, 'main', memberB.id, Date.now() + 60_000, 'rate limited');
+  poolsApi.markDshPoolMemberAuthInvalid(dir, 'main', memberB.id, 'unauthorized');
+  const seeded = poolsApi.loadDshPoolsStore(dir).pools[0].members.find(member => member.id === memberB.id);
+  assert.ok(seeded.cooldown_until > Date.now());
+  assert.equal(seeded.cooldown_reason, 'rate limited');
+  assert.ok(seeded.auth_invalid_at);
+  assert.equal(seeded.auth_invalid_reason, 'unauthorized');
+
+  const patched = await post('dsh/pools/member', {
+    pool_id: 'main',
+    member_id: memberB.id,
+    enabled: false,
+    max_concurrency: 3,
+    clear_cooldown: true,
+    clear_auth_invalid: true,
+  });
+  assert.equal(patched.ok, true);
+  assert.equal(patched.member.enabled, false);
+  assert.equal(patched.member.max_concurrency, 3);
+  assert.equal(patched.member.cooldown_until, null);
+  assert.equal(patched.member.cooldown_reason, '');
+  assert.equal(patched.member.auth_invalid_at, undefined);
+  assert.equal(patched.member.auth_invalid_reason, undefined);
+  const stored = poolsApi.loadDshPoolsStore(dir).pools[0].members.find(member => member.id === memberB.id);
+  assert.equal(Object.hasOwn(stored, 'auth_invalid_at'), false);
+  assert.equal(Object.hasOwn(stored, 'auth_invalid_reason'), false);
+  assert.deepEqual(
+    [stored.enabled, stored.max_concurrency, stored.cooldown_until, stored.cooldown_reason],
+    [false, 3, null, ''],
+  );
+
+  const refreshedAll = await post('dsh/pools/quota/refresh', {});
+  assert.equal(refreshedAll.ok, true);
+  for (const pool of refreshedAll.pools) {
+    for (const member of pool.members) {
+      assert.equal(member.last_quota.provider_kind, 'generic');
+      assert.ok(Number.isFinite(Date.parse(member.last_quota.fetched_at)));
+    }
+  }
+  assert.equal((await post('dsh/pools/quota/refresh', { pool_id: 'main' })).ok, true);
+  assert.equal((await routes.get('POST /api/dsh/pools/quota/refresh')({}, { body: { pool_id: 'missing' } })).status, 400);
+
+  const listed = await get('dsh/pools');
+  const overview = await get('engines/overview');
+  assert.deepEqual(overview.dsh_pools, listed.pools);
+  assert.deepEqual(overview.dsh_pool_occupancy, { main: {} });
+  assert.equal(typeof overview.dsh_pool_is_peak_2x, 'boolean');
+
+  const deleted = await post('dsh/pools/delete', { id: 'main' });
+  assert.equal(deleted.ok, true);
+  assert.deepEqual(deleted.pools, []);
+  assert.deepEqual(deleted.occupancy, {});
+  assert.equal((await routes.get('POST /api/dsh/pools/delete')({}, { body: { id: 'main' } })).status, 400);
+});
+
+test('direct and followup actions accept virtual pool gateway IDs', async t => {
+  const launched = [];
+  const { dir, post } = await scopeSidecar(t, false, async request => { launched.push(request); });
+  const cd = join(dir, 'workspace');
+  mkdirSync(cd);
+  await post('gateways/save', {
+    id: 'pool-gateway', protocol: 'openai-completions',
+    base_url: 'https://pool-gateway.example/v1', default_model: 'pool-model',
+  });
+  await post('dsh/pools/save', {
+    id: 'main', model_alias: 'pool-alias',
+    members: [{ id: 'member-a', gateway_id: 'pool-gateway', model: 'pool-model' }],
+  });
+
+  const direct = await post('action/direct', {
+    cd, prompt: 'Inspect the workspace', gateway_id: 'pool:main', session_id: 'pool-session',
+  });
+  assert.equal(launched.length, 1);
+  assert.equal(launched[0].gateway_id, 'pool:main');
+  const pending = JSON.parse(readFileSync(join(dir, 'pending', direct.run_id + '.json'), 'utf8'));
+  assert.deepEqual([pending.gateway_id, pending.backend, pending.model], ['pool:main', 'dsh', 'pool-alias']);
+  assert.equal(pending.session_id, 'pool-session');
+
+  const resumed = await post('action/followup', {
+    run_id: direct.run_id, action: 'resume', gateway_id: 'pool:main', prompt: 'Continue',
+  });
+  assert.equal(launched.length, 2);
+  assert.equal(launched[1].gateway_id, 'pool:main');
+  const resumedPending = JSON.parse(readFileSync(join(dir, 'pending', resumed.run_id + '.json'), 'utf8'));
+  assert.deepEqual([resumedPending.gateway_id, resumedPending.backend, resumedPending.model], ['pool:main', 'dsh', 'pool-alias']);
+
+  const completedRun = {
+    schema_version: 2,
+    event: 'run.finished',
+    run_id: 'completed-pool-run',
+    timestamp: new Date().toISOString(),
+    finished_at: new Date().toISOString(),
+    status: 'completed',
+    source: 'direct',
+    backend: 'dsh',
+    gateway_id: 'g1',
+    protocol: 'openai-completions',
+    dsh_pool_id: 'main',
+    dsh_pool_member_id: 'member-a',
+    model: 'concrete-model',
+    reasoning_effort: '',
+    sandbox: 'workspace-write',
+    cd,
+    session_id: 'pool-session',
+    prompt_preview: 'Completed pool run',
+    events_file: 'runs/completed-pool-run.jsonl',
+  };
+  writeFileSync(join(dir, 'history.jsonl'), JSON.stringify(completedRun) + '\n');
+  const completedFollowup = await post('action/followup', {
+    run_id: completedRun.run_id, action: 'resume', prompt: 'Continue pooled',
+  });
+  assert.equal(launched.length, 3);
+  assert.deepEqual(
+    [launched[2].gateway_id, launched[2].backend, launched[2].model],
+    ['pool:main', 'dsh', 'pool-alias'],
+  );
+  const completedPending = JSON.parse(readFileSync(join(dir, 'pending', completedFollowup.run_id + '.json'), 'utf8'));
+  assert.deepEqual(
+    [completedPending.gateway_id, completedPending.backend, completedPending.model],
+    ['pool:main', 'dsh', 'pool-alias'],
+  );
+});
+
+test('sidecar gateway v2 APIs manage ordering, health, custom quota URLs and global pool strategy', async t => {
+  const { dir, get, post, routes } = await scopeSidecar(t);
+  setEnv(t, { AGY_POOL_KEY: 'fixture-key' });
+  const poolsApi = await import('../dist/core/dsh-pools.js');
+  const gatewaysApi = await import('../dist/core/gateways.js');
+  const quotaUrl = 'https://quota.example/usage';
+  const gatewayOne = {
+    id: 'g1', name: 'Provider 1', protocol: 'openai-completions',
+    base_url: 'https://g1.example/v1', default_model: 'shared-auto', models: ['shared-auto'],
+    auth_type: 'env', secret_ref: 'AGY_POOL_KEY',
+    max_concurrency: 3, quota_url: quotaUrl, order: 5, enabled: true,
+  };
+  const gatewayTwo = {
+    id: 'g2', name: 'Provider 2', protocol: 'openai-completions',
+    base_url: 'https://g2.example/v1', default_model: 'shared-auto', models: ['shared-auto'],
+    auth_type: 'env', secret_ref: 'AGY_POOL_KEY',
+    max_concurrency: 2, order: 6, enabled: true,
+  };
+  const savedOne = await post('gateways/save', gatewayOne);
+  assert.equal(savedOne.saved.max_concurrency, 3);
+  assert.equal(savedOne.saved.quota_url, quotaUrl);
+  assert.equal(savedOne.saved.order, 5);
+  assert.equal(savedOne.saved.enabled, true);
+  for (const key of ['dsh_unified_models', 'dsh_gateway_occupancy', 'dsh_pool_strategy', 'is_peak_2x']) {
+    assert.ok(Object.hasOwn(savedOne, key), key);
+  }
+  await post('gateways/save', gatewayTwo);
+
+  const disabledProvider = await post('gateways/save', { id: 'g1', enabled: false });
+  assert.equal(disabledProvider.saved.enabled, false);
+  assert.equal(disabledProvider.saved.max_concurrency, 3);
+  assert.equal(disabledProvider.saved.quota_url, quotaUrl);
+  assert.equal((await post('gateways/save', { id: 'g1', enabled: true })).saved.enabled, true);
+  const disabledNative = await post('gateways/save', { id: 'codex-native', enabled: false });
+  assert.equal(disabledNative.saved.enabled, false);
+  assert.equal(disabledNative.saved.protocol, 'native-oauth');
+  assert.equal((await post('gateways/save', { id: 'codex-native', enabled: true })).saved.enabled, true);
+
+  const pool = await post('dsh/pools/save', {
+    id: 'main', name: 'Main', model_alias: 'pool-alias', strategy: 'inherit',
+    members: [{ id: 'member-g1', gateway_id: 'g1', model: 'shared-auto' }],
+  });
+  assert.equal(pool.saved.strategy, 'inherit');
+  assert.equal(pool.pool_strategy, 'sequential');
+  assert.ok(Array.isArray(pool.unified_models));
+  assert.equal(typeof pool.gateway_occupancy, 'object');
+  assert.equal(typeof pool.is_peak_2x, 'boolean');
+  assert.equal((await post('dsh/pools/strategy', { id: 'main', strategy: 'inherit' })).pool.strategy, 'inherit');
+
+  const globalStrategy = await post('dsh/pool-strategy', { strategy: 'least_busy' });
+  assert.equal(globalStrategy.strategy, 'least_busy');
+  assert.equal(globalStrategy.dsh_pool_strategy, 'least_busy');
+  assert.equal(globalStrategy.dsh_unified_models.find(model => model.id === 'main').effective_strategy, 'least_busy');
+  assert.deepEqual(globalStrategy.dsh_pool_occupancy, { main: {} });
+  assert.equal((await routes.get('POST /api/dsh/pool-strategy')({}, { body: { strategy: 'inherit' } })).status, 400);
+
+  for (const body of [
+    { ...gatewayOne, id: 'bad-max', max_concurrency: -1 },
+    { ...gatewayOne, id: 'bad-order', order: 1.5 },
+    { ...gatewayOne, id: 'bad-enabled', enabled: 'true' },
+    { ...gatewayOne, id: 'bad-quota', quota_url: 42 },
+  ]) {
+    assert.equal((await routes.get('POST /api/gateways/save')({}, { body })).status, 400);
+  }
+
+  const reordered = await post('gateways/reorder', { ids: ['g2', 'g1'] });
+  assert.deepEqual(reordered.gateways.map(gateway => gateway.id), ['g2', 'g1', 'codex-native']);
+  assert.deepEqual(reordered.gateways.map(gateway => gateway.order), [0, 1, 2]);
+  for (const key of ['dsh_unified_models', 'dsh_gateway_occupancy', 'dsh_pool_strategy', 'is_peak_2x']) {
+    assert.ok(Object.hasOwn(reordered, key), key);
+  }
+
+  const healthAt = Date.now();
+  gatewaysApi.updateGatewayRuntimeHealth(dir, 'g1', {
+    cooldown_until: healthAt + 60_000,
+    cooldown_reason: 'rate limited',
+    auth_invalid_at: new Date(healthAt).toISOString(),
+    auth_invalid_reason: 'unauthorized',
+  });
+  poolsApi.markDshPoolMemberCooldown(dir, 'main', 'member-g1', healthAt + 60_000, 'rate limited');
+  poolsApi.markDshPoolMemberAuthInvalid(dir, 'main', 'member-g1', 'unauthorized');
+  const cleared = await post('gateways/health/clear', {
+    gateway_id: 'g1', clear_cooldown: true, clear_auth_invalid: true,
+  });
+  const clearedGateway = cleared.gateways.find(gateway => gateway.id === 'g1');
+  assert.equal(clearedGateway.cooldown_until, null);
+  assert.equal(clearedGateway.cooldown_reason, '');
+  assert.equal(clearedGateway.auth_invalid_at, undefined);
+  assert.equal(clearedGateway.auth_invalid_reason, undefined);
+  const clearedMember = cleared.dsh_pools[0].members.find(member => member.id === 'member-g1');
+  assert.equal(clearedMember.cooldown_until, null);
+  assert.equal(clearedMember.cooldown_reason, '');
+  assert.equal(clearedMember.auth_invalid_at, undefined);
+  const storedMember = poolsApi.loadDshPoolsStore(dir).pools[0].members.find(member => member.id === 'member-g1');
+  assert.equal(Object.hasOwn(storedMember, 'auth_invalid_at'), false);
+  assert.equal(Object.hasOwn(storedMember, 'auth_invalid_reason'), false);
+  assert.ok(Array.isArray(cleared.dsh_pools));
+  assert.ok(Array.isArray(cleared.dsh_unified_models));
+  assert.equal(typeof cleared.dsh_gateway_occupancy, 'object');
+
+  const quotaCalls = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    quotaCalls.push([String(url), init?.headers?.Authorization]);
+    return Response.json({
+      windows: [{ label: 'Monthly', used_percent: 25, remaining_percent: 75, resets_at: Date.now() + 3600_000 }],
+    });
+  });
+  const refreshed = await post('gateways/quota/refresh', { gateway_id: 'g1' });
+  assert.deepEqual(quotaCalls, [[quotaUrl, 'Bearer fixture-key']]);
+  const refreshedGateway = refreshed.gateways.find(gateway => gateway.id === 'g1');
+  assert.equal(refreshedGateway.last_quota.provider_kind, 'custom');
+  assert.equal(refreshedGateway.last_quota.windows[0].remaining_percent, 75);
+  const refreshedMember = refreshed.dsh_pools[0].members.find(member => member.id === 'member-g1');
+  assert.equal(refreshedMember.last_quota.provider_kind, 'custom');
+  for (const key of [
+    'dsh_pools', 'dsh_unified_models', 'dsh_gateway_occupancy', 'dsh_pool_occupancy',
+    'dsh_pool_strategy', 'is_peak_2x',
+  ]) {
+    assert.ok(Object.hasOwn(refreshed, key), key);
+  }
+
+  const overview = await get('engines/overview');
+  assert.deepEqual(overview.gateways.map(gateway => gateway.id), ['g2', 'g1', 'codex-native']);
+  assert.equal(overview.dsh_pool_strategy, 'least_busy');
+  assert.equal(typeof overview.dsh_pool_is_peak_2x, 'boolean');
+  assert.equal(typeof overview.dsh_gateway_occupancy, 'object');
+  assert.equal(typeof overview.dsh_pool_occupancy, 'object');
+  assert.ok(Array.isArray(overview.dsh_unified_models));
+  const implicit = overview.dsh_unified_models.find(model => (
+    model.is_pool && !model.is_explicit && model.model_alias === 'shared-auto'
+  ));
+  assert.ok(implicit);
+  assert.equal(implicit.gateway_id, 'pool:shared-auto');
+  assert.equal(implicit.effective_strategy, 'least_busy');
+
+  const pools = await get('dsh/pools');
+  for (const key of ['pools', 'occupancy', 'unified_models', 'gateway_occupancy', 'pool_strategy', 'is_peak_2x']) {
+    assert.ok(Object.hasOwn(pools, key), key);
+  }
+  assert.equal(pools.pool_strategy, 'least_busy');
+  assert.deepEqual(pools.unified_models, overview.dsh_unified_models);
+});
+
+test('gateway quota token save, sparse toggle, clear and strict validation', async t => {
+  const { get, post, routes } = await scopeSidecar(t);
+  const quotaToken = 'quota-token-secret-1234';
+  const masked = 'quot****1234';
+  const gateway = {
+    id: 'quota-gw', protocol: 'openai-completions',
+    base_url: 'https://quota-gw.example/v1',
+    default_model: 'quota-model', models: ['quota-model'],
+    quota_url: 'https://quota.example/usage',
+  };
+
+  const saved = await post('gateways/save', { ...gateway, quota_token: quotaToken });
+  assert.equal(saved.saved.has_quota_token, true);
+  assert.equal(saved.saved.quota_token_masked, masked);
+  assert.equal(JSON.stringify(saved).includes(quotaToken), false);
+  assert.equal(saved.gateways.find(item => item.id === gateway.id).has_quota_token, true);
+
+  for (const [body, label] of [
+    [{ ...gateway, id: 'bad-quota-token', quota_token: 42 }, 'quota token'],
+    [{ id: gateway.id, clear_quota_token: 'true' }, 'clear flag'],
+  ]) {
+    const rejected = await routes.get('POST /api/gateways/save')({}, { body });
+    assert.equal(rejected.status, 400, label);
+  }
+  assert.equal((await get('gateways')).gateways.some(item => item.id === 'bad-quota-token'), false);
+  assert.equal((await get('gateways')).gateways.find(item => item.id === gateway.id).has_quota_token, true);
+
+  const toggled = await post('gateways/save', { id: gateway.id, enabled: false });
+  assert.equal(toggled.saved.enabled, false);
+  assert.equal(toggled.saved.has_quota_token, true);
+  assert.equal(toggled.saved.quota_token_masked, masked);
+  const listed = await get('gateways');
+  assert.equal(listed.gateways.find(item => item.id === gateway.id).has_quota_token, true);
+  assert.equal(listed.gateways.find(item => item.id === gateway.id).quota_token_masked, masked);
+
+  const cleared = await post('gateways/save', { id: gateway.id, clear_quota_token: true });
+  assert.equal(cleared.saved.has_quota_token, false);
+  assert.equal(cleared.saved.quota_token_masked, '');
+  assert.equal((await get('gateways')).gateways.find(item => item.id === gateway.id).has_quota_token, false);
+});
+
+test('read-only DSH steering waits for the first active turn while writable runs steer immediately', async t => {
+  const { dir, routes } = await scopeSidecar(t);
+  const now = new Date().toISOString();
+  const steer = routes.get('POST /api/runs/steer');
+
+  const writePendingRun = (runId, sandbox) => {
+    mkdirSync(join(dir, 'pending'), { recursive: true });
+    writeFileSync(join(dir, 'pending', runId + '.json'), JSON.stringify({
+      schema_version: 2, event: 'pending', run_id: runId, status: 'running', timestamp: now,
+      finished_at: '', duration_ms: 0, backend: 'dsh', gateway_id: 'local', protocol: 'openai-completions',
+      sandbox, cd: dir, session_id: 'sid-' + runId, prompt_preview: 'steer ' + runId,
+      events_file: 'runs/' + runId + '.jsonl', summary: '', error: '',
+      changed_files_count: 0, changed_files: [],
+    }));
+  };
+  const writeEvents = (runId, events) => {
+    mkdirSync(join(dir, 'runs'), { recursive: true });
+    writeFileSync(join(dir, 'runs', runId + '.jsonl'), events.map((event) => JSON.stringify(event)).join('\n') + '\n');
+  };
+  const ackNextSteer = async (runId) => {
+    const steerDir = join(dir, 'steer', runId);
+    for (let attempt = 0; attempt < 400; attempt++) {
+      let names = [];
+      try { names = readdirSync(steerDir); } catch { /* not created yet */ }
+      const steerFile = names.find((name) => name.endsWith('.steer.json'));
+      if (steerFile) {
+        const payload = JSON.parse(readFileSync(join(steerDir, steerFile), 'utf8'));
+        const ackPath = join(steerDir, steerFile.replace(/\.steer\.json$/, '.ack.json'));
+        const tempAck = ackPath + '.tmp';
+        writeFileSync(tempAck, JSON.stringify({ ok: true, injected_at: new Date().toISOString() }));
+        renameSync(tempAck, ackPath);
+        return payload;
+      }
+      await delay(10);
+    }
+    throw new Error('Steer request never reached the run: ' + runId);
+  };
+
+  const promptEvent = { seq: 1, ts: now, kind: 'prompt', text: 'Inspect the workspace' };
+  const initEvent = { seq: 2, ts: now, kind: 'status', raw_type: 'init', phase_id: 'phase-init' };
+  const staleTurnEvent = { seq: 3, ts: now, kind: 'status', raw_type: 'turn.started', phase_id: 'phase-stale' };
+  const reconnectEvent = { seq: 4, ts: now, kind: 'reconnect', text: 'Retrying after permission setup' };
+  writePendingRun('ro-init', 'read-only');
+  writeEvents('ro-init', [promptEvent, initEvent]);
+  const initializing = await steer({ run_id: 'ro-init', note: 'early steer' }, { body: { run_id: 'ro-init', note: 'early steer' } });
+  assert.equal(initializing.status, 409);
+  assert.deepEqual(
+    [initializing.body.ok, initializing.body.error],
+    [false, 'steer_initializing'],
+  );
+  assert.match(initializing.body.message, /read-only permissions/);
+  assert.equal(existsSync(join(dir, 'steer', 'ro-init')), false, 'rejected steer must not write .steer.json');
+
+  // A turn.started emitted before the retry reconnect belongs to the previous
+  // attempt and must not unlock steering for the current attempt.
+  writeEvents('ro-init', [promptEvent, initEvent, staleTurnEvent, reconnectEvent]);
+  const staleAttempt = await steer(
+    { run_id: 'ro-init', note: 'stale attempt steer' },
+    { body: { run_id: 'ro-init', note: 'stale attempt steer' } }
+  );
+  assert.equal(staleAttempt.status, 409);
+  assert.equal(staleAttempt.body.error, 'steer_initializing');
+  assert.equal(existsSync(join(dir, 'steer', 'ro-init')), false);
+
+  writeEvents('ro-init', [
+    promptEvent, initEvent, staleTurnEvent, reconnectEvent,
+    { seq: 5, ts: now, kind: 'message', text: 'Current attempt is live' },
+  ]);
+  const activeAck = ackNextSteer('ro-init');
+  const active = await steer({ run_id: 'ro-init', note: 'now steer' }, { body: { run_id: 'ro-init', note: 'now steer' } });
+  const delivered = await activeAck;
+  assert.equal(active.status, 200, JSON.stringify(active.body));
+  assert.equal(active.body.ok, true);
+  assert.equal(delivered.text, 'now steer');
+
+  writePendingRun('ww-init', 'workspace-write');
+  const writableAck = ackNextSteer('ww-init');
+  const writable = await steer(
+    { run_id: 'ww-init', note: 'workspace write steer' },
+    { body: { run_id: 'ww-init', note: 'workspace write steer' } }
+  );
+  await writableAck;
+  assert.equal(writable.status, 200, JSON.stringify(writable.body));
+  assert.equal(writable.body.ok, true);
+});
+
+test('sparse gateway saves patch under the gateways lock and keep concurrent endpoint/secret updates', async t => {
+  const fs = require('node:fs');
+  const { dir, routes } = await scopeSidecar(t);
+  const gatewayPath = join(dir, 'gateways.json');
+  const lockDir = gatewayPath + '.lock.d';
+  const seed = {
+    schema_version: 1,
+    default_gateway_id: 'sparse-gw',
+    gateways: [{
+      id: 'sparse-gw', name: 'Sparse Gateway', protocol: 'openai-completions',
+      base_url: 'https://before.example/v1', auth_type: 'secret', secret_ref: 'gw:sparse-gw',
+      default_model: 'sparse-model', models: ['sparse-model'], extra_headers: {},
+      preferred_backend: 'auto', enabled: true, order: 3, max_concurrency: 2,
+      created_at: '2026-01-01T00:00:00.000Z', updated_at: '2026-01-01T00:00:00.000Z',
+    }],
+    updated_at: '2026-01-01T00:00:00.000Z',
+  };
+  writeFileSync(gatewayPath, JSON.stringify(seed));
+
+  // Simulate another writer committing a new endpoint/secret after the route
+  // has read the pre-lock snapshot but before it acquires the gateways lock.
+  const originalReadFileSync = fs.readFileSync;
+  let injected = false;
+  replaceBuiltin(t, fs, 'readFileSync', function (path, ...args) {
+    const result = originalReadFileSync.call(this, path, ...args);
+    if (!injected && String(path).endsWith('gateways.json')) {
+      let locked = false;
+      try { locked = readdirSync(lockDir).length > 0; } catch { /* no lock yet */ }
+      if (!locked) {
+        injected = true;
+        const store = JSON.parse(result.toString('utf8'));
+        const gateway = store.gateways.find((item) => item.id === 'sparse-gw');
+        gateway.base_url = 'https://concurrent.example/v2';
+        gateway.secret_ref = 'gw:concurrent';
+        writeFileSync(gatewayPath, JSON.stringify(store));
+      }
+    }
+    return result;
+  });
+
+  const response = await routes.get('POST /api/gateways/save')({}, { body: { id: 'sparse-gw', enabled: false } });
+  assert.equal(response.status, 200, JSON.stringify(response.body));
+  assert.equal(injected, true, 'the test should interleave the concurrent write before the lock is taken');
+  assert.equal(response.body.saved.enabled, false);
+  assert.equal(response.body.saved.base_url, 'https://concurrent.example/v2');
+  assert.equal(response.body.saved.secret_ref, 'gw:concurrent');
+  assert.equal(response.body.saved.default_model, 'sparse-model');
+  assert.equal(response.body.saved.max_concurrency, 2);
+  assert.equal(response.body.saved.order, 3);
+  const stored = JSON.parse(readFileSync(gatewayPath, 'utf8')).gateways.find((item) => item.id === 'sparse-gw');
+  assert.deepEqual(
+    [stored.enabled, stored.base_url, stored.secret_ref],
+    [false, 'https://concurrent.example/v2', 'gw:concurrent'],
+  );
+});
+
+test('full-profile saves of an existing gateway still patch and keep omitted hidden fields', async t => {
+  const { post } = await scopeSidecar(t);
+  await post('gateways/save', {
+    id: 'patch-full', name: 'Patch Full', protocol: 'openai-completions',
+    base_url: 'https://patch-full.example/v1', auth_type: 'env', secret_ref: 'PATCH_FULL_KEY',
+    default_model: 'model-a', models: ['model-a', 'model-b'],
+    extra_headers: { 'X-Patch-Test': 'preserved' }, preferred_backend: 'dsh', enabled: false,
+  });
+
+  const updated = await post('gateways/save', {
+    id: 'patch-full', name: 'Patch Full Renamed', protocol: 'openai-completions',
+    base_url: 'https://patch-full.example/v2', auth_type: 'env',
+  });
+  assert.equal(updated.saved.name, 'Patch Full Renamed');
+  assert.equal(updated.saved.base_url, 'https://patch-full.example/v2');
+  assert.equal(updated.saved.enabled, false, 'patch must preserve the omitted enabled flag');
+  assert.deepEqual(updated.saved.models, ['model-a', 'model-b'], 'patch must preserve omitted models');
+  assert.deepEqual(updated.saved.extra_headers, { 'X-Patch-Test': 'preserved' }, 'patch must preserve omitted headers');
+  assert.equal(updated.saved.default_model, 'model-a');
+  assert.equal(updated.saved.preferred_backend, 'dsh');
+});
+
+test('followup keeps pool routing and falls back to an enabled member model when one provider remains', async t => {
+  const launched = [];
+  const { dir, post } = await scopeSidecar(t, false, async (request) => { launched.push(request); });
+  const cd = join(dir, 'fallback-pool-workspace');
+  mkdirSync(cd);
+  setEnv(t, { AGY_POOL_KEY: 'fixture-key' });
+  for (const [id, model] of [['pool-a', 'model-a'], ['pool-b', 'model-b']]) {
+    await post('gateways/save', {
+      id, name: id, protocol: 'openai-completions', base_url: `https://${id}.example/v1`,
+      default_model: model, models: [model], auth_type: 'env', secret_ref: 'AGY_POOL_KEY', enabled: true,
+    });
+  }
+  await post('dsh/pools/save', {
+    id: 'fallback-pool', name: 'Fallback', model_alias: 'pool-alias', strategy: 'inherit',
+    members: [
+      { id: 'member-a', gateway_id: 'pool-a', model: 'model-a', enabled: false },
+      { id: 'member-b', gateway_id: 'pool-b', model: 'model-b', enabled: true },
+    ],
+  });
+  // Empty the alias so the follow-up must resolve the enabled member model.
+  const poolsPath = join(dir, 'dsh-pools.json');
+  const poolStore = JSON.parse(readFileSync(poolsPath, 'utf8'));
+  delete poolStore.pools.find((pool) => pool.id === 'fallback-pool').model_alias;
+  writeFileSync(poolsPath, JSON.stringify(poolStore));
+  await post('gateways/save', { id: 'pool-a', enabled: false });
+
+  const completedRun = {
+    schema_version: 2,
+    event: 'run.finished',
+    run_id: 'completed-fallback-pool',
+    timestamp: new Date().toISOString(),
+    finished_at: new Date().toISOString(),
+    status: 'completed',
+    source: 'direct',
+    backend: 'dsh',
+    gateway_id: 'pool-a',
+    protocol: 'openai-completions',
+    dsh_pool_id: 'fallback-pool',
+    dsh_pool_member_id: 'member-a',
+    model: 'stale-member-model',
+    reasoning_effort: '',
+    sandbox: 'workspace-write',
+    cd,
+    session_id: 'fallback-session',
+    prompt_preview: 'Completed fallback pool run',
+    events_file: 'runs/completed-fallback-pool.jsonl',
+  };
+  writeFileSync(join(dir, 'history.jsonl'), JSON.stringify(completedRun) + '\n');
+  const resumed = await post('action/followup', {
+    run_id: completedRun.run_id, action: 'resume', prompt: 'Continue fallback pool',
+  });
+  assert.equal(launched.length, 1);
+  assert.deepEqual(
+    [launched[0].gateway_id, launched[0].backend, launched[0].model],
+    ['pool:fallback-pool', 'dsh', 'model-b'],
+  );
+  const pending = JSON.parse(readFileSync(join(dir, 'pending', resumed.run_id + '.json'), 'utf8'));
+  assert.deepEqual(
+    [pending.gateway_id, pending.backend, pending.model],
+    ['pool:fallback-pool', 'dsh', 'model-b'],
+  );
+});
+
+test('direct and followup actions route implicit auto-merged pool IDs', async t => {
+  const launched = [];
+  const { dir, post } = await scopeSidecar(t, false, async request => { launched.push(request); });
+  const cd = join(dir, 'implicit-workspace');
+  mkdirSync(cd);
+  setEnv(t, { AGY_AUTO_KEY: 'fixture-key' });
+  for (const id of ['auto-a', 'auto-b']) {
+    await post('gateways/save', {
+      id, protocol: 'openai-completions', base_url: `https://${id}.example/v1`,
+      default_model: 'auto-shared', models: ['auto-shared'],
+      auth_type: 'env', secret_ref: 'AGY_AUTO_KEY',
+    });
+  }
+  const { listUnifiedDshModels } = await import('../dist/core/dsh-pools.js');
+  const implicit = listUnifiedDshModels(dir).find(model => (
+    model.is_pool && !model.is_explicit && model.model_alias === 'auto-shared'
+  ));
+  assert.ok(implicit);
+  assert.equal(implicit.gateway_id, 'pool:auto-shared');
+
+  const direct = await post('action/direct', {
+    cd, prompt: 'Inspect the implicit pool', gateway_id: implicit.gateway_id, session_id: 'implicit-session',
+  });
+  assert.equal(launched.length, 1);
+  assert.equal(launched[0].gateway_id, implicit.gateway_id);
+  const pending = JSON.parse(readFileSync(join(dir, 'pending', direct.run_id + '.json'), 'utf8'));
+  assert.deepEqual(
+    [pending.gateway_id, pending.backend, pending.model],
+    [implicit.gateway_id, 'dsh', 'auto-shared'],
+  );
+
+  const completedRun = {
+    schema_version: 2,
+    event: 'run.finished',
+    run_id: 'completed-implicit-pool',
+    timestamp: new Date().toISOString(),
+    finished_at: new Date().toISOString(),
+    status: 'completed',
+    source: 'direct',
+    backend: 'dsh',
+    gateway_id: 'missing-gateway',
+    protocol: 'openai-completions',
+    dsh_pool_id: implicit.id,
+    dsh_pool_member_id: implicit.members[0].id,
+    model: 'concrete-model',
+    reasoning_effort: '',
+    sandbox: 'workspace-write',
+    cd,
+    session_id: 'implicit-session',
+    prompt_preview: 'Completed implicit pool run',
+    events_file: 'runs/completed-implicit-pool.jsonl',
+  };
+  writeFileSync(join(dir, 'history.jsonl'), JSON.stringify(completedRun) + '\n');
+  const resumed = await post('action/followup', {
+    run_id: completedRun.run_id, action: 'resume', prompt: 'Continue implicit',
+  });
+  assert.equal(launched.length, 2);
+  assert.deepEqual(
+    [launched[1].gateway_id, launched[1].backend, launched[1].model],
+    [implicit.gateway_id, 'dsh', 'auto-shared'],
+  );
+  const resumedPending = JSON.parse(readFileSync(join(dir, 'pending', resumed.run_id + '.json'), 'utf8'));
+  assert.deepEqual(
+    [resumedPending.gateway_id, resumedPending.backend, resumedPending.model],
+    [implicit.gateway_id, 'dsh', 'auto-shared'],
+  );
 });
 
 test('engine toggles sync the managed matrix and both responsibility previews reflect availability', async t => {

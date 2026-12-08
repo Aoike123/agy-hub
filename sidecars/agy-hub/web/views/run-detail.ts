@@ -34,6 +34,7 @@ import {
   SEND_SVG,
   SHIELD_SVG,
   SPARK_SVG,
+  SPINNER_SVG,
   STOP_SVG,
   SUBAGENT_SVG,
   TERMINAL_SVG,
@@ -71,6 +72,11 @@ import { collectReadyModelSlots, type TreeSlotOption } from './responsibilities.
 import { collectModelOptions } from './status-strip.js';
 
 const LIFECYCLE_RAW_TYPES = new Set(['thread.started', 'turn.started', 'turn.completed']);
+
+const STEER_ARROW_SVG =
+  '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+  + '<path d="M4 12L12 4M6 4h6v6"/>'
+  + '</svg>';
 
 function isLifecycleNoiseEvent(ev: StreamEvent): boolean {
   if (ev.kind !== 'status') return false;
@@ -180,7 +186,18 @@ type BlockDisplayItem =
   | MergedCommandEvent
   | { type: 'event'; event: StreamEvent };
 
-type ToolCategory = 'read' | 'image' | 'search' | 'edit' | 'cmd' | 'browser' | 'tool';
+type ToolCategory = 'read' | 'image' | 'search' | 'edit' | 'cmd' | 'browser' | 'subagent' | 'tool';
+
+const SUBAGENT_TOOL_NAMES = new Set([
+  'subagent',
+  'subagent_fork',
+  'wait_agent',
+  'spawn_agent',
+  'close_agent',
+  'send_input',
+  'resume_agent',
+  'wait',
+]);
 
 interface DescribedTool {
   category: ToolCategory;
@@ -553,6 +570,17 @@ function describeToolEvent(command: string, title: string, t: Translator, tool =
   const ttlLower = ttl.toLowerCase();
   const toolLower = String(tool || '').trim().toLowerCase();
   const jsonObj = parseLegacyToolJson(raw);
+  const leadingCmdToken = raw.toLowerCase().split(/\s+/, 1)[0] || '';
+  const jsonToolName = jsonObj
+    ? ['tool', 'tool_name', 'name', 'command', 'action']
+        .map((key) => {
+          const value = jsonObj[key];
+          return typeof value === 'string' ? (value.trim().toLowerCase().split(/\s+/, 1)[0] || '') : '';
+        })
+        .find((name) => SUBAGENT_TOOL_NAMES.has(name)) || ''
+    : '';
+  const subagentToolName = [ttlLower, toolLower, leadingCmdToken, jsonToolName]
+    .find((name) => SUBAGENT_TOOL_NAMES.has(name)) || '';
 
   const badgeFor = (category: ToolCategory): string => {
     if (category === 'browser') return t('toolCatBrowser');
@@ -564,6 +592,11 @@ function describeToolEvent(command: string, title: string, t: Translator, tool =
   };
 
   if (jsonObj) {
+    if (subagentToolName) {
+      const arg = pickStr(jsonObj, ['agent', 'agent_id', 'name', 'description', 'prompt', 'task', 'command', 'message', 'input']);
+      const lbl = arg ? `${subagentToolName} ${arg.slice(0, 100)}` : subagentToolName;
+      return { category: 'subagent', badge: badgeFor('tool'), label: lbl, copyText: lbl };
+    }
     if (ttlLower === 'pwsh' || ttlLower === 'bash' || ttlLower === 'terminal_send') {
       const cmd = pickStr(jsonObj, ['command', 'cmd', 'script', 'input']) || ttl;
       const clean = formatCommandLabel(cmd);
@@ -599,6 +632,10 @@ function describeToolEvent(command: string, title: string, t: Translator, tool =
   }
 
   const lowerCmd = raw.toLowerCase();
+  if (subagentToolName) {
+    const lbl = raw || ttl || subagentToolName;
+    return { category: 'subagent', badge: badgeFor('tool'), label: lbl, copyText: lbl };
+  }
   if (ttlLower === 'read image' || ttlLower === 'generated image' || /^(?:read_image|view_image|image_generation)\b/.test(lowerCmd)) {
     return { category: 'image', badge: badgeFor('read'), label: raw || ttl || 'image', copyText: raw || ttl || 'image' };
   }
@@ -826,6 +863,7 @@ function toolCategoryIcon(category: ToolCategory): string {
   if (category === 'search') return SEARCH_SVG;
   if (category === 'edit') return EDIT_SVG;
   if (category === 'cmd') return TERMINAL_SVG;
+  if (category === 'subagent') return SUBAGENT_SVG;
   return SPARK_SVG;
 }
 
@@ -840,6 +878,9 @@ function renderCompactToolItem(
   const desc = describeToolEvent(item.command, item.title, t, item.tool);
   const exitCode = item.exit_code;
   const isToolActive = exitCode === null && isRunning;
+  const toolIconHtml = isToolActive
+    ? `<span class="tool-cat-ico is-${desc.category} is-spinning" title="${esc(t('toolRunning'))}" aria-label="${esc(t('toolRunning'))}">${SPINNER_SVG}</span>`
+    : `<span class="tool-cat-ico is-${desc.category}" title="${esc(desc.badge)}" aria-label="${esc(desc.badge)}">${toolCategoryIcon(desc.category)}</span>`;
   const statusBadge = exitCode === 0
     ? `<span class="cmd-stat is-ok" data-testid="cmd-status" title="${esc(t('cmdSucceeded'))}" aria-label="${esc(t('cmdSucceeded'))}">${CHECK_SVG}</span>`
     : exitCode !== null
@@ -864,7 +905,7 @@ function renderCompactToolItem(
   return [
     `<details class="work-cmd is-compact${exitCode !== null && exitCode !== 0 ? ' is-failed' : ''}${isToolActive ? ' is-active' : ''}" data-item-key="${item.seq}" data-testid="merged-command" ${cmdDetailsAttrs(cmdKey, state)}>`,
     '  <summary class="work-cmd-head">',
-    `    <span class="work-cmd-title" title="${esc(desc.copyText || item.command)}"><span class="tool-ico-slot">${CHEV_SVG}<span class="tool-cat-ico is-${desc.category}" title="${esc(desc.badge)}" aria-label="${esc(desc.badge)}">${toolCategoryIcon(desc.category)}</span></span><code class="mono ellipsis${isToolActive ? ' shimmer-text' : ''}">${esc(desc.label)}</code></span>`,
+    `    <span class="work-cmd-title" title="${esc(desc.copyText || item.command)}"><span class="tool-ico-slot">${CHEV_SVG}${toolIconHtml}</span><code class="mono ellipsis${isToolActive ? ' shimmer-text' : ''}">${esc(desc.label)}</code></span>`,
     `    <span class="work-cmd-meta">${durBadge}${statusBadge}${copyBtn}</span>`,
     '  </summary>',
     bodyHtml,
@@ -2391,6 +2432,7 @@ export function renderDetailFooter(state: AppState, t: Translator): string {
 
   const sessionKey = sess?.session_key || '';
   const sessionRunIds = new Set<string>([run.run_id, ...(sess?.runs || []).map((r) => r.run_id)]);
+  const showQueueSteer = isRunning && runBackend === 'dsh';
   const queuedItems: Array<{ item: QueuedFollowup; index: number }> = [];
   state.followupQueue.forEach((item, index) => {
     if ((sessionKey && item.sessionKey === sessionKey) || sessionRunIds.has(item.runId)) {
@@ -2407,6 +2449,9 @@ export function renderDetailFooter(state: AppState, t: Translator): string {
             ? `  <span class="composer-queue-img-pill num">${IMAGE_SVG}<span>×${item.images.length}</span></span>`
             : '',
           `  <span class="composer-queue-text ellipsis" title="${esc(item.note)}">${esc(item.note)}</span>`,
+          showQueueSteer
+            ? `  <button type="button" class="mini-copy-btn composer-queue-steer" data-action="steer-queued-followup" data-testid="steer-queued-followup-btn" data-queue-idx="${index}" data-queue-key="${esc(item.queuedAt)}" data-run-id="${esc(run.run_id)}" title="${esc(t('queueSteerHint'))}" aria-label="${esc(t('queueSteerHint'))}">${STEER_ARROW_SVG}</button>`
+            : '',
           `  <button type="button" class="mini-copy-btn composer-queue-del" data-action="remove-queued-followup" data-queue-idx="${index}" title="${esc(t('queueRemove'))}" aria-label="${esc(t('queueRemove'))}">${CROSS_SVG}</button>`,
           '</div>',
         ].filter(Boolean).join('')),

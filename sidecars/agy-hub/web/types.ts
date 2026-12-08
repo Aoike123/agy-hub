@@ -33,7 +33,7 @@ export type StatsEngineFilter = 'all' | 'codex' | 'dsh';
 export type SwimlaneId = 'antigravity' | 'codex' | 'dsh' | 'auto';
 export type MobilePane = 'master' | 'detail';
 export type ActiveTab = 'live' | 'engines' | 'config' | 'stats';
-export type DetailMode = 'run' | 'new-session' | 'dsh-provider';
+export type DetailMode = 'run' | 'new-session' | 'dsh-provider' | 'dsh-pool';
 export type ParamPriority = 'panel' | 'role' | 'call';
 export type ProviderTemplateId = 'deepseek' | 'anthropic' | 'openai-compat' | 'custom';
 export type ApprovalPolicy = 'never' | 'ask';
@@ -516,6 +516,17 @@ export interface MaskedGatewayProfile {
   enabled: boolean;
   has_secret: boolean;
   secret_masked: string;
+  /** v2 unified provider pool fields. */
+  order?: number;
+  max_concurrency?: number;
+  quota_url?: string;
+  has_quota_token?: boolean;
+  quota_token_masked?: string;
+  last_quota?: DshMemberQuotaSummary | null;
+  cooldown_until?: number | null;
+  cooldown_reason?: string;
+  auth_invalid_at?: string;
+  auth_invalid_reason?: string;
 }
 
 export interface ResponsibilityRule {
@@ -716,6 +727,10 @@ export interface EngineModelSlot {
   reasoning_effort: string;
   override_caller: boolean;
   enabled: boolean;
+  is_pool?: boolean;
+  pool_id?: string;
+  pool_member_count?: number;
+  pool_strategy?: DshPoolStrategy;
 }
 
 export interface CodexLoginStatus {
@@ -754,6 +769,126 @@ export interface EnginesOverviewPayload {
   engine_enabled: Record<BackendId, boolean>;
   dsh_session_mode?: DshSessionMode;
   dsh_image_models?: Record<string, string[]>;
+  dsh_pools?: DshPoolEntry[];
+  dsh_pool_occupancy?: DshPoolOccupancy;
+  dsh_gateway_occupancy?: DshGatewayOccupancy;
+  dsh_unified_models?: UnifiedDshModel[];
+  dsh_pool_strategy?: DshPoolStrategy;
+  dsh_pool_is_peak_2x?: boolean;
+}
+
+export type DshPoolStrategy = 'sequential' | 'least_busy' | 'round_robin' | 'most_remaining' | 'off_peak';
+
+export const DSH_POOL_STRATEGIES: readonly DshPoolStrategy[] = [
+  'sequential',
+  'least_busy',
+  'round_robin',
+  'most_remaining',
+  'off_peak',
+] as const;
+
+export interface DshMemberQuotaWindow {
+  status: string;
+  used_percent: number;
+  remaining_percent: number;
+  resets_at: number;
+}
+
+export interface DshMemberQuotaBalance {
+  currency: string;
+  total_balance: string;
+  granted_balance: string;
+  topped_up_balance: string;
+}
+
+/** v2 generic window reported by a custom `quota_url` endpoint. */
+export interface DshMemberQuotaCustomWindow {
+  label: string;
+  used_percent: number;
+  remaining_percent: number;
+  resets_at?: number | null;
+}
+
+export interface DshMemberQuotaSummary {
+  provider_kind: 'opencode-go' | 'deepseek-official' | 'custom' | 'generic';
+  fetched_at: string;
+  error?: string;
+  rolling?: DshMemberQuotaWindow | null;
+  weekly?: DshMemberQuotaWindow | null;
+  monthly?: DshMemberQuotaWindow | null;
+  windows?: DshMemberQuotaCustomWindow[];
+  summary_text?: string;
+  is_peak_2x?: boolean;
+  is_available?: boolean;
+  balances?: DshMemberQuotaBalance[];
+}
+
+export interface DshPoolMember {
+  id: string;
+  gateway_id: string;
+  model: string;
+  label?: string;
+  enabled: boolean;
+  order: number;
+  max_concurrency: number;
+  cooldown_until: number | null;
+  cooldown_reason: string;
+  auth_invalid_at?: string;
+  auth_invalid_reason?: string;
+  last_used_at?: string;
+  last_quota?: DshMemberQuotaSummary | null;
+}
+
+export interface DshPoolEntry {
+  id: string;
+  name: string;
+  model_alias: string;
+  strategy: DshPoolStrategy | 'inherit';
+  enabled: boolean;
+  members: DshPoolMember[];
+  rr_cursor: number;
+  created_at: string;
+  updated_at: string;
+}
+
+/**
+ * v2 unified model: an auto-merged group of providers exposing the same model alias,
+ * or an explicit model mapping created by the user. `gateway_id` is `pool:<id>` for
+ * explicit pools and the single provider id for auto-merged single-provider models.
+ */
+export interface UnifiedDshModel extends DshPoolEntry {
+  gateway_id: string;
+  is_pool: boolean;
+  is_explicit: boolean;
+  effective_strategy: DshPoolStrategy;
+  members: Array<DshPoolMember & { gateway_name: string }>;
+}
+
+/** Live `in_flight` counts keyed by pool id then member id. */
+export type DshPoolOccupancy = Record<string, Record<string, number>>;
+
+/** Live `in_flight` counts keyed by gateway id. */
+export type DshGatewayOccupancy = Record<string, number>;
+
+export interface DshPoolDraftMember {
+  id?: string;
+  gateway_id: string;
+  model: string;
+  label?: string;
+  enabled: boolean;
+  max_concurrency: number;
+}
+
+export interface DshPoolDraft {
+  isNew: boolean;
+  id: string;
+  name: string;
+  model_alias: string;
+  strategy: DshPoolStrategy | 'inherit';
+  enabled: boolean;
+  /** True when the draft edits an existing explicit mapping (drives the Delete button). */
+  isExplicit?: boolean;
+  members: DshPoolDraftMember[];
 }
 
 export interface DshProviderDraft {
@@ -771,9 +906,16 @@ export interface DshProviderDraft {
   has_secret?: boolean;
   discovered_models: string[];
   selected_models: string[];
+  model_search?: string;
   manual_model_input: string;
   enabled: boolean;
   deepseek_official?: boolean;
+  max_concurrency?: number;
+  quota_url?: string;
+  quota_token: string;
+  has_quota_token?: boolean;
+  quota_token_masked?: string;
+  clear_quota_token?: boolean;
   probe_busy: boolean;
   probe_ok: boolean | null;
   probe_latency_ms: number | null;
@@ -1243,6 +1385,7 @@ export interface AppState {
   respQuickAddTarget: string;
   respTemplateCreating: boolean;
   respTemplateRenamingId: string;
+  respSchemeNameDraft?: string;
   openHubMenu: string;
   gateways: MaskedGatewayProfile[];
   defaultGatewayId: string;
@@ -1280,6 +1423,16 @@ export interface AppState {
   scopeSavingKey?: string;
   stripIssuesOpen: boolean;
   dshProviderDraft: DshProviderDraft | null;
+  dshPools: DshPoolEntry[];
+  dshPoolOccupancy: DshPoolOccupancy;
+  dshGatewayOccupancy: DshGatewayOccupancy;
+  dshUnifiedModels: UnifiedDshModel[];
+  dshPoolStrategy: DshPoolStrategy;
+  dshPoolIsPeak2x: boolean;
+  dshPoolDraft: DshPoolDraft | null;
+  dshPoolQuotaRefreshing: boolean;
+  dshPoolNote: string;
+  dshPoolNoteErr: boolean;
   directComposerOpen: boolean;
   directPrompt: string;
   directCd: string;

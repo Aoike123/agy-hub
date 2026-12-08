@@ -4,6 +4,7 @@ import { isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { atomicWriteText } from '../core/fs-atomic.js';
 import { approvalDirForRun } from '../core/approvals.js';
+import { steerDirForRun } from '../core/steer.js';
 import { resolveOfficialDeepSeekSearch } from '../core/gateways.js';
 import { dshImageModels, KNOWN_DSH_IMAGE_MODELS } from '../core/model-pool.js';
 import { getIsolatedHomeDir } from '../core/paths.js';
@@ -513,11 +514,15 @@ export const dshAdapter = {
     const search = resolveOfficialDeepSeekSearch(dataDir, baseEnv, { gateway, secret });
     delete env.AGY_HUB_DEEPSEEK_SEARCH_KEY;
     delete env.AGY_HUB_APPROVAL_DIR;
+    delete env.AGY_HUB_STEER_DIR;
     delete env.AGY_HUB_RUN_ID;
+    if (runId) {
+      env.AGY_HUB_STEER_DIR = steerDirForRun(dataDir, runId);
+      env.AGY_HUB_RUN_ID = runId;
+    }
     if (approvalPolicy === 'ask' && runId) {
       env.AGY_HUB_DATA_DIR = resolve(dataDir);
       env.AGY_HUB_APPROVAL_DIR = approvalDirForRun(dataDir, runId);
-      env.AGY_HUB_RUN_ID = runId;
     }
     if (search) {
       env.AGY_HUB_DEEPSEEK_SEARCH_KEY = search.key;
@@ -722,10 +727,20 @@ export const dshAdapter = {
 
     if (payload.usage && typeof payload.usage === 'object') {
       const u = payload.usage as Record<string, unknown>;
+      const rawInput = Number(u.inputTokens ?? u.input_tokens ?? u.prompt_tokens ?? 0);
+      const cacheRead = Number(u.cacheReadTokens ?? u.cached_input_tokens ?? u.prompt_cache_hit_tokens ?? 0);
+      const cacheWrite = Number(u.cacheWriteTokens ?? u.cache_creation_input_tokens ?? 0);
+      const output = Number(u.outputTokens ?? u.output_tokens ?? u.completion_tokens ?? 0);
+      const totalTokens = Number(u.totalTokens ?? u.total_tokens ?? 0);
+      const inputWithCache = rawInput + cacheRead + cacheWrite;
+      const totalIncludesCache = totalTokens > 0 && rawInput + output < totalTokens
+        && Math.abs(inputWithCache + output - totalTokens) <= Math.max(2, Math.round(totalTokens * 0.01));
+      const hasSeparateCacheCounters = u.inputTokens !== undefined
+        && (u.cacheReadTokens !== undefined || u.cacheWriteTokens !== undefined) && totalTokens === 0;
       out.usage = {
-        input_tokens: Number(u.inputTokens ?? u.input_tokens ?? u.prompt_tokens ?? 0),
-        cached_input_tokens: Number(u.cacheReadTokens ?? u.cached_input_tokens ?? u.prompt_cache_hit_tokens ?? 0),
-        output_tokens: Number(u.outputTokens ?? u.output_tokens ?? u.completion_tokens ?? 0),
+        input_tokens: totalIncludesCache || cacheRead > rawInput || hasSeparateCacheCounters ? inputWithCache : rawInput,
+        cached_input_tokens: cacheRead,
+        output_tokens: output,
         reasoning_output_tokens: Number(u.reasoningTokens ?? u.reasoning_output_tokens ?? u.reasoning_tokens ?? 0),
       };
     }
@@ -804,6 +819,10 @@ export const dshAdapter = {
     }
 
     const textVal = rawText.trim();
+    if (evType === 'steer_injected') {
+      out.events.push({ kind: 'status', title: 'User message injected', text: textVal, raw_type: evType });
+      return out;
+    }
     if (evType === 'session' || evType === 'session.started' || evType === 'init') {
       out.events.push({ kind: 'status', title: 'DSH session started', raw_type: evType, advance_phase: true });
       return out;

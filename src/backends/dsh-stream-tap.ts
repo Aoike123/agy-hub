@@ -4,7 +4,10 @@
  * on stdout so live reasoning and answer drafting stream smoothly before commit.
  */
 
-import { realpathSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, readdirSync, readFileSync, realpathSync, unlinkSync, watch, type FSWatcher } from 'node:fs';
+import { join } from 'node:path';
+import { atomicWriteText } from '../core/fs-atomic.js';
 
 export const name = 'agy-hub-stream-tap';
 
@@ -20,7 +23,10 @@ interface StreamFrame {
 
 interface StreamTapContext {
   on?: (event: string, listener: (...args: unknown[]) => void, prepend?: boolean) => unknown;
-  get?: (name: 'attachments') => { imageHostPath(ref: TapAttachment): string | undefined } | undefined;
+  get?: {
+    (name: 'attachments'): { imageHostPath(ref: TapAttachment): string | undefined } | undefined;
+    (name: 'agents'): TapAgents | undefined;
+  };
 }
 
 interface TapAttachment {
@@ -36,6 +42,124 @@ interface TapBlock {
 interface TapSession {
   id?: string;
   header?: { origin?: string; parentSessionId?: string };
+}
+
+interface TapAgent {
+  session?: TapSession;
+  steer?: (message: ReturnType<typeof createSteerMessage>) => void;
+}
+
+interface TapAgents {
+  roots?(): Iterable<TapAgent>;
+  list?(): Iterable<TapAgent>;
+  values?(): Iterable<TapAgent>;
+  get?(sessionId: string): TapAgent | undefined;
+}
+
+type SteerAgent = TapAgent & Required<Pick<TapAgent, 'steer'>>;
+
+function isRootSteerAgent(agent?: TapAgent): agent is SteerAgent {
+  return typeof agent?.steer === 'function' && agent.session?.header?.origin !== 'subagent';
+}
+
+function createSteerMessage(text: string) {
+  return Object.freeze({
+    id: randomUUID(),
+    role: 'user',
+    content: Object.freeze([Object.freeze({ type: 'text', text })]),
+    source: Object.freeze({ kind: 'user' }),
+  });
+}
+
+function installSteerInbox(ctx: StreamTapContext, dir: string, emit: (fields: Record<string, unknown>) => void) {
+  const consumed = new Set<string>();
+  let root: SteerAgent | undefined;
+  let disposed = false;
+  let watcher: FSWatcher | undefined;
+  const capture = (agent?: TapAgent) => {
+    if (!agent || agent.session?.header?.origin === 'subagent' || disposed) return;
+    if (typeof agent.steer !== 'function' && agent.session?.id) {
+      try { agent = ctx.get?.('agents')?.get?.(agent.session.id); }
+      catch { return; }
+    }
+    if (agent !== root && isRootSteerAgent(agent)) {
+      root = agent;
+      scan();
+    }
+  };
+
+  function consume(id: string, file: string, agent: SteerAgent) {
+    const path = join(dir, file);
+    let ack: { ok: true; injected_at: string } | { ok: false; error: string };
+    let text = '';
+    try {
+      const request = JSON.parse(readFileSync(path, 'utf8'));
+      if (request?.id !== id || typeof request.text !== 'string') throw new Error('Invalid steer message');
+      text = request.text.trim();
+      if (request.images !== undefined) {
+        if (!Array.isArray(request.images)) throw new Error('Invalid steer images');
+        const paths = request.images.filter((p: unknown): p is string =>
+          typeof p === 'string' && Boolean(p.trim()) && !/[\r\n\0]/.test(p)).map((p: string) => p.trim());
+        if (paths.length) text = [text, 'Attached images:\n' + paths.join('\n')].filter(Boolean).join('\n\n');
+      }
+      if (!text) throw new Error('Empty steer message');
+      // Mark before steer(), which can synchronously emit another agent event.
+      consumed.add(id);
+      agent.steer(createSteerMessage(text));
+      ack = { ok: true, injected_at: new Date().toISOString() };
+    } catch (err) {
+      if (!consumed.has(id) && (err as NodeJS.ErrnoException | null)?.code === 'ENOENT') return;
+      consumed.add(id);
+      ack = { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+    try { unlinkSync(path); } catch { /* Best-effort cleanup. */ }
+    try { atomicWriteText(join(dir, id + '.ack.json'), JSON.stringify(ack) + '\n', 0o600); }
+    catch { /* The run may already have finished. */ }
+    if (ack.ok) emit({ type: 'steer_injected', id, text });
+  }
+
+  function scan() {
+    if (disposed) return;
+    if (!root) {
+      try {
+        const agents = ctx.get?.('agents');
+        for (const agent of agents?.roots?.() ?? agents?.list?.() ?? agents?.values?.() ?? []) {
+          if (isRootSteerAgent(agent)) {
+            root = agent;
+            break;
+          }
+        }
+      } catch { /* The agent service may register after the tap. */ }
+      if (!root) return;
+    }
+    let files;
+    try { files = readdirSync(dir, { withFileTypes: true }); }
+    catch { return; }
+    for (const file of files) {
+      if (!file.isFile()) continue;
+      const id = /^([A-Za-z0-9._-]+)\.steer\.json$/.exec(file.name)?.[1];
+      if (id && !consumed.has(id)) consume(id, file.name, root);
+    }
+  }
+
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    watcher = watch(dir, { persistent: false }, (_event, file) => { if (!file || file.endsWith('.steer.json')) scan(); });
+    watcher.unref?.();
+    watcher.on('error', () => watcher?.close());
+  } catch { /* The poll covers missing watch support. */ }
+  const poll = setInterval(scan, 200).unref();
+  scan();
+  return {
+    capture,
+    dispose() {
+      disposed = true;
+      watcher?.close();
+      clearInterval(poll);
+      root = undefined;
+      consumed.clear();
+    },
+  };
 }
 
 interface TapToolEvent {
@@ -65,10 +189,16 @@ export function installStreamTap(
   writeSink: (chunk: string) => void = (chunk) => {
     process.stdout.write(chunk);
   },
+  env: NodeJS.ProcessEnv = process.env,
 ): () => void {
   let pendingReasoning = '';
   let pendingText = '';
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let inbox: ReturnType<typeof installSteerInbox> | undefined;
+  if (env.AGY_HUB_STEER_DIR?.trim()) {
+    try { inbox = installSteerInbox(ctx, env.AGY_HUB_STEER_DIR, emit); }
+    catch { /* Stream telemetry still runs if the inbox cannot be opened. */ }
+  }
 
   const clearTimer = () => {
     if (timer !== undefined) {
@@ -108,8 +238,9 @@ export function installStreamTap(
 
   const onFrame = (payload: unknown) => {
     try {
-      const rec = payload as { frame?: StreamFrame; agent?: { session?: TapSession } } | null;
+      const rec = payload as { frame?: StreamFrame; agent?: TapAgent } | null;
       if (rec?.agent?.session?.header?.origin === 'subagent') return;
+      inbox?.capture(rec?.agent);
       const frame = rec?.frame;
       if (!frame || typeof frame !== 'object') return;
 
@@ -244,12 +375,14 @@ export function installStreamTap(
   }
   const subscriptions = [
     ctx.on?.('agent/assistant-stream', onFrame),
+    inbox && ctx.on?.('agent/status', payload => inbox.capture((payload as { agent?: TapAgent } | null)?.agent)),
     ctx.on?.('subagent/start', info => lifecycle('subagent_start', info)),
     ctx.on?.('subagent/end', info => lifecycle('subagent_end', info)),
     // Publish attachment paths before the headless listener writes its text-only root result.
     ctx.on?.('session/event', onSessionEvent, true),
   ];
   const disposeAll = () => {
+    inbox?.dispose();
     try {
       clearTimer();
       flushAll();

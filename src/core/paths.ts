@@ -144,6 +144,14 @@ export function getConfigFilePath(dataDir: string): string {
   return join(resolve(dataDir), 'config.json');
 }
 
+export function getDshPoolsFilePath(dataDir: string): string {
+  return join(resolve(dataDir), 'dsh-pools.json');
+}
+
+export function getDshPoolLeasesFilePath(dataDir: string): string {
+  return join(resolve(dataDir), 'dsh-pool-leases.json');
+}
+
 export function getGatewaysFilePath(dataDir: string): string {
   return join(resolve(dataDir), 'gateways.json');
 }

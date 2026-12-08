@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { isDshPoolGatewayId } from './dsh-pools.js';
 import {
   ALLOWED_BACKENDS,
   ALLOWED_DELEGATION_MODELS,
@@ -82,6 +83,9 @@ function pickModelFromPool(
 
   const gateways = pool.dshGateways || [];
   for (const pat of preferredPatterns) {
+    // Prefer an exact unified alias before a partial match on any provider.
+    const exact = gateways.find(gw => isDshPoolGatewayId(gw.id) && gw.default_model?.toLowerCase() === pat.toLowerCase());
+    if (exact?.default_model) return { gateway_id: exact.id, model: exact.default_model };
     for (const gw of gateways) {
       const list = [gw.default_model || '', ...(gw.models || [])].filter(Boolean);
       const hit = matchCandidateModel(list, pat);
@@ -450,9 +454,8 @@ export function normalizeResponsibilityRule(raw: unknown, index = 0): Responsibi
   if (!ALLOWED_BACKENDS.has(backendRaw)) {
     throw new Error(`Rule "${id}" has invalid backend: ${backendRaw}`);
   }
-  const backend: BackendSelection = owner === 'antigravity' ? '' : (backendRaw as BackendSelection);
-
   const gateway_id = owner === 'antigravity' ? '' : String(r.gateway_id || '').trim();
+  const backend: BackendSelection = isDshPoolGatewayId(gateway_id) ? 'dsh' : owner === 'antigravity' ? '' : (backendRaw as BackendSelection);
   const model = owner === 'antigravity' ? '' : String(r.model || '').trim();
 
   const sandboxRaw = String(r.sandbox || 'workspace-write').trim();
@@ -510,7 +513,7 @@ export function hasEnabledRuleForPriority(
   if (priority === 'matrix') return true;
   if (priority === 'antigravity') return rules.some((r) => r.enabled && r.owner === 'antigravity');
   if (priority === 'codex' || priority === 'dsh') {
-    return rules.some(r => r.enabled && r.owner === 'subagent' && r.backend === priority
+    return rules.some(r => r.enabled && r.owner === 'subagent' && ruleBackend(r) === priority
       && (!availability || isRuleEngineAvailable(r, availability)));
   }
   return true;
@@ -718,8 +721,12 @@ export function loadResponsibilities(dataDir: string, pool?: AvailableModelPool)
   }
 }
 
+function ruleBackend(rule: ResponsibilityRule): BackendSelection {
+  return isDshPoolGatewayId(rule.gateway_id) ? 'dsh' : rule.backend;
+}
+
 function isCodexRule(rule: ResponsibilityRule): boolean {
-  return rule.owner === 'subagent' && rule.backend === 'codex';
+  return rule.owner === 'subagent' && ruleBackend(rule) === 'codex';
 }
 
 type RuleEngineAvailability = { codexAvailable: boolean; dshAvailable?: boolean };
@@ -732,8 +739,8 @@ export function isPriorityEngineAvailable(priority: UsagePriority, availability:
 
 export function isRuleEngineAvailable(rule: ResponsibilityRule, opts: RuleEngineAvailability): boolean {
   if (rule.owner === 'antigravity') return true;
-  if (rule.backend === 'codex') return opts.codexAvailable;
-  if (rule.backend === 'dsh') return opts.dshAvailable !== false;
+  if (ruleBackend(rule) === 'codex') return opts.codexAvailable;
+  if (ruleBackend(rule) === 'dsh') return opts.dshAvailable !== false;
   if (rule.gateway_id === 'codex-native') return opts.codexAvailable;
   return opts.codexAvailable || opts.dshAvailable !== false;
 }
@@ -763,7 +770,7 @@ export function resolveEffectiveRules(config: ResponsibilityConfig, opts: RuleEn
 
   for (const members of groups.values()) {
     const preferred = preferredBackend && members.find(rule => rule.owner === 'subagent'
-      && rule.backend === preferredBackend && isRuleEngineAvailable(rule, opts));
+      && ruleBackend(rule) === preferredBackend && isRuleEngineAvailable(rule, opts));
     const pool = config.auto_substitute === false ? members.slice(0, 1) : members;
     const winner = preferred || pool.find(rule => isRuleEngineAvailable(rule, opts));
     if (winner && winner !== members[0]) {
@@ -775,7 +782,7 @@ export function resolveEffectiveRules(config: ResponsibilityConfig, opts: RuleEn
 
   for (const rule of candidates) {
     if (!rule.enabled) continue;
-    if (preferredBackend && rule.owner === 'subagent' && rule.backend !== preferredBackend) {
+    if (preferredBackend && rule.owner === 'subagent' && ruleBackend(rule) !== preferredBackend) {
       Object.assign(rule, { backend: preferredBackend, gateway_id: '', model: '', reasoning_effort: '' });
       rerouted.push(rule.id);
     } else if (!rule.exclusive_group) {
@@ -931,7 +938,7 @@ export function compileAgentsRoutingBlock(
       route = lang === 'en' ? '**Antigravity Main**' : '**Antigravity 主控**';
       execOpts = '—';
     } else {
-      const engPrefix = `**${r.backend || 'auto'}**${r.gateway_id ? ` @ \`${sanitizeCell(r.gateway_id)}\`` : ''}`;
+      const engPrefix = `**${ruleBackend(r) || 'auto'}**${r.gateway_id ? ` @ \`${sanitizeCell(r.gateway_id)}\`` : ''}`;
       const modelText = sanitizeCell(r.model || '');
       const effortText = sanitizeCell(r.reasoning_effort || '');
       let detail: string;
@@ -1159,8 +1166,8 @@ export function saveResponsibilities(
     const validated = validateResponsibilityConfig(input, { strict: true });
     validated.updated_at = new Date().toISOString();
     const active = validated.custom_templates?.find(tpl => tpl.id === validated.active_template_id);
-    if (active && (validated.usage_priority !== existing.usage_priority
-      || validated.fallback_owner !== existing.fallback_owner || JSON.stringify(validated.rules) !== JSON.stringify(existing.rules))) {
+    if (active && (validated.usage_priority !== active.usage_priority
+      || validated.fallback_owner !== active.fallback_owner || JSON.stringify(validated.rules) !== JSON.stringify(active.rules))) {
       active.usage_priority = validated.usage_priority;
       active.fallback_owner = validated.fallback_owner;
       active.rules = validated.rules.map(r => ({ ...r, path_globs: [...r.path_globs] }));

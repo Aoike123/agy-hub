@@ -273,7 +273,7 @@ test('DSH enables the bridge only for an identified ask run and drops stale appr
     const prepared = dshAdapter.prepareIsolation({ ...input, approvalPolicy, runId,
       baseEnv: { AGY_HUB_APPROVAL_DIR: 'stale', AGY_HUB_RUN_ID: 'stale' } });
     assert.equal(prepared.env.AGY_HUB_APPROVAL_DIR, enabled ? path.join(input.dataDir, 'approvals', runId) : undefined);
-    assert.equal(prepared.env.AGY_HUB_RUN_ID, enabled ? runId : undefined);
+    assert.equal(prepared.env.AGY_HUB_RUN_ID, runId ?? undefined);
     assert.equal(fs.readFileSync(prepared.patchFilePath, 'utf8').includes('id: agy-hub-approval-bridge'), enabled);
     const { args } = dshAdapter.buildCommand({ ...input, approvalPolicy, prompt: 'test' }, prepared);
     assert.equal(args[args.indexOf('--approval-policy') + 1], approvalPolicy ?? 'never');

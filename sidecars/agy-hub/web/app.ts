@@ -6,8 +6,10 @@ import {
   checkRuntimeUpdatesApi,
   clearScopeApi,
   copyText,
+  clearGatewayHealthApi,
   decideApprovalApi,
   deleteCodexAccountApi,
+  deleteDshPool,
   deleteGatewayApi,
   esc,
   fetchBrowserSessionsApi,
@@ -15,6 +17,7 @@ import {
   fetchCodexLoginStatusApi,
   fetchContextBudgetApi,
   fetchDoctor,
+  fetchDshPools,
   fetchEnginesOverviewApi,
   fetchGateways,
   fetchResponsibilities,
@@ -36,8 +39,13 @@ import {
   installUpdateApi,
   previewResponsibilitiesApi,
   probeGatewayApi,
+  refreshDshPoolQuotas,
+  refreshGatewayQuotasApi,
+  reorderDshPoolMembers,
+  reorderGatewaysApi,
   resumeQuotaGuardApi,
   saveCustomTemplatesApi,
+  saveDshPool,
   saveEngineSettingsApi,
   saveGatewayApi,
   saveResponsibilitiesApi,
@@ -50,11 +58,15 @@ import {
   serializeFollowupQueueStorage,
   setAutoSubstituteApi,
   setCodexAutoWakeApi,
+  setDshPoolStrategy,
   setExecutionBaselineApi,
+  setGlobalDshPoolStrategyApi,
   startCodexLoginApi,
+  steerRunApi,
   testGatewayApi,
   updateCodexAccountApi,
   updateConfigApi,
+  updateDshPoolMember,
   upgradeAllRuntimesApi,
   upgradeRuntimeApi,
 } from './api.js';
@@ -97,6 +109,11 @@ import {
   type ContextEngineKey,
   type CustomResponsibilityTemplate,
   type DelegationModel,
+  type DshGatewayOccupancy,
+  type DshPoolDraft,
+  type DshPoolEntry,
+  type DshPoolOccupancy,
+  type DshPoolStrategy,
   type DshProviderDraft,
   type DshSessionMode,
   type ExecutionBaselineConfig,
@@ -106,6 +123,7 @@ import {
   type HistoryRecord,
   type Lang,
   type LightboxItem,
+  type MaskedGatewayProfile,
   type McpAutoApproveMode,
   type PendingApproval,
   type ProviderTemplateId,
@@ -126,6 +144,7 @@ import {
   type StreamEvent,
   type SubagentPolicy,
   type SwimlaneId,
+  type UnifiedDshModel,
   type UsagePriority,
   type WaitMode,
   type WorkedBlock,
@@ -141,8 +160,15 @@ import {
 } from './views/controls.js';
 import {
   PROVIDER_TEMPLATES,
+  dshPoolCandidateGateways,
+  filterDshDraftModels,
+  normalizeDshPoolStrategy,
+  renderDshModelCheckListHtml,
+  renderDshModelSearchMetaHtml,
+  renderDshPoolDrilldown,
   renderDshProviderDrilldown,
   renderEnginesPane,
+  sortedDshProviders,
 } from './views/engines.js';
 import { renderReviewDrawerList, renderReviewDrawerShell } from './views/review-drawer.js';
 import {
@@ -203,6 +229,69 @@ const UPDATE_RELOAD_MAX_ATTEMPTS = 25;
 const UPDATE_PROGRESS_POLL_MS = 180;
 const FOLLOWUP_QUEUE_STORAGE_KEY = 'agyHub.followupQueue';
 const FOLLOWUP_QUEUE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+/** Object-identity tracker for queued followups (Set or WeakSet). */
+export interface QueueItemTracker {
+  has(item: QueuedFollowup): boolean;
+}
+
+/** A queued followup that is mid-steer or was already steered must never be auto-dispatched. */
+export function isQueueItemSteerLocked(
+  item: QueuedFollowup,
+  steeringQueue: QueueItemTracker,
+  steeredQueue: QueueItemTracker,
+): boolean {
+  return steeringQueue.has(item) || steeredQueue.has(item);
+}
+
+/** Drop steer-locked items before auto-dispatch groups/batches are selected. */
+export function filterQueueItemsForAutoDispatch(
+  items: readonly QueuedFollowup[],
+  steeringQueue: QueueItemTracker,
+  steeredQueue: QueueItemTracker,
+): QueuedFollowup[] {
+  return items.filter((item) => !isQueueItemSteerLocked(item, steeringQueue, steeredQueue));
+}
+
+/**
+ * Guard a steer click against a stale index (`data-queue-key`), double clicks,
+ * already-steered items and disabled buttons.
+ */
+export function canStartQueueSteer(
+  item: QueuedFollowup | undefined,
+  queueKey: string | undefined,
+  steeringQueue: QueueItemTracker,
+  steeredQueue: QueueItemTracker,
+  disabled = false,
+): item is QueuedFollowup {
+  if (!item || disabled) return false;
+  if (queueKey && item.queuedAt !== queueKey) return false;
+  return !isQueueItemSteerLocked(item, steeringQueue, steeredQueue);
+}
+
+/**
+ * Drop items that an overlapping processFollowupQueue() already dispatched
+ * (no longer present in the live queue) as well as steer-locked items.
+ */
+export function filterQueueItemsStillQueued(
+  items: readonly QueuedFollowup[],
+  liveQueue: readonly QueuedFollowup[],
+  steeringQueue: QueueItemTracker,
+  steeredQueue: QueueItemTracker,
+): QueuedFollowup[] {
+  const present = new Set(liveQueue);
+  return items.filter((item) => present.has(item)
+    && !isQueueItemSteerLocked(item, steeringQueue, steeredQueue));
+}
+
+/** Only re-dispatch when the steer definitively never reached the run. */
+export function shouldRedispatchAfterFailedSteer(
+  resOk: boolean,
+  definitiveNotRunning: boolean,
+  runFinished: boolean,
+): boolean {
+  return !resOk && definitiveNotRunning && runFinished;
+}
 
 function readStorage(key: string, fallback: string): string {
   try {
@@ -420,6 +509,7 @@ async function boot(): Promise<void> {
     respQuickAddTarget: '',
     respTemplateCreating: false,
     respTemplateRenamingId: '',
+    respSchemeNameDraft: '',
     openHubMenu: '',
     gateways: [],
     defaultGatewayId: 'codex-native',
@@ -457,6 +547,16 @@ async function boot(): Promise<void> {
     scopeSavingKey: '',
     stripIssuesOpen: false,
     dshProviderDraft: null,
+    dshPools: [],
+    dshPoolOccupancy: {},
+    dshGatewayOccupancy: {},
+    dshUnifiedModels: [],
+    dshPoolStrategy: 'sequential',
+    dshPoolIsPeak2x: false,
+    dshPoolDraft: null,
+    dshPoolQuotaRefreshing: false,
+    dshPoolNote: '',
+    dshPoolNoteErr: false,
     directComposerOpen: false,
     directPrompt: '',
     directCd: '',
@@ -526,6 +626,8 @@ async function boot(): Promise<void> {
   const detailPayloadVersion = new Map<string, number>();
   const detailConsecutiveFailures = new Map<string, number>();
   const queueDispatching = new Set<string>();
+  const steeringQueueItems = new Set<QueuedFollowup>();
+  const steeredQueueItems = new WeakSet<QueuedFollowup>();
   let runsInFlight = false;
   let runsSeq = 0;
   let doctorSeq = 0;
@@ -537,6 +639,8 @@ async function boot(): Promise<void> {
   let langSyncSeq = 0;
   let deferredConfigPatch = false;
   let deferredStripPatch = false;
+  let deferredDshDrillPatch = false;
+  let dshDrillPatchEpoch = 0;
   let streamRenderedKey = '';
   let streamRenderedRunIds = new Set<string>();
   let renderRafId: number | ReturnType<typeof setTimeout> | null = null;
@@ -546,6 +650,9 @@ async function boot(): Promise<void> {
   const MAX_FILES_CACHE_ENTRIES = 30;
   const MAX_DIFF_CACHE_ENTRIES = 30;
   let lastStreamTop = 0;
+  let collapseAnchorUntil = 0;
+  let imeEndedAt = 0;
+  const collapseCompensators = new WeakMap<HTMLDetailsElement, () => void>();
   let alignedBrowserAnchorKey = '';
   const reasonLastScrollTop = new Map<string, number>();
   const reasonExpectedScrollTop = new Map<string, number>();
@@ -680,7 +787,13 @@ async function boot(): Promise<void> {
 
   function isRunDetailVisible(): boolean {
     return isDetailPaneVisible()
-      && !(state.mobilePane === 'detail' && state.detailMode === 'dsh-provider' && Boolean(state.dshProviderDraft));
+      && !(state.mobilePane === 'detail' && (state.detailMode === 'dsh-provider' || state.detailMode === 'dsh-pool'));
+  }
+
+  function isDshDrilldownMode(): boolean {
+    if (state.mobilePane !== 'detail') return false;
+    if (state.detailMode === 'dsh-pool') return Boolean(state.dshPoolDraft);
+    return state.detailMode === 'dsh-provider' && Boolean(state.dshProviderDraft);
   }
 
   function activeSessionRunIds(): Set<string> {
@@ -842,13 +955,15 @@ async function boot(): Promise<void> {
     ].filter(Boolean).join(' ');
 
     const showDetail = isDetailPaneVisible();
-    const isDshDrill = showDetail && state.mobilePane === 'detail' && state.detailMode === 'dsh-provider' && Boolean(state.dshProviderDraft);
+    const isDshDrill = showDetail && isDshDrilldownMode();
     const detailRes = !showDetail || isDshDrill ? null : buildDetailStreamItems(state, t);
     const dockHtml = !showDetail || isDshDrill ? '' : renderDetailDock(state, t);
     const streamHtml = !showDetail
       ? ''
       : (isDshDrill
-        ? renderDshProviderDrilldown(state.dshProviderDraft!, state, t)
+        ? (state.detailMode === 'dsh-pool' && state.dshPoolDraft
+          ? renderDshPoolDrilldown(state.dshPoolDraft, state, t)
+          : renderDshProviderDrilldown(state.dshProviderDraft!, state, t))
         : (detailRes!.mode === 'items'
           ? detailRes!.items.map((it) => it.html).join('\n')
           : (detailRes!.emptyHtml || '')));
@@ -1390,6 +1505,15 @@ async function boot(): Promise<void> {
       patchRegion(paneStats, statsHtml, statsHtml);
     }
 
+    const isDshDrill = isDshDrilldownMode();
+    if (!isDshDrill) {
+      deferredDshDrillPatch = false;
+      if (streamRenderedKey === 'dsh-provider' || streamRenderedKey === 'dsh-pool') {
+        streamRenderedKey = '';
+        state.imeComposing = false;
+      }
+    }
+
     if (!isDetailPaneVisible()) {
       syncRunEventStream();
       scheduleStreamPoll();
@@ -1404,7 +1528,6 @@ async function boot(): Promise<void> {
       return;
     }
 
-    const isDshDrill = state.mobilePane === 'detail' && state.detailMode === 'dsh-provider' && Boolean(state.dshProviderDraft);
     const detailBarEl = getElById('region-detail-bar');
     const streamEl = getElById('region-detail-stream');
     const jumpBtn = getElById('jump-latest-btn');
@@ -1412,7 +1535,8 @@ async function boot(): Promise<void> {
     const detailFootEl = getElById('region-detail-foot');
     const drawerEl = getElById('region-review-drawer');
 
-    if (isDshDrill && state.dshProviderDraft) {
+    if (isDshDrill) {
+      const isPoolDrill = state.detailMode === 'dsh-pool' && Boolean(state.dshPoolDraft);
       if (detailBarEl) detailBarEl.hidden = true;
       if (detailDockEl) detailDockEl.hidden = true;
       if (detailFootEl) detailFootEl.hidden = true;
@@ -1424,8 +1548,14 @@ async function boot(): Promise<void> {
       if (streamEl) {
         streamEl.classList.toggle('is-drilldown', true);
         streamEl.classList.toggle('is-following', false);
-        const drillHtml = renderDshProviderDrilldown(state.dshProviderDraft, state, t);
-        if (forceInteractive || streamRenderedKey !== 'dsh-provider' || !isFocusedWithin(streamEl)) {
+        const drillKey = isPoolDrill ? 'dsh-pool' : 'dsh-provider';
+        const drillHtml = isPoolDrill
+          ? renderDshPoolDrilldown(state.dshPoolDraft!, state, t)
+          : renderDshProviderDrilldown(state.dshProviderDraft!, state, t);
+        if (state.imeComposing && streamRenderedKey === drillKey) {
+          deferredDshDrillPatch = true;
+        } else if (forceInteractive || deferredDshDrillPatch || streamRenderedKey !== drillKey || !isFocusedWithin(streamEl)) {
+          deferredDshDrillPatch = false;
           const activeEl = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
           const activeInsideDrill = Boolean(activeEl && streamEl.contains(activeEl) && activeEl.id);
           const activeId = activeInsideDrill ? activeEl!.id : '';
@@ -1435,9 +1565,9 @@ async function boot(): Promise<void> {
           const selEnd = activeInsideDrill && activeEl && 'selectionEnd' in activeEl
             ? (activeEl as HTMLInputElement).selectionEnd
             : null;
-          streamRenderedKey = 'dsh-provider';
+          streamRenderedKey = drillKey;
           streamRenderedRunIds = new Set();
-          const patched = patchRegion(streamEl, drillHtml, `dsh:${drillHtml}`);
+          const patched = patchRegion(streamEl, drillHtml, `dsh:${dshDrillPatchEpoch}:${drillHtml}`);
           if (patched && activeId) {
             const nextFocused = getElById(activeId) as HTMLInputElement | null;
             if (nextFocused) {
@@ -1678,6 +1808,23 @@ async function boot(): Promise<void> {
       '$1$2'
     );
     patchTree(getElById('region-session-list'), listHtml, treeSig);
+  }
+
+  function patchDshModelList(): void {
+    const draft = state.dshProviderDraft;
+    if (!draft) return;
+    const listEl = getElById('dsh-model-check-list');
+    if (listEl) {
+      dshDrillPatchEpoch += 1;
+      const listHtml = renderDshModelCheckListHtml(draft, t);
+      patchRegion(listEl, listHtml, listHtml);
+    }
+    const metaEl = getElById('dsh-model-search-meta');
+    if (metaEl) {
+      dshDrillPatchEpoch += 1;
+      const metaHtml = renderDshModelSearchMetaHtml(draft, t);
+      patchRegion(metaEl, metaHtml, metaHtml);
+    }
   }
 
   function updateRelativeTimes(): void {
@@ -2461,6 +2608,58 @@ async function boot(): Promise<void> {
     }
   }
 
+  /** Apply any v2 unified-pool payload shape (pools / gateways / unified models / occupancy). */
+  function applyUnifiedPoolPayload(res: {
+    pools?: DshPoolEntry[];
+    dsh_pools?: DshPoolEntry[];
+    occupancy?: DshPoolOccupancy;
+    dsh_pool_occupancy?: DshPoolOccupancy;
+    dsh_gateway_occupancy?: DshGatewayOccupancy;
+    gateway_occupancy?: DshGatewayOccupancy;
+    dsh_unified_models?: UnifiedDshModel[];
+    unified_models?: UnifiedDshModel[];
+    dsh_pool_strategy?: DshPoolStrategy;
+    pool_strategy?: DshPoolStrategy;
+    is_peak_2x?: boolean;
+    gateways?: MaskedGatewayProfile[];
+  } | null | undefined): void {
+    if (!res) return;
+    const pools = res.pools ?? res.dsh_pools;
+    if (Array.isArray(pools)) state.dshPools = pools;
+    const poolOcc = res.occupancy ?? res.dsh_pool_occupancy;
+    if (poolOcc && typeof poolOcc === 'object') state.dshPoolOccupancy = poolOcc;
+    const gatewayOcc = res.dsh_gateway_occupancy ?? res.gateway_occupancy;
+    if (gatewayOcc && typeof gatewayOcc === 'object') {
+      state.dshGatewayOccupancy = gatewayOcc;
+    }
+    const unifiedModels = res.dsh_unified_models ?? res.unified_models;
+    if (Array.isArray(unifiedModels)) state.dshUnifiedModels = unifiedModels;
+    const poolStrategy = res.dsh_pool_strategy ?? res.pool_strategy;
+    if (poolStrategy) state.dshPoolStrategy = normalizeDshPoolStrategy(poolStrategy);
+    if (typeof res.is_peak_2x === 'boolean') state.dshPoolIsPeak2x = res.is_peak_2x;
+    if (Array.isArray(res.gateways)) state.gateways = res.gateways;
+    if (state.enginesOverview) {
+      state.enginesOverview = {
+        ...state.enginesOverview,
+        dsh_pools: state.dshPools,
+        dsh_pool_occupancy: state.dshPoolOccupancy,
+        dsh_gateway_occupancy: state.dshGatewayOccupancy,
+        dsh_unified_models: state.dshUnifiedModels,
+        dsh_pool_strategy: state.dshPoolStrategy,
+        dsh_pool_is_peak_2x: state.dshPoolIsPeak2x,
+      };
+    }
+  }
+
+  async function loadDshPools(): Promise<void> {
+    try {
+      const res = await fetchDshPools();
+      if (res?.ok) applyUnifiedPoolPayload(res);
+    } catch {
+      // Ignore transient error
+    }
+  }
+
   async function loadCodexAccounts(refresh = false): Promise<void> {
     if (refresh) state.codexAccountsRefreshing = true;
     try {
@@ -2765,6 +2964,13 @@ async function boot(): Promise<void> {
       if (seq !== enginesOverviewSeq) return;
       if (res?.ok) {
         state.enginesOverview = res;
+        if (Array.isArray(res.dsh_pools)) state.dshPools = res.dsh_pools;
+        if (res.dsh_pool_occupancy) state.dshPoolOccupancy = res.dsh_pool_occupancy;
+        if (res.dsh_gateway_occupancy) state.dshGatewayOccupancy = res.dsh_gateway_occupancy;
+        if (Array.isArray(res.dsh_unified_models)) state.dshUnifiedModels = res.dsh_unified_models;
+        if (res.dsh_pool_strategy) state.dshPoolStrategy = normalizeDshPoolStrategy(res.dsh_pool_strategy);
+        if (typeof res.dsh_pool_is_peak_2x === 'boolean') state.dshPoolIsPeak2x = res.dsh_pool_is_peak_2x;
+        if (Array.isArray(res.gateways) && res.gateways.length > 0) state.gateways = res.gateways;
         if (res.backends) {
           state.runtimes = res.backends;
         }
@@ -2793,6 +2999,242 @@ async function boot(): Promise<void> {
         state.enginesLoading = false;
       }
     }
+  }
+
+  function setDshPoolNote(msg: string, isErr = false): void {
+    state.dshPoolNote = msg;
+    state.dshPoolNoteErr = isErr;
+  }
+
+  function sortedDshPoolMembers(poolId: string) {
+    const pool = state.dshPools.find((p) => p.id === poolId);
+    return pool ? [...pool.members].sort((a, b) => a.order - b.order) : [];
+  }
+
+  async function runDshPoolMemberAction(
+    payload: Parameters<typeof updateDshPoolMember>[0],
+  ): Promise<void> {
+    setDshPoolNote('');
+    render(true);
+    try {
+      const res = await updateDshPoolMember(payload);
+      if (!res?.ok) throw new Error(res?.message || res?.error || 'Update failed');
+      applyUnifiedPoolPayload(res);
+    } catch (err) {
+      setDshPoolNote(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      render(true);
+    }
+  }
+
+  async function runDshPoolReorder(poolId: string, memberIds: string[]): Promise<void> {
+    setDshPoolNote('');
+    // Optimistic local reorder so the list does not flicker while the request is in flight.
+    const pool = state.dshPools.find((p) => p.id === poolId);
+    if (pool) {
+      const byId = new Map<string, DshPoolEntry['members'][number]>();
+      for (const m of pool.members) byId.set(m.id, m);
+      const ordered: DshPoolEntry['members'] = [];
+      for (const id of memberIds) {
+        const found = byId.get(id);
+        if (found && !ordered.includes(found)) ordered.push(found);
+      }
+      for (const m of pool.members) {
+        if (!ordered.includes(m)) ordered.push(m);
+      }
+      state.dshPools = state.dshPools.map((p) => (
+        p.id === poolId ? { ...p, members: ordered.map((m, idx) => ({ ...m, order: idx })) } : p
+      ));
+    }
+    render(true);
+    try {
+      const res = await reorderDshPoolMembers(poolId, memberIds);
+      if (!res?.ok) throw new Error(res?.message || res?.error || 'Reorder failed');
+      applyUnifiedPoolPayload(res);
+    } catch (err) {
+      setDshPoolNote(err instanceof Error ? err.message : String(err), true);
+      await loadDshPools();
+    } finally {
+      render(true);
+    }
+  }
+
+  async function runDshPoolMove(poolId: string, memberId: string, delta: -1 | 1): Promise<void> {
+    const sorted = sortedDshPoolMembers(poolId);
+    const idx = sorted.findIndex((m) => m.id === memberId);
+    const swapIdx = idx + delta;
+    if (idx < 0 || swapIdx < 0 || swapIdx >= sorted.length) return;
+    const next = [...sorted];
+    const [moved] = next.splice(idx, 1);
+    next.splice(swapIdx, 0, moved);
+    await runDshPoolReorder(poolId, next.map((m) => m.id));
+  }
+
+  async function runDshPoolStrategy(poolId: string, strategy: DshPoolStrategy): Promise<void> {
+    const pool = state.dshPools.find((p) => p.id === poolId);
+    if (!pool || pool.strategy === strategy) return;
+    state.dshPools = state.dshPools.map((p) => (p.id === poolId ? { ...p, strategy } : p));
+    setDshPoolNote('');
+    render(true);
+    try {
+      const res = await setDshPoolStrategy(poolId, strategy);
+      if (!res?.ok) throw new Error(res?.message || res?.error || 'Strategy update failed');
+      applyUnifiedPoolPayload(res);
+    } catch (err) {
+      setDshPoolNote(err instanceof Error ? err.message : String(err), true);
+      await loadDshPools();
+    } finally {
+      render(true);
+    }
+  }
+
+  async function runDshPoolQuotaRefresh(gatewayId?: string): Promise<void> {
+    if (state.dshPoolQuotaRefreshing) return;
+    state.dshPoolQuotaRefreshing = true;
+    setDshPoolNote('');
+    render(true);
+    try {
+      const res = await refreshGatewayQuotasApi(gatewayId);
+      if (!res?.ok) throw new Error(res?.message || res?.error || 'Refresh failed');
+      applyUnifiedPoolPayload(res);
+      setDshPoolNote(t('dshMappingQuotaRefreshedOk'));
+    } catch (err) {
+      setDshPoolNote(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      state.dshPoolQuotaRefreshing = false;
+      render(true);
+    }
+  }
+
+  async function runGlobalDshStrategy(strategy: DshPoolStrategy): Promise<void> {
+    if (state.dshPoolStrategy === strategy) return;
+    const prev = state.dshPoolStrategy;
+    state.dshPoolStrategy = strategy;
+    setDshPoolNote('');
+    render(true);
+    try {
+      const res = await setGlobalDshPoolStrategyApi(strategy);
+      if (!res?.ok) throw new Error(res?.message || res?.error || 'Strategy update failed');
+      applyUnifiedPoolPayload(res);
+    } catch (err) {
+      state.dshPoolStrategy = prev;
+      setDshPoolNote(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      render(true);
+    }
+  }
+
+  async function runDshGatewayReorder(ids: string[]): Promise<void> {
+    setDshPoolNote('');
+    // Optimistic local reorder keyed by the backend `order` field.
+    const byId = new Map((state.gateways || []).map((g) => [g.id, g]));
+    const ordered: MaskedGatewayProfile[] = [];
+    for (const id of ids) {
+      const found = byId.get(id);
+      if (found && !ordered.includes(found)) ordered.push(found);
+    }
+    for (const g of state.gateways || []) {
+      if (!ordered.includes(g)) ordered.push(g);
+    }
+    state.gateways = ordered.map((g, idx) => ({ ...g, order: idx }));
+    render(true);
+    try {
+      const res = await reorderGatewaysApi(ids);
+      if (!res?.ok) throw new Error(res?.message || res?.error || 'Reorder failed');
+      applyUnifiedPoolPayload(res);
+    } catch (err) {
+      setDshPoolNote(err instanceof Error ? err.message : String(err), true);
+      await Promise.all([loadGateways(), loadEnginesOverview()]);
+    } finally {
+      render(true);
+    }
+  }
+
+  async function runDshGatewayToggle(gw: MaskedGatewayProfile): Promise<void> {
+    setDshPoolNote('');
+    render(true);
+    try {
+      const res = await saveGatewayApi({ id: gw.id, enabled: !gw.enabled });
+      if (!res?.ok) throw new Error('Save failed');
+      if (Array.isArray(res.gateways)) state.gateways = res.gateways;
+      await Promise.all([loadEnginesOverview(), loadDshPools()]);
+    } catch (err) {
+      setDshPoolNote(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      render(true);
+    }
+  }
+
+  async function runDshGatewayHealthClear(gatewayId: string, kind: 'cooldown' | 'auth'): Promise<void> {
+    setDshPoolNote('');
+    render(true);
+    try {
+      const res = await clearGatewayHealthApi({
+        gateway_id: gatewayId,
+        ...(kind === 'cooldown' ? { clear_cooldown: true } : { clear_auth_invalid: true }),
+      });
+      if (!res?.ok) throw new Error(res?.message || res?.error || 'Clear failed');
+      applyUnifiedPoolPayload(res);
+    } catch (err) {
+      setDshPoolNote(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      render(true);
+    }
+  }
+
+  /** Open the model-mapping drilldown for an existing unified model, or a blank new one. */
+  function openDshPoolDraft(model: UnifiedDshModel | DshPoolEntry | null): void {
+    setDshPoolNote('');
+    const isUnified = Boolean(model && 'is_explicit' in model);
+    const unified = isUnified ? (model as UnifiedDshModel) : null;
+    const nextDraft: DshPoolDraft = model
+      ? {
+          isNew: false,
+          id: model.id,
+          name: model.name,
+          model_alias: model.model_alias,
+          strategy: model.strategy === 'inherit' ? 'inherit' : normalizeDshPoolStrategy(model.strategy),
+          enabled: model.enabled !== false,
+          isExplicit: unified ? unified.is_explicit : true,
+          members: [...(model.members || [])]
+            .sort((a, b) => a.order - b.order)
+            .map((m) => ({
+              id: m.id,
+              gateway_id: m.gateway_id,
+              model: m.model,
+              enabled: m.enabled !== false,
+              max_concurrency: m.max_concurrency || 0,
+            })),
+        }
+      : {
+          isNew: true,
+          id: '',
+          name: '',
+          model_alias: '',
+          strategy: 'inherit',
+          enabled: true,
+          isExplicit: true,
+          members: [],
+        };
+    state.dshPoolDraft = nextDraft;
+    state.dshProviderDraft = null;
+    state.detailMode = 'dsh-pool';
+    state.directComposerOpen = false;
+    state.mobilePane = 'detail';
+    dshDrillPatchEpoch += 1;
+    state.imeComposing = false;
+    deferredDshDrillPatch = false;
+    render(true);
+  }
+
+  function closeDshPoolDraft(): void {
+    state.dshPoolDraft = null;
+    state.detailMode = 'run';
+    state.mobilePane = 'master';
+    setDshPoolNote('');
+    state.imeComposing = false;
+    deferredDshDrillPatch = false;
+    render(true);
   }
 
   async function runDshProbe(draft: DshProviderDraft): Promise<void> {
@@ -3063,6 +3505,7 @@ async function boot(): Promise<void> {
       customNote?: string;
       clearDraftKey?: string;
       submittedRules?: ResponsibilityRule[];
+      onSuccess?: () => void;
     } = {},
   ): Promise<void> {
     if (!state.responsibilities) return;
@@ -3091,6 +3534,7 @@ async function boot(): Promise<void> {
             state.respDraftRulesByKey = nextDrafts;
           }
         }
+        options.onSuccess?.();
         showRespToast(options.customNote || t('respSchemeSavedOnlyToast'), false);
         void loadScopes().then(() => render());
       }
@@ -3380,6 +3824,7 @@ async function boot(): Promise<void> {
     state.mobilePane = 'master';
     state.detailMode = 'run';
     state.dshProviderDraft = null;
+    state.dshPoolDraft = null;
     state.directComposerOpen = false;
     state.fullView = false;
     state.reviewDrawerOpen = false;
@@ -3518,7 +3963,9 @@ async function boot(): Promise<void> {
       }
       void loadWakeState();
     }).catch(() => {
-      state.quotaFailed = true;
+      const hasUsableQuota = Boolean(state.quota && state.quota.observed_at !== null);
+      state.quotaFailed = !hasUsableQuota;
+      if (hasUsableQuota && forceRefresh) showRespToast(t('quotaFailed'), true);
     }).finally(() => {
       quotaRequest = null;
       if (state.activeTab === 'stats') render();
@@ -4089,6 +4536,7 @@ async function boot(): Promise<void> {
     state.directComposerOpen = false;
     state.detailMode = 'run';
     state.dshProviderDraft = null;
+    state.dshPoolDraft = null;
     const sess = state.sessions.find((s) =>
       s.latest_run_id === runId || (s.runs || []).some((r) => r.run_id === runId)
     );
@@ -4230,11 +4678,44 @@ async function boot(): Promise<void> {
     return active?.session.run_id === targetRunId ? active.session.session_id : undefined;
   }
 
+  /** `dsh_pool_id` is emitted by the sidecar but not declared on the web record types. */
+  function getRunDshPoolId(run: HistoryRecord | SessionTurnNode | undefined): string {
+    if (!run) return '';
+    const raw = (run as { dsh_pool_id?: unknown }).dsh_pool_id;
+    return typeof raw === 'string' ? raw.trim() : '';
+  }
+
+  /**
+   * Follow-ups for a DSH pool run must route back through the pool.
+   *
+   * `run.model` on a pooled run is the concrete member's upstream model, and the sidecar's
+   * `followup()` rebuilds `pool:<id>` from `run.dsh_pool_id` while letting an explicit
+   * `fields.model` win over the pool's `model_alias`. Echoing the member model back would
+   * therefore pin the request off-pool, so only honour a selection the user actually
+   * changed (anything else is left out and the sidecar reconstructs the pool route).
+   */
+  function resolveFollowupModelPayload(
+    run: HistoryRecord | SessionTurnNode | undefined,
+    selected: string,
+  ): string | undefined {
+    const picked = (selected || '').trim();
+    if (!picked) return undefined;
+    const poolId = getRunDshPoolId(run);
+    if (!poolId) return picked;
+    const poolAlias = (state.dshPools || []).find((p) => p.id === poolId)?.model_alias?.trim() || '';
+    const runModel = (run?.model || '').trim();
+    if (picked === runModel || (poolAlias && picked === poolAlias)) return undefined;
+    return picked;
+  }
+
   async function processFollowupQueue(): Promise<void> {
     if (state.followupQueue.length === 0 || state.sessions.length === 0) return;
 
     const groups = new Map<string, { sess: SessionTreeNode; items: QueuedFollowup[] }>();
     for (const item of state.followupQueue) {
+      // Steering owns this item until its API call settles; never dispatch it
+      // through the normal follow-up path in the meantime.
+      if (isQueueItemSteerLocked(item, steeringQueueItems, steeredQueueItems)) continue;
       const sess = state.sessions.find((s) =>
         (item.sessionKey && s.session_key === item.sessionKey)
         || (s.runs || []).some((r) => r.run_id === item.runId)
@@ -4248,8 +4729,14 @@ async function boot(): Promise<void> {
       grp.items.push(item);
     }
 
-    for (const [dispatchKey, { sess, items: matched }] of groups) {
+    for (const [dispatchKey, { sess, items: grouped }] of groups) {
       if (queueDispatching.has(dispatchKey)) continue;
+      // Re-check liveness per group: an earlier group's await may have let a
+      // steer start or another processFollowupQueue() remove these items.
+      const currentMatched = filterQueueItemsStillQueued(
+        grouped, state.followupQueue, steeringQueueItems, steeredQueueItems,
+      );
+      if (currentMatched.length === 0) continue;
       const latest = getLatestSessionRunRecord(sess);
       if (!latest || latest.status === 'running') continue;
 
@@ -4265,30 +4752,43 @@ async function boot(): Promise<void> {
 
       if (latest.status !== 'completed' || !latest.session_id) {
         if (isCurrentSelected()) {
-          restoreQueuedItemsToDraft(matched);
+          restoreQueuedItemsToDraft(currentMatched);
           render(true);
         }
         continue;
       }
 
       const {
-        batch,
+        batch: selectedBatch,
         mergedNote,
         mergedImagePaths,
         model,
         effort,
         sandbox,
-      } = selectFollowupQueueBatch(matched, MAX_CLIENT_IMAGES);
+      } = selectFollowupQueueBatch(currentMatched, MAX_CLIENT_IMAGES);
+
+      // A steer may have claimed a batch item between grouping and dispatch;
+      // never include it (or any previously steered/removed item) in this request.
+      const batch = filterQueueItemsStillQueued(
+        selectedBatch, state.followupQueue, steeringQueueItems, steeredQueueItems,
+      );
+      if (batch.length === 0 || batch.length !== selectedBatch.length) continue;
 
       queueDispatching.add(dispatchKey);
       let restoredDraft = false;
       try {
         const browserSessionId = followupBrowserSessionId(latest.run_id);
+        // Another processFollowupQueue() may have removed these items while we
+        // awaited an earlier group; re-check immediately before sending.
+        const dispatchBatch = filterQueueItemsStillQueued(
+          batch, state.followupQueue, steeringQueueItems, steeredQueueItems,
+        );
+        if (dispatchBatch.length === 0 || dispatchBatch.length !== batch.length) continue;
         const res = await sendFollowupApi({
           action: 'resume',
           run_id: latest.run_id,
           note: mergedNote || (mergedImagePaths.length > 0 ? 'Please inspect the attached image(s).' : ''),
-          model: model || undefined,
+          model: resolveFollowupModelPayload(latest, model),
           reasoning_effort: effort || undefined,
           sandbox: sandbox || undefined,
           ...(browserSessionId ? { browser_session_id: browserSessionId } : {}),
@@ -4298,7 +4798,7 @@ async function boot(): Promise<void> {
         if (!res.ok || !res.started || !res.run_id) {
           throw new Error(res.message || res.error || t('followupFailed'));
         }
-        const removeSet = new Set(batch);
+        const removeSet = new Set(dispatchBatch);
         state.followupQueue = state.followupQueue.filter((item) => !removeSet.has(item));
         persistFollowupQueue();
         await loadRuns(false, true);
@@ -4376,7 +4876,7 @@ async function boot(): Promise<void> {
         action: run.session_id ? action : 'retry',
         run_id: run.run_id,
         note: effectiveNote,
-        model: state.followupModel || undefined,
+        model: resolveFollowupModelPayload(run, state.followupModel),
         reasoning_effort: state.followupEffort || undefined,
         sandbox: state.followupSandbox || undefined,
         ...(browserSessionId ? { browser_session_id: browserSessionId } : {}),
@@ -4455,8 +4955,31 @@ async function boot(): Promise<void> {
     if (nextId) selectRun(nextId);
   }
 
+  function beginTemplateRename(templateId: string): void {
+    const tpl = (state.responsibilities?.custom_templates || []).find((item) => item.id === templateId);
+    if (!tpl) return;
+    const alreadyOpen = state.respTemplateRenamingId === templateId && !state.respTemplateCreating;
+    if (!alreadyOpen) {
+      state.respSchemeNameDraft = tpl.name;
+      state.respTemplateRenamingId = templateId;
+      state.respTemplateCreating = false;
+      state.openHubMenu = '';
+      render(true);
+    }
+    requestAnimationFrame(() => {
+      const inp = getElById('scheme-name-input') as HTMLInputElement | null;
+      if (inp) {
+        inp.focus();
+        inp.select();
+      }
+    });
+  }
+
+  let lastSchemePillClickId = '';
+  let lastSchemePillClickAt = 0;
+
   if (typeof root.addEventListener === 'function') {
-    root.addEventListener('click', (ev: Event) => {
+    root.addEventListener('click', async (ev: Event) => {
       const target = ev.target as HTMLElement | null;
       if (!target || typeof target.closest !== 'function') return;
 
@@ -4478,6 +5001,7 @@ async function boot(): Promise<void> {
           state.mobilePane = 'master';
           state.detailMode = 'run';
           state.dshProviderDraft = null;
+          state.dshPoolDraft = null;
           state.directComposerOpen = false;
           state.openHubMenu = '';
           state.scopePopover = null;
@@ -4487,7 +5011,7 @@ async function boot(): Promise<void> {
             const needQuota = Boolean((state.doctor?.backends?.codex?.authenticated || (state.codexAccounts?.length ?? 0) > 0) && (!state.quota || state.quota.logged_in === false));
             void loadTabStats(needQuota).then(() => render());
           } else if (nextTab === 'engines') {
-            void Promise.all([loadEnginesOverview(), loadGateways(), loadCodexAccounts(false)]).then(() => render());
+            void Promise.all([loadEnginesOverview(), loadGateways(), loadCodexAccounts(false), loadDshPools()]).then(() => render());
           } else if (nextTab === 'config' && !state.responsibilities) {
             void loadResponsibilities().then(() => render(true));
           }
@@ -4500,6 +5024,7 @@ async function boot(): Promise<void> {
         state.mobilePane = 'master';
         state.detailMode = 'run';
         state.dshProviderDraft = null;
+        state.dshPoolDraft = null;
         state.openHubMenu = '';
         writeStorage('agyHub.tab', 'engines');
         render(true);
@@ -4518,6 +5043,7 @@ async function boot(): Promise<void> {
         state.mobilePane = 'master';
         state.detailMode = 'run';
         state.dshProviderDraft = null;
+        state.dshPoolDraft = null;
         writeStorage('agyHub.tab', 'config');
         render(true);
         if (!state.responsibilities) {
@@ -4613,6 +5139,7 @@ async function boot(): Promise<void> {
         state.mobilePane = 'master';
         state.detailMode = 'run';
         state.dshProviderDraft = null;
+        state.dshPoolDraft = null;
         state.openHubMenu = '';
         writeStorage('agyHub.tab', 'engines');
         render(true);
@@ -5171,6 +5698,7 @@ async function boot(): Promise<void> {
           loadScopes(),
           loadRuntimes(false),
           loadEnginesOverview(),
+          loadDshPools(),
           loadCodexAccounts(state.activeTab === 'engines'),
           state.activeTab === 'stats'
             ? loadTabStats(Boolean(state.doctor?.backends?.codex?.authenticated || (state.codexAccounts?.length ?? 0) > 0), true, true)
@@ -5417,6 +5945,64 @@ async function boot(): Promise<void> {
           state.followupQueue.splice(idx, 1);
           persistFollowupQueue();
           render(true);
+        }
+        return;
+      }
+
+      const steerQueueBtn = target.closest('[data-action="steer-queued-followup"]') as HTMLButtonElement | null;
+      if (steerQueueBtn) {
+        const idx = Number(steerQueueBtn.dataset.queueIdx);
+        const item = state.followupQueue[idx];
+        const queueKey = steerQueueBtn.dataset.queueKey;
+        if (!canStartQueueSteer(item, queueKey, steeringQueueItems, steeredQueueItems, steerQueueBtn.disabled)) return;
+        const targetRunId = steerQueueBtn.dataset.runId || item.runId || getSelectedRunRecord(state)?.run_id || '';
+        if (!targetRunId) return;
+        const imagePaths = Array.isArray(item.images)
+          ? item.images.map((img) => img?.path || '').filter(Boolean)
+          : [];
+        // Claim the item and disable the button synchronously so a double click
+        // or a turn-completion poll cannot dispatch the same message twice.
+        steerQueueBtn.disabled = true;
+        steeringQueueItems.add(item);
+        let resOk = false;
+        let definitiveNotRunning = false;
+        try {
+          const res = await steerRunApi({
+            run_id: targetRunId,
+            note: item.note,
+            ...(imagePaths.length > 0 ? { images: imagePaths } : {}),
+          });
+          resOk = Boolean(res?.ok);
+          if (resOk) {
+            steeredQueueItems.add(item);
+            const curIdx = state.followupQueue.indexOf(item);
+            if (curIdx >= 0) state.followupQueue.splice(curIdx, 1);
+            persistFollowupQueue();
+            state.followupNote = t('queueSteerOk');
+            state.followupNoteErr = false;
+            render(true);
+          } else {
+            definitiveNotRunning = res?.error === 'run_not_running';
+            state.followupNote = res?.message || t('queueSteerErr');
+            state.followupNoteErr = true;
+            render(true);
+          }
+        } catch (err) {
+          // postJson() rejects non-2xx responses, so the definitive 409 code
+          // arrives on the thrown error rather than in `res.error`.
+          definitiveNotRunning = (err as { code?: unknown } | null)?.code === 'run_not_running';
+          state.followupNote = (err instanceof Error ? err.message : '') || t('queueSteerErr');
+          state.followupNoteErr = true;
+          render(true);
+        } finally {
+          steeringQueueItems.delete(item);
+          steerQueueBtn.disabled = false;
+          // A failed steer leaves the item queued. Only auto-dispatch when the
+          // message definitively never reached the run; steer_timeout/504 and
+          // network failures are ambiguous because injection may have happened.
+          if (shouldRedispatchAfterFailedSteer(resOk, definitiveNotRunning, !isSelectedRunRunning())) {
+            void processFollowupQueue();
+          }
         }
         return;
       }
@@ -6013,9 +6599,10 @@ async function boot(): Promise<void> {
         if (!wb.isViewingCustom || !wb.activeCustom) return;
         const now = new Date().toISOString();
         const rulesCopy = wb.viewingRules.map((r) => ({ ...r, path_globs: [...r.path_globs] }));
+        const savedPriority = wb.viewingPriority;
         const nextTemplates = (state.responsibilities.custom_templates || []).map((tpl) => (
           tpl.id === wb.activeCustom!.id
-            ? { ...tpl, rules: rulesCopy, updated_at: now }
+            ? { ...tpl, usage_priority: wb.viewingPriority, rules: rulesCopy, updated_at: now }
             : tpl
         ));
         void saveTemplatesOnly(nextTemplates, {
@@ -6023,6 +6610,13 @@ async function boot(): Promise<void> {
           clearDraftKey: wb.viewingKey,
           submittedRules: rulesCopy,
           customNote: t('respSchemeSavedOnlyToast'),
+          onSuccess: () => {
+            if (state.respDraftPriorityByKey[wb.viewingKey] === savedPriority) {
+              const nextPriMap = { ...state.respDraftPriorityByKey };
+              delete nextPriMap[wb.viewingKey];
+              state.respDraftPriorityByKey = nextPriMap;
+            }
+          },
         });
         return;
       }
@@ -6088,6 +6682,7 @@ async function boot(): Promise<void> {
       }
 
       if (target.closest('[data-action="resp-new-template"]')) {
+        state.respSchemeNameDraft = '';
         state.respTemplateCreating = !state.respTemplateCreating;
         state.respTemplateRenamingId = '';
         state.respQuickAddTarget = '';
@@ -6102,21 +6697,12 @@ async function boot(): Promise<void> {
 
       const renameTplBtn = target.closest('[data-action="resp-rename-template"]') as HTMLElement | null;
       if (renameTplBtn && renameTplBtn.dataset.templateId) {
-        state.respTemplateRenamingId = renameTplBtn.dataset.templateId;
-        state.respTemplateCreating = false;
-        state.openHubMenu = '';
-        render(true);
-        requestAnimationFrame(() => {
-          const inp = getElById('scheme-name-input') as HTMLInputElement | null;
-          if (inp) {
-            inp.focus();
-            inp.select();
-          }
-        });
+        beginTemplateRename(renameTplBtn.dataset.templateId);
         return;
       }
 
       if (target.closest('[data-action="resp-template-cancel"]')) {
+        state.respSchemeNameDraft = '';
         state.respTemplateCreating = false;
         state.respTemplateRenamingId = '';
         render(true);
@@ -6128,7 +6714,12 @@ async function boot(): Promise<void> {
         const tid = selectTplBtn.dataset.templateId;
         const tpl = (state.responsibilities.custom_templates || []).find((item) => item.id === tid);
         if (!tpl) return;
+        const clickAt = Date.now();
+        const isSecondPillClick = lastSchemePillClickId === tid && clickAt - lastSchemePillClickAt < 400;
+        lastSchemePillClickId = tid;
+        lastSchemePillClickAt = clickAt;
         state.respViewingKey = `tpl:${tpl.id}`;
+        state.respSchemeNameDraft = '';
         state.respTemplateCreating = false;
         state.respTemplateRenamingId = '';
         state.respQuickAddTarget = '';
@@ -6140,11 +6731,13 @@ async function boot(): Promise<void> {
         state.openHubMenu = '';
         render(true);
         if (state.respPreviewOpen) void refreshResponsibilitiesPreview();
+        if (isSecondPillClick) beginTemplateRename(tid);
         return;
       }
 
       if (target.closest('[data-action="resp-select-unsaved"]') && state.responsibilities && !state.respSaving) {
         state.respViewingKey = 'custom:unsaved';
+        state.respSchemeNameDraft = '';
         state.respTemplateCreating = false;
         state.respTemplateRenamingId = '';
         state.respQuickAddTarget = '';
@@ -6163,7 +6756,10 @@ async function boot(): Promise<void> {
       if (delTplBtn && delTplBtn.dataset.templateId && state.responsibilities && !state.respSaving) {
         const tid = delTplBtn.dataset.templateId;
         const nextTemplates = (state.responsibilities.custom_templates || []).filter((item) => item.id !== tid);
-        if (state.respTemplateRenamingId === tid) state.respTemplateRenamingId = '';
+        if (state.respTemplateRenamingId === tid) {
+          state.respTemplateRenamingId = '';
+          state.respSchemeNameDraft = '';
+        }
         const deletedKey = `tpl:${tid}`;
         const nextPriMap = { ...state.respDraftPriorityByKey };
         delete nextPriMap[deletedKey];
@@ -6181,6 +6777,7 @@ async function boot(): Promise<void> {
         const preset = presetBtn.dataset.preset as BuiltinPresetId;
         state.respViewingKey = `preset:${preset}`;
         state.openHubMenu = '';
+        state.respSchemeNameDraft = '';
         state.respTemplateCreating = false;
         state.respTemplateRenamingId = '';
         state.respQuickAddTarget = '';
@@ -6609,9 +7206,15 @@ async function boot(): Promise<void> {
           api_key: '',
           discovered_models: [],
           selected_models: [],
+          model_search: '',
           manual_model_input: '',
           enabled: true,
           deepseek_official: false,
+          max_concurrency: 0,
+          quota_url: '',
+          quota_token: '',
+          has_quota_token: false,
+          quota_token_masked: '',
           probe_busy: false,
           probe_ok: null,
           probe_latency_ms: null,
@@ -6620,6 +7223,9 @@ async function boot(): Promise<void> {
         state.detailMode = 'dsh-provider';
         state.directComposerOpen = false;
         state.mobilePane = 'detail';
+        dshDrillPatchEpoch += 1;
+        state.imeComposing = false;
+        deferredDshDrillPatch = false;
         render(true);
         return;
       }
@@ -6656,9 +7262,15 @@ async function boot(): Promise<void> {
             has_secret: gw.has_secret,
             discovered_models: [...initialModels],
             selected_models: [...initialModels],
+            model_search: '',
             manual_model_input: '',
             enabled: gw.enabled,
             deepseek_official: Boolean(gw.deepseek_official),
+            max_concurrency: Number(gw.max_concurrency || 0),
+            quota_url: gw.quota_url || '',
+            quota_token: '',
+            has_quota_token: Boolean(gw.has_quota_token),
+            quota_token_masked: gw.quota_token_masked || '',
             probe_busy: false,
             probe_ok: null,
             probe_latency_ms: null,
@@ -6667,6 +7279,9 @@ async function boot(): Promise<void> {
           state.detailMode = 'dsh-provider';
           state.directComposerOpen = false;
           state.mobilePane = 'detail';
+          dshDrillPatchEpoch += 1;
+          state.imeComposing = false;
+          deferredDshDrillPatch = false;
           render(true);
         }
         return;
@@ -6678,7 +7293,112 @@ async function boot(): Promise<void> {
         state.mobilePane = 'master';
         state.gatewayNote = '';
         state.gatewayNoteErr = false;
+        state.imeComposing = false;
+        deferredDshDrillPatch = false;
         render(true);
+        return;
+      }
+
+      // --- DSH Unified Provider Pool (v2) ---
+      if (target.closest('[data-action="dsh-pool-add"]')) {
+        openDshPoolDraft(null);
+        return;
+      }
+
+      const dshUnifiedChip = target.closest('[data-action="dsh-unified-model"]') as HTMLElement | null;
+      if (dshUnifiedChip && dshUnifiedChip.dataset.poolId) {
+        const model = (state.dshUnifiedModels || []).find((m) => m.id === dshUnifiedChip.dataset.poolId)
+          || state.dshPools.find((p) => p.id === dshUnifiedChip.dataset.poolId)
+          || null;
+        if (model) openDshPoolDraft(model);
+        return;
+      }
+
+      if (target.closest('[data-action="dsh-pool-back"]')) {
+        closeDshPoolDraft();
+        return;
+      }
+
+      if (target.closest('[data-action="dsh-gw-refresh-quotas"]')) {
+        void runDshPoolQuotaRefresh();
+        return;
+      }
+
+      const dshGlobalStrategyBtn = target.closest('[data-action="dsh-global-strategy"]') as HTMLElement | null;
+      if (dshGlobalStrategyBtn) {
+        void runGlobalDshStrategy(normalizeDshPoolStrategy(dshGlobalStrategyBtn.dataset.strategy));
+        return;
+      }
+
+      const dshGwToggleBtn = target.closest('[data-action="dsh-gw-toggle"]') as HTMLElement | null;
+      if (dshGwToggleBtn && dshGwToggleBtn.dataset.gwId) {
+        const gw = (state.gateways || []).find((g) => g.id === dshGwToggleBtn.dataset.gwId);
+        if (gw) void runDshGatewayToggle(gw);
+        return;
+      }
+
+      const dshGwHealthBtn = target.closest('[data-action="dsh-gw-health-clear"]') as HTMLElement | null;
+      if (dshGwHealthBtn && dshGwHealthBtn.dataset.gwId) {
+        void runDshGatewayHealthClear(
+          dshGwHealthBtn.dataset.gwId || '',
+          dshGwHealthBtn.dataset.clear === 'auth' ? 'auth' : 'cooldown',
+        );
+        return;
+      }
+
+      const dshPoolDeleteBtn = target.closest('[data-action="dsh-pool-delete"]') as HTMLElement | null;
+      if (dshPoolDeleteBtn && dshPoolDeleteBtn.dataset.poolId) {
+        const poolId = dshPoolDeleteBtn.dataset.poolId;
+        setDshPoolNote('');
+        render(true);
+        void deleteDshPool(poolId)
+          .then(async (res) => {
+            if (!res?.ok) throw new Error(res?.message || res?.error || 'Delete failed');
+            applyUnifiedPoolPayload(res);
+            setDshPoolNote(t('dshMappingDeletedOk'));
+            state.dshPoolDraft = null;
+            state.detailMode = 'run';
+            state.mobilePane = 'master';
+            await Promise.all([loadEnginesOverview(), loadDoctor(true)]);
+          })
+          .catch((err) => {
+            setDshPoolNote(err instanceof Error ? err.message : String(err), true);
+          })
+          .finally(() => render(true));
+        return;
+      }
+
+      const dshPoolDraftStrategyBtn = target.closest('[data-action="dsh-pool-draft-strategy"]') as HTMLElement | null;
+      if (dshPoolDraftStrategyBtn && state.dshPoolDraft) {
+        const raw = dshPoolDraftStrategyBtn.dataset.strategy;
+        state.dshPoolDraft.strategy = raw === 'inherit' ? 'inherit' : normalizeDshPoolStrategy(raw);
+        render(true);
+        return;
+      }
+
+      if (target.closest('[data-action="dsh-pool-draft-member-add"]') && state.dshPoolDraft) {
+        const gateways = dshPoolCandidateGateways(state);
+        const first = gateways[0];
+        const models = first
+          ? [...new Set([first.default_model, ...(first.models || [])].map((m) => String(m || '').trim()).filter(Boolean))]
+          : [];
+        state.dshPoolDraft.members.push({
+          gateway_id: first?.id || '',
+          model: models[0] || '',
+          enabled: true,
+          max_concurrency: 0,
+        });
+        render(true);
+        return;
+      }
+
+      const dshPoolDraftRemoveBtn = target.closest('[data-action="dsh-pool-draft-member-remove"]') as HTMLElement | null;
+      if (dshPoolDraftRemoveBtn && state.dshPoolDraft) {
+        const idx = Number(dshPoolDraftRemoveBtn.dataset.idx);
+        if (Number.isInteger(idx) && idx >= 0 && idx < state.dshPoolDraft.members.length) {
+          state.dshPoolDraft.members.splice(idx, 1);
+          render(true);
+        }
         return;
       }
 
@@ -6711,14 +7431,37 @@ async function boot(): Promise<void> {
 
       if (target.closest('[data-action="dsh-select-all-models"]') && state.dshProviderDraft) {
         const draft = state.dshProviderDraft;
-        draft.selected_models = [...new Set([...draft.discovered_models, ...draft.selected_models])];
+        const allModels = [...new Set([...draft.discovered_models, ...draft.selected_models])];
+        const query = (draft.model_search || '').trim();
+        if (query) {
+          draft.selected_models = [...new Set([...draft.selected_models, ...filterDshDraftModels(allModels, query)])];
+        } else {
+          draft.selected_models = allModels;
+        }
         render(true);
         return;
       }
 
       if (target.closest('[data-action="dsh-clear-models"]') && state.dshProviderDraft) {
-        state.dshProviderDraft.selected_models = [];
+        const draft = state.dshProviderDraft;
+        const query = (draft.model_search || '').trim();
+        if (query) {
+          const allModels = [...new Set([...draft.discovered_models, ...draft.selected_models])];
+          const visible = new Set(filterDshDraftModels(allModels, query));
+          draft.selected_models = draft.selected_models.filter((m) => !visible.has(m));
+        } else {
+          draft.selected_models = [];
+        }
         render(true);
+        return;
+      }
+
+      if (target.closest('[data-action="dsh-clear-model-search"]') && state.dshProviderDraft) {
+        state.dshProviderDraft.model_search = '';
+        const searchInput = getElById('dsh-model-search') as HTMLInputElement | null;
+        if (searchInput) searchInput.value = '';
+        patchDshModelList();
+        searchInput?.focus();
         return;
       }
 
@@ -6874,6 +7617,18 @@ async function boot(): Promise<void> {
       }
     });
 
+    root.addEventListener('dblclick', (ev: Event) => {
+      const target = ev.target as HTMLElement | null;
+      if (!target || typeof target.closest !== 'function') return;
+      const pill = target.closest('[data-action="resp-select-template"]') as HTMLElement | null;
+      if (pill?.dataset.templateId && state.responsibilities && !state.respSaving) {
+        ev.preventDefault();
+        lastSchemePillClickId = '';
+        lastSchemePillClickAt = 0;
+        beginTemplateRename(pill.dataset.templateId);
+      }
+    });
+
     root.addEventListener('change', (ev: Event) => {
       const target = ev.target as HTMLElement | null;
       if (!target) return;
@@ -6963,6 +7718,34 @@ async function boot(): Promise<void> {
         state.dshProviderDraft.deepseek_official = Boolean((target as HTMLInputElement).checked);
         return;
       }
+
+      const dshPoolMemberAttr = target.getAttribute?.('data-dsh-pool-member');
+      if (dshPoolMemberAttr && state.dshPoolDraft) {
+        const idx = Number(target.getAttribute('data-idx'));
+        const member = Number.isInteger(idx) ? state.dshPoolDraft.members[idx] : undefined;
+        if (member) {
+          if (dshPoolMemberAttr === 'gateway') {
+            member.gateway_id = (target as HTMLSelectElement).value;
+            const gw = dshPoolCandidateGateways(state).find((g) => g.id === member.gateway_id);
+            const models = gw
+              ? [...new Set([gw.default_model, ...(gw.models || [])].map((m) => String(m || '').trim()).filter(Boolean))]
+              : [];
+            member.model = models.includes(member.model) ? member.model : (models[0] || '');
+            render(true);
+          } else if (dshPoolMemberAttr === 'model') {
+            member.model = (target as HTMLInputElement).value;
+          } else if (dshPoolMemberAttr === 'max_concurrency') {
+            const raw = Number((target as HTMLInputElement).value);
+            member.max_concurrency = Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
+          }
+        }
+        return;
+      }
+
+      if (target.getAttribute?.('data-dsh-pool-field') === 'enabled' && state.dshPoolDraft) {
+        state.dshPoolDraft.enabled = Boolean((target as HTMLInputElement).checked);
+        return;
+      }
     });
 
     root.addEventListener('submit', (ev: Event) => {
@@ -7021,6 +7804,7 @@ async function boot(): Promise<void> {
           const nextTemplates = templates.map((tpl) => (
             tpl.id === tid ? { ...tpl, name, updated_at: now } : tpl
           ));
+          state.respSchemeNameDraft = '';
           state.respTemplateRenamingId = '';
           void saveTemplatesOnly(nextTemplates, { customNote: t('saved') });
           return;
@@ -7043,6 +7827,7 @@ async function boot(): Promise<void> {
           created_at: now,
           updated_at: now,
         };
+        state.respSchemeNameDraft = '';
         state.respTemplateCreating = false;
         if (wb.viewingPriority !== wb.globalPriority) {
           state.respDraftPriorityByKey = {
@@ -7200,6 +7985,7 @@ async function boot(): Promise<void> {
           ? draft.selected_models
           : (pendingManual ? [pendingManual] : (draft.discovered_models.length > 0 ? [draft.discovered_models[0]] : []));
         const trimmedKey = draft.api_key.trim();
+        const trimmedQuotaToken = (draft.quota_token || '').trim();
         const authType = trimmedKey
           ? ('secret' as const)
           : (!draft.isNew && draft.auth_type ? draft.auth_type : ('secret' as const));
@@ -7222,6 +8008,12 @@ async function boot(): Promise<void> {
             : {}),
           preferred_backend: 'dsh' as const,
           enabled: draft.isNew ? true : draft.enabled,
+          max_concurrency: Number.isFinite(draft.max_concurrency) && (draft.max_concurrency ?? 0) > 0
+            ? Math.floor(draft.max_concurrency!)
+            : 0,
+          quota_url: (draft.quota_url || '').trim(),
+          ...(trimmedQuotaToken ? { quota_token: trimmedQuotaToken } : {}),
+          ...(draft.clear_quota_token ? { clear_quota_token: true } : {}),
           ...(draft.deepseek_official !== undefined ? { deepseek_official: Boolean(draft.deepseek_official) } : {}),
           ...(trimmedKey ? { api_key: trimmedKey } : {}),
         };
@@ -7249,6 +8041,67 @@ async function boot(): Promise<void> {
           })
           .finally(() => render(true));
       }
+      if (form.id === 'dsh-pool-form' && state.dshPoolDraft) {
+        ev.preventDefault();
+        const draft = state.dshPoolDraft;
+        const name = draft.name.trim();
+        const modelAlias = draft.model_alias.trim();
+        const members = draft.members
+          .map((m) => ({
+            ...(m.id ? { id: m.id } : {}),
+            gateway_id: m.gateway_id.trim(),
+            model: m.model.trim(),
+            enabled: m.enabled,
+            max_concurrency: Number.isFinite(m.max_concurrency) && m.max_concurrency > 0
+              ? Math.floor(m.max_concurrency)
+              : 0,
+          }))
+          .filter((m) => m.gateway_id && m.model);
+        if (!name) {
+          setDshPoolNote(t('dshPoolErrNameRequired'), true);
+          render(true);
+          return;
+        }
+        if (!modelAlias) {
+          setDshPoolNote(t('dshMappingErrAliasRequired'), true);
+          render(true);
+          return;
+        }
+        if (members.length === 0) {
+          setDshPoolNote(t('dshMappingErrMembersRequired'), true);
+          render(true);
+          return;
+        }
+        const rawSlug = ((name || modelAlias).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'dsh-pool');
+        const id = draft.isNew || !draft.id
+          ? `${rawSlug}-${Date.now().toString(36).slice(-4)}`
+          : draft.id;
+        setDshPoolNote(t('dshMappingSavingBtn'));
+        render(true);
+        void saveDshPool({
+          id,
+          name: name || modelAlias,
+          model_alias: modelAlias,
+          strategy: draft.strategy === 'inherit' ? 'inherit' : normalizeDshPoolStrategy(draft.strategy),
+          enabled: draft.enabled,
+          members,
+        })
+          .then(async (res) => {
+            if (!res?.ok) throw new Error(res?.message || res?.error || 'Save failed');
+            applyUnifiedPoolPayload(res);
+            state.dshPoolDraft = null;
+            state.detailMode = 'run';
+            state.mobilePane = 'master';
+            setDshPoolNote(t('dshMappingSavedOk'));
+            state.imeComposing = false;
+            deferredDshDrillPatch = false;
+            await Promise.all([loadEnginesOverview(), loadDoctor(true)]);
+          })
+          .catch((err) => {
+            setDshPoolNote(err instanceof Error ? err.message : String(err), true);
+          })
+          .finally(() => render(true));
+      }
     });
 
     // Drag-and-drop ordering for Config roles (whole units + fallback sub-rows + editor executors) & Codex account pool
@@ -7257,6 +8110,8 @@ async function boot(): Promise<void> {
     let dragUnitKey = '';
     let dragExecId = '';
     let dragCodexAcctId = '';
+    let dragDshPoolMemberId = '';
+    let dragDshPoolId = '';
     const clearDropIndicators = () => {
       root.querySelectorAll('.is-drag-over, .is-drop-before, .is-drop-after').forEach((el) => {
         el.classList.remove('is-drag-over', 'is-drop-before', 'is-drop-after');
@@ -7275,6 +8130,17 @@ async function boot(): Promise<void> {
         if (ev.dataTransfer) {
           ev.dataTransfer.effectAllowed = 'move';
           ev.dataTransfer.setData('text/plain', dragCodexAcctId);
+        }
+        return;
+      }
+      const poolMemberRow = targetEl?.closest('[data-drag-dsh-gateway]') as HTMLElement | null;
+      if (poolMemberRow && poolMemberRow.dataset.dragDshGateway) {
+        dragDshPoolMemberId = poolMemberRow.dataset.dragDshGateway;
+        dragDshPoolId = '';
+        poolMemberRow.classList.add('is-dragging');
+        if (ev.dataTransfer) {
+          ev.dataTransfer.effectAllowed = 'move';
+          ev.dataTransfer.setData('text/plain', dragDshPoolMemberId);
         }
         return;
       }
@@ -7323,6 +8189,8 @@ async function boot(): Promise<void> {
       dragUnitKey = '';
       dragExecId = '';
       dragCodexAcctId = '';
+      dragDshPoolMemberId = '';
+      dragDshPoolId = '';
       root.querySelectorAll('.is-dragging').forEach((el) => el.classList.remove('is-dragging'));
       clearDropIndicators();
     });
@@ -7346,6 +8214,17 @@ async function boot(): Promise<void> {
           if (el !== dropAcct) el.classList.remove('is-drag-over');
         });
         dropAcct.classList.add('is-drag-over');
+        return;
+      }
+      if (dragDshPoolMemberId) {
+        const dropMember = targetEl?.closest('[data-drop-dsh-gateway]') as HTMLElement | null;
+        if (!dropMember || dropMember.dataset.dropDshGateway === dragDshPoolMemberId) return;
+        ev.preventDefault();
+        if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
+        root.querySelectorAll('.is-drag-over').forEach((el) => {
+          if (el !== dropMember) el.classList.remove('is-drag-over');
+        });
+        dropMember.classList.add('is-drag-over');
         return;
       }
       if (dragExecId) {
@@ -7400,6 +8279,10 @@ async function boot(): Promise<void> {
       const dropAcct = targetEl?.closest('[data-drop-codex-account]') as HTMLElement | null;
       if (dropAcct && !dropAcct.contains(ev.relatedTarget as Node | null)) {
         dropAcct.classList.remove('is-drag-over');
+      }
+      const dropMember = targetEl?.closest('[data-drop-dsh-gateway]') as HTMLElement | null;
+      if (dropMember && !dropMember.contains(ev.relatedTarget as Node | null)) {
+        dropMember.classList.remove('is-drag-over');
       }
       const dstExec = targetEl?.closest('[data-drag-exec-id]') as HTMLElement | null;
       if (dstExec && !dstExec.contains(ev.relatedTarget as Node | null)) {
@@ -7461,6 +8344,26 @@ async function boot(): Promise<void> {
             state.codexAccountsBusyId = '';
             render(true);
           });
+        return;
+      }
+      if (dragDshPoolMemberId) {
+        const dropMember = targetEl?.closest('[data-drop-dsh-gateway]') as HTMLElement | null;
+        clearDropIndicators();
+        root.querySelectorAll('.is-dragging').forEach((el) => el.classList.remove('is-dragging'));
+        const srcId = dragDshPoolMemberId;
+        const dstId = dropMember?.dataset.dropDshGateway || '';
+        dragDshPoolMemberId = '';
+        dragDshPoolId = '';
+        if (!dstId || srcId === dstId) return;
+        ev.preventDefault();
+        const sorted = sortedDshProviders(state);
+        const fromIdx = sorted.findIndex((g) => g.id === srcId);
+        const toIdx = sorted.findIndex((g) => g.id === dstId);
+        if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
+        const next = [...sorted];
+        const [moved] = next.splice(fromIdx, 1);
+        next.splice(toIdx, 0, moved);
+        void runDshGatewayReorder(next.map((g) => g.id));
         return;
       }
       if (dragExecId) {
@@ -7592,7 +8495,8 @@ async function boot(): Promise<void> {
       if (target.id !== 'region-detail-stream') return;
       const dist = target.scrollHeight - target.clientHeight - target.scrollTop;
       const nearBottom = dist < 48;
-      const following = nearBottom || (followTarget !== null && target.scrollTop > lastStreamTop);
+      const inCollapseAnchor = Date.now() < collapseAnchorUntil;
+      const following = inCollapseAnchor ? false : (nearBottom || (followTarget !== null && target.scrollTop > lastStreamTop));
       if (!following || dist <= 1) followTarget = null;
       lastStreamTop = target.scrollTop;
       const changed = state.stickToBottom !== following || (nearBottom && state.hasNewBelow);
@@ -7615,6 +8519,7 @@ async function boot(): Promise<void> {
     });
 
     root.addEventListener('compositionend', (ev: Event) => {
+      imeEndedAt = Date.now();
       state.imeComposing = false;
       const target = ev.target as HTMLElement | null;
       if (target && target.id === 'session-search-input') {
@@ -7623,12 +8528,36 @@ async function boot(): Promise<void> {
       } else if (target && target.id === 'review-filter-input') {
         state.reviewFilter = (target as HTMLInputElement).value;
         render();
+      } else if (target && target.id === 'dsh-model-search' && state.dshProviderDraft) {
+        state.dshProviderDraft.model_search = (target as HTMLInputElement).value;
+        if (deferredDshDrillPatch) render(true);
+        else patchDshModelList();
+      } else if (deferredDshDrillPatch) {
+        render(true);
       }
     });
 
     root.addEventListener('input', (ev: Event) => {
       const target = ev.target as HTMLElement | null;
       if (!target) return;
+      const dshPoolField = target.getAttribute?.('data-dsh-pool-field');
+      if (dshPoolField && state.dshPoolDraft) {
+        const val = (target as HTMLInputElement).value;
+        if (dshPoolField === 'name') state.dshPoolDraft.name = val;
+        else if (dshPoolField === 'model_alias') state.dshPoolDraft.model_alias = val;
+        return;
+      }
+
+      if (target.getAttribute?.('data-dsh-pool-member') === 'max_concurrency' && state.dshPoolDraft) {
+        const idx = Number(target.getAttribute('data-idx'));
+        const member = Number.isInteger(idx) ? state.dshPoolDraft.members[idx] : undefined;
+        if (member) {
+          const raw = Number((target as HTMLInputElement).value);
+          member.max_concurrency = Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
+        }
+        return;
+      }
+
       const dshField = target.getAttribute?.('data-dsh-field');
       if (dshField && state.dshProviderDraft) {
         const val = (target as HTMLInputElement).value;
@@ -7639,6 +8568,16 @@ async function boot(): Promise<void> {
         } else if (dshField === 'api_key') {
           state.dshProviderDraft.api_key = val;
           scheduleDshAutoProbe(false);
+        } else if (dshField === 'max_concurrency') {
+          const raw = Number(val);
+          state.dshProviderDraft.max_concurrency = Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
+        } else if (dshField === 'quota_url') {
+          state.dshProviderDraft.quota_url = val.trim();
+        } else if (dshField === 'quota_token') {
+          state.dshProviderDraft.quota_token = val;
+        } else if (dshField === 'model_search') {
+          state.dshProviderDraft.model_search = val;
+          if (!state.imeComposing) patchDshModelList();
         } else if (dshField === 'manual_model_input') state.dshProviderDraft.manual_model_input = val;
         return;
       }
@@ -7660,6 +8599,10 @@ async function boot(): Promise<void> {
       }
       if (target.id === 'resp-baseline-textarea') {
         state.respBaselineDraft = (target as HTMLTextAreaElement).value;
+        return;
+      }
+      if (target.id === 'scheme-name-input') {
+        state.respSchemeNameDraft = (target as HTMLInputElement).value;
         return;
       }
       const browserUrlSid = target.dataset?.browserUrlInput || '';
@@ -7702,10 +8645,20 @@ async function boot(): Promise<void> {
       }
     });
 
-    root.addEventListener('focusout', () => {
-      if (deferredConfigPatch || deferredStripPatch || deferredEnginesPatch) {
+    root.addEventListener('focusout', (ev: Event) => {
+      if (state.imeComposing) {
+        state.imeComposing = false;
+        const target = ev.target as HTMLElement | null;
+        if (target && target.id === 'dsh-model-search' && state.dshProviderDraft) {
+          state.dshProviderDraft.model_search = (target as HTMLInputElement).value;
+          if (!deferredDshDrillPatch) {
+            patchDshModelList();
+          }
+        }
+      }
+      if (deferredConfigPatch || deferredStripPatch || deferredEnginesPatch || deferredDshDrillPatch) {
         setTimeout(() => {
-          if (deferredConfigPatch || deferredStripPatch || deferredEnginesPatch) {
+          if (deferredConfigPatch || deferredStripPatch || deferredEnginesPatch || deferredDshDrillPatch) {
             render();
           }
         }, 0);
@@ -7719,6 +8672,7 @@ async function boot(): Promise<void> {
       if (ev.key === 'Escape') {
         if (target.id === 'scheme-name-input' || target.closest('#scheme-name-form')) {
           ev.preventDefault();
+          state.respSchemeNameDraft = '';
           state.respTemplateCreating = false;
           state.respTemplateRenamingId = '';
           render(true);
@@ -7772,6 +8726,10 @@ async function boot(): Promise<void> {
             text: ev.key.length === 1 ? ev.key : undefined,
           }).catch(() => {});
         }
+        return;
+      }
+      if (target.id === 'dsh-model-search' && ev.key === 'Enter' && !ev.isComposing && !state.imeComposing && ev.keyCode !== 229) {
+        ev.preventDefault();
         return;
       }
       if (target.id === 'dsh-manual-model' && ev.key === 'Enter') {
@@ -7877,6 +8835,50 @@ async function boot(): Promise<void> {
       }
     }, true);
 
+    document.addEventListener('click', (ev: Event) => {
+      const target = ev.target as HTMLElement | null;
+      if (!target || typeof target.closest !== 'function') return;
+      if (target.closest('button, a')) return;
+      const summary = target.closest('summary') as HTMLElement | null;
+      const details = summary?.parentElement as HTMLDetailsElement | null;
+      if (!summary || !details || details.tagName !== 'DETAILS') return;
+      if (!details.open) return;
+      if (!details.matches('details.worked-block, details.work-tool-group, details.work-sub, details.work-cmd, details.turn-changes-card')) return;
+      if (!summary.closest('#region-detail-stream')) return;
+
+      const beforeTop = summary.getBoundingClientRect().top;
+      const blockHeight = details.offsetHeight;
+      collapseAnchorUntil = Date.now() + 340;
+
+      if (blockHeight > 64) {
+        state.stickToBottom = false;
+        followTarget = null;
+        getElById('region-detail-stream')?.classList.remove('is-following');
+        const jumpBtn = getElById('jump-latest-btn');
+        if (jumpBtn) {
+          const selectedStatus = getSelectedRunRecord(state)?.status;
+          jumpBtn.hidden = !(state.hasNewBelow && selectedStatus === 'running' && !state.stickToBottom);
+        }
+      }
+
+      const compensate = (): void => {
+        const streamEl = getElById('region-detail-stream');
+        if (!streamEl || !summary.isConnected) return;
+        const delta = summary.getBoundingClientRect().top - beforeTop;
+        if (Math.abs(delta) > 0.5) {
+          streamEl.scrollTop += delta;
+          lastStreamTop = streamEl.scrollTop;
+        }
+      };
+      collapseCompensators.set(details, compensate);
+      requestAnimationFrame(() => {
+        compensate();
+        requestAnimationFrame(compensate);
+      });
+      details.addEventListener('transitionend', compensate, { once: true });
+      setTimeout(compensate, 220);
+    }, true);
+
     if (typeof CSS === 'undefined' || typeof CSS.supports !== 'function' || !CSS.supports('selector(::details-content)')) {
       const detailsAnims = new WeakMap<HTMLDetailsElement, Animation>();
       document.addEventListener('click', (ev: Event) => {
@@ -7917,6 +8919,10 @@ async function boot(): Promise<void> {
           if (isClosing) details.open = false;
           details.style.height = '';
           details.style.overflow = '';
+          if (isClosing) {
+            collapseCompensators.get(details)?.();
+            requestAnimationFrame(() => collapseCompensators.get(details)?.());
+          }
         };
         anim.oncancel = () => {
           if (detailsAnims.get(details) !== anim) return;
@@ -8006,6 +9012,7 @@ async function boot(): Promise<void> {
         }
       }
       if (ev.key === 'Escape') {
+        if (ev.isComposing || state.imeComposing || ev.keyCode === 229 || Date.now() - imeEndedAt < 80) return;
         if (state.scopePopover) {
           state.scopePopover = null;
           render(true);
@@ -8054,6 +9061,8 @@ async function boot(): Promise<void> {
           state.detailMode = 'run';
           state.dshProviderDraft = null;
           state.directComposerOpen = false;
+          state.imeComposing = false;
+          deferredDshDrillPatch = false;
           render();
         }
         return;
@@ -8188,6 +9197,7 @@ async function boot(): Promise<void> {
       loadGateways(),
       loadRuntimes(false),
       loadEnginesOverview(),
+      loadDshPools(),
       loadCodexAccounts(false),
       loadScopes(),
     ]);
