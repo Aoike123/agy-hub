@@ -1,7 +1,7 @@
 {
   "name": "agy-hub",
   "displayName": "Agy Hub",
-  "version": "1.9.0",
+  "version": "1.9.1",
   "description": "Zero-dependency TypeScript multi-engine subagent hub for Antigravity: built-in Node 24 runtime management with atomic auto-updates, concurrent Codex CLI + Minimal DSH (with built-in provider management), dynamic Responsibility Matrix, and Sidecar dashboard.",
   "logo": "assets/logo.svg",
   "author": {
