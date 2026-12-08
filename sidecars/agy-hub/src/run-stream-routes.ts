@@ -7,9 +7,13 @@ import { applyLiveness, getRunDetail } from '../../../dist/core/history.js';
 import { assertSafeRunId, getRunEventsFilePath } from '../../../dist/core/paths.js';
 import { readPendingRun } from './actions.js';
 
+export const MAX_ACTIVE_RUN_STREAMS = 2;
+export const MAX_STREAM_DURATION_MS = 5 * 60_000;
+const activeRunStreams = new Set<{ clientId: string; close: () => void }>();
 const MAX_STREAM_BUFFER_BYTES = 4 * 1024 * 1024;
+const CLOSE_GRACE_MS = 500;
 const WATCH_DEBOUNCE_MS = 24;
-const FALLBACK_POLL_MS = 120;
+const FALLBACK_POLL_MS = 250;
 const KEEPALIVE_MS = 15000;
 
 export interface RunStreamContext {
@@ -45,6 +49,7 @@ export async function handleRunStreamRoute(
     return;
   }
 
+  const clientId = (url.searchParams.get('client') ?? '').trim().slice(0, 64);
   const rawAfter = Number(url.searchParams.get('after') ?? '0');
   let cursorSeq = Number.isFinite(rawAfter) && rawAfter > 0 ? Math.floor(rawAfter) : 0;
   const rawRevParam = url.searchParams.get('rev');
@@ -55,6 +60,8 @@ export async function handleRunStreamRoute(
   const eventsPath = getRunEventsFilePath(resolvedDataDir, runId);
   const runsDir = dirname(eventsPath);
   const eventsBase = basename(eventsPath);
+  let timeoutSec: number;
+  let refreshTimeoutAt = 0;
 
   const readSnapshot = () => {
     const pending = readPendingRun(resolvedDataDir, runId);
@@ -62,6 +69,14 @@ export async function handleRunStreamRoute(
       lite: true,
       ...(cursorRev !== undefined ? { eventsRev: cursorRev } : {}),
     });
+    if (cursorSeq > 0 && detail.ok && !detail.reset) {
+      const revRegressed = cursorRev !== undefined && typeof detail.events_rev === 'number' && detail.events_rev < cursorRev;
+      const seqRegressed = typeof detail.next_seq === 'number' && detail.next_seq < cursorSeq;
+      if (revRegressed || seqRegressed) {
+        const fullDetail = getRunDetail(resolvedDataDir, runId, 0, { lite: true });
+        if (fullDetail.ok) detail = { ...fullDetail, reset: true };
+      }
+    }
     if (!detail.run && pending) {
       detail = {
         ok: true,
@@ -76,7 +91,11 @@ export async function handleRunStreamRoute(
     }
     if (!detail.ok) return { ...detail, pending_approvals: [] as ReturnType<typeof listPendingApprovals> };
     if (detail.run) {
-      const timeoutSec = loadRuntimeConfig({ dataDir: resolvedDataDir }).timeout_seconds;
+      const now = Date.now();
+      if (now >= refreshTimeoutAt) {
+        timeoutSec = loadRuntimeConfig({ dataDir: resolvedDataDir, includeToml: false }).timeout_seconds;
+        refreshTimeoutAt = now + 5000;
+      }
       [detail.run] = applyLiveness([detail.run], resolvedDataDir, timeoutSec);
     }
     const pendingApprovals = detail.run?.status === 'running' ? listPendingApprovals(resolvedDataDir, runId) : [];
@@ -93,19 +112,15 @@ export async function handleRunStreamRoute(
     return;
   }
 
-  res.writeHead(200, {
-    'Content-Type': 'text/event-stream; charset=utf-8',
-    'Cache-Control': 'no-cache, no-transform',
-    Connection: 'keep-alive',
-    'X-Accel-Buffering': 'no',
-  });
-  res.flushHeaders?.();
-
-  let stopped = false;
+  const socket = res.socket;
+  let producersStopped = false;
+  let ending = false;
+  let endGraceTimer: ReturnType<typeof setTimeout> | undefined;
   let watcher: FSWatcher | null = null;
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
   let fallbackTimer: ReturnType<typeof setInterval> | null = null;
   let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
+  let maxLifetimeTimer: ReturnType<typeof setTimeout> | null = null;
   let lastStatus = '';
   let lastSummary = '';
   let lastError = '';
@@ -114,9 +129,10 @@ export async function handleRunStreamRoute(
   let lastApprovalsJson = '';
   let lastFileStamp = '';
 
-  const cleanup = () => {
-    if (stopped) return;
-    stopped = true;
+  const stopProducers = () => {
+    if (producersStopped) return;
+    producersStopped = true;
+    if (maxLifetimeTimer) clearTimeout(maxLifetimeTimer);
     if (debounceTimer) {
       clearTimeout(debounceTimer);
       debounceTimer = null;
@@ -133,28 +149,59 @@ export async function handleRunStreamRoute(
       try { watcher.close(); } catch { /* ignore */ }
       watcher = null;
     }
+  };
+
+  const onRequestClose = () => {
+    if (req.aborted || res.destroyed || socket?.destroyed) cleanup();
+  };
+
+  const cleanup = () => {
+    if (!activeRunStreams.delete(entry)) return;
+    stopProducers();
+    clearTimeout(endGraceTimer);
+    req.off('close', onRequestClose);
+    req.off('aborted', cleanup);
+    res.off('finish', cleanup);
     res.off('close', cleanup);
+    res.off('error', cleanup);
+    socket?.off('close', cleanup);
     shutdown?.removeEventListener('abort', endStream);
   };
 
   const endStream = () => {
-    cleanup();
-    if (!res.destroyed && !res.writableEnded) {
-      res.end();
-    }
+    if (ending || producersStopped) return;
+    ending = true;
+    stopProducers();
+    if (res.destroyed || res.writableFinished) return cleanup();
+    endGraceTimer = setTimeout(() => entry.close(), CLOSE_GRACE_MS);
+    endGraceTimer.unref?.();
+    if (!res.writableEnded) res.end(cleanup);
+  };
+
+  const entry = {
+    clientId,
+    close: () => {
+      if (!activeRunStreams.has(entry)) return;
+      cleanup();
+      if (!res.destroyed && !res.writableEnded) res.end();
+      if (socket && !socket.destroyed) socket.destroy();
+    },
   };
 
   const writeSse = (chunk: string) => {
-    if (stopped || res.destroyed || res.writableEnded) return false;
+    if (producersStopped || res.destroyed || res.writableEnded || res.socket?.destroyed) return false;
     if (res.writableLength > MAX_STREAM_BUFFER_BYTES) {
-      endStream();
-      res.socket?.destroy();
+      entry.close();
       return false;
     }
-    res.write(chunk);
-    if (res.writableLength > MAX_STREAM_BUFFER_BYTES) {
+    try {
+      res.write(chunk);
+    } catch {
       endStream();
-      res.socket?.destroy();
+      return false;
+    }
+    if (res.writableLength > MAX_STREAM_BUFFER_BYTES) {
+      entry.close();
       return false;
     }
     return true;
@@ -179,22 +226,23 @@ export async function handleRunStreamRoute(
   };
 
   const pushSnapshot = (snap: ReturnType<typeof readSnapshot>, isInitial = false) => {
-    if (stopped) return;
+    if (producersStopped) return;
+    if (!snap.run) {
+      emitEvent('done', { run_id: runId, status: 'missing', next_seq: cursorSeq });
+      endStream();
+      return;
+    }
     if (!snap.ok) {
       emitEvent('error', { ok: false, error: snap.error || 'not_found', message: snap.message || 'Run not found' });
       endStream();
       return;
     }
     const approvalsJson = JSON.stringify(snap.pending_approvals || []);
-    const runChanged = Boolean(
-      snap.run && (
-        snap.run.status !== lastStatus
-        || (snap.run.summary || '') !== lastSummary
-        || (snap.run.error || '') !== lastError
-        || (snap.run.session_id || '') !== lastSid
-        || (snap.run.changed_files_count ?? 0) !== lastFilesCount
-      ),
-    );
+    const runChanged = snap.run.status !== lastStatus
+      || (snap.run.summary || '') !== lastSummary
+      || (snap.run.error || '') !== lastError
+      || (snap.run.session_id || '') !== lastSid
+      || (snap.run.changed_files_count ?? 0) !== lastFilesCount;
     const hasDelta = isInitial
       || Boolean(snap.reset)
       || (Array.isArray(snap.events) && snap.events.length > 0)
@@ -206,14 +254,14 @@ export async function handleRunStreamRoute(
       if (!emitEvent('delta', snap)) return;
     }
 
-    if (snap.run && snap.run.status !== 'running') {
+    if (snap.run.status !== 'running') {
       emitEvent('done', { run_id: runId, status: snap.run.status, next_seq: cursorSeq });
       endStream();
     }
   };
 
   const checkAndPush = () => {
-    if (stopped) return;
+    if (producersStopped) return;
     try {
       const st = statSync(eventsPath, { throwIfNoEntry: false });
       lastFileStamp = st ? `${st.size}:${st.mtimeMs}` : '';
@@ -225,7 +273,7 @@ export async function handleRunStreamRoute(
   };
 
   const scheduleCheck = () => {
-    if (stopped || debounceTimer) return;
+    if (producersStopped || debounceTimer) return;
     debounceTimer = setTimeout(() => {
       debounceTimer = null;
       checkAndPush();
@@ -233,18 +281,42 @@ export async function handleRunStreamRoute(
     debounceTimer.unref?.();
   };
 
+  if (clientId) {
+    for (const stream of activeRunStreams) {
+      if (stream.clientId === clientId) stream.close();
+    }
+  }
+  while (activeRunStreams.size >= MAX_ACTIVE_RUN_STREAMS) {
+    activeRunStreams.values().next().value!.close();
+  }
+  activeRunStreams.add(entry);
+  req.once('close', onRequestClose);
+  req.once('aborted', cleanup);
+  res.once('finish', cleanup);
   res.once('close', cleanup);
+  res.once('error', cleanup);
+  socket?.once('close', cleanup);
   shutdown?.addEventListener('abort', endStream, { once: true });
+  maxLifetimeTimer = setTimeout(() => entry.close(), MAX_STREAM_DURATION_MS);
+  maxLifetimeTimer.unref?.();
+
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  });
+  res.flushHeaders?.();
 
   const initialSt = statSync(eventsPath, { throwIfNoEntry: false });
   lastFileStamp = initialSt ? `${initialSt.size}:${initialSt.mtimeMs}` : '';
   pushSnapshot(initial, true);
-  if (stopped) return;
+  if (producersStopped) return;
 
   try {
     if (!existsSync(runsDir)) mkdirSync(runsDir, { recursive: true });
     watcher = watch(runsDir, (_eventType, filename) => {
-      if (stopped) return;
+      if (producersStopped) return;
       if (!filename || filename === eventsBase) {
         scheduleCheck();
       }
@@ -258,7 +330,7 @@ export async function handleRunStreamRoute(
 
   let fallbackTick = 0;
   fallbackTimer = setInterval(() => {
-    if (stopped) return;
+    if (producersStopped) return;
     const st = statSync(eventsPath, { throwIfNoEntry: false });
     const nextStamp = st ? `${st.size}:${st.mtimeMs}` : '';
     if (nextStamp !== lastFileStamp || !st || (++fallbackTick % 4 === 0)) {

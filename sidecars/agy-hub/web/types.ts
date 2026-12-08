@@ -1078,6 +1078,7 @@ export interface CachedRunDetail {
   workedBlocks: WorkedBlock[];
   workedSig: string;
   error?: string;
+  syncNotice?: 'retrying';
 }
 
 export interface CachedRunFiles {

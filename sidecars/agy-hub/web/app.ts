@@ -187,10 +187,11 @@ import { renderStatusStrip } from './views/status-strip.js';
 import { buildUpdateBannerState } from './views/update-banner.js';
 import { LOAD_MORE_SEGMENTS, parseReasoningTextFast, splitReasoningSegments } from './reasoning-segments.js';
 import { StreamSmoother } from './stream-smoother.js';
-import { computeWorkedBlocks, mergeIncomingRunEvents } from './worked-blocks.js';
+import { canFastSkipReasoningRender, classifyDetailFetchFailure, computeWorkedBlocks, isStaleStreamPayload, mergeIncomingRunEvents } from './worked-blocks.js';
 
 const TREE_POLL_MS = 3000;
-const STREAM_POLL_MS = 120;
+const STREAM_POLL_MS = 160;
+const RUN_STREAM_OPEN_TIMEOUT_MS = 4000;
 const BROWSER_POLL_MS = 350;
 const DOCTOR_POLL_MS = 60000;
 const STATS_POLL_MS = 30000;
@@ -487,9 +488,14 @@ async function boot(): Promise<void> {
   let stripNoteTimer: ReturnType<typeof setTimeout> | null = null;
   let respToastTimer: ReturnType<typeof setTimeout> | null = null;
   let streamTimer: ReturnType<typeof setTimeout> | null = null;
+  const streamClientId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   let runStreamSource: EventSource | null = null;
   let runStreamRunId = '';
   let runStreamConnected = false;
+  let runStreamOpenTimer: ReturnType<typeof setTimeout> | null = null;
+  let runStreamBlockedUntil = 0;
+  let runStreamReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let runStreamReconnectDelayMs = 2000;
   const streamSmoother = new StreamSmoother();
   let smootherRafId: number | null = null;
   let smootherLastTs = 0;
@@ -498,6 +504,8 @@ async function boot(): Promise<void> {
   let browserStreamSource: EventSource | null = null;
   let browserStreamSessionId = '';
   let browserStreamConnected = false;
+  let browserStreamOpenTimer: ReturnType<typeof setTimeout> | null = null;
+  let browserStreamBlockedUntil = 0;
   const closedBrowserSessionIds = new Set<string>();
   let liveTickTimer: ReturnType<typeof setInterval> | null = null;
   let updateProgressTimer: ReturnType<typeof setInterval> | null = null;
@@ -515,6 +523,8 @@ async function boot(): Promise<void> {
   let manualRefreshCount = 0;
   let deferredEnginesPatch = false;
   const detailInFlight = new Set<string>();
+  const detailPayloadVersion = new Map<string, number>();
+  const detailConsecutiveFailures = new Map<string, number>();
   const queueDispatching = new Set<string>();
   let runsInFlight = false;
   let runsSeq = 0;
@@ -1740,6 +1750,11 @@ async function boot(): Promise<void> {
     return getSelectedRunRecord(state)?.status === 'running';
   }
 
+  function isRunCurrentlyRunning(runId: string): boolean {
+    return state.detailCache.get(runId)?.run?.status === 'running'
+      || state.sessions.some((session) => session.runs.some((turn) => turn.run_id === runId && turn.status === 'running'));
+  }
+
   function setSelectedRunId(runId: string): void {
     if (runId === state.selectedRunId) return;
     state.selectedRunId = runId;
@@ -1963,13 +1978,35 @@ async function boot(): Promise<void> {
       return;
     }
     if (runStreamConnected) return;
+    const failures = detailConsecutiveFailures.get(state.selectedRunId) ?? 0;
     streamTimer = setTimeout(() => {
       streamTimer = null;
       void loadRunDetail(state.selectedRunId, false);
-    }, STREAM_POLL_MS);
+    }, failures > 0 ? Math.min(1500, STREAM_POLL_MS * (failures + 1)) : STREAM_POLL_MS);
   }
 
-  function syncRunEventStream(): void {
+  function clearRunStreamOpenTimer(): void {
+    if (runStreamOpenTimer !== null) clearTimeout(runStreamOpenTimer);
+    runStreamOpenTimer = null;
+  }
+
+  function clearRunStreamReconnect(): void {
+    if (runStreamReconnectTimer !== null) clearTimeout(runStreamReconnectTimer);
+    runStreamReconnectTimer = null;
+  }
+
+  function isRunStreamActive(runId: string): boolean {
+    return Boolean(runId && runStreamConnected && runStreamRunId === runId);
+  }
+
+  function hasHealthyDetailStream(runId: string, includeOpening = false): boolean {
+    const cached = state.detailCache.get(runId);
+    return Boolean(cached && !cached.error && !cached.syncNotice && (
+      isRunStreamActive(runId) || (includeOpening && runStreamSource && runStreamRunId === runId)
+    ));
+  }
+
+  function syncRunEventStream(reconnecting = false): void {
     const shouldStream = Boolean(
       isRunDetailVisible()
       && (typeof document === 'undefined' || !document.hidden)
@@ -1978,23 +2015,61 @@ async function boot(): Promise<void> {
     );
     const targetRunId = shouldStream ? state.selectedRunId : '';
     if (runStreamRunId === targetRunId) return;
+    clearRunStreamOpenTimer();
+    clearRunStreamReconnect();
+    if (!reconnecting) runStreamReconnectDelayMs = 2000;
     runStreamSource?.close();
     runStreamSource = null;
     runStreamConnected = false;
+    if (targetRunId && Date.now() < runStreamBlockedUntil) {
+      scheduleStreamPoll();
+      return;
+    }
     runStreamRunId = targetRunId;
     if (!targetRunId || typeof EventSource === 'undefined') return;
+    const retryStream = () => {
+      clearRunStreamOpenTimer();
+      runStreamSource?.close();
+      runStreamSource = null;
+      runStreamConnected = false;
+      scheduleStreamPoll();
+      runStreamReconnectTimer = setTimeout(() => {
+        runStreamReconnectTimer = null;
+        if (state.selectedRunId !== targetRunId || document.hidden || !isRunDetailVisible() || !isSelectedRunRunning()) return;
+        runStreamRunId = '';
+        syncRunEventStream(true);
+      }, runStreamReconnectDelayMs);
+      runStreamReconnectDelayMs = Math.min(15_000, runStreamReconnectDelayMs * 2);
+    };
     try {
       const existing = state.detailCache.get(targetRunId);
       const after = existing ? existing.nextSeq : 0;
+      let esCursorSeq = after;
+      let esExpectedVersion = detailPayloadVersion.get(targetRunId) ?? 0;
       const rev = after > 0 && existing?.eventsRev !== undefined
         ? `&rev=${encodeURIComponent(String(existing.eventsRev))}`
         : '';
       const es = new EventSource(
-        `/api/runs/stream?id=${encodeURIComponent(targetRunId)}&after=${encodeURIComponent(String(after))}${rev}`,
+        `/api/runs/stream?id=${encodeURIComponent(targetRunId)}&after=${encodeURIComponent(String(after))}${rev}&client=${encodeURIComponent(streamClientId)}`,
       );
       runStreamSource = es;
+      runStreamOpenTimer = setTimeout(() => {
+        if (runStreamSource !== es || runStreamConnected) return;
+        runStreamOpenTimer = null;
+        es.close();
+        runStreamSource = null;
+        runStreamConnected = false;
+        runStreamRunId = '';
+        runStreamBlockedUntil = Date.now() + 60_000;
+        clearRunStreamReconnect();
+        scheduleStreamPoll();
+      }, RUN_STREAM_OPEN_TIMEOUT_MS);
       es.addEventListener('open', () => {
         if (runStreamSource !== es) return;
+        runStreamBlockedUntil = 0;
+        clearRunStreamOpenTimer();
+        clearRunStreamReconnect();
+        runStreamReconnectDelayMs = 2000;
         runStreamConnected = true;
         scheduleStreamPoll();
       });
@@ -2002,13 +2077,40 @@ async function boot(): Promise<void> {
         if (runStreamSource !== es) return;
         try {
           const payload = JSON.parse((ev as MessageEvent).data) as RunDetailResponse;
+          const cached = state.detailCache.get(targetRunId);
+          const currentVersion = detailPayloadVersion.get(targetRunId) ?? 0;
+          const sameStreamVersion = esExpectedVersion === currentVersion;
+          if (isStaleStreamPayload({
+            streamCursorSeq: esCursorSeq,
+            cacheNextSeq: cached?.nextSeq ?? 0,
+            cacheEventsRev: cached?.eventsRev,
+            incomingNextSeq: payload.next_seq,
+            incomingEventsRev: payload.events_rev,
+            reset: payload.reset,
+            sameStreamVersion,
+          })) {
+            es.close();
+            clearRunStreamOpenTimer();
+            clearRunStreamReconnect();
+            runStreamSource = null;
+            runStreamConnected = false;
+            runStreamRunId = '';
+            syncRunEventStream(true);
+            return;
+          }
           applyRunDetailPayload(targetRunId, payload, true);
+          esExpectedVersion = detailPayloadVersion.get(targetRunId) ?? esExpectedVersion;
+          const nextSeq = typeof payload.next_seq === 'number' ? payload.next_seq : 0;
+          esCursorSeq = payload.reset ? nextSeq : Math.max(esCursorSeq, nextSeq);
         } catch {
           // Ignore malformed SSE payload
         }
       });
       es.addEventListener('done', () => {
         if (runStreamSource !== es) return;
+        clearRunStreamOpenTimer();
+        clearRunStreamReconnect();
+        runStreamReconnectDelayMs = 2000;
         es.close();
         runStreamSource = null;
         runStreamConnected = false;
@@ -2019,36 +2121,53 @@ async function boot(): Promise<void> {
       });
       es.addEventListener('error', () => {
         if (runStreamSource !== es) return;
-        es.close();
-        runStreamSource = null;
-        runStreamConnected = false;
-        // Keep runStreamRunId so a failed SSE falls back to HTTP polling instead of spinning.
-        scheduleStreamPoll();
+        retryStream();
       });
     } catch {
-      runStreamConnected = false;
-      scheduleStreamPoll();
+      retryStream();
     }
+  }
+
+  function clearBrowserStreamOpenTimer(): void {
+    if (browserStreamOpenTimer !== null) clearTimeout(browserStreamOpenTimer);
+    browserStreamOpenTimer = null;
   }
 
   function syncBrowserEventStream(): void {
     const nextSid = isRunDetailVisible() ? (resolveActiveSessionBrowser(state)?.session.session_id || '') : '';
     if (browserStreamSessionId === nextSid) return;
+    clearBrowserStreamOpenTimer();
     browserStreamSource?.close();
     browserStreamSource = null;
     browserStreamConnected = false;
+    if (nextSid && Date.now() < browserStreamBlockedUntil) {
+      syncBrowserPoll();
+      return;
+    }
     browserStreamSessionId = nextSid;
     if (!nextSid || typeof EventSource === 'undefined') return;
     try {
-      const es = new EventSource(`/api/browser/stream?session_id=${encodeURIComponent(nextSid)}`);
+      const es = new EventSource(`/api/browser/stream?session_id=${encodeURIComponent(nextSid)}&client=${encodeURIComponent(streamClientId)}`);
       browserStreamSource = es;
+      browserStreamOpenTimer = setTimeout(() => {
+        if (browserStreamSource !== es || browserStreamConnected) return;
+        browserStreamOpenTimer = null;
+        es.close();
+        browserStreamSource = null;
+        browserStreamSessionId = '';
+        browserStreamBlockedUntil = Date.now() + 60_000;
+        syncBrowserPoll();
+      }, RUN_STREAM_OPEN_TIMEOUT_MS);
       es.addEventListener('open', () => {
         if (browserStreamSource !== es) return;
+        clearBrowserStreamOpenTimer();
+        browserStreamBlockedUntil = 0;
         browserStreamConnected = true;
         syncBrowserPoll();
       });
       es.addEventListener('error', () => {
         if (browserStreamSource !== es) return;
+        clearBrowserStreamOpenTimer();
         es.close();
         browserStreamSource = null;
         browserStreamConnected = false;
@@ -3478,8 +3597,9 @@ async function boot(): Promise<void> {
   }
 
   function needsTurnDetail(turn: SessionTurnNode): boolean {
+    if (hasHealthyDetailStream(turn.run_id)) return false;
     const cached = state.detailCache.get(turn.run_id);
-    return !cached || Boolean(cached.error) || (cached.run?.status === 'running' && turn.status !== 'running');
+    return !cached || Boolean(cached.error || cached.syncNotice) || Boolean(cached.run?.status !== turn.status);
   }
 
   async function loadSessionDetails(primaryRunId: string, forcePrimary = false): Promise<void> {
@@ -3487,7 +3607,7 @@ async function boot(): Promise<void> {
     const sess = state.sessions.find((s) =>
       s.latest_run_id === primaryRunId || (s.runs || []).some((r) => r.run_id === primaryRunId)
     );
-    await loadRunDetail(primaryRunId, forcePrimary);
+    if (!hasHealthyDetailStream(primaryRunId, true)) await loadRunDetail(primaryRunId, forcePrimary);
 
     const earlierIds = (sess?.runs || []).filter((r) => r.run_id !== primaryRunId && needsTurnDetail(r)).map((r) => r.run_id);
     if (earlierIds.length === 0) return;
@@ -3585,6 +3705,8 @@ async function boot(): Promise<void> {
       return;
     }
 
+    detailPayloadVersion.set(runId, (detailPayloadVersion.get(runId) ?? 0) + 1);
+    detailConsecutiveFailures.delete(runId);
     const prevStatus = existing?.run?.status;
     const prevSig = existing?.workedSig || '';
     const nextRun = res.run ?? existing?.run;
@@ -3657,7 +3779,7 @@ async function boot(): Promise<void> {
       const errorChanged = nextRun?.error !== existing.run?.error;
       const sidChanged = nextRun?.session_id !== existing.run?.session_id;
       const filesChanged = nextRun?.changed_files_count !== existing.run?.changed_files_count;
-      const clearedError = Boolean(existing.error);
+      const clearedError = Boolean(existing.error || existing.syncNotice);
       let nextWorked = existing.workedBlocks;
       let nextSig = prevSig;
       if (!res.worked_blocks_omitted && Array.isArray(res.worked_blocks)) {
@@ -3727,18 +3849,20 @@ async function boot(): Promise<void> {
       && (ev.kind === 'reasoning' || ev.title === 'Reasoning')
       && (ev.raw_type === 'item.delta' || ev.raw_type === 'item.updated')
     ));
-    const allowFastSkip = Boolean(
-      existing
-      && onlyReasoningIncoming
-      && !approvalsChanged
-      && nextSig === prevSig
-      && nextRun?.status === prevStatus
-      && nextRun?.status === 'running'
-      && isRunInSelectedSession(runId)
-    );
+    const clearedNoticeOrError = Boolean(existing?.error || existing?.syncNotice);
+    const allowFastSkip = canFastSkipReasoningRender({
+      hasExisting: Boolean(existing),
+      hadNoticeOrError: clearedNoticeOrError,
+      onlyReasoningIncoming,
+      approvalsChanged,
+      sigUnchanged: nextSig === prevSig,
+      statusUnchanged: nextRun?.status === prevStatus,
+      isRunning: nextRun?.status === 'running',
+      isSelectedSession: isRunInSelectedSession(runId),
+    });
     const fastSkipped = syncReasoningSmoothingForRun(runId, merged.events, nextRun?.status === 'running', allowFastSkip);
 
-    const changed = !existing || merged.changed || nextSig !== prevSig || nextRun?.status !== prevStatus || approvalsChanged;
+    const changed = !existing || clearedNoticeOrError || merged.changed || nextSig !== prevSig || nextRun?.status !== prevStatus || approvalsChanged;
     if (changed && isRunInSelectedSession(runId)) {
       syncRunEventStream();
       if (!fastSkipped) {
@@ -3760,13 +3884,26 @@ async function boot(): Promise<void> {
 
   async function loadRunDetail(runId: string, forceFull = false): Promise<void> {
     if (!runId || detailInFlight.has(runId)) return;
+    if (!forceFull && hasHealthyDetailStream(runId)) return;
+    const startVersion = detailPayloadVersion.get(runId) ?? 0;
     detailInFlight.add(runId);
     try {
       const existing = forceFull ? undefined : state.detailCache.get(runId);
       const afterSeq = existing ? existing.nextSeq : 0;
       const res = await fetchRunDetail(runId, afterSeq, afterSeq > 0 ? existing?.eventsRev : undefined);
+      if ((detailPayloadVersion.get(runId) ?? 0) !== startVersion) return;
       applyRunDetailPayload(runId, res, !forceFull);
     } catch (err) {
+      const decision = classifyDetailFetchFailure({
+        runIsRunning: isRunCurrentlyRunning(runId),
+        streamActive: isRunStreamActive(runId),
+        versionChanged: (detailPayloadVersion.get(runId) ?? 0) !== startVersion,
+        consecutiveFailures: detailConsecutiveFailures.get(runId) ?? 0,
+        error: err,
+      });
+      if (decision.action === 'ignore') return;
+      detailConsecutiveFailures.set(runId, decision.nextFailures);
+      if (decision.action === 'retry-silent') return;
       const existing = state.detailCache.get(runId);
       setDetailCacheEntry(runId, {
         events: existing?.events || [],
@@ -3776,7 +3913,7 @@ async function boot(): Promise<void> {
         workedBlocks: existing?.workedBlocks || [],
         workedSig: existing?.workedSig || '',
         run: existing?.run,
-        error: err instanceof Error ? err.message : String(err),
+        ...(decision.action === 'sync-notice' ? { syncNotice: 'retrying' } : { error: decision.message }),
       });
       if (isRunInSelectedSession(runId)) scheduleRender();
     } finally {
@@ -3978,7 +4115,7 @@ async function boot(): Promise<void> {
       if (!changed) void refreshBrowserSessions(targetId);
     }
     void processFollowupQueue();
-    if (changed || !state.detailCache.has(targetId) || sess?.runs.some(needsTurnDetail)) {
+    if ((changed && !hasHealthyDetailStream(targetId)) || !state.detailCache.has(targetId) || sess?.runs.some(needsTurnDetail)) {
       void loadSessionDetails(targetId, !state.detailCache.has(targetId));
     } else {
       syncRunEventStream();
@@ -7986,8 +8123,8 @@ async function boot(): Promise<void> {
         }
         return;
       }
-      runStreamRunId = '';
       syncRunEventStream();
+      if (state.selectedRunId && isSelectedRunRunning()) scheduleStreamPoll();
       const nextCid = readSidecarConversationId();
       if (nextCid && nextCid !== state.conversationId) {
         void loadRuns(true, true).then(async (changed) => {
@@ -7999,7 +8136,7 @@ async function boot(): Promise<void> {
       }
       if (isRunDetailVisible()) {
         if (state.selectedRunId && isSelectedRunRunning()) {
-          void loadRunDetail(state.selectedRunId, false);
+          if (!hasHealthyDetailStream(state.selectedRunId, true)) void loadRunDetail(state.selectedRunId, false);
         } else if (state.selectedRunId) {
           void refreshBrowserSessions(state.selectedRunId);
         }
@@ -8009,6 +8146,21 @@ async function boot(): Promise<void> {
   }
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.addEventListener('focus', onWakeUpdate);
+    const closePageStreams = () => {
+      clearBrowserStreamOpenTimer();
+      clearRunStreamOpenTimer();
+      clearRunStreamReconnect();
+      runStreamSource?.close();
+      runStreamSource = null;
+      runStreamRunId = '';
+      runStreamConnected = false;
+      browserStreamSource?.close();
+      browserStreamSource = null;
+      browserStreamSessionId = '';
+      browserStreamConnected = false;
+    };
+    window.addEventListener('pagehide', closePageStreams);
+    window.addEventListener('beforeunload', closePageStreams);
   }
 
   applyDocumentLang();

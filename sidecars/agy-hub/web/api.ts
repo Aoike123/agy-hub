@@ -213,6 +213,7 @@ function makeHttpError(status: number, details: { message: string; code?: string
 
 export const DEFAULT_GET_TIMEOUT_MS = 15_000;
 export const SLOW_GET_TIMEOUT_MS = 30_000;
+export const LIVE_POLL_TIMEOUT_MS = 8_000;
 
 export async function getJson<T = unknown>(
   path: string,
@@ -328,7 +329,7 @@ export function fetchStats(params: {
   });
 }
 
-export function fetchRunDetail(runId: string, afterSeq = 0, eventsRev?: number): Promise<RunDetailResponse> {
+export function fetchRunDetail(runId: string, afterSeq = 0, eventsRev?: number, timeoutMs?: number): Promise<RunDetailResponse> {
   return getJson<RunDetailResponse>(
     '/api/runs/detail',
     {
@@ -337,7 +338,7 @@ export function fetchRunDetail(runId: string, afterSeq = 0, eventsRev?: number):
       lite: 1,
       ...(afterSeq > 0 && typeof eventsRev === 'number' ? { rev: eventsRev } : {}),
     },
-    SLOW_GET_TIMEOUT_MS,
+    timeoutMs ?? (afterSeq > 0 ? LIVE_POLL_TIMEOUT_MS : SLOW_GET_TIMEOUT_MS),
   );
 }
 

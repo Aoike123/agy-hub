@@ -29,6 +29,7 @@ import {
   GLOBE_SVG,
   IMAGE_SVG,
   PLUS_SVG,
+  REFRESH_SVG,
   SEARCH_SVG,
   SEND_SVG,
   SHIELD_SVG,
@@ -1434,8 +1435,8 @@ function renderWorkedBlock(
   return { key, sig: blockHtml, html: blockHtml };
 }
 
-function renderStreamBanner(kind: 'warn' | 'crit', testId: string, text: string): string {
-  const ico = kind === 'crit' ? ERR_SVG : WARN_SVG;
+function renderStreamBanner(kind: 'info' | 'warn' | 'crit', testId: string, text: string): string {
+  const ico = { info: REFRESH_SVG, warn: WARN_SVG, crit: ERR_SVG }[kind];
   return [
     `<div class="stream-banner is-${kind}">`,
     `  <span class="stream-banner-ico" aria-hidden="true">${ico}</span>`,
@@ -1761,6 +1762,12 @@ function appendTurnStreamItems(
       key: `turn-err:${turnRun.run_id}`,
       sig: `warn:${turnCached.error}`,
       html: renderStreamBanner('warn', 'detail-load-error', turnCached.error),
+    });
+  } else if (turnRunning && turnCached?.syncNotice === 'retrying') {
+    items.push({
+      key: `turn-sync:${turnRun.run_id}`,
+      sig: state.lang,
+      html: renderStreamBanner('info', 'detail-sync-notice', t('detailSyncRetrying')),
     });
   }
 

@@ -2717,6 +2717,130 @@ test('mergeIncomingRunEvents folds streaming updates while preserving initial se
   assert.deepEqual(reasonings.slice(-2).map((e) => e.text), ['Before tool', 'After tool']);
 });
 
+test('an HTTP update to seq 6 discards the overlapping SSE delta from seq 5 and resumes at seq 6', async () => {
+  const { isStaleStreamDeltaCursor, mergeIncomingRunEvents } = await import('../sidecars/agy-hub/dist/web/worked-blocks.js');
+  const event = (seq, text, raw_type) => ({ seq, text, raw_type, title: 'Reasoning', kind: 'step' });
+  const initial = mergeIncomingRunEvents([], new Set(), [event(5, 'A', 'item.updated')]);
+  const http = mergeIncomingRunEvents(initial.events, initial.seenSeqs, [event(6, 'AB', 'item.updated')]);
+  assert.equal(http.events[0].text, 'AB');
+
+  const cacheNextSeq = 6;
+  const deltaFrom = (cursor, text) => isStaleStreamDeltaCursor(cursor, cacheNextSeq)
+    ? http
+    : mergeIncomingRunEvents(http.events, http.seenSeqs, [event(7, text, 'item.delta')]);
+  assert.equal(deltaFrom(5, 'BC').events[0].text, 'AB');
+  assert.equal(deltaFrom(6, 'C').events[0].text, 'ABC');
+  assert.equal(isStaleStreamDeltaCursor(5, 6, true), false);
+  assert.equal(isStaleStreamDeltaCursor(7, 6), false);
+});
+
+test('a late SSE reset cannot roll back the revision and cursor already received over HTTP', async () => {
+  const { isStaleStreamPayload } = await import('../sidecars/agy-hub/dist/web/worked-blocks.js');
+  const cache = { cacheEventsRev: 2, cacheNextSeq: 8 };
+  const stale = (incomingEventsRev, incomingNextSeq, reset = true, streamCursorSeq = 8) =>
+    isStaleStreamPayload({ ...cache, streamCursorSeq, incomingEventsRev, incomingNextSeq, reset });
+  assert.equal(stale(1, 7), true);
+  assert.equal(stale(1, 9), true);
+  assert.equal(stale(2, 7), true);
+  assert.equal(stale(2, 8), false);
+  assert.equal(stale(3, 1, true, 0), false);
+  assert.equal(stale(undefined, 9), true);
+  assert.equal(stale(2, undefined), true);
+  assert.equal(stale(1, 9, false), true);
+  assert.equal(stale(2, 9, false, 7), true);
+  assert.equal(stale(undefined, 9, false), false);
+});
+
+test('an HTTP status update invalidates an SSE reset at the same revision and sequence', async () => {
+  const { isStaleStreamPayload } = await import('../sidecars/agy-hub/dist/web/worked-blocks.js');
+  const reset = { streamCursorSeq: 8, cacheNextSeq: 8, incomingNextSeq: 8, cacheEventsRev: 2, incomingEventsRev: 2, reset: true };
+  assert.equal(isStaleStreamPayload({ ...reset, sameStreamVersion: true }), false);
+  assert.equal(isStaleStreamPayload({ ...reset, sameStreamVersion: false }), true);
+});
+
+test('only the current SSE stream can reset the cache to a lower revision and sequence after log replacement', async () => {
+  const { isStaleStreamPayload } = await import('../sidecars/agy-hub/dist/web/worked-blocks.js');
+  const replay = { streamCursorSeq: 8, cacheNextSeq: 8, cacheEventsRev: 2, incomingNextSeq: 3, incomingEventsRev: 0, reset: true };
+  assert.equal(isStaleStreamPayload({ ...replay, sameStreamVersion: true }), false);
+  assert.equal(isStaleStreamPayload({ ...replay, sameStreamVersion: false }), true);
+  assert.equal(isStaleStreamPayload(replay), true);
+});
+
+test('an ordered SSE delta accepts revision zero after event-log replacement while still rejecting overlap', async () => {
+  const { isStaleStreamPayload } = await import('../sidecars/agy-hub/dist/web/worked-blocks.js');
+  const delta = {
+    streamCursorSeq: 8, cacheNextSeq: 8, incomingNextSeq: 9,
+    cacheEventsRev: 2, incomingEventsRev: 0, reset: false, sameStreamVersion: true,
+  };
+  assert.equal(isStaleStreamPayload(delta), false);
+  assert.equal(isStaleStreamPayload({ ...delta, streamCursorSeq: 7 }), true);
+});
+
+test('fetchRunDetail uses a shorter timeout for cursor polls than for initial snapshots', async (t) => {
+  const { fetchRunDetail, LIVE_POLL_TIMEOUT_MS, SLOW_GET_TIMEOUT_MS } = await import('../sidecars/agy-hub/dist/web/api.js');
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: true, json: async () => ({ ok: true }) }));
+  const timer = t.mock.method(globalThis, 'setTimeout');
+
+  await fetchRunDetail('running', 7);
+  await fetchRunDetail('running', 0);
+  assert.equal(LIVE_POLL_TIMEOUT_MS, 8000);
+  assert.equal(SLOW_GET_TIMEOUT_MS, 30000);
+  assert.deepEqual(timer.mock.calls.map(call => call.arguments[1]), [LIVE_POLL_TIMEOUT_MS, SLOW_GET_TIMEOUT_MS]);
+});
+
+test('detail fetch failures respect newer stream data, consecutive timeouts and HTTP errors', async () => {
+  const { classifyDetailFetchFailure } = await import('../sidecars/agy-hub/dist/web/worked-blocks.js');
+  const classify = (params) => classifyDetailFetchFailure({
+    runIsRunning: true, streamActive: false, versionChanged: false, consecutiveFailures: 0,
+    error: new Error('Request timed out'), ...params,
+  });
+  assert.equal(classify({ streamActive: true }).action, 'ignore');
+  assert.equal(classify({ versionChanged: true }).action, 'ignore');
+  let consecutiveFailures = 0;
+  for (const action of ['retry-silent', 'retry-silent', 'sync-notice']) {
+    const decision = classify({ consecutiveFailures });
+    assert.equal(decision.action, action);
+    assert.equal(decision.nextFailures, ++consecutiveFailures);
+  }
+  assert.equal(classify({ runIsRunning: false }).action, 'error');
+  for (const status of [400, 404, 408, 429]) {
+    const error = Object.assign(new Error('Request timed out'), { status });
+    assert.equal(classify({ error }).action, 'error', `HTTP ${status}`);
+  }
+});
+
+test('clearing a detail notice or error requires rendering even for reasoning-only updates', async () => {
+  const { canFastSkipReasoningRender } = await import('../sidecars/agy-hub/dist/web/worked-blocks.js');
+  const params = {
+    hasExisting: true, hadNoticeOrError: false, onlyReasoningIncoming: true, approvalsChanged: false,
+    sigUnchanged: true, statusUnchanged: true, isRunning: true, isSelectedSession: true,
+  };
+  assert.equal(canFastSkipReasoningRender(params), true);
+  assert.equal(canFastSkipReasoningRender({ ...params, hadNoticeOrError: true }), false);
+});
+
+test('a running turn shows an informational sync notice until detail polling recovers', async () => {
+  const { buildDetailStreamItems } = await import('../sidecars/agy-hub/dist/web/views/run-detail.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+  const run = { run_id: 'live', status: 'running', title: 'Live run', timestamp: '2026-12-08T00:00:00Z' };
+  const cached = { run, events: [], workedBlocks: [], syncNotice: 'retrying' };
+  const state = {
+    lang: 'en', selectedRunId: run.run_id, gateways: [], expandedPrompts: new Set(),
+    sessions: [{ session_key: 'live-session', latest_run_id: run.run_id, runs: [run] }],
+    detailCache: new Map([[run.run_id, cached]]),
+  };
+  const render = () => {
+    const { mode, items } = buildDetailStreamItems(state, createTranslator('en'));
+    assert.equal(mode, 'items');
+    return items.map(item => item.html).join('\n');
+  };
+  const html = render();
+  assert.match(html, /class="stream-banner is-info"[^]*?data-testid="detail-sync-notice"/);
+  assert.doesNotMatch(html, /detail-load-error/);
+  delete cached.syncNotice;
+  assert.doesNotMatch(render(), /detail-sync-notice|detail-load-error/);
+});
+
 test('getJson rejects promptly on timeout even when window.sidecar.fetch ignores AbortSignal', async (t) => {
   const { getJson } = await import('../sidecars/agy-hub/dist/web/api.js');
   const prevWindow = globalThis.window;

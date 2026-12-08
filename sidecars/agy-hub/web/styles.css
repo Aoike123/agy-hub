@@ -3721,6 +3721,13 @@ details[open] > summary .chev { transform: rotate(90deg); }
   min-width: 0;
   white-space: pre-wrap;
 }
+.stream-banner.is-info {
+  border-color: color-mix(in srgb, var(--accent) 14%, transparent);
+  background: color-mix(in srgb, var(--accent) 4%, transparent);
+}
+.stream-banner.is-info .stream-banner-ico {
+  color: color-mix(in srgb, var(--accent) 45%, var(--dim));
+}
 .stream-banner.is-warn .stream-banner-ico {
   color: color-mix(in srgb, var(--warn) 82%, var(--dim));
 }

@@ -4,7 +4,7 @@ const { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileS
 const { tmpdir } = require('node:os');
 const { dirname, join } = require('node:path');
 const test = require('node:test');
-const { once } = require('node:events');
+const { EventEmitter, once } = require('node:events');
 const { syncBuiltinESMExports } = require('node:module');
 const { setImmediate: nextTurn, setTimeout: delay } = require('node:timers/promises');
 
@@ -1567,20 +1567,12 @@ test('execution baseline and prompt_lang endpoints update AGENTS.md and previews
   assert.ok(readFileSync(agents, 'utf8').includes(enResp.compiled_preview));
 });
 
-test('sidecar /api/config and /api/doctor roundtrip mcp_auto_approve and /api/runs/stream streams SSE deltas until done', async (t) => {
+async function startStreamServer(t) {
   const http = require('node:http');
-  const { get, post } = await scopeSidecar(t);
-
-  const initialDoc = await get('doctor');
-  assert.equal(initialDoc.defaults.mcp_auto_approve, 'safe');
-
-  const updated = await post('config', { mcp_auto_approve: 'readonly' });
-  assert.equal(updated.config.mcp_auto_approve, 'readonly');
-  assert.equal((await get('doctor')).defaults.mcp_auto_approve, 'readonly');
-
   const dir = tempDir(t);
   const { RunStreamRecorder } = await import('../dist/core/history.js');
   const { handleRunStreamRoute } = await import('../sidecars/agy-hub/dist/run-stream-routes.js');
+  const { handleBrowserRoute } = await import('../sidecars/agy-hub/dist/browser-routes.js');
 
   const runId = '20261208T000001Z-sse00001';
   const recorder = new RunStreamRecorder({ dataDir: dir, runId });
@@ -1600,19 +1592,247 @@ test('sidecar /api/config and /api/doctor roundtrip mcp_auto_approve and /api/ru
     parentSessionId: '',
     isContinuation: false,
   });
-  recorder.emitEvent({ kind: 'step', title: 'Reasoning', text: 'First', raw_type: 'item.updated' });
-
   const shutdown = new AbortController();
+  const session = { session_id: 'tab', run_id: runId };
+  const browserEvents = new EventEmitter();
+  const controller = {
+    getSession: id => id === session.session_id ? session : undefined,
+    listSessions: () => [session],
+    subscribe: (id, listener) => {
+      browserEvents.on(id, listener);
+      return () => browserEvents.off(id, listener);
+    },
+  };
+  let latestStream;
   const server = http.createServer((req, res) => {
-    void handleRunStreamRoute(req, res, new URL(req.url, 'http://127.0.0.1'), { dataDir: dir, shutdown: shutdown.signal });
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const stop = new AbortController();
+    const signal = AbortSignal.any([shutdown.signal, stop.signal]);
+    latestStream = { res, socket: req.socket, stop };
+    if (url.pathname.startsWith('/api/browser/')) {
+      void handleBrowserRoute(req, res, url, { controller, shutdown: signal });
+    } else {
+      void handleRunStreamRoute(req, res, url, { dataDir: dir, shutdown: signal });
+    }
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 6 });
   t.after(() => {
     shutdown.abort();
+    agent.destroy();
     recorder.close();
     return new Promise((resolve) => server.close(resolve));
   });
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const request = (path, signal) => new Promise((resolve, reject) => {
+    http.get(baseUrl + path, { agent, signal }, resolve).on('error', reject);
+  });
+  const openStream = async (path, client) => {
+    const response = await request(`${path}&client=${encodeURIComponent(client)}`);
+    assert.equal(response.statusCode, 200);
+    response.resume();
+    assert.equal(latestStream.res.writableEnded, false);
+    return { ...latestStream, response };
+  };
+  const open = client => openStream(`/api/runs/stream?id=${runId}`, client);
+  const openBrowser = client => openStream('/api/browser/stream?session_id=tab', client);
+  return { baseUrl, runId, recorder, open, openBrowser, request, agent, browserEvents };
+}
+
+test('replacing a live event log resets SSE and HTTP detail cursors on revision or sequence regression', async t => {
+  const { appendFileSync, renameSync } = require('node:fs');
+  const { createInterface } = require('node:readline');
+  const { runId, recorder, request } = await startStreamServer(t);
+  const { get } = await scopeSidecar(t, false, undefined, { dataDir: recorder.dataDir });
+  recorder.close();
+  const step = (seq, text, raw_type = 'item.updated') => ({ seq, kind: 'step', title: 'Reasoning', raw_type, text });
+  function replaceLog(events) {
+    const path = recorder.eventsPath + '.new';
+    writeFileSync(path, events.map(event => JSON.stringify(event)).join('\n') + '\n');
+    renameSync(path, recorder.eventsPath);
+  }
+  // Two out-of-order records give the old log revision 2 and a high-water sequence of 8.
+  replaceLog([step(8, 'OLD BASE'), { seq: 2, kind: 'warning' }, { seq: 3, kind: 'warning' }]);
+  const response = await request(`/api/runs/stream?id=${runId}`, AbortSignal.timeout(5000));
+  const lines = createInterface({ input: response, crlfDelay: Infinity })[Symbol.asyncIterator]();
+  async function nextDelta() {
+    assert.equal((await lines.next()).value, 'event: delta');
+    const { value } = await lines.next();
+    assert.match(value, /^data: /);
+    assert.equal((await lines.next()).value, '');
+    return JSON.parse(value.slice(6));
+  }
+  const initial = await nextDelta();
+  assert.equal(initial.events_rev, 2);
+  assert.equal(initial.next_seq, 8);
+  assert.equal(initial.events.at(-1).text, 'OLD BASE');
+
+  async function checkReset(previous, expectedSeq, expectedText) {
+    const streamed = await nextDelta();
+    const polled = await get('runs/detail', { id: runId, after: String(previous.next_seq), rev: String(previous.events_rev), lite: 1 });
+    for (const detail of [streamed, polled]) {
+      assert.equal(detail.reset, true);
+      assert.equal(detail.events_rev, 0);
+      assert.equal(detail.next_seq, expectedSeq);
+      assert.deepEqual(detail.events.map(event => [event.seq, event.text]), [[expectedSeq, expectedText]]);
+    }
+    return streamed;
+  }
+  // Only the revision regresses. Reading after 8 from the replacement would yield just TAIL.
+  replaceLog([step(8, 'NEW'), step(9, ' TAIL', 'item.delta')]);
+  const replay = await checkReset(initial, 9, 'NEW TAIL');
+  // Only the sequence regresses. Reading after 9 would miss the first event entirely.
+  replaceLog([step(1, 'NEW BASE')]);
+  await checkReset(replay, 1, 'NEW BASE');
+  appendFileSync(recorder.eventsPath, JSON.stringify(step(2, ' NEXT', 'item.delta')) + '\n');
+  const resumed = await nextDelta();
+  assert.ok(!resumed.reset);
+  assert.equal(resumed.next_seq, 2);
+  assert.deepEqual(resumed.events.map(event => [event.raw_type, event.text]), [['item.delta', ' NEXT']]);
+});
+
+test('reconnecting a run stream immediately releases the previous socket for the same client', async (t) => {
+  const { open } = await startStreamServer(t);
+  const other = await open('other');
+  const first = await open('panel');
+  const replacement = await open('panel');
+  assert.equal(first.res.writableEnded, true);
+  assert.equal(first.socket.destroyed, true);
+  assert.equal(other.socket.destroyed, false);
+  assert.equal(replacement.socket.destroyed, false);
+});
+
+test('exceeding the run stream limit immediately releases only the oldest socket', async (t) => {
+  const { MAX_ACTIVE_RUN_STREAMS } = await import('../sidecars/agy-hub/dist/run-stream-routes.js');
+  assert.equal(MAX_ACTIVE_RUN_STREAMS, 2);
+  const { open } = await startStreamServer(t);
+  const streams = [];
+  for (let i = 0; i < MAX_ACTIVE_RUN_STREAMS; i++) streams.push(await open(`panel-${i}`));
+  assert.ok(streams.every(({ socket }) => !socket.destroyed));
+  streams.push(await open('extra'));
+  assert.equal(streams[0].res.writableEnded, true);
+  assert.equal(streams[0].socket.destroyed, true);
+  assert.ok(streams.slice(1).every(({ res, socket }) => !res.writableEnded && !socket.destroyed));
+});
+
+test('two run streams and two browser streams leave two HTTP/1.1 connections available', async t => {
+  const { MAX_ACTIVE_RUN_STREAMS } = await import('../sidecars/agy-hub/dist/run-stream-routes.js');
+  const { MAX_ACTIVE_BROWSER_STREAMS } = await import('../sidecars/agy-hub/dist/browser-routes.js');
+  assert.deepEqual([MAX_ACTIVE_RUN_STREAMS, MAX_ACTIVE_BROWSER_STREAMS], [2, 2]);
+  const { open, openBrowser, request, agent, runId } = await startStreamServer(t);
+  const runs = [await open('one'), await open('two')];
+  const oldest = await openBrowser('one');
+  const previous = await openBrowser('two');
+  const replacement = await openBrowser('two');
+  assert.equal(previous.socket.destroyed, true);
+  assert.equal(oldest.socket.destroyed, false);
+  const newest = await openBrowser('three');
+  assert.equal(oldest.socket.destroyed, true);
+  const active = [...runs, replacement, newest];
+  assert.ok(active.every(({ socket }) => !socket.destroyed));
+
+  const requests = [1, 2].map(() => request('/api/browser/sessions', AbortSignal.timeout(3000)));
+  assert.equal(Object.values(agent.requests).flat().length, 0);
+  for (const response of await Promise.all(requests)) {
+    let body = '';
+    for await (const chunk of response) body += chunk;
+    assert.equal(response.statusCode, 200);
+    assert.equal(JSON.parse(body).sessions[0].run_id, runId);
+  }
+  assert.ok(active.every(({ socket }) => !socket.destroyed));
+});
+
+test('five-minute expiry destroys both idle and backpressured SSE sockets synchronously', async t => {
+  const { MAX_STREAM_DURATION_MS } = await import('../sidecars/agy-hub/dist/run-stream-routes.js');
+  const { MAX_BROWSER_STREAM_DURATION_MS } = await import('../sidecars/agy-hub/dist/browser-routes.js');
+  assert.deepEqual([MAX_STREAM_DURATION_MS, MAX_BROWSER_STREAM_DURATION_MS], [300_000, 300_000]);
+  const { open, openBrowser } = await startStreamServer(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const idle = [await open('idle'), await openBrowser('idle')];
+  const slow = [await open('slow'), await openBrowser('slow')];
+  for (const { res, socket } of slow) {
+    socket.cork();
+    assert.equal(res.write(Buffer.alloc(socket.writableHighWaterMark)), false);
+    assert.equal(res.writableNeedDrain, true);
+  }
+  t.mock.timers.tick(299_999);
+  const streams = [...idle, ...slow];
+  assert.ok(streams.every(({ socket }) => !socket.destroyed));
+  t.mock.timers.tick(1);
+  assert.ok(streams.every(({ res, socket }) => res.writableEnded && socket.destroyed));
+});
+
+// Keep even the chunked terminator buffered when ServerResponse.end() tries to uncork.
+function holdSocketWrites(t, socket) {
+  socket.cork();
+  const uncork = t.mock.method(socket, 'uncork', () => {});
+  return () => {
+    uncork.mock.restore();
+    while (socket.writableCorked) socket.uncork();
+  };
+}
+
+test('chunked run and browser streams flush their final frame and HTTP terminator on normal completion', async t => {
+  const { text } = require('node:stream/consumers');
+  const { open, openBrowser, recorder, runId, browserEvents } = await startStreamServer(t);
+  const streams = [await open('panel'), await openBrowser('panel')];
+  for (const { socket, res, response } of streams) {
+    assert.equal(response.headers['transfer-encoding'], 'chunked');
+    const release = holdSocketWrites(t, socket);
+    const end = res.end;
+    t.mock.method(res, 'end', function (...args) {
+      const result = end.apply(this, args);
+      setImmediate(release);
+      return result;
+    });
+  }
+  const bodies = Promise.all(streams.map(({ response }) => text(response)));
+  recorder.finish({ status: 'completed', sessionId: 's1', changedFiles: [], summary: 'Done' });
+  browserEvents.emit('tab', { type: 'closed', data: { session_id: 'tab' } });
+  const [runBody, browserBody] = await bodies;
+  const done = runBody.match(/event: done\ndata: ([^\n]+)\n\n$/);
+  assert.ok(done, 'complete final done frame');
+  const payload = JSON.parse(done[1]);
+  assert.equal(payload.run_id, runId);
+  assert.equal(payload.status, 'completed');
+  assert.match(browserBody, /event: closed\ndata: \{"session_id":"tab"\}\n\n$/);
+  assert.ok(streams.every(({ response, socket }) => response.complete && !socket.destroyed));
+});
+
+test('stalled SSE endings occupy their slots until eviction or the flush grace deadline', async t => {
+  const { open, openBrowser } = await startStreamServer(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const oldest = [await open('oldest'), await openBrowser('oldest')];
+  const next = [await open('next'), await openBrowser('next')];
+  for (const { socket, res, stop } of [...oldest, ...next]) {
+    holdSocketWrites(t, socket);
+    assert.equal(res.writableLength, 0);
+    stop.abort();
+    assert.equal(res.writableEnded, true);
+    assert.ok(res.writableLength > 0, 'HTTP terminator is still buffered');
+    assert.equal(socket.destroyed, false);
+  }
+  const replacements = [await open('new'), await openBrowser('new')];
+  assert.ok(oldest.every(({ socket }) => socket.destroyed), 'ending streams still count toward each cap');
+  t.mock.timers.tick(499);
+  assert.ok(next.every(({ socket }) => !socket.destroyed));
+  t.mock.timers.tick(1);
+  assert.ok(next.every(({ socket }) => socket.destroyed));
+  assert.ok(replacements.every(({ socket }) => !socket.destroyed));
+});
+
+test('sidecar /api/config and /api/doctor roundtrip mcp_auto_approve and /api/runs/stream streams SSE deltas until done', async (t) => {
+  const { get, post } = await scopeSidecar(t);
+
+  const initialDoc = await get('doctor');
+  assert.equal(initialDoc.defaults.mcp_auto_approve, 'safe');
+
+  const updated = await post('config', { mcp_auto_approve: 'readonly' });
+  assert.equal(updated.config.mcp_auto_approve, 'readonly');
+  assert.equal((await get('doctor')).defaults.mcp_auto_approve, 'readonly');
+
+  const { baseUrl, recorder, runId } = await startStreamServer(t);
+  recorder.emitEvent({ kind: 'step', title: 'Reasoning', text: 'First', raw_type: 'item.updated' });
 
   const badRes = await fetch(`${baseUrl}/api/runs/stream?id=..%2Fbad`);
   assert.equal(badRes.status, 400);

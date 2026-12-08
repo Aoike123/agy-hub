@@ -1246,7 +1246,8 @@ export async function startSidecarApp(
 
   // --- Quota, Stats, Runs & Direct Actions ---
   const configFor = (dataDir: string) => loadRuntimeConfig({ dataDir });
-  const liveRuns = (dataDir: string) => applyLiveness(readRunsWithPending(dataDir), dataDir, configFor(dataDir).timeout_seconds);
+  const timeoutSecondsFor = (dataDir: string) => loadRuntimeConfig({ dataDir, includeToml: false }).timeout_seconds;
+  const liveRuns = (dataDir: string) => applyLiveness(readRunsWithPending(dataDir), dataDir, timeoutSecondsFor(dataDir));
   const approvalsForRuns = (dataDir: string, ids: string[]) => ids.flatMap(id => listPendingApprovals(dataDir, id))
     .sort((a, b) => a.created_at.localeCompare(b.created_at));
 
@@ -1471,7 +1472,7 @@ export async function startSidecarApp(
       const pending = directoryFileStamps(join(dataDir, 'pending'));
       const active = directoryFileStamps(join(dataDir, 'active'));
       const snapshot = readRunsSnapshot(dataDir);
-      const runs = applyLiveness(snapshot.runs, dataDir, configFor(dataDir).timeout_seconds);
+      const runs = applyLiveness(snapshot.runs, dataDir, timeoutSecondsFor(dataDir));
       const runningIds = runs.filter((run) => run.status === 'running').map((run) => run.run_id);
       const pendingApprovals = approvalsForRuns(dataDir, runningIds);
       const approvalStamps = runningIds.map(id => {
@@ -1547,12 +1548,22 @@ export async function startSidecarApp(
       const id = typeof data?.id === 'string' ? data.id.trim() : '';
       const rawRev = Number(data?.rev);
       const eventsRev = Number.isInteger(rawRev) && rawRev >= 0 ? rawRev : undefined;
+      const afterNum = Number(data?.after ?? 0);
+      const afterSeq = Number.isFinite(afterNum) && afterNum > 0 ? Math.floor(afterNum) : 0;
       const dataDir = resolveDataDir();
       const pending = readPendingRun(dataDir, id);
-      let detail = getRunDetail(dataDir, id, data?.after ?? 0, {
+      let detail = getRunDetail(dataDir, id, afterSeq, {
         lite,
         ...(eventsRev !== undefined ? { eventsRev } : {}),
       });
+      if (afterSeq > 0 && detail.ok && !detail.reset) {
+        const revRegressed = eventsRev !== undefined && typeof detail.events_rev === 'number' && detail.events_rev < eventsRev;
+        const seqRegressed = typeof detail.next_seq === 'number' && detail.next_seq < afterSeq;
+        if (revRegressed || seqRegressed) {
+          const fullDetail = getRunDetail(dataDir, id, 0, { lite });
+          if (fullDetail.ok) detail = { ...fullDetail, reset: true };
+        }
+      }
       if (!detail.run && pending) {
         detail = {
           ok: true,
@@ -1568,7 +1579,7 @@ export async function startSidecarApp(
       if (!detail.ok) {
         return jsonResponse(detail, detail.error === 'invalid_run_id' ? 400 : 404);
       }
-      if (detail.run) [detail.run] = applyLiveness([detail.run], dataDir, configFor(dataDir).timeout_seconds);
+      if (detail.run) [detail.run] = applyLiveness([detail.run], dataDir, timeoutSecondsFor(dataDir));
       return jsonResponse({ ...detail, pending_approvals: detail.run?.status === 'running' ? listPendingApprovals(dataDir, id) : [] });
     } catch (err) {
       return jsonResponse(
@@ -1630,7 +1641,7 @@ export async function startSidecarApp(
       return failure(400, 'invalid_approval_id', (err as Error).message);
     }
     return withRun(run_id, async (run, dir) => {
-      if (applyLiveness([run], dir, configFor(dir).timeout_seconds)[0].status !== 'running') {
+      if (applyLiveness([run], dir, timeoutSecondsFor(dir))[0].status !== 'running') {
         return failure(409, 'not_running', 'Run is no longer running.');
       }
       try {

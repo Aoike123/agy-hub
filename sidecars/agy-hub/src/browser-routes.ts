@@ -8,6 +8,10 @@ import type { SandboxMode } from '../../../dist/core/types.js';
 
 const MAX_BRIDGE_BODY_BYTES = 64 * 1024;
 const MAX_STREAM_BUFFER_BYTES = 4 * 1024 * 1024;
+const CLOSE_GRACE_MS = 500;
+export const MAX_ACTIVE_BROWSER_STREAMS = 2;
+export const MAX_BROWSER_STREAM_DURATION_MS = 5 * 60_000;
+const activeBrowserStreams = new Set<{ clientId: string; close: () => void }>();
 
 type Takeover = ReturnType<BrowserSessionController['takeOver']>;
 const pendingTakeovers = new WeakMap<BrowserSessionController, Map<string, Takeover | null>>();
@@ -169,36 +173,77 @@ export async function handleBrowserRoute(
 
     if (url.pathname === '/api/browser/stream') {
       if (!res || shutdown?.aborted) return fail(503, 'stream_unavailable');
-      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' });
+      const clientId = (url.searchParams.get('client') ?? '').trim().slice(0, 64);
+      const socket = res.socket;
+      const streamReq = 'once' in req ? req : undefined;
       const pending = new Map<string, unknown>();
       let waitingForDrain = false;
-      let stopped = false;
+      let producersStopped = false;
+      let ending = false;
+      let endGraceTimer: ReturnType<typeof setTimeout> | undefined;
       let unsubscribe: (() => void) | undefined;
-      const cleanup = () => {
-        if (stopped) return;
-        stopped = true;
+      let maxLifetimeTimer: ReturnType<typeof setTimeout>;
+      const stopProducers = () => {
+        if (producersStopped) return;
+        producersStopped = true;
+        clearTimeout(maxLifetimeTimer);
         pending.clear();
         res.off('drain', flush);
-        res.off('close', cleanup);
-        shutdown?.removeEventListener('abort', end);
         unsubscribe?.();
       };
-      const end = () => { cleanup(); res.end(); };
+      const onRequestClose = () => {
+        if (streamReq?.aborted || res.destroyed || socket?.destroyed) cleanup();
+      };
+      const cleanup = () => {
+        if (!activeBrowserStreams.delete(entry)) return;
+        stopProducers();
+        clearTimeout(endGraceTimer);
+        streamReq?.off('close', onRequestClose);
+        streamReq?.off('aborted', cleanup);
+        res.off('finish', cleanup);
+        res.off('close', cleanup);
+        res.off('error', cleanup);
+        socket?.off('close', cleanup);
+        shutdown?.removeEventListener('abort', end);
+      };
+      const end = () => {
+        if (ending || producersStopped) return;
+        ending = true;
+        stopProducers();
+        if (res.destroyed || res.writableFinished) return cleanup();
+        endGraceTimer = setTimeout(() => entry.close(), CLOSE_GRACE_MS);
+        endGraceTimer.unref?.();
+        if (!res.writableEnded) res.end(cleanup);
+      };
+      const entry = {
+        clientId,
+        close: () => {
+          if (!activeBrowserStreams.has(entry)) return;
+          cleanup();
+          if (!res.destroyed && !res.writableEnded) res.end();
+          if (socket && !socket.destroyed) socket.destroy();
+        },
+      };
       const overflow = () => {
         if (res.writableLength > MAX_STREAM_BUFFER_BYTES) {
-          end();
-          res.socket?.destroy();
+          entry.close();
           return true;
         }
         return false;
       };
       const send = (type: string, data: unknown) => {
-        if (stopped || overflow()) return;
+        if (producersStopped || overflow()) return;
         if (type !== 'closed' && (waitingForDrain || res.writableNeedDrain)) {
           pending.delete(type);
           pending.set(type, data);
         } else {
-          const writable = res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
+          let writable: boolean;
+          try {
+            writable = res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
+          } catch {
+            entry.close();
+            return;
+          }
           if (overflow() || writable) return;
         }
         // A false write already queued its bytes. Only subsequent updates need replaying.
@@ -208,21 +253,40 @@ export async function handleBrowserRoute(
         }
       };
       const flush = () => {
+        if (producersStopped) return;
         waitingForDrain = false;
         if (res.destroyed || res.writableEnded) { cleanup(); return; }
         for (const [type, data] of pending) {
           pending.delete(type);
           send(type, data);
-          if (waitingForDrain || stopped) break;
+          if (waitingForDrain || producersStopped) break;
         }
       };
+      if (clientId) {
+        for (const stream of activeBrowserStreams) {
+          if (stream.clientId === clientId) stream.close();
+        }
+      }
+      while (activeBrowserStreams.size >= MAX_ACTIVE_BROWSER_STREAMS) {
+        activeBrowserStreams.values().next().value!.close();
+      }
+      activeBrowserStreams.add(entry);
+      streamReq?.once('close', onRequestClose);
+      streamReq?.once('aborted', cleanup);
+      res.once('finish', cleanup);
       res.once('close', cleanup);
+      res.once('error', cleanup);
+      socket?.once('close', cleanup);
       shutdown?.addEventListener('abort', end, { once: true });
+      maxLifetimeTimer = setTimeout(() => entry.close(), MAX_BROWSER_STREAM_DURATION_MS);
+      maxLifetimeTimer.unref?.();
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' });
       const { latest_frame, ...state } = session;
       send('state', state);
       if (latest_frame) send('frame', latest_frame);
-      if (stopped) return;
+      if (producersStopped) return;
       unsubscribe = controller.subscribe(id, ({ type, data }) => {
+        if (producersStopped) return;
         if (res.destroyed || res.writableEnded) { cleanup(); return; }
         if (type === 'state' && isObject(data)) {
           const { latest_frame, ...state } = data;
@@ -232,9 +296,9 @@ export async function handleBrowserRoute(
         } else {
           send(type, data);
         }
-        if (type === 'closed' && !stopped) end();
+        if (type === 'closed') end();
       });
-      if (stopped) unsubscribe();
+      if (producersStopped) unsubscribe();
       return;
     }
 
