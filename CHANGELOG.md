@@ -4,6 +4,15 @@
 
 ---
 
+## [v1.10.0] - 2026-12-09
+
+- **动态配置化与 5 角色 MECE 路由重构**：移除代码内硬编码模型排行与思考档位映射，引入 `preset_overrides` 动态覆盖；收敛 5 角色 MECE 预设消除并发歧义，DSH 服务商池默认策略调整为 `least_busy`，并自动清理历史失效配置键与 `auto_substitute` 异常。
+- **全引擎控制面统一与多引擎对等诊断**：新增全引擎「工作区沙箱允许联网」（`sandbox_network_access`，同步控制 Codex 与 DSH 联网工具，兼容旧键 `codex_network_access`）；`doctor` 与环境状态改为按引擎独立诊断，任一引擎就绪不再误报另一引擎未登录红框。
+- **Windows 沙箱 NTFS ACL 预检与一键可逆修复**：新增 `src/core/windows-sandbox.ts` 只读检测工作区 `WRITE_DAC | WRITE_OWNER` 权限、`dsh.ts` 运行时 `Win32 5` 根因提示、`GET /api/doctor?workspace=...`、`POST /api/windows-acl/repair` 及面板一键修复入口。
+- **DSH 子代理死锁双层防护**：`teamwork` 模式下 `subagent_policy: "auto"` 默认关闭内置子代理，并在 `runner.ts` 新增运行时 `wait_agent` 死循环熔断机制（`AGY_HUB_WAIT_DEADLOCK_LIMIT` / `AGY_HUB_WAIT_DEADLOCK_MS`）。
+- **额度自动探测、刷新联动与高峰 2x 动态计费**：未填自定义用量地址时自动拼接探测 `new-api`（`/api/usage/token/`）与 `/v1/credits`（兼容裸根地址与 Bearer 鉴权）；服务商测活与全局刷新同步触发 DSH 额度刷新；`peak_2x_window` 持久化并恢复 OpenCode Go、DeepSeek 官方、WorkBuddy 等高峰 2x 标识。
+- **侧边栏界面对齐与交互体验优化**：修复顶部可用引擎栏对齐、思考区横向滚动条、排队中提示对齐与未保存方案内联保存/删除；Codex 账号池样式与折叠添加栏对齐 DSH 并始终保留刷新额度入口；会话列表停止按钮阻止误跳详情并统一改为单击直停；运行中发送与停止按钮改为不换行的纯图标圆钮。
+
 ## [v1.9.1] - 2026-12-09
 
 - **严格隔离未暴露模型与 `/v1/models` 发现缓存**：`exposedGatewayModels` 与 `acquireDshPoolMember` 仅采用服务商显式勾选模型及默认模型，模型选择器不再泄露其他规则残留的已下架模型或已删除池。
