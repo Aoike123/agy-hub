@@ -2654,6 +2654,17 @@ test('engines pane aligns model tags and flags unavailable custom quota as exhau
   // A provider without a quota problem keeps no exhausted badge.
   const gwWb = html.slice(html.indexOf('data-testid="dsh-provider-gw-wb"'));
   assert.doesNotMatch(gwWb, /codex-acct-status is-exhausted/);
+
+  // Auto-probed generic gateways with `windows` render bars, balance, and exhaustion.
+  const genericGw = {
+    ...TRACK_B_GATEWAYS[1], id: 'gw-generic-quota', name: 'Generic Quota',
+    last_quota: { provider_kind: 'generic', fetched_at: '2026-01-01T00:00:00Z', is_available: false, windows: [{ label: 'Quota', used_percent: 100, remaining_percent: 0 }], balances: [{ currency: 'Credits', total_balance: '0', granted_balance: '', topped_up_balance: '' }] },
+  };
+  const genericHtml = renderEnginesPane({ gateways: [genericGw], lang: 'en' }, createTranslator('en'));
+  assert.match(genericHtml, /codex-acct-bar-lbl">Quota</);
+  assert.match(genericHtml, /codex-acct-bar-fill is-err" style="width:0%"/);
+  assert.match(genericHtml, /Balance 0 Credits/);
+  assert.match(genericHtml, /codex-acct-status is-exhausted/);
 });
 
 test('provider editor model search box is the bordered row, not the inner input', async () => {

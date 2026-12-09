@@ -168,7 +168,7 @@ function renderDshGatewayQuotaBody(gw: MaskedGatewayProfile, state: AppState, t:
     if (bars) parts.push(`<div class="codex-acct-bars">${bars}</div>`);
   }
 
-  if (kind === 'custom' && Array.isArray(q.windows) && q.windows.length > 0) {
+  if (kind !== 'opencode-go' && Array.isArray(q.windows) && q.windows.length > 0) {
     const bars = q.windows
       .map((w) => renderDshQuotaWindowMini(w.label, w, lang, now))
       .filter(Boolean)
@@ -212,11 +212,9 @@ function renderDshProviderRow(gw: MaskedGatewayProfile, state: AppState, t: Tran
   const kind = getDshGatewayQuotaKind(gw);
   const inCooldown = Boolean(gw.cooldown_until && gw.cooldown_until > now);
   const authInvalid = Boolean(gw.auth_invalid_at);
-  const exhausted = q?.provider_kind === 'deepseek-official' || q?.provider_kind === 'custom'
-    ? q.is_available === false
-    : (q?.provider_kind === 'opencode-go'
-      ? [q.rolling, q.weekly, q.monthly].some((w) => w && w.resets_at > now && (w.used_percent >= 100 || w.remaining_percent <= 0))
-      : false);
+  const exhausted = q?.provider_kind === 'opencode-go'
+    ? [q.rolling, q.weekly, q.monthly].some((w) => w && w.resets_at > now && (w.used_percent >= 100 || w.remaining_percent <= 0))
+    : q?.is_available === false;
 
   const dotCls = !enabled
     ? ''

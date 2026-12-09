@@ -1,4 +1,5 @@
 import {
+  applyResponsibilityPresetApi,
   bindScopeApi,
   cancelCodexLoginApi,
   cancelRunApi,
@@ -3590,6 +3591,40 @@ async function boot(): Promise<void> {
     }
   }
 
+  async function discardUnsavedGlobalScheme(): Promise<void> {
+    if (!state.responsibilities) return;
+    const prevCfg = state.responsibilities;
+    const seq = ++respSaveSeq;
+    state.respSaving = true;
+    state.respEditingRule = null;
+    state.respEditingRole = null;
+    state.respIsNewRule = false;
+    state.respMigration = null;
+    showRespToast('', false, 0);
+    render(true);
+    try {
+      const res = await applyResponsibilityPresetApi('flagship');
+      if (!res?.ok) throw new Error('Save failed');
+      if (seq === respSaveSeq) {
+        applyResponsibilitiesPayload(res);
+        state.respViewingKey = '';
+        showRespToast(t('schemeDeletedToast'), false);
+        void Promise.all([loadScopes(), loadDoctor(true)]).then(() => render());
+        if (state.respPreviewOpen) void refreshResponsibilitiesPreview();
+      }
+    } catch (err) {
+      if (seq === respSaveSeq) {
+        state.responsibilities = prevCfg;
+        showRespToast(err instanceof Error ? err.message : String(err), true);
+      }
+    } finally {
+      if (seq === respSaveSeq) {
+        state.respSaving = false;
+        render(true);
+      }
+    }
+  }
+
   function setComposerMediaNote(composer: 'direct' | 'followup', message: string, isErr = true): void {
     if (composer === 'direct') {
       state.directNote = message;
@@ -6684,9 +6719,16 @@ async function boot(): Promise<void> {
         return;
       }
 
-      if (target.closest('[data-action="resp-new-template"]')) {
+      const newTplBtn = target.closest('[data-action="resp-new-template"]') as HTMLElement | null;
+      if (newTplBtn) {
+        if (newTplBtn.dataset.fromUnsaved === '1') {
+          const switching = state.respViewingKey !== 'custom:unsaved';
+          state.respViewingKey = 'custom:unsaved';
+          state.respTemplateCreating = switching ? true : !state.respTemplateCreating;
+        } else {
+          state.respTemplateCreating = !state.respTemplateCreating;
+        }
         state.respSchemeNameDraft = '';
-        state.respTemplateCreating = !state.respTemplateCreating;
         state.respTemplateRenamingId = '';
         state.respQuickAddTarget = '';
         state.respQuickAddLane = null;
@@ -6739,9 +6781,13 @@ async function boot(): Promise<void> {
       }
 
       if (target.closest('[data-action="resp-select-unsaved"]') && state.responsibilities && !state.respSaving) {
+        const clickAt = Date.now();
+        const isSecondPillClick = lastSchemePillClickId === 'custom:unsaved' && clickAt - lastSchemePillClickAt < 400;
+        lastSchemePillClickId = 'custom:unsaved';
+        lastSchemePillClickAt = clickAt;
         state.respViewingKey = 'custom:unsaved';
         state.respSchemeNameDraft = '';
-        state.respTemplateCreating = false;
+        state.respTemplateCreating = isSecondPillClick;
         state.respTemplateRenamingId = '';
         state.respQuickAddTarget = '';
         state.respQuickAddLane = null;
@@ -6751,6 +6797,9 @@ async function boot(): Promise<void> {
         state.respMigration = null;
         state.openHubMenu = '';
         render(true);
+        if (isSecondPillClick) {
+          requestAnimationFrame(() => (getElById('scheme-name-input') as HTMLInputElement | null)?.focus());
+        }
         if (state.respPreviewOpen) void refreshResponsibilitiesPreview();
         return;
       }
@@ -6777,6 +6826,36 @@ async function boot(): Promise<void> {
           clearDraftKey: deletedKey,
           customNote: t('schemeDeletedToast'),
         });
+        return;
+      }
+
+      if (target.closest('[data-action="resp-delete-unsaved"]') && state.responsibilities && !state.respSaving) {
+        // Resolve the workbench before clearing drafts so deleting the active global
+        // unsaved scheme still knows it must reset the global preset, not just local drafts.
+        const wb = resolveWorkbenchState(state);
+        const nextDrafts = { ...state.respDraftRulesByKey };
+        delete nextDrafts['custom:unsaved'];
+        state.respDraftRulesByKey = nextDrafts;
+        const nextPriMap = { ...state.respDraftPriorityByKey };
+        delete nextPriMap['custom:unsaved'];
+        state.respDraftPriorityByKey = nextPriMap;
+        state.respSchemeNameDraft = '';
+        state.respTemplateCreating = false;
+        state.respTemplateRenamingId = '';
+        state.respQuickAddTarget = '';
+        state.respQuickAddLane = null;
+        state.respEditingRule = null;
+        state.respEditingRole = null;
+        state.respIsNewRule = false;
+        state.respMigration = null;
+        state.openHubMenu = '';
+        if (wb.globalKey === 'custom:unsaved') {
+          void discardUnsavedGlobalScheme();
+        } else {
+          state.respViewingKey = '';
+          render(true);
+          if (state.respPreviewOpen) void refreshResponsibilitiesPreview();
+        }
         return;
       }
 
@@ -7837,6 +7916,42 @@ async function boot(): Promise<void> {
         };
         state.respSchemeNameDraft = '';
         state.respTemplateCreating = false;
+        const promoteUnsavedGlobal = wb.viewingKey === 'custom:unsaved' && wb.globalKey === 'custom:unsaved';
+        if (promoteUnsavedGlobal) {
+          const { execution_baseline: _keepServerBaseline, ...restResp } = state.responsibilities;
+          const nextCfg: ResponsibilityConfig = {
+            ...restResp,
+            preset: 'custom',
+            active_template_id: newTemplate.id,
+            custom_templates: [...templates, newTemplate],
+            usage_priority: wb.viewingPriority,
+            fallback_owner: newTemplate.fallback_owner!,
+            rules: newRules,
+          };
+          const clearPriorityDraft = (key: string) => {
+            if (state.respDraftPriorityByKey[key] === undefined) return;
+            const nextPriMap = { ...state.respDraftPriorityByKey };
+            delete nextPriMap[key];
+            state.respDraftPriorityByKey = nextPriMap;
+          };
+          clearPriorityDraft(`tpl:${newTemplate.id}`);
+          clearPriorityDraft('custom:unsaved');
+          void saveResponsibilitiesObject(nextCfg, {
+            preserveTemplates: false,
+            customNote: t('schemeSavedToast'),
+            onSuccess: () => {
+              const nextDrafts = { ...state.respDraftRulesByKey };
+              delete nextDrafts['custom:unsaved'];
+              state.respDraftRulesByKey = nextDrafts;
+              const nextPriMap = { ...state.respDraftPriorityByKey };
+              delete nextPriMap['custom:unsaved'];
+              delete nextPriMap[`tpl:${newTemplate.id}`];
+              state.respDraftPriorityByKey = nextPriMap;
+              state.respViewingKey = `tpl:${newTemplate.id}`;
+            },
+          });
+          return;
+        }
         if (wb.viewingPriority !== wb.globalPriority) {
           state.respDraftPriorityByKey = {
             ...state.respDraftPriorityByKey,
@@ -7845,8 +7960,16 @@ async function boot(): Promise<void> {
         }
         void saveTemplatesOnly([...templates, newTemplate], {
           nextViewingKey: `tpl:${newTemplate.id}`,
-          ...(wb.isViewingBuiltin ? { clearDraftKey: wb.viewingKey, submittedRules: wb.viewingRules } : {}),
+          ...((wb.isViewingBuiltin || wb.viewingKey === 'custom:unsaved')
+            ? { clearDraftKey: wb.viewingKey, submittedRules: wb.viewingRules }
+            : {}),
           customNote: t('schemeSavedToast'),
+          onSuccess: () => {
+            if (state.respDraftPriorityByKey['custom:unsaved'] === undefined) return;
+            const nextPriMap = { ...state.respDraftPriorityByKey };
+            delete nextPriMap['custom:unsaved'];
+            state.respDraftPriorityByKey = nextPriMap;
+          },
         });
         return;
       }

@@ -116,7 +116,8 @@ test('changing or clearing the quota endpoint unblocks an exhausted explicit poo
     api.releaseDshPoolLease(dir, 'recovered-' + i);
   }
   updateGatewayQuota(dir, 'proxy', { provider_kind: 'generic', fetched_at: new Date().toISOString(), is_available: false });
-  assert.equal(patchGatewayProfile(dir, 'proxy', { order: 3 }).gateway.last_quota, undefined);
+  assert.equal(patchGatewayProfile(dir, 'proxy', { order: 3 }).gateway.last_quota?.is_available, false);
+  assert.equal(patchGatewayProfile(dir, 'proxy', { base_url: 'https://proxy2.example/v1' }).gateway.last_quota, undefined);
 });
 
 test('built-in provider and base URL changes clear quota snapshots while sparse toggles preserve them', async t => {
@@ -387,6 +388,7 @@ test('quota fetchers map windows and balances, redact errors and refresh shared 
     calls.push(url);
     assert.equal(init.headers.Authorization, 'Bearer ' + secret);
     assert.equal(init.method, 'GET');
+    if (url.startsWith('https://proxy.example/')) return new Response(null, { status: 404 });
     if (url === 'https://api.deepseek.com/user/balance') return Response.json({ is_available: true, balance_infos: [balance] });
     assert.equal(url, 'https://opencode.ai/inference/go/v1/usage');
     return Response.json({ rolling: { status: 'ok', percent: 25, resetsAt }, weekly: { status: 'limited', percent: 101, resetsAt }, monthly: null });
@@ -395,8 +397,10 @@ test('quota fetchers map windows and balances, redact errors and refresh shared 
   assert.equal(detectGatewayQuotaKind({ base_url: 'https://opencode.ai.example/zen/go' }), 'generic');
   const custom = { ...generic, deepseek_official: true };
   assert.equal(detectGatewayQuotaKind(custom), 'generic');
-  assert.equal((await fetchDshGatewayQuota(dir, custom, opts)).provider_kind, 'generic');
-  assert.deepEqual(calls, []);
+  assert.deepEqual(await fetchDshGatewayQuota(dir, custom, opts),
+    { provider_kind: 'generic', fetched_at: new Date(now).toISOString() });
+  assert.deepEqual(calls, ['https://proxy.example/api/usage/token/', 'https://proxy.example/api/credits']);
+  calls.length = 0;
   const usage = await fetchDshGatewayQuota(dir, go, opts);
   assert.deepEqual(usage.rolling, windowAt(25));
   assert.equal(usage.weekly.remaining_percent, 0);
@@ -412,7 +416,8 @@ test('quota fetchers map windows and balances, redact errors and refresh shared 
   calls.length = 0;
   api.saveDshPool(dir, { id: 'secondary', members: [members[1]] });
   await refreshDshPoolQuotas(dir, undefined, opts);
-  assert.equal(calls.length, 2);
+  assert.equal(calls.filter(url => url.includes('opencode.ai')).length, 1);
+  assert.equal(calls.filter(url => url.includes('deepseek.com')).length, 1);
   for (const pool of api.loadDshPoolsStore(dir).pools) {
     assert.deepEqual(pool.members.find(m => m.id === 'go').last_quota, usage);
   }
@@ -758,11 +763,154 @@ test('custom quota URLs support protocol authentication, nested balances, window
   write(dir, 'gateways.json', { gateways: [g, { ...gatewayList[1], enabled: false }, { ...gatewayList[0], id: 'no-quota' }] });
   api.saveDshPool(dir, { id: 'another', members: [members[0]] });
   body = { data: { total: 20, used: 5 } };
-  await refreshAllDshGatewayQuotas(dir, undefined, opts);
+  await refreshAllDshGatewayQuotas(dir, undefined, { ...opts, fetchFn: async (url, init) => {
+    assert.equal(init.redirect, 'error');
+    if (url.startsWith('https://proxy.example/usage')) {
+      assert.equal(init.headers['x-api-key'], secret);
+      assert.equal(init.headers['anthropic-version'], '2023-06-01');
+      assert.equal(init.headers['X-Plan'], 'paid');
+      return Response.json(body);
+    }
+    assert.equal(init.headers.Authorization, 'Bearer ' + secret);
+    assert.equal(init.headers['x-api-key'], undefined);
+    assert.equal(init.headers['anthropic-version'], undefined);
+    assert.equal(init.headers['X-Plan'], undefined);
+    return new Response(null, { status: 404 });
+  } });
   const stored = loadGatewaysStore(dir).gateways;
   assert.equal(stored[0].last_quota.windows[0].remaining_percent, 75);
   assert.ok(stored.slice(1).every(gateway => gateway.last_quota === undefined));
   for (const pool of api.loadDshPoolsStore(dir).pools) assert.deepEqual(pool.members[0].last_quota, stored[0].last_quota);
+});
+
+test('generic gateways auto-probe new-api token usage with Bearer authentication', async t => {
+  const { dir } = await fixture(t);
+  const { fetchDshGatewayQuota } = await quotas;
+  const origin = 'http://127.0.0.1:7864';
+  const secret = 'new-api-generic-key';
+  const payload = { code: true, data: { object: 'token_usage', unlimited_quota: false,
+    total_granted: 5043, total_used: 0, total_available: 5043, scope: 'cn' } };
+  for (const protocol of ['openai-completions', 'anthropic-messages']) {
+    const calls = [];
+    const gateway = { ...gatewayList[0], protocol, base_url: origin + '/v1', quota_url: '',
+    extra_headers: { authorization: 'stale', 'X-Plan': 'paid' } };
+    const result = await fetchDshGatewayQuota(dir, gateway, {
+      env: { POOL_KEY: secret }, now: peak, fetchFn: async (url, init) => {
+        calls.push({ url, init });
+        return Response.json(payload);
+      },
+    });
+    assert.deepEqual(calls.map(call => call.url), [origin + '/api/usage/token/']);
+    for (const { init } of calls) {
+      assert.equal(init.headers.Authorization, 'Bearer ' + secret);
+      assert.equal(init.headers['x-api-key'], undefined);
+      assert.equal(init.headers['X-Plan'], 'paid');
+      assert.equal(Object.hasOwn(init.headers, 'authorization'), false);
+      assert.equal(init.method, 'GET');
+    }
+    assert.deepEqual(result.balances, [{ currency: 'Credits', total_balance: '5043', granted_balance: '', topped_up_balance: '' }]);
+    assert.equal(result.is_available, true);
+    assert.equal(result.windows, undefined);
+    assert.equal(result.error, undefined);
+  }
+});
+
+test('generic new-api probing falls back to credits after HTTP and envelope failures', async t => {
+  const { dir } = await fixture(t);
+  const { fetchDshGatewayQuota } = await quotas;
+  const origin = 'http://127.0.0.1:7864';
+  const gateway = { ...gatewayList[0], base_url: origin + '/v1', quota_url: '' };
+  for (const failure of [new Response(null, { status: 404 }), Response.json({ code: false, message: 'not found' })]) {
+    const calls = [];
+    const result = await fetchDshGatewayQuota(dir, gateway, {
+      env: { POOL_KEY: 'key' }, fetchFn: async url => {
+        calls.push(url);
+        if (url.endsWith('/api/usage/token/')) return failure;
+        return Response.json({ data: { object: 'credits', scope: 'cn', total_credits: 20,
+          total_used: 5, total_available: 15 } });
+      },
+    });
+    assert.deepEqual(calls, [origin + '/api/usage/token/', origin + '/v1/credits']);
+    assert.equal(result.balances[0].total_balance, '15');
+    assert.equal(result.is_available, true);
+    assert.equal(result.error, undefined);
+  }
+});
+
+test('generic new-api probing preserves subpaths and deduplicates candidates', async t => {
+  const { dir } = await fixture(t);
+  const { fetchDshGatewayQuota } = await quotas;
+  const calls = [];
+  const result = await fetchDshGatewayQuota(dir,
+    { ...gatewayList[0], base_url: 'https://host.example/sub/v1', quota_url: '' }, {
+      env: { POOL_KEY: 'key' }, fetchFn: async url => {
+        calls.push(url);
+        if (url === 'https://host.example/sub/v1/credits') return Response.json({ total_available: 8 });
+        return new Response(null, { status: 404 });
+      },
+    });
+  assert.deepEqual(calls, ['https://host.example/sub/api/usage/token/',
+    'https://host.example/api/usage/token/', 'https://host.example/sub/v1/credits']);
+  assert.equal(result.balances[0].total_balance, '8');
+});
+
+test('unsupported generic gateways silently degrade and automatic refresh only saves discovered quotas', async t => {
+  const { dir } = await fixture(t);
+  const { fetchDshGatewayQuota, refreshAllDshGatewayQuotas } = await quotas;
+  const { loadGatewaysStore } = await gateways;
+  const gateway = { ...gatewayList[0], base_url: 'https://unsupported.example/v1', quota_url: '' };
+  const fetched_at = new Date(peak).toISOString();
+  for (const fetchFn of [
+    async () => new Response(null, { status: 404 }),
+    async () => new Response('<html>not JSON</html>', { status: 200 }),
+    async () => Response.json({ status: 'ok' }),
+    async () => { throw new Error('network unavailable'); },
+  ]) {
+    assert.deepEqual(await fetchDshGatewayQuota(dir, gateway, { now: peak, env: { POOL_KEY: 'key' }, fetchFn }),
+      { provider_kind: 'generic', fetched_at });
+  }
+  write(dir, 'gateways.json', { gateways: [
+    { ...gateway, id: 'supported', base_url: 'https://supported.example/v1' },
+    { ...gateway, id: 'unsupported' },
+  ] });
+  await refreshAllDshGatewayQuotas(dir, undefined, {
+    now: peak, env: { POOL_KEY: 'key' }, fetchFn: async url => {
+      if (url === 'https://supported.example/api/usage/token/') {
+        return Response.json({ data: { object: 'token_usage', total_granted: 10, total_available: 7, total_used: 3 } });
+      }
+      return new Response(null, { status: 404 });
+    },
+  });
+  const stored = loadGatewaysStore(dir).gateways;
+  assert.equal(stored[0].last_quota.balances[0].total_balance, '7');
+  assert.equal(stored[0].last_quota.error, undefined);
+  assert.equal(stored[1].last_quota, undefined);
+});
+
+test('bare custom quota URLs auto-expand and report redacted first failures', async t => {
+  const { dir } = await fixture(t);
+  const { fetchDshGatewayQuota } = await quotas;
+  const origin = 'http://127.0.0.1:7864';
+  for (const quota_url of [origin, origin + '/v1']) {
+    const calls = [];
+    const result = await fetchDshGatewayQuota(dir, { ...gatewayList[0], quota_url }, {
+      env: { POOL_KEY: 'fixture-key' }, fetchFn: async url => {
+        calls.push(url);
+        if (url.endsWith('/api/usage/token/')) return Response.json({ code: false, message: 'not found' });
+        return Response.json({ data: { total_granted: 10, total_available: 6, total_used: 4 } });
+      },
+    });
+    assert.equal(result.provider_kind, 'custom');
+    assert.deepEqual(calls, [origin + '/api/usage/token/', origin + '/v1/credits']);
+    assert.equal(result.balances[0].total_balance, '6');
+    assert.equal(result.error, undefined);
+  }
+  const secret = 'bare-quota-secret';
+  const failure = await fetchDshGatewayQuota(dir, { ...gatewayList[0], quota_url: origin }, {
+    env: { POOL_KEY: secret }, fetchFn: async () => new Response('failure ' + secret, { status: 403 }),
+  });
+  assert.match(failure.error, /HTTP 403/);
+  assert.ok(!failure.error.includes(secret));
 });
 
 test('a Codex responsibility keeps its backend when DSH pools expose the same model', async t => {

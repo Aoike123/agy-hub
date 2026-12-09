@@ -1352,6 +1352,11 @@ test('custom scheme pills expose inline rename and preserve the in-progress name
     },
   }, t);
   assert.match(unsavedHtml, /data-action="resp-new-template"[^>]*data-testid="resp-save-current-scheme-btn"[^>]*>存为方案</);
+  assert.match(unsavedHtml, /class="scheme-pill-wrap is-selected"/);
+  assert.match(unsavedHtml, /class="scheme-pill is-custom is-unsaved/);
+  assert.match(unsavedHtml, /data-testid="resp-save-unsaved-pill"/);
+  assert.match(unsavedHtml, /data-testid="resp-delete-unsaved"/);
+  assert.match(unsavedHtml, /data-testid="resp-delete-unsaved-btn"/);
 });
 
 test('save scheme button appears when only the scheme priority draft differs from global', async () => {

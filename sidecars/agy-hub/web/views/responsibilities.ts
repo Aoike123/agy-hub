@@ -1957,7 +1957,13 @@ export function renderRolesPane(state: AppState, t: Translator): string {
       ].join('');
     }),
     showUnsavedCustomPill
-      ? `<button type="button" class="scheme-pill is-unsaved${wb.globalKey === 'custom:unsaved' ? ' is-global-active' : ''}" role="tab" data-action="resp-select-unsaved" data-testid="resp-unsaved-pill" aria-selected="${wb.viewingKey === 'custom:unsaved'}"${state.respSaving ? ' disabled' : ''}>${wb.globalKey === 'custom:unsaved' ? `<span class="scheme-global-dot" title="${esc(t('respGlobalBadge'))}" aria-hidden="true"></span>` : ''}<span>${esc(t('schemeUnsavedPill'))}</span>${isKeyDirty('custom:unsaved') ? `<span class="scheme-dirty-dot" title="${esc(t('respDraftDirtyBadge'))}" aria-hidden="true"></span>` : ''}</button>`
+      ? [
+          `<span class="scheme-pill-wrap${wb.viewingKey === 'custom:unsaved' ? ' is-selected' : ''}">`,
+          `  <button type="button" class="scheme-pill is-custom is-unsaved${wb.globalKey === 'custom:unsaved' ? ' is-global-active' : ''}" role="tab" data-action="resp-select-unsaved" data-testid="resp-unsaved-pill" aria-selected="${wb.viewingKey === 'custom:unsaved'}"${state.respSaving ? ' disabled' : ''}>${wb.globalKey === 'custom:unsaved' ? `<span class="scheme-global-dot" title="${esc(t('respGlobalBadge'))}" aria-hidden="true"></span>` : ''}<span>${esc(t('schemeUnsavedPill'))}</span>${isKeyDirty('custom:unsaved') ? `<span class="scheme-dirty-dot" title="${esc(t('respDraftDirtyBadge'))}" aria-hidden="true"></span>` : ''}</button>`,
+          `  <button type="button" class="scheme-pill-edit" data-action="resp-new-template" data-from-unsaved="1" data-testid="resp-save-unsaved-pill" aria-label="${esc(t('schemeSaveCurrentBtn'))}" title="${esc(t('schemeSaveCurrentBtn'))}"${state.respSaving ? ' disabled' : ''}>${EDIT_SVG}</button>`,
+          `  <button type="button" class="scheme-pill-del" data-action="resp-delete-unsaved" data-testid="resp-delete-unsaved" aria-label="${esc(t('schemeDeleteAria'))}" title="${esc(t('schemeDeleteAria'))}"${state.respSaving ? ' disabled' : ''}>${CROSS_SVG}</button>`,
+          '</span>',
+        ].join('')
       : '',
     `<button type="button" class="scheme-pill scheme-add-pill" data-action="resp-new-template" data-testid="resp-new-template-btn" aria-expanded="${Boolean(state.respTemplateCreating)}"${state.respSaving ? ' disabled' : ''}>${esc(t('schemeAddBtn'))}</button>`,
     '  </div>',
@@ -1972,7 +1978,13 @@ export function renderRolesPane(state: AppState, t: Translator): string {
         ].join('')
       : activeBuiltin
         ? `<p class="scheme-desc">${esc(t(activeBuiltin.descKey))}</p>`
-        : `<p class="scheme-desc">${esc(t('schemeUnsavedDesc'))}</p><button type="button" class="quiet-btn scheme-save-current-btn" data-action="resp-new-template" data-testid="resp-save-current-scheme-btn"${state.respSaving ? ' disabled' : ''}>${esc(t('schemeSaveCurrentBtn'))}</button>`,
+        : [
+            `<p class="scheme-desc">${esc(t('schemeUnsavedDesc'))}</p>`,
+            `<span class="scheme-desc-acts">`,
+            `  <button type="button" class="quiet-btn scheme-save-current-btn" data-action="resp-new-template" data-testid="resp-save-current-scheme-btn"${state.respSaving ? ' disabled' : ''}>${esc(t('schemeSaveCurrentBtn'))}</button>`,
+            `  <button type="button" class="quiet-btn danger-text scheme-delete-btn" data-action="resp-delete-unsaved" data-testid="resp-delete-unsaved-btn"${state.respSaving ? ' disabled' : ''}>${esc(t('schemeDeleteBtn'))}</button>`,
+            `</span>`,
+          ].join(''),
     '  </div>',
     showNameForm
       ? [

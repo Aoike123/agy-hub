@@ -20,6 +20,23 @@ export function detectGatewayQuotaKind(gateway: Pick<GatewayProfile, 'base_url' 
   return custom ? 'custom' : 'generic';
 }
 
+function isBareApiBaseUrl(url: URL): boolean {
+  if (url.search || url.hash) return false;
+  const p = url.pathname.replace(/\/+$/, '');
+  return p === '' || /^\/v\d+(?:beta\d*)?$/i.test(p);
+}
+
+function deriveNewApiQuotaUrls(base: URL): string[] {
+  const cleanPath = base.pathname.replace(/\/+$/, '');
+  const prefix = cleanPath.replace(/\/v\d+(?:beta\d*)?$/i, '');
+  const apiPrefix = prefix.replace(/\/api$/i, '');
+  return [...new Set([
+    base.origin + apiPrefix + '/api/usage/token/',
+    ...(apiPrefix ? [base.origin + '/api/usage/token/'] : []),
+    base.origin + (cleanPath || '/v1') + '/credits',
+  ])];
+}
+
 interface QuotaOptions {
   fetchFn?: typeof fetch;
   now?: number;
@@ -31,6 +48,34 @@ type JsonObject = Record<string, unknown>;
 type Redact = (value: unknown) => string;
 function object(value: unknown): value is JsonObject {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function hasQuotaData(q: DshMemberQuotaSummary): boolean {
+  return Boolean(q.balances?.length || q.windows?.length || q.summary_text || typeof q.is_available === 'boolean' ||
+    q.rolling || q.weekly || q.monthly);
+}
+
+function isExplicitFailureEnvelope(raw: unknown): boolean {
+  return object(raw) && (raw.success === false || raw.code === false || object(raw.error));
+}
+
+function buildQuotaHeaders(gateway: GatewayProfile, secret: string, dedicatedToken: string, targetUrl: URL, forceBearer: boolean): Record<string, string> {
+  if (dedicatedToken || targetUrl.origin !== customEndpoint(gateway.base_url)?.origin) {
+    const headers = Object.fromEntries(Object.entries(gateway.extra_headers ?? {}).filter(
+      ([name]) => /^(?:user-agent|accept|accept-language)$/i.test(name),
+    ));
+    headers.Authorization = 'Bearer ' + secret;
+    return headers;
+  }
+  if (forceBearer) {
+    return {
+      ...Object.fromEntries(Object.entries(gateway.extra_headers ?? {}).filter(([name]) => !/^authorization$/i.test(name))),
+      Authorization: 'Bearer ' + secret,
+    };
+  }
+  return gateway.protocol === 'anthropic-messages'
+    ? { 'x-api-key': secret, 'anthropic-version': '2023-06-01', ...gateway.extra_headers }
+    : { Authorization: 'Bearer ' + secret, ...gateway.extra_headers };
 }
 
 function quotaErrorMessage(err: unknown): string {
@@ -188,38 +233,39 @@ function unwrapQuota(data: unknown) {
   return { value, peak };
 }
 
-function parseQuota({ value, peak }: ReturnType<typeof unwrapQuota>, summary: DshMemberQuotaSummary, now: number, redact: Redact): DshMemberQuotaSummary {
-  if (Array.isArray(value)) return { ...summary, ...workBuddyAccounts(value, redact) };
-  if (!object(value)) return { ...summary, summary_text: redact(value) };
+function parseQuota({ value, peak }: ReturnType<typeof unwrapQuota>, summary: DshMemberQuotaSummary, now: number, redact: Redact, strict = false): DshMemberQuotaSummary | null {
+  const result = (res: DshMemberQuotaSummary) => !strict || hasQuotaData(res) ? res : null;
+  if (Array.isArray(value)) return result({ ...summary, ...workBuddyAccounts(value, redact) });
+  if (!object(value)) return strict ? null : { ...summary, summary_text: redact(value) };
   if (['rolling', 'weekly', 'monthly'].some(key => Object.hasOwn(value, key))) {
     const mapped = { rolling: quotaWindow(value.rolling, redact), weekly: quotaWindow(value.weekly, redact),
       monthly: quotaWindow(value.monthly, redact) };
     const windows = Object.entries(mapped).flatMap(([label, w]) => w ? [{
       label, used_percent: w.used_percent, remaining_percent: w.remaining_percent, resets_at: w.resets_at,
     }] : []);
-    return { ...summary, ...mapped, windows, is_peak_2x: typeof peak === 'boolean' ? peak : isOpenCodeGoPeakWindow(now) };
+    return result({ ...summary, ...mapped, windows, is_peak_2x: typeof peak === 'boolean' ? peak : isOpenCodeGoPeakWindow(now) });
   }
   if (value.object === 'token_usage' || ['total_granted', 'total_available', 'total_used', 'unlimited_quota'].some(k => Object.hasOwn(value, k))) {
-    return { ...summary, ...newApiTokenQuota(value, redact) };
+    return result({ ...summary, ...newApiTokenQuota(value, redact) });
   }
   const keyQuota = workBuddyKeyQuota(value, redact);
-  if (keyQuota) return { ...summary, ...keyQuota };
+  if (keyQuota) return result({ ...summary, ...keyQuota });
   if (typeof value.is_available === 'boolean' || Array.isArray(value.balance_infos)) {
     const balances = Array.isArray(value.balance_infos) ? value.balance_infos.filter(object).map(b => ({
       currency: redact(b.currency), total_balance: redact(b.total_balance),
       granted_balance: redact(b.granted_balance), topped_up_balance: redact(b.topped_up_balance),
     })) : [];
-    return { ...summary, is_available: typeof value.is_available === 'boolean' ? value.is_available : undefined, balances };
+    return result({ ...summary, is_available: typeof value.is_available === 'boolean' ? value.is_available : undefined, balances });
   }
   if (Array.isArray(value.windows)) {
     const windows = value.windows.filter(object).flatMap(w => {
       const percents = percentages(w);
       return percents ? [{ label: redact(w.label ?? w.name), ...percents, resets_at: resetTime(w.resets_at ?? w.resetsAt) }] : [];
     });
-    return { ...summary, windows };
+    return result({ ...summary, windows });
   }
   const accounts = workBuddyAccounts(value, redact);
-  if (accounts) return { ...summary, ...accounts };
+  if (accounts) return result({ ...summary, ...accounts });
   const used = numeric(value.total_usage ?? value.used_quota ?? value.used);
   const remaining = numeric(value.remaining ?? value.balance ?? value.credits);
   const total = numeric(value.total_credits ?? value.quota ?? value.total)
@@ -227,15 +273,16 @@ function parseQuota({ value, peak }: ReturnType<typeof unwrapQuota>, summary: Ds
   if (remaining !== undefined || total !== undefined) {
     const balance = remaining ?? (total! - (used ?? 0));
     const currency = redact(value.currency ?? value.unit);
-    const result: DshMemberQuotaSummary = { ...summary, balances: [{
+    const parsed: DshMemberQuotaSummary = { ...summary, balances: [{
       currency, total_balance: redact(balance), granted_balance: '', topped_up_balance: '',
     }] };
     if (total !== undefined && total > 0) {
       const percent = 100 * (used ?? total - balance) / total;
-      result.windows = [{ label: currency || 'Quota', used_percent: percent, remaining_percent: Math.max(0, 100 - percent) }];
+      parsed.windows = [{ label: currency || 'Quota', used_percent: percent, remaining_percent: Math.max(0, 100 - percent) }];
     }
-    return result;
+    return result(parsed);
   }
+  if (strict) return null;
   const scalars = Object.entries(value).filter(([, v]) => ['number', 'boolean', 'string'].includes(typeof v));
   return { ...summary, summary_text: scalars.map(([k, v]) => redact(k) + ': ' + redact(v)).join(', ').slice(0, 500) };
 }
@@ -244,47 +291,86 @@ export async function fetchDshGatewayQuota(dataDir: string, gateway: GatewayProf
   const provider_kind = detectGatewayQuotaKind(gateway);
   const now = opts.now ?? Date.now();
   const summary = { provider_kind, fetched_at: new Date(now).toISOString() };
-  if (provider_kind === 'generic') return summary;
   let secret = '';
   const extraSecrets = Object.entries(gateway.extra_headers ?? {}).filter(([name]) => /key|token|auth|secret|cookie|credential/i.test(name)).map(([, v]) => v);
   const redact = (value: unknown) => redactSecrets(String(value ?? ''), dataDir, [secret, ...extraSecrets]);
   try {
-    const dedicatedToken = resolveDedicatedGatewayQuotaToken(dataDir, gateway);
+    const base = customEndpoint(gateway.base_url);
+    if (provider_kind === 'generic' && !base) return summary;
+    let dedicatedToken: string;
     try {
-      extraSecrets.push(resolveGatewaySecret(dataDir, gateway, opts.env));
-    } catch {
-      // The quota credential can be used independently of the inference key.
+      dedicatedToken = resolveDedicatedGatewayQuotaToken(dataDir, gateway);
+      try {
+        extraSecrets.push(resolveGatewaySecret(dataDir, gateway, opts.env));
+      } catch {
+        // The quota credential can be used independently of the inference key.
+      }
+      secret = resolveGatewayQuotaSecret(dataDir, gateway, opts.env, dedicatedToken);
+      if (!secret) throw new Error('Missing API key for gateway ' + gateway.id);
+    } catch (err) {
+      if (provider_kind === 'generic') return summary;
+      throw err;
     }
-    secret = resolveGatewayQuotaSecret(dataDir, gateway, opts.env, dedicatedToken);
-    if (!secret) throw new Error('Missing API key for gateway ' + gateway.id);
+    const doGet = (target: URL, forceBearer: boolean) => (opts.fetchFn ?? fetch)(target.href, {
+      method: 'GET', headers: buildQuotaHeaders(gateway, secret, dedicatedToken, target, forceBearer),
+      redirect: 'error', signal: AbortSignal.timeout(opts.timeoutMs ?? 8000),
+    });
     const endpoint = customEndpoint(gateway.quota_url);
+    if (provider_kind === 'generic') {
+      for (const target of deriveNewApiQuotaUrls(base!)) {
+        try {
+          const resp = await doGet(new URL(target), true);
+          if (!resp.ok) continue;
+          const raw: unknown = await resp.json();
+          if (isExplicitFailureEnvelope(raw)) continue;
+          const parsed = parseQuota(unwrapQuota(raw), summary, now, redact, true);
+          if (parsed) return parsed;
+        } catch {
+          continue;
+        }
+      }
+      return summary;
+    }
+    if (provider_kind === 'custom' && endpoint && isBareApiBaseUrl(endpoint)) {
+      let firstErr: unknown;
+      for (const target of deriveNewApiQuotaUrls(endpoint)) {
+        try {
+          const resp = await doGet(new URL(target), true);
+          if (!resp.ok) {
+            firstErr ??= new Error('HTTP ' + resp.status + ': ' + await resp.text());
+            continue;
+          }
+          const raw: unknown = await resp.json();
+          if (isExplicitFailureEnvelope(raw)) {
+            firstErr ??= new Error(JSON.stringify(raw));
+            continue;
+          }
+          const parsed = parseQuota(unwrapQuota(raw), summary, now, redact, true);
+          if (parsed) return parsed;
+          firstErr ??= new Error('Unrecognized quota response');
+        } catch (err) {
+          firstErr ??= err;
+        }
+      }
+      throw firstErr ?? new Error('Unrecognized quota response');
+    }
     const url = endpoint?.href ?? (provider_kind === 'opencode-go'
       ? new URL(gateway.base_url).origin + '/inference/go/v1/usage'
       : 'https://api.deepseek.com/user/balance');
-    let headers: Record<string, string>;
-    if (dedicatedToken || (endpoint && endpoint.origin !== customEndpoint(gateway.base_url)?.origin)) {
-      headers = Object.fromEntries(Object.entries(gateway.extra_headers ?? {}).filter(
-        ([name]) => /^(?:user-agent|accept|accept-language)$/i.test(name),
-      ));
-      headers.Authorization = 'Bearer ' + secret;
-    } else {
-      headers = gateway.protocol === 'anthropic-messages'
-        ? { 'x-api-key': secret, 'anthropic-version': '2023-06-01', ...gateway.extra_headers }
-        : { Authorization: 'Bearer ' + secret, ...gateway.extra_headers };
-    }
-    const get = (target: string) => (opts.fetchFn ?? fetch)(target, {
-      method: 'GET', headers, redirect: 'error',
-      signal: AbortSignal.timeout(opts.timeoutMs ?? 8000),
+    const targetUrl = new URL(url);
+    const headers = buildQuotaHeaders(gateway, secret, dedicatedToken, targetUrl, false);
+    const get = (href: string) => (opts.fetchFn ?? fetch)(href, {
+      method: 'GET', headers, redirect: 'error', signal: AbortSignal.timeout(opts.timeoutMs ?? 8000),
     });
-    const resp = await get(url);
+    const resp = await get(targetUrl.href);
     if (!resp.ok) throw new Error('HTTP ' + resp.status + ': ' + await resp.text());
     const payload = unwrapQuota(await resp.json());
-    const usage = parseQuota(payload, summary, now, redact);
+    const usage = parseQuota(payload, summary, now, redact) as DshMemberQuotaSummary;
     if (endpoint && object(payload.value) && payload.value.object === 'key.usage' && !usage.balances?.length && !usage.windows?.length) {
       try {
         const credits = await get(endpoint.origin + '/v1/credits');
         if (credits.ok) {
-          const pool = parseQuota(unwrapQuota(await credits.json()), summary, now, redact);
+          const pool = parseQuota(unwrapQuota(await credits.json()), summary, now, redact) as DshMemberQuotaSummary;
           if (pool.balances?.length && typeof pool.is_available === 'boolean') {
             return { ...usage, balances: pool.balances, is_available: usage.is_available !== false && pool.is_available };
           }
@@ -304,10 +390,11 @@ export async function fetchDshGatewayQuota(dataDir: string, gateway: GatewayProf
   }
 }
 
-async function refreshGateways(dataDir: string, gateways: GatewayProfile[], opts: QuotaOptions) {
+async function refreshGateways(dataDir: string, gateways: GatewayProfile[], opts: QuotaOptions, skipEmptyGeneric = false) {
   const results = new Set<string>();
   await Promise.all(gateways.map(async g => {
     const quota = await fetchDshGatewayQuota(dataDir, g, opts);
+    if (skipEmptyGeneric && quota.provider_kind === 'generic' && !hasQuotaData(quota) && !quota.error) return;
     const saved = updateGatewayQuota(dataDir, g.id, quota, g);
     if (saved?.last_quota) results.add(g.id);
   }));
@@ -316,13 +403,13 @@ async function refreshGateways(dataDir: string, gateways: GatewayProfile[], opts
 
 export async function refreshAllDshGatewayQuotas(dataDir: string, gatewayId?: string, opts: QuotaOptions = {}) {
   const gateways = loadGatewaysStore(dataDir).gateways.filter(g => g.protocol !== 'native-oauth' &&
-    (gatewayId ? g.id === gatewayId : g.enabled) && detectGatewayQuotaKind(g) !== 'generic');
-  return refreshGateways(dataDir, gateways, opts);
+    (gatewayId ? g.id === gatewayId : g.enabled));
+  return refreshGateways(dataDir, gateways, opts, true);
 }
 
 export async function refreshDshPoolQuotas(dataDir: string, poolId?: string, opts: QuotaOptions = {}) {
   const pools = listUnifiedDshModels(dataDir).filter(p => p.is_pool && (!poolId || p.id === poolId));
   if (poolId && !pools.length) throw new Error('Unknown DSH pool: ' + poolId);
   const ids = new Set(pools.flatMap(p => p.members.map(m => m.gateway_id)));
-  return refreshGateways(dataDir, loadGatewaysStore(dataDir).gateways.filter(g => g.protocol !== 'native-oauth' && ids.has(g.id)), opts);
+  return refreshGateways(dataDir, loadGatewaysStore(dataDir).gateways.filter(g => g.protocol !== 'native-oauth' && ids.has(g.id)), opts, false);
 }

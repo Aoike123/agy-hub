@@ -472,10 +472,10 @@ function saveProfile(dataDir: string, store: GatewaysStore, input: Record<string
   }
 
   const quotaKind = detectGatewayQuotaKind(normalized);
-  const invalidateQuota = quotaKind === 'generic' || (existing !== undefined && (
+  const invalidateQuota = existing !== undefined && (
     existing.base_url !== normalized.base_url || existing.quota_url !== normalized.quota_url ||
     detectGatewayQuotaKind(existing) !== quotaKind
-  ));
+  );
   if (invalidateQuota) normalized.last_quota = undefined;
   const syncQuota = invalidateQuota || (patchId !== undefined && input.last_quota !== undefined);
 
