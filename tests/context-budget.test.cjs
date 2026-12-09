@@ -78,7 +78,7 @@ test('computeContextBudget measures all 3 engines accurately across browser_poli
   fs.copyFileSync(path.join(pluginRoot, 'rules', 'AGENTS.md'), path.join(testPluginRoot, 'rules', 'AGENTS.md'));
   saveResponsibilities(root, testPluginRoot, buildPresetConfig('flagship', { usage_priority: 'matrix' }));
   const matrixBudget = computeContextBudget({ dataDir: root, pluginRoot: testPluginRoot, sandbox: 'workspace-write' });
-  saveResponsibilities(root, testPluginRoot, buildPresetConfig('flagship', { usage_priority: 'antigravity' }));
+  saveResponsibilities(root, testPluginRoot, buildPresetConfig('flagship', { usage_priority: 'host' }));
   const agyBudget = computeContextBudget({ dataDir: root, pluginRoot: testPluginRoot, sandbox: 'workspace-write' });
   const matrixRulesSeg = matrixBudget.antigravity.segments.find(s => s.id === 'rules');
   const agyRulesSeg = agyBudget.antigravity.segments.find(s => s.id === 'rules');

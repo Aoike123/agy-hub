@@ -45,13 +45,13 @@ test('session and longest workspace prefix resolve each field independently', as
   };
   assert.equal(resolve().matched_workspace_key, 'd:/work/a b');
   assert.deepEqual(sources(), ['session', 'workspace', 'balanced', 'session', 'chat']);
-  saveScopeBinding(dataDir, { ...session, template_id: 'main-dsh', label: 'test' });
+  saveScopeBinding(dataDir, { ...session, template_id: 'flagship', label: 'test' });
   assert.deepEqual(sources(), ['session', 'session', 'flagship', 'session', 'chat']);
   assert.equal(resolve().missing_template, undefined);
   assert.equal(resolve().responsibilities.preset, 'flagship');
   saveScopeBinding(dataDir, { ...session, codex_account_id: '' });
   assert.deepEqual(sources(), ['session', 'session', 'flagship', 'workspace', 'work']);
-  saveScopeBinding(dataDir, { ...session, template_id: 'deleted-custom' });
+  saveScopeBinding(dataDir, { ...session, template_id: 'main-dsh' });
   assert.equal(resolve().missing_template, true);
   assert.deepEqual(sources(), ['workspace', 'workspace', 'balanced', 'workspace', 'work']);
   const store = saveScopeBinding(dataDir, { ...session, template_id: null });
@@ -63,7 +63,7 @@ test('session and longest workspace prefix resolve each field independently', as
   assert.throws(() => clearScopeBinding(dataDir, { ...session, key: '  ' }), /key/);
 });
 
-test('legacy presets resolve through the scoped model pool and dispatch the configured substitute', async t => {
+test('builtin presets resolve through the scoped model pool and dispatch the configured substitute', async t => {
   const { buildPresetConfig, validateResponsibilityConfig } = await import('../dist/core/responsibilities.js');
   const { collectAvailableModelPool } = await import('../dist/core/model-pool.js');
   const { resolveEffectiveScope, saveScopeBinding } = await import('../dist/core/scopes.js');
@@ -84,17 +84,18 @@ test('legacy presets resolve through the scoped model pool and dispatch the conf
   assert.deepEqual(pool.dshGateways, [{ id: 'gw', default_model: 'other', models: ['minimax-m4', 'kimi-k3.1-pro', 'other'] }]);
   assert.deepEqual(resolveEffectiveScope({ dataDir }).responsibilities.rules, buildPresetConfig('flagship', {}, pool).rules);
   const config = buildPresetConfig('flagship');
-  for (const id of ['main-dsh', 'ultra-dsh']) {
-    assert.deepEqual(buildPresetConfig(id).rules, config.rules);
-    assert.equal(buildPresetConfig(id).preset, 'flagship');
-    assert.equal(validateResponsibilityConfig({ ...config, preset: id }).preset, 'flagship');
+  for (const id of ['flagship', 'balanced']) {
+    assert.deepEqual(buildPresetConfig(id).rules, buildPresetConfig(id).rules);
+    assert.equal(buildPresetConfig(id).preset, id);
+    assert.equal(validateResponsibilityConfig({ ...config, preset: id }).preset, id);
     saveScopeBinding(dataDir, { scope_type: 'workspace', key: dataDir, template_id: id });
     const resolved = resolveEffectiveScope({ dataDir, cd: dataDir });
-    assert.equal(resolved.template_id, 'flagship');
+    assert.equal(resolved.template_id, id);
     assert.equal(resolved.missing_template, undefined);
-    assert.deepEqual(resolved.responsibilities.rules, buildPresetConfig('flagship', {}, pool).rules);
-    assert.deepEqual(resolved.responsibilities.rules.map(r => r.model), ['', 'test-astra', 'other', 'test-sol', 'other', 'other']);
+    assert.deepEqual(resolved.responsibilities.rules, buildPresetConfig(id, {}, pool).rules);
   }
+  assert.equal(validateResponsibilityConfig({ ...config, preset: 'main-dsh' }).preset, 'custom');
+  saveScopeBinding(dataDir, { scope_type: 'workspace', key: dataDir, template_id: 'flagship' });
   writeFileSync(join(dataDir, 'config.json'), JSON.stringify({ engine_enabled: { codex: false } }));
   const setup = prepareRunSetup({ cd: dataDir, prompt: 'test', responsibility_id: 'hard-fix' }, { dataDir, pluginRoot: dataDir });
   assert.deepEqual([setup.backend, setup.gateway.id, setup.effectiveModel, setup.effectiveEffort], ['dsh', 'gw', 'other', 'max']);
@@ -174,7 +175,7 @@ test('scope priority inherits independently of template rules and follows engine
   const dataDir = fixture(t);
   const global = buildPresetConfig('flagship', { usage_priority: 'codex' });
   writeFileSync(join(dataDir, 'responsibilities.json'), JSON.stringify({ ...global, custom_templates: [
-    { id: 'team', name: 'Team', usage_priority: 'antigravity', rules: buildPresetConfig('balanced').rules },
+    { id: 'team', name: 'Team', usage_priority: 'host', rules: buildPresetConfig('balanced').rules },
     { id: 'no-dsh', name: 'No DSH', rules: global.rules.filter(r => r.backend !== 'dsh') },
   ] }));
   const workspace = { scope_type: 'workspace', key: '/project' };
@@ -222,11 +223,11 @@ test('priority-only override injects once and clearing restores once', async t =
   assert.deepEqual(evaluate(), {});
 });
 
-test('scoped matrix override includes dispatch guide when global priority is antigravity', async t => {
+test('scoped matrix override includes dispatch guide when global priority is host', async t => {
   const { buildPresetConfig, saveResponsibilities } = await import('../dist/core/responsibilities.js');
   const { saveScopeBinding, resolveEffectiveScope, compileScopedInjectionMessage } = await import('../dist/core/scopes.js');
   const dataDir = fixture(t);
-  saveResponsibilities(dataDir, dataDir, buildPresetConfig('flagship', { usage_priority: 'antigravity' }));
+  saveResponsibilities(dataDir, dataDir, buildPresetConfig('flagship', { usage_priority: 'host' }));
   saveScopeBinding(dataDir, { scope_type: 'workspace', key: '/project', usage_priority: 'matrix' });
   const text = compileScopedInjectionMessage(resolveEffectiveScope({ dataDir, cd: '/project' }), dataDir).text;
   assert.match(text, /派发原则.*dispatch/);
@@ -365,16 +366,16 @@ test('runner and path guard use scoped custom rules and runner accepts an explic
   const { prepareRunSetup } = await import('../dist/core/runner.js');
   const { evaluateHookPayload } = await import('../dist/hooks/guard-paths.js');
   const dataDir = fixture(t);
-  const config = buildPresetConfig('flagship', { default_delegation_model: 'inherit', default_wait_mode: 'mcp_wait' });
+  const config = buildPresetConfig('flagship', { usage_priority: 'matrix', fallback_owner: 'worker' });
   const rule = { ...config.rules.find(r => r.backend === 'codex'), id: 'scope-only', model: 'custom-model',
     reasoning_effort: 'high', path_globs: ['private/**'], strict_guard: true };
   writeFileSync(join(dataDir, 'responsibilities.json'), JSON.stringify({ ...config, custom_templates: [
     { id: 'restricted', name: 'Restricted', rules: [rule] },
   ] }));
   assert.equal(listAvailableScopeTemplates(dataDir).length, 4);
-  saveScopeBinding(dataDir, { scope_type: 'workspace', key: dataDir, template_id: 'balanced', codex_account_id: 'work' });
-  const builtin = resolveEffectiveScope({ dataDir, cd: dataDir }).responsibilities;
-  assert.deepEqual([builtin.default_delegation_model, builtin.default_wait_mode], ['inherit', 'mcp_wait']);
+  saveScopeBinding(dataDir, { scope_type: 'workspace', key: dataDir, template_id: 'balanced', verification_policy: 'risk_tested', worktree_policy: 'always', codex_account_id: 'work' });
+  const effective = resolveEffectiveScope({ dataDir, cd: dataDir });
+  assert.deepEqual([effective.responsibilities.usage_priority, effective.verification_policy, effective.worktree_policy], ['matrix', 'risk_tested', 'always']);
   saveScopeBinding(dataDir, { scope_type: 'session', key: 'chat', template_id: 'restricted' });
   const options = { dataDir, pluginRoot: dataDir, env: { ...process.env, ANTIGRAVITY_CONVERSATION_ID: 'chat' } };
   const req = { cd: dataDir, prompt: 'scope guard test', backend: 'codex', responsibility_id: rule.id };

@@ -105,6 +105,8 @@ test('orchestrator E2E: single dispatch, send resume & failover continuity, and 
     AGY_TEST_KEY: 'test-key',
     AGY_HUB_CODEX_BIN: '',
     AGY_HUB_DSH_BIN: '',
+    AGY_HUB_DEPTH: '',
+    AGY_HUB_MAX_DEPTH: '',
   };
   const ctx = { dataDir, pluginRoot: REPO_ROOT, env };
   const { handleBoard, handleDispatch, handleSend } = await import('../dist/core/orchestrator.js');
@@ -213,6 +215,8 @@ test('orchestrator E2E: batch auto-worktree, live DSH steer, from diff forwardin
     AGY_TEST_KEY: 'test-key',
     AGY_HUB_CODEX_BIN: '',
     AGY_HUB_DSH_BIN: '',
+    AGY_HUB_DEPTH: '',
+    AGY_HUB_MAX_DEPTH: '',
   };
   const ctx = { dataDir, pluginRoot: REPO_ROOT, env };
   const { handleBoard, handleDispatch, handleSend } = await import('../dist/core/orchestrator.js');

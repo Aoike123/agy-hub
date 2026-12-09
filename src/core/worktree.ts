@@ -47,6 +47,16 @@ function isPathInside(parentReal: string, childReal: string): boolean {
   return Boolean(rel) && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
+function isSameOrInsidePath(parentPath: string, childPath: string): boolean {
+  const norm = (p: string) => {
+    const resolved = resolve(p);
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  };
+  const p = norm(parentPath);
+  const c = norm(childPath);
+  return p === c || isPathInside(p, c);
+}
+
 function isSafeSingleSegment(name: string): boolean {
   return Boolean(name) && name !== '.' && name !== '..' && !name.includes('/') && !name.includes('\\') && !name.includes('\0');
 }
@@ -229,6 +239,13 @@ export async function createWorkerWorktree(params: {
     return { ok: false, fallbackReason: topRes.stderr.trim() || 'Target directory is not a Git repository.' };
   }
   const repoRoot = resolve(topRes.stdout.trim());
+  const worktreesDir = getWorktreesDirPath(params.dataDir);
+  const safeReal = (p: string) => {
+    try { return realpathSync(p); } catch { return resolve(p); }
+  };
+  if (isSameOrInsidePath(safeReal(worktreesDir), safeReal(repoRoot))) {
+    return { ok: false, fallbackReason: 'Nested worktree creation inside an existing agy-hub worktree is disabled.' };
+  }
 
   const headRes = await git(repoRoot, ['rev-parse', '--verify', 'HEAD']);
   if (headRes.exitCode !== 0 || !headRes.stdout.trim()) {

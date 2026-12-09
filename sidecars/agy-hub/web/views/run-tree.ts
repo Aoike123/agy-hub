@@ -30,6 +30,8 @@ import type {
   ScopeType,
   SessionTreeNode,
   UsagePriority,
+  VerificationPolicy,
+  WorktreePolicy,
 } from '../types.js';
 
 const UNLINKED_GROUP_KEY = '__unlinked__';
@@ -408,11 +410,7 @@ const PRESET_LABEL_KEYS: Record<string, 'rolesPresetFlagship' | 'rolesPresetBala
 };
 
 function canonicalBuiltinId(raw: string | undefined): string {
-  const s = String(raw || '').trim();
-  if (s === 'flagship' || s === 'main-dsh' || s === 'ultra-dsh' || s === 'conservative') return 'flagship';
-  if (s === 'balanced' || s === 'dual-engine') return 'balanced';
-  if (s === 'budget' || s === 'max-offload') return 'budget';
-  return s;
+  return String(raw || '').trim();
 }
 
 function getTemplateOptions(state: AppState, t: Translator): ScopeTemplateOption[] {
@@ -511,17 +509,29 @@ function isKnownTemplateId(
 }
 
 function formatPriorityLabel(priority: UsagePriority, t: Translator): string {
-  if (priority === 'antigravity') return t('usagePriorityAgy');
+  if (priority === 'host') return t('usagePriorityAgy');
   if (priority === 'codex') return t('usagePriorityCodex');
   if (priority === 'dsh') return t('usagePriorityDsh');
   return t('usagePriorityMatrix');
 }
 
 function priorityDotClass(priority: UsagePriority): string {
-  if (priority === 'antigravity') return 'is-agy';
+  if (priority === 'host') return 'is-agy';
   if (priority === 'codex') return 'is-codex';
   if (priority === 'dsh') return 'is-dsh';
   return '';
+}
+
+function formatVerifyLabel(policy: VerificationPolicy, t: Translator): string {
+  if (policy === 'risk_tested') return t('verificationPolicyRiskTested');
+  if (policy === 'off') return t('verificationPolicyOff');
+  return t('verificationPolicyMinimal');
+}
+
+function formatWorktreeLabel(policy: WorktreePolicy, t: Translator): string {
+  if (policy === 'always') return t('worktreePolicyAlways');
+  if (policy === 'off') return t('worktreePolicyOff');
+  return t('worktreePolicyAuto');
 }
 
 function renderScopeBindControl(opts: {
@@ -572,9 +582,25 @@ function renderScopeBindControl(opts: {
 
   const rawDirectPriority = direct?.usage_priority;
   const isPriBound = Boolean(rawDirectPriority);
+  const rawDirectVerify = direct?.verification_policy;
+  const rawDirectWorktree = direct?.worktree_policy;
+  const isVerifyBound = Boolean(rawDirectVerify);
+  const isWorktreeBound = Boolean(rawDirectWorktree);
+  const hasAnyPolicyOverride = isPriBound || isVerifyBound || isWorktreeBound;
   const effectivePriority: UsagePriority = rawDirectPriority || parentPriority;
   const priPillLabel = formatPriorityLabel(effectivePriority, t);
   const priDot = isPriBound ? priorityDotClass(effectivePriority) : '';
+
+  const globalVerify: VerificationPolicy = state.doctor?.defaults?.verification_policy || 'minimal';
+  const hasWsVerify = scopeType === 'session' && Boolean(wsMatch?.binding.verification_policy);
+  const parentVerify: VerificationPolicy = hasWsVerify ? wsMatch!.binding.verification_policy! : globalVerify;
+  const parentVerifyLabel = formatVerifyLabel(parentVerify, t);
+
+  const globalWorktree: WorktreePolicy = state.doctor?.defaults?.worktree_policy || 'auto';
+  const hasWsWorktree = scopeType === 'session' && Boolean(wsMatch?.binding.worktree_policy);
+  const parentWorktree: WorktreePolicy = hasWsWorktree ? wsMatch!.binding.worktree_policy! : globalWorktree;
+  const parentWorktreeLabel = formatWorktreeLabel(parentWorktree, t);
+
   const priTip = isPriBound
     ? t('scopeBoundTipPriority', priPillLabel)
     : t('scopeInheritTipPriority', parentPrioritySource, priPillLabel);
@@ -604,10 +630,12 @@ function renderScopeBindControl(opts: {
   const resetCreditCount = state.quota?.reset_credits?.available_count ?? 0;
   const priorityOptions: Array<{ id: UsagePriority; label: string; desc: string }> = [
     { id: 'matrix', label: t('usagePriorityMatrix'), desc: t('usagePriorityDescMatrix') },
-    { id: 'antigravity', label: t('usagePriorityAgy'), desc: t('usagePriorityDescAgy') },
+    { id: 'host', label: t('usagePriorityAgy'), desc: t('usagePriorityDescAgy') },
     { id: 'codex', label: t('usagePriorityCodex'), desc: t('usagePriorityDescCodex') },
     { id: 'dsh', label: t('usagePriorityDsh'), desc: t('usagePriorityDescDsh') },
   ];
+  const verifyOptions: VerificationPolicy[] = ['minimal', 'risk_tested', 'off'];
+  const worktreeOptions: WorktreePolicy[] = ['auto', 'always', 'off'];
 
   const priPopoverHtml = isPriOpen
     ? [
@@ -629,6 +657,16 @@ function renderScopeBindControl(opts: {
             '</button>',
           ].join('\n');
         }),
+        `  <div class="hub-menu-subgroup">${esc(t('scopeVerifySection'))}</div>`,
+        `  <button type="button" class="hub-menu-item${!isVerifyBound ? ' is-selected' : ''}" data-action="scope-bind-verification" data-scope-type="${scopeType}" data-scope-key="${esc(scopeKey)}" data-scope-label="${esc(title)}" data-scope-workspace-key="${esc(workspaceKey || '')}" data-verification-policy=""${isBusy ? ' disabled' : ''}>${esc(t('scopeRestoreInherit', parentVerifyLabel))}</button>`,
+        ...verifyOptions.map((opt) => (
+          `<button type="button" class="hub-menu-item${rawDirectVerify === opt ? ' is-selected' : ''}" data-action="scope-bind-verification" data-scope-type="${scopeType}" data-scope-key="${esc(scopeKey)}" data-scope-label="${esc(title)}" data-scope-workspace-key="${esc(workspaceKey || '')}" data-verification-policy="${opt}"${isBusy ? ' disabled' : ''}>${esc(formatVerifyLabel(opt, t))}</button>`
+        )),
+        `  <div class="hub-menu-subgroup">${esc(t('scopeWorktreeSection'))}</div>`,
+        `  <button type="button" class="hub-menu-item${!isWorktreeBound ? ' is-selected' : ''}" data-action="scope-bind-worktree" data-scope-type="${scopeType}" data-scope-key="${esc(scopeKey)}" data-scope-label="${esc(title)}" data-scope-workspace-key="${esc(workspaceKey || '')}" data-worktree-policy=""${isBusy ? ' disabled' : ''}>${esc(t('scopeRestoreInherit', parentWorktreeLabel))}</button>`,
+        ...worktreeOptions.map((opt) => (
+          `<button type="button" class="hub-menu-item${rawDirectWorktree === opt ? ' is-selected' : ''}" data-action="scope-bind-worktree" data-scope-type="${scopeType}" data-scope-key="${esc(scopeKey)}" data-scope-label="${esc(title)}" data-scope-workspace-key="${esc(workspaceKey || '')}" data-worktree-policy="${opt}"${isBusy ? ' disabled' : ''}>${esc(formatWorktreeLabel(opt, t))}</button>`
+        )),
         '</div>',
       ].filter(Boolean).join('\n')
     : '';
@@ -642,7 +680,7 @@ function renderScopeBindControl(opts: {
     tplPopoverHtml,
     '  </div>',
     '  <div class="hub-popover-wrap scope-bind-wrap">',
-    `    <button type="button" class="scope-bind-btn is-pri${isPriBound ? ' is-bound' : ' is-inherited'}" data-action="open-scope-popover" data-scope-kind="priority" data-scope-type="${scopeType}" data-scope-key="${esc(scopeKey)}" data-scope-title="${esc(title)}" data-scope-anchor="${esc(priAnchorId)}" data-scope-workspace-key="${esc(workspaceKey || '')}" data-testid="scope-priority-${esc(anchorId)}" aria-label="${esc(t('scopePriorityAria'))}: ${esc(priPillLabel)}" aria-expanded="${isPriOpen}" title="${esc(priTip)}">`,
+    `    <button type="button" class="scope-bind-btn is-pri${hasAnyPolicyOverride ? ' is-bound' : ' is-inherited'}" data-action="open-scope-popover" data-scope-kind="priority" data-scope-type="${scopeType}" data-scope-key="${esc(scopeKey)}" data-scope-title="${esc(title)}" data-scope-anchor="${esc(priAnchorId)}" data-scope-workspace-key="${esc(workspaceKey || '')}" data-testid="scope-priority-${esc(anchorId)}" aria-label="${esc(t('scopePriorityAria'))}: ${esc(priPillLabel)}" aria-expanded="${isPriOpen}" title="${esc(priTip)}">`,
     priDot ? `      <span class="conc-dot ${priDot}" aria-hidden="true"></span>` : '',
     `      <span class="ellipsis">${esc(priPillLabel)}</span>`,
     '    </button>',

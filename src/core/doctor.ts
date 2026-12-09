@@ -65,22 +65,18 @@ export function patchCachedDoctor(
         backend: patch.config.default_backend,
         gateway_id: patch.config.default_gateway_id || report.defaults.gateway_id,
         model: patch.config.default_model,
-        reasoning_effort: patch.config.default_reasoning_effort,
         sandbox: patch.config.default_sandbox,
         timeout_seconds: patch.config.timeout_seconds,
-        lock_model: patch.config.lock_model,
-        lock_reasoning_effort: patch.config.lock_reasoning_effort,
-        param_priority: patch.config.param_priority,
         auto_update_engines: patch.config.auto_update_engines,
         sandbox_network_access: patch.config.sandbox_network_access,
-        codex_network_access: patch.config.sandbox_network_access,
         mcp_auto_approve: patch.config.mcp_auto_approve,
         engine_enabled: patch.config.engine_enabled,
         dsh_session_mode: patch.config.dsh_session_mode,
         browser_policy: patch.config.browser_policy,
         subagent_policy: patch.config.subagent_policy,
         worktree_policy: patch.config.worktree_policy,
-        dsh_browser_enabled: patch.config.dsh_browser_enabled ?? false,
+        verification_policy: patch.config.verification_policy,
+        max_nesting_depth: patch.config.max_nesting_depth,
         dsh_approval_policy: patch.config.dsh_approval_policy,
         browser_path: patch.config.browser_path,
         model_params: patch.config.model_params,
@@ -93,11 +89,6 @@ export function patchCachedDoctor(
       ...report,
       checked_at: new Date().toISOString(),
       responsibilities_count: patch.responsibilities.rules.filter((r) => r.enabled).length,
-      defaults: {
-        ...report.defaults,
-        delegation_model: patch.responsibilities.default_delegation_model || report.defaults.delegation_model,
-        wait_mode: patch.responsibilities.default_wait_mode || report.defaults.wait_mode,
-      },
     };
   }
   cachedDoctor = { ...cachedDoctor, report };
@@ -439,10 +430,10 @@ async function collectDoctorReport(
   };
   const effective = resolveEffectiveRules(respConfig, { codexAvailable: codexReady, dshAvailable: dshReady });
   const readyGroups = new Set(effective.rules
-    .filter(rule => rule.enabled && rule.owner === 'subagent' && rule.exclusive_group && ruleTargetReady(rule))
+    .filter(rule => rule.enabled && rule.owner === 'worker' && rule.exclusive_group && ruleTargetReady(rule))
     .map(rule => rule.exclusive_group!));
   const unresolvedRules = anyEngineReady
-    ? respConfig.rules.filter(rule => rule.enabled && rule.owner === 'subagent' && !ruleTargetReady(rule)
+    ? respConfig.rules.filter(rule => rule.enabled && rule.owner === 'worker' && !ruleTargetReady(rule)
       && !(rule.exclusive_group && readyGroups.has(rule.exclusive_group)))
     : [];
   if (unresolvedRules.length > 0) {
@@ -496,24 +487,18 @@ async function collectDoctorReport(
       backend: config.default_backend,
       gateway_id: activeGateway?.id || '',
       model: config.default_model,
-      reasoning_effort: config.default_reasoning_effort,
       sandbox: config.default_sandbox,
       timeout_seconds: config.timeout_seconds,
-      lock_model: config.lock_model,
-      lock_reasoning_effort: config.lock_reasoning_effort,
-      delegation_model: respConfig.default_delegation_model || config.delegation_model,
-      wait_mode: respConfig.default_wait_mode || config.wait_mode,
-      param_priority: config.param_priority,
       auto_update_engines: config.auto_update_engines,
       sandbox_network_access: config.sandbox_network_access,
-      codex_network_access: config.sandbox_network_access,
       mcp_auto_approve: config.mcp_auto_approve,
       engine_enabled: config.engine_enabled,
       dsh_session_mode: config.dsh_session_mode,
       browser_policy: config.browser_policy,
       subagent_policy: config.subagent_policy,
       worktree_policy: config.worktree_policy,
-      dsh_browser_enabled: config.dsh_browser_enabled ?? false,
+      verification_policy: config.verification_policy,
+      max_nesting_depth: config.max_nesting_depth,
       dsh_approval_policy: config.dsh_approval_policy,
       browser_path: config.browser_path,
       model_params: config.model_params,
@@ -534,30 +519,23 @@ async function collectDoctorReport(
     cachedDoctor = { key: cacheKey, codexHome: env.CODEX_HOME?.trim() ?? '', at: Date.now(), report };
   } else {
     const latestCfg = loadRuntimeConfig({ dataDir, env });
-    const latestResp = loadResponsibilities(dataDir);
     report.defaults = {
       ...report.defaults,
       backend: latestCfg.default_backend,
       gateway_id: latestCfg.default_gateway_id || report.defaults.gateway_id,
       model: latestCfg.default_model,
-      reasoning_effort: latestCfg.default_reasoning_effort,
       sandbox: latestCfg.default_sandbox,
       timeout_seconds: latestCfg.timeout_seconds,
-      lock_model: latestCfg.lock_model,
-      lock_reasoning_effort: latestCfg.lock_reasoning_effort,
-      delegation_model: latestResp.default_delegation_model || latestCfg.delegation_model,
-      wait_mode: latestResp.default_wait_mode || latestCfg.wait_mode,
-      param_priority: latestCfg.param_priority,
       auto_update_engines: latestCfg.auto_update_engines,
       sandbox_network_access: latestCfg.sandbox_network_access,
-      codex_network_access: latestCfg.sandbox_network_access,
       mcp_auto_approve: latestCfg.mcp_auto_approve,
       engine_enabled: latestCfg.engine_enabled,
       dsh_session_mode: latestCfg.dsh_session_mode,
       browser_policy: latestCfg.browser_policy,
       subagent_policy: latestCfg.subagent_policy,
       worktree_policy: latestCfg.worktree_policy,
-      dsh_browser_enabled: latestCfg.dsh_browser_enabled ?? false,
+      verification_policy: latestCfg.verification_policy,
+      max_nesting_depth: latestCfg.max_nesting_depth,
       dsh_approval_policy: latestCfg.dsh_approval_policy,
       browser_path: latestCfg.browser_path,
       model_params: latestCfg.model_params,

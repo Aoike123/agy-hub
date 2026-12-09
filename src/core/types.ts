@@ -12,29 +12,19 @@ export type GatewayAuthType = 'native' | 'secret' | 'env';
 export type SandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access';
 export type ReasoningEffort = '' | 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
 export type ReasoningSummary = 'auto' | 'concise' | 'detailed' | 'none';
-export type WaitMode = 'native_wait' | 'mcp_wait';
-export type DelegationModel = 'flash_lite' | 'flash' | 'inherit';
-export type UsagePriority = 'matrix' | 'antigravity' | 'codex' | 'dsh';
+export type UsagePriority = 'matrix' | 'host' | 'codex' | 'dsh';
 export type PromptLang = 'zh' | 'en';
-export type ExecutionBaselinePreset = 'lean' | 'risk_tested' | 'custom';
+export type VerificationPolicy = 'minimal' | 'risk_tested' | 'off';
+export type RuleVerifyMode = 'inherit' | 'none' | 'local_check' | 'risk_test';
+export type RuleWorkspaceMode = 'auto' | 'inherit' | 'worktree';
 
-export interface ExecutionBaselineConfig {
+export interface UserGuidelinesConfig {
   enabled: boolean;
-  preset: ExecutionBaselinePreset;
-  custom_text?: string;
+  text: string;
 }
 
-export type ResponsibilityPreset =
-  | 'flagship'
-  | 'balanced'
-  | 'budget'
-  | 'main-dsh'
-  | 'ultra-dsh'
-  | 'conservative'
-  | 'max-offload'
-  | 'dual-engine'
-  | 'custom';
-export type ResponsibilityOwner = 'antigravity' | 'subagent';
+export type ResponsibilityPreset = 'flagship' | 'balanced' | 'budget' | 'custom';
+export type ResponsibilityOwner = 'host' | 'worker';
 export type RunStatus = 'running' | 'completed' | 'error' | 'timeout' | 'cancelled';
 export type ResponseMode = 'summary' | 'full';
 export type HostMode = 'windows' | 'posix';
@@ -64,6 +54,9 @@ export const DSH_SESSION_MODES: readonly DshSessionMode[] = ['compact', 'standar
 export const BROWSER_POLICIES: readonly BrowserPolicy[] = ['on_demand', 'always', 'off'] as const;
 export const SUBAGENT_POLICIES: readonly SubagentPolicy[] = ['auto', 'always', 'off'] as const;
 export const WORKTREE_POLICIES: readonly WorktreePolicy[] = ['auto', 'always', 'off'] as const;
+export const VERIFICATION_POLICIES: readonly VerificationPolicy[] = ['minimal', 'risk_tested', 'off'] as const;
+export const RULE_VERIFY_MODES: readonly RuleVerifyMode[] = ['inherit', 'none', 'local_check', 'risk_test'] as const;
+export const RULE_WORKSPACE_MODES: readonly RuleWorkspaceMode[] = ['auto', 'inherit', 'worktree'] as const;
 export const MCP_AUTO_APPROVE_MODES: readonly McpAutoApproveMode[] = ['safe', 'readonly', 'off'] as const;
 export const GATEWAY_PROTOCOLS: readonly GatewayProtocol[] = [
   'native-oauth',
@@ -133,6 +126,8 @@ export interface ResponsibilityRule {
   browser?: boolean;
   subagent?: boolean;
   approval_policy?: ApprovalPolicy;
+  verify_mode?: RuleVerifyMode;
+  workspace?: RuleWorkspaceMode;
   id: string;
   exclusive_group?: string;
   name: string;
@@ -162,22 +157,18 @@ export interface CustomResponsibilityTemplate {
 }
 
 export interface ResponsibilityConfig {
-  schema_version: 1;
+  schema_version: 2;
   auto_substitute?: boolean;
   preset: ResponsibilityPreset;
   active_template_id?: string;
   custom_templates?: CustomResponsibilityTemplate[];
   preset_overrides?: Partial<Record<'flagship' | 'balanced' | 'budget', ResponsibilityRule[]>>;
   usage_priority?: UsagePriority;
-  execution_baseline?: ExecutionBaselineConfig;
-  default_delegation_model: DelegationModel;
-  default_wait_mode: WaitMode;
+  user_guidelines?: UserGuidelinesConfig;
   fallback_owner: ResponsibilityOwner;
   rules: ResponsibilityRule[];
   updated_at: string;
 }
-
-export type ParamPriority = 'panel' | 'role' | 'call';
 
 export type ScopeType = 'workspace' | 'session';
 
@@ -185,12 +176,15 @@ export interface ScopeBinding {
   template_id?: string;
   usage_priority?: UsagePriority;
   codex_account_id?: string;
+  verification_policy?: VerificationPolicy;
+  worktree_policy?: WorktreePolicy;
+  extra_guidelines?: string;
   label?: string;
   updated_at: string;
 }
 
 export interface ScopesStore {
-  schema_version: 1;
+  schema_version: 2;
   workspaces: Record<string, ScopeBinding>;
   sessions: Record<string, ScopeBinding>;
   updated_at: string;
@@ -214,6 +208,11 @@ export interface ResolvedScope {
   usage_priority: UsagePriority;
   codex_account_source: ScopeType | 'global';
   codex_account_id: string;
+  verification_policy_source: ScopeType | 'global';
+  verification_policy: VerificationPolicy;
+  worktree_policy_source: ScopeType | 'global';
+  worktree_policy: WorktreePolicy;
+  extra_guidelines?: string;
   matched_workspace_key: string;
   responsibilities: ResponsibilityConfig;
   has_override: boolean;
@@ -226,29 +225,23 @@ export interface ModelParamConfig {
 }
 
 export interface RuntimeConfig {
+  schema_version: 3;
   browser_policy: BrowserPolicy;
   subagent_policy: SubagentPolicy;
   worktree_policy: WorktreePolicy;
-  dsh_browser_enabled: boolean;
+  verification_policy: VerificationPolicy;
+  max_nesting_depth: number;
   dsh_approval_policy?: ApprovalPolicy;
   browser_path?: string;
-  schema_version: 2;
   default_backend: BackendSelection;
   default_gateway_id: string;
   default_model: string;
-  default_reasoning_effort: ReasoningEffort;
   default_sandbox: SandboxMode;
   timeout_seconds: number;
-  lock_model: boolean;
-  lock_reasoning_effort: boolean;
   reasoning_summary: ReasoningSummary;
-  delegation_model: DelegationModel;
-  wait_mode: WaitMode;
   guard_dirs: string[];
-  param_priority: ParamPriority;
   auto_update_engines: boolean;
   sandbox_network_access: boolean;
-  codex_network_access: boolean;
   mcp_auto_approve: McpAutoApproveMode;
   engine_enabled: Record<BackendId, boolean>;
   dsh_session_mode: DshSessionMode;
@@ -263,27 +256,20 @@ export interface ConfigPatch {
   browser_policy?: BrowserPolicy;
   subagent_policy?: SubagentPolicy;
   worktree_policy?: WorktreePolicy;
-  dsh_browser_enabled?: boolean;
+  verification_policy?: VerificationPolicy;
+  max_nesting_depth?: number;
   dsh_approval_policy?: ApprovalPolicy;
   browser_path?: string;
   default_backend?: BackendSelection;
   default_gateway_id?: string;
   default_model?: string;
-  default_reasoning_effort?: ReasoningEffort;
-  reasoning_effort?: ReasoningEffort;
   default_sandbox?: SandboxMode;
   timeout_seconds?: number;
-  lock_model?: boolean;
-  lock_reasoning_effort?: boolean;
   reasoning_summary?: ReasoningSummary;
-  delegation_model?: DelegationModel;
-  wait_mode?: WaitMode;
   guard_dirs?: string[];
   hook_enabled?: boolean;
-  param_priority?: ParamPriority;
   auto_update_engines?: boolean;
   sandbox_network_access?: boolean;
-  codex_network_access?: boolean;
   mcp_auto_approve?: McpAutoApproveMode;
   engine_enabled?: Partial<Record<BackendId, boolean>>;
   dsh_session_mode?: DshSessionMode;
@@ -645,24 +631,18 @@ export interface DoctorReport {
     backend: BackendSelection;
     gateway_id: string;
     model: string;
-    reasoning_effort: string;
     sandbox: SandboxMode;
     timeout_seconds: number;
-    lock_model: boolean;
-    lock_reasoning_effort: boolean;
-    delegation_model: DelegationModel;
-    wait_mode: WaitMode;
-    param_priority?: ParamPriority;
     auto_update_engines?: boolean;
     sandbox_network_access: boolean;
-    codex_network_access?: boolean;
     mcp_auto_approve?: McpAutoApproveMode;
     engine_enabled?: Record<BackendId, boolean>;
     dsh_session_mode?: DshSessionMode;
     browser_policy?: BrowserPolicy;
     subagent_policy?: SubagentPolicy;
     worktree_policy?: WorktreePolicy;
-    dsh_browser_enabled?: boolean;
+    verification_policy?: VerificationPolicy;
+    max_nesting_depth?: number;
     dsh_approval_policy?: ApprovalPolicy;
     browser_path?: string;
     model_params?: Record<string, ModelParamConfig>;

@@ -3,13 +3,12 @@ import { KNOWN_DSH_MODEL_EFFORTS } from '../model-efforts.js';
 import { fmtEffort, fmtSandbox, type Translator } from '../i18n.js';
 import { CHECK_SVG, CHEV_DOWN_SVG, CROSS_SVG, EDIT_SVG, GRIP_SVG, SWAP_SVG } from '../icons.js';
 import {
+  RULE_VERIFY_MODES,
+  RULE_WORKSPACE_MODES,
   SANDBOX_MODES,
   type AppState,
   type BuiltinPresetId,
   type DshPoolStrategy,
-  type ExecutionBaselineConfig,
-  type ExecutionBaselinePreset,
-  type Lang,
   type MaskedGatewayProfile,
   type ResponsibilityConfig,
   type ResponsibilityRule,
@@ -20,6 +19,7 @@ import {
   type SwimlaneId,
   type UsagePriority,
 } from '../types.js';
+import { renderUserGuidelinesBox } from './guidelines-section.js';
 
 const PRESETS: Array<{
   id: BuiltinPresetId;
@@ -33,17 +33,14 @@ const PRESETS: Array<{
 
 export function hasEnabledRuleInLane(rules: ResponsibilityRule[], priority: UsagePriority): boolean {
   if (priority === 'matrix') return true;
-  if (priority === 'antigravity') return rules.some((r) => r.enabled && r.owner === 'antigravity');
-  if (priority === 'codex') return rules.some((r) => r.enabled && r.owner === 'subagent' && r.backend === 'codex');
-  if (priority === 'dsh') return rules.some((r) => r.enabled && r.owner === 'subagent' && r.backend === 'dsh');
+  if (priority === 'host') return rules.some((r) => r.enabled && r.owner === 'host');
+  if (priority === 'codex') return rules.some((r) => r.enabled && r.owner === 'worker' && r.backend === 'codex');
+  if (priority === 'dsh') return rules.some((r) => r.enabled && r.owner === 'worker' && r.backend === 'dsh');
   return true;
 }
 
 function normalizeBuiltinPresetId(raw: string | undefined): BuiltinPresetId | null {
-  if (!raw) return null;
-  if (raw === 'flagship' || raw === 'conservative' || raw === 'main-dsh' || raw === 'ultra-dsh') return 'flagship';
-  if (raw === 'balanced' || raw === 'dual-engine') return 'balanced';
-  if (raw === 'budget' || raw === 'max-offload') return 'budget';
+  if (raw === 'flagship' || raw === 'balanced' || raw === 'budget') return raw;
   return null;
 }
 
@@ -58,7 +55,7 @@ export interface RuleChainState {
 export type FallbackPrimaryMode = 'codex' | 'substitute' | 'mixed' | 'none';
 
 function isCodexSubagentRule(rule: ResponsibilityRule): boolean {
-  return rule.owner === 'subagent' && rule.backend === 'codex';
+  return rule.owner === 'worker' && rule.backend === 'codex';
 }
 
 export function resolveLiveEngineAvailability(
@@ -88,7 +85,7 @@ function isRuleAvailableNow(
   rule: ResponsibilityRule,
   opts: { codexAvailable: boolean; dshAvailable: boolean; codexReason?: '' | 'quota' | 'disabled' },
 ): { available: boolean; unavailableReason?: 'quota' | 'disabled' } {
-  if (rule.owner !== 'subagent') return { available: true };
+  if (rule.owner !== 'worker') return { available: true };
   if (rule.backend === 'codex') {
     return opts.codexAvailable
       ? { available: true }
@@ -130,7 +127,7 @@ export function computeRuleChainStates(
     || (rawPri === 'dsh' && !opts.dshAvailable)
     ? 'matrix'
     : rawPri;
-  const isMainOnly = effectivePriority === 'antigravity';
+  const isMainOnly = effectivePriority === 'host';
   const allInTarget = effectivePriority === 'codex' || effectivePriority === 'dsh' ? effectivePriority : null;
 
   for (const rule of standalone) {
@@ -138,11 +135,11 @@ export function computeRuleChainStates(
       result.set(rule.id, { state: 'disabled' });
       continue;
     }
-    if (isMainOnly && rule.owner === 'subagent') {
+    if (isMainOnly && rule.owner === 'worker') {
       result.set(rule.id, { state: 'dormant' });
       continue;
     }
-    if (allInTarget && rule.owner === 'subagent') {
+    if (allInTarget && rule.owner === 'worker') {
       if (rule.backend !== allInTarget) {
         result.set(rule.id, { state: 'rerouted', reroutedTo: allInTarget });
       } else {
@@ -166,7 +163,7 @@ export function computeRuleChainStates(
         }
         const rank = ++rankCounter;
         result.set(r.id, {
-          state: r.owner === 'subagent' ? 'dormant' : 'active',
+          state: r.owner === 'worker' ? 'dormant' : 'active',
           rank,
           groupSize,
         });
@@ -175,7 +172,7 @@ export function computeRuleChainStates(
     }
     if (allInTarget) {
       const preferred = enabledList.find(
-        (r) => r.owner === 'subagent' && r.backend === allInTarget && isRuleAvailableNow(r, opts).available,
+        (r) => r.owner === 'worker' && r.backend === allInTarget && isRuleAvailableNow(r, opts).available,
       );
       if (preferred) {
         let rankCounter = 0;
@@ -204,7 +201,7 @@ export function computeRuleChainStates(
       }
       const rank = ++rankCounter;
       const avail = isRuleAvailableNow(r, opts);
-      if (allInTarget && status !== 'settled' && r.owner === 'subagent') {
+      if (allInTarget && status !== 'settled' && r.owner === 'worker') {
         status = 'settled';
         result.set(r.id, { state: 'rerouted', rank, groupSize, reroutedTo: allInTarget });
         continue;
@@ -364,7 +361,7 @@ export function reorderRoleUnits(
   const units: Array<{ key: string; items: ResponsibilityRule[] }> = [];
   const unitByKey = new Map<string, { key: string; items: ResponsibilityRule[] }>();
   for (const r of sorted) {
-    const g = r.owner === 'subagent' ? (r.exclusive_group?.trim() || '') : '';
+    const g = r.owner === 'worker' ? (r.exclusive_group?.trim() || '') : '';
     const key = g ? `group:${g}` : `rule:${r.id}`;
     let unit = unitByKey.get(key);
     if (!unit) {
@@ -395,7 +392,7 @@ export function buildRoleEditDraft(rules: ResponsibilityRule[], unitKey: string)
   if (unitKey.startsWith('group:')) {
     const gId = unitKey.slice(6).trim();
     if (!gId) return null;
-    const members = sorted.filter((r) => r.owner === 'subagent' && (r.exclusive_group?.trim() || '') === gId);
+    const members = sorted.filter((r) => r.owner === 'worker' && (r.exclusive_group?.trim() || '') === gId);
     if (members.length === 0) return null;
     const primary = members[0];
     return {
@@ -403,13 +400,15 @@ export function buildRoleEditDraft(rules: ResponsibilityRule[], unitKey: string)
       isNew: false,
       originalRuleIds: members.map((m) => m.id),
       exclusiveGroup: gId,
-      owner: 'subagent',
+      owner: 'worker',
       name: primary.name,
       match_description: primary.match_description || '',
       notes: primary.notes || '',
       sandbox: primary.sandbox,
       browser: primary.browser,
       subagent: primary.subagent,
+      verify_mode: primary.verify_mode,
+      workspace: primary.workspace,
       path_globs: [...(primary.path_globs || [])],
       executors: members.map((m) => ({
         id: m.id,
@@ -437,8 +436,10 @@ export function buildRoleEditDraft(rules: ResponsibilityRule[], unitKey: string)
       sandbox: found.sandbox,
       browser: found.browser,
       subagent: found.subagent,
+      verify_mode: found.verify_mode,
+      workspace: found.workspace,
       path_globs: [...(found.path_globs || [])],
-      executors: found.owner === 'subagent'
+      executors: found.owner === 'worker'
         ? [{
             id: found.id,
             enabled: found.enabled,
@@ -459,7 +460,7 @@ export function createNewRoleEditDraft(_rules: ResponsibilityRule[]): RoleEditDr
     isNew: true,
     originalRuleIds: [],
     exclusiveGroup: '',
-    owner: 'subagent',
+    owner: 'worker',
     name: '',
     match_description: '',
     notes: '',
@@ -495,17 +496,17 @@ export function commitRoleEditDraft(
   const trimmedNotes = draft.notes.trim();
 
   let replacements: ResponsibilityRule[];
-  if (draft.owner === 'antigravity') {
+  if (draft.owner === 'host') {
     const origAgy = sorted.find((r) => origSet.has(r.id));
     replacements = [
       {
-        id: origAgy?.id || draft.originalRuleIds[0] || `agy-${Date.now().toString(36)}`,
+        id: origAgy?.id || draft.originalRuleIds[0] || `host-${Date.now().toString(36)}`,
         name: trimmedName,
         enabled: origAgy ? origAgy.enabled : true,
         priority: 10,
         match_description: trimmedDesc,
         path_globs: [...(draft.path_globs || [])],
-        owner: 'antigravity',
+        owner: 'host',
         backend: 'auto',
         gateway_id: '',
         model: '',
@@ -550,13 +551,15 @@ export function commitRoleEditDraft(
         ...(resolvedGroup ? { exclusive_group: resolvedGroup } : {}),
         match_description: trimmedDesc,
         path_globs: [...(draft.path_globs || [])],
-        owner: 'subagent',
+        owner: 'worker',
         backend: ex.backend,
         gateway_id: ex.backend === 'dsh' ? ex.gateway_id : '',
         model: ex.backend === 'auto' ? '' : ex.model,
         sandbox: draft.sandbox,
         ...(draft.browser !== undefined ? { browser: draft.browser } : {}),
         ...(draft.subagent !== undefined ? { subagent: draft.subagent } : {}),
+        ...(draft.verify_mode && draft.verify_mode !== 'inherit' ? { verify_mode: draft.verify_mode } : {}),
+        ...(draft.workspace && draft.workspace !== 'auto' ? { workspace: draft.workspace } : {}),
         reasoning_effort: ex.reasoning_effort,
         strict_guard: false,
         notes: trimmedNotes,
@@ -632,6 +635,8 @@ export function areRulesEqual(a: ResponsibilityRule[], b: ResponsibilityRule[]):
       && Boolean(rule.strict_guard) === Boolean(other.strict_guard)
       && rule.browser === other.browser
       && rule.subagent === other.subagent
+      && (rule.verify_mode || 'inherit') === (other.verify_mode || 'inherit')
+      && (rule.workspace || 'auto') === (other.workspace || 'auto')
       && rule.approval_policy === other.approval_policy
       && rule.notes === other.notes;
   });
@@ -691,33 +696,33 @@ export function resolveWorkbenchState(state: Pick<AppState, 'responsibilities' |
 }
 
 export function ruleToLane(rule: ResponsibilityRule): SwimlaneId {
-  if (rule.owner === 'antigravity') return 'antigravity';
+  if (rule.owner === 'host') return 'host';
   if (rule.backend === 'codex') return 'codex';
   if (rule.backend === 'dsh') return 'dsh';
   return 'auto';
 }
 
 export function applyLaneToRule(rule: ResponsibilityRule, lane: SwimlaneId): ResponsibilityRule {
-  return applyTargetToRule(rule, lane === 'antigravity' ? 'antigravity' : `subagent|${lane}||`);
+  return applyTargetToRule(rule, lane === 'host' ? 'host' : `worker|${lane}||`);
 }
 
 export function encodeRouteTarget(rule: ResponsibilityRule): string {
-  if (rule.owner === 'antigravity') return 'antigravity';
+  if (rule.owner === 'host') return 'host';
   const backend = rule.backend || 'auto';
   const gwId = backend === 'dsh' ? (rule.gateway_id || '') : '';
   const model = rule.model || '';
-  return `subagent|${backend}|${gwId}|${model}`;
+  return `worker|${backend}|${gwId}|${model}`;
 }
 
 export function decodeRouteTarget(raw: string): Pick<ResponsibilityRule, 'owner' | 'backend' | 'gateway_id' | 'model'> {
-  if (!raw || raw === 'antigravity') {
-    return { owner: 'antigravity', backend: '', gateway_id: '', model: '' };
+  if (!raw || raw === 'host') {
+    return { owner: 'host', backend: '', gateway_id: '', model: '' };
   }
   const parts = raw.split('|');
   const backend = (parts[1] === 'codex' || parts[1] === 'dsh') ? parts[1] : 'auto';
   const gateway_id = backend === 'dsh' ? (parts[2] || '').trim() : '';
   const model = (parts[3] || '').trim();
-  return { owner: 'subagent', backend, gateway_id, model };
+  return { owner: 'worker', backend, gateway_id, model };
 }
 
 export function applyTargetToRule(rule: ResponsibilityRule, targetStr: string): ResponsibilityRule {
@@ -788,7 +793,7 @@ export function collectReadyModelSlots(state: AppState): {
   const pushCodex = (model: string) => {
     const m = model.trim();
     if (!m) return;
-    const target = `subagent|codex||${m}`;
+    const target = `worker|codex||${m}`;
     if (seen.has(target)) return;
     seen.add(target);
     codexModels.push({ target, label: m, model: m, gatewayId: '', gatewayName: '', group: 'codex' });
@@ -797,7 +802,7 @@ export function collectReadyModelSlots(state: AppState): {
     const m = model.trim();
     const g = gwId.trim();
     if (!m || !g || g.startsWith('pool:')) return;
-    const target = `subagent|dsh|${g}|${m}`;
+    const target = `worker|dsh|${g}|${m}`;
     if (seen.has(target)) return;
     seen.add(target);
     const resolvedGwName = gwName || state.gateways.find((x) => x.id === g)?.name || g;
@@ -817,7 +822,7 @@ export function collectReadyModelSlots(state: AppState): {
     // Pool targets always use the virtual `pool:<id>` gateway so they stay distinct
     // from single-provider pins even when the backend reports the first member's id.
     if (!g.startsWith('pool:')) g = `pool:${g}`;
-    const target = `subagent|dsh|${g}|${m}`;
+    const target = `worker|dsh|${g}|${m}`;
     if (seen.has(target)) return;
     seen.add(target);
     dshPoolModels.push({
@@ -938,7 +943,7 @@ export function collectRuleEffortChoices(
   currentUnsupported: boolean;
   suggestedEffort: string;
 } {
-  if (rule.owner !== 'subagent') {
+  if (rule.owner !== 'worker') {
     return { supported: [], choices: [], currentUnsupported: false, suggestedEffort: '' };
   }
 
@@ -992,7 +997,7 @@ export function planCrossEngineTransfer(
   const toLane = ruleToLane(nextBase);
   const issues: RuleMigrationIssue[] = [];
 
-  if (toLane === 'antigravity' && fromLane !== 'antigravity') {
+  if (toLane === 'host' && fromLane !== 'host') {
     if (original.model || original.gateway_id) {
       issues.push({ kind: 'model', fromLabel: original.model || original.gateway_id });
     }
@@ -1032,7 +1037,7 @@ export function planCrossEngineTransfer(
 }
 
 function laneTitleForId(lane: SwimlaneId, t: Translator): string {
-  if (lane === 'antigravity') return t('laneAgyTitle');
+  if (lane === 'host') return t('laneAgyTitle');
   if (lane === 'codex') return t('laneCodexTitle');
   if (lane === 'dsh') return t('laneDshTitle');
   return t('laneAutoTitle');
@@ -1043,7 +1048,7 @@ function formatPoolBadgeHtml(
   state: Pick<AppState, 'dshPools'>,
   t: Translator,
 ): string {
-  if (rule.owner !== 'subagent' || rule.backend !== 'dsh' || !isDshPoolRule(rule)) return '';
+  if (rule.owner !== 'worker' || rule.backend !== 'dsh' || !isDshPoolRule(rule)) return '';
   const pool = (state.dshPools || []).find((p) => `pool:${p.id}` === rule.gateway_id);
   const count = pool?.members?.length;
   const countTxt = typeof count === 'number' ? ` · ${t('dshPoolsMemberCount', count)}` : '';
@@ -1051,7 +1056,7 @@ function formatPoolBadgeHtml(
 }
 
 function formatEditorModelLabel(rule: ResponsibilityRule, state: AppState, t: Translator): string {
-  if (rule.owner !== 'subagent' || (rule.backend !== 'codex' && rule.backend !== 'dsh')) return '';
+  if (rule.owner !== 'worker' || (rule.backend !== 'codex' && rule.backend !== 'dsh')) return '';
   if (rule.model) {
     if (rule.backend === 'dsh' && isDshPoolRule(rule)) {
       return rule.model;
@@ -1105,18 +1110,18 @@ function renderRuleEditor(
   const effortInfo = collectRuleEffortChoices(rule, state);
   const effortChoices = effortInfo.choices;
   const activeEffort = String(rule.reasoning_effort || '').trim().toLowerCase();
-  const hasModelSelector = rule.owner === 'subagent' && (rule.backend === 'codex' || rule.backend === 'dsh');
+  const hasModelSelector = rule.owner === 'worker' && (rule.backend === 'codex' || rule.backend === 'dsh');
   const laneTitle = laneTitleForId(ruleToLane(rule), t);
   const activeMigration = state.respMigration && state.respMigration.originalRule.id === rule.id && state.respMigration.issues.length > 0
     ? state.respMigration
     : null;
   const modelNeedsRepick = Boolean(activeMigration?.issues.some((it) => it.kind === 'model'));
   const migrationBannerHtml = activeMigration
-    ? renderMigrationBanner(activeMigration, effortInfo.currentUnsupported, rule.owner === 'subagent', t)
+    ? renderMigrationBanner(activeMigration, effortInfo.currentUnsupported, rule.owner === 'worker', t)
     : '';
   const routeMenuOpen = hasModelSelector && state.openHubMenu === 'edit-route';
   const modelLabel = hasModelSelector ? formatEditorModelLabel(rule, state, t) : '';
-  const routeDotCls = rule.owner === 'antigravity'
+  const routeDotCls = rule.owner === 'host'
     ? 'is-agy'
     : rule.backend === 'codex'
       ? 'is-codex'
@@ -1165,7 +1170,7 @@ function renderRuleEditor(
     `    <span class="lane-editor-lbl">${esc(t('rolesRuleNotes'))}</span>`,
     `    <input type="text" name="notes" class="ctrl-input" value="${esc(rule.notes || '')}" placeholder="${esc(t('rolesRuleNotesPh'))}" data-testid="resp-rule-notes">`,
     '  </label>',
-    rule.owner === 'subagent' ? [
+    rule.owner === 'worker' ? [
       '  <div class="lane-editor-field">',
       `    <span class="lane-editor-lbl">${esc(t('rolesRuleEffort'))}</span>`,
       `    <input type="hidden" name="reasoning_effort" value="${esc(rule.reasoning_effort)}">`,
@@ -1236,7 +1241,7 @@ function renderModelPopover(
   t: Translator,
   pickAction = 'edit-rule-route',
 ): string {
-  if (rule.owner !== 'subagent') {
+  if (rule.owner !== 'worker') {
     return '';
   }
   const cur = encodeRouteTarget(rule);
@@ -1290,15 +1295,15 @@ function renderModelPopover(
   // 4. Generic routing fallbacks.
   const routingGroupHtml = [
     `<div class="hub-menu-group">${esc(t('dshRoutingMenuGroup'))}</div>`,
-    item('subagent|dsh||', dshDefaultLabel),
-    item('subagent|auto||', autoLabel),
+    item('worker|dsh||', dshDefaultLabel),
+    item('worker|auto||', autoLabel),
   ].join('\n');
 
   return [
     `<div class="hub-popover-menu is-model-menu" data-testid="move-menu-${esc(rule.id)}">`,
     // 1. Codex
     `<div class="hub-menu-group">${esc(t('laneCodexTitle'))}</div>`,
-    item('subagent|codex||', codexDefaultLabel),
+    item('worker|codex||', codexDefaultLabel),
     renderPopoverGroupWithOverflow(
       slots.codexModels,
       (s) => item(s.target, s.label),
@@ -1332,7 +1337,7 @@ function getAgyRuleGuards(rule: ResponsibilityRule, guards: LaneGuardInfo): {
   canDisable: boolean;
   canDrag: boolean;
 } {
-  if (rule.owner !== 'antigravity') {
+  if (rule.owner !== 'host') {
     return { canDelete: true, canDisable: true, canDrag: true };
   }
   const isLastEnabled = rule.enabled && guards.enabledAgyCount <= 1;
@@ -1354,7 +1359,7 @@ function formatGroupLabel(group: string, t: Translator): string {
 }
 
 function routeDotClass(rule: ResponsibilityRule): string {
-  if (rule.owner === 'antigravity') return 'is-agy';
+  if (rule.owner === 'host') return 'is-agy';
   if (rule.backend === 'codex') return 'is-codex';
   if (rule.backend === 'dsh') return 'is-dsh';
   return 'is-auto';
@@ -1372,7 +1377,7 @@ function formatSubagentRouteDetail(
   t: Translator,
   opts: { includeBackend?: boolean; includeDefaultModel?: boolean; showReadOnly?: boolean } = {},
 ): string {
-  if (rule.owner !== 'subagent') return t('rolesOwnerAgy');
+  if (rule.owner !== 'worker') return t('rolesOwnerAgy');
   const parts: string[] = [];
   if (opts.includeBackend) parts.push(backendShortLabel(rule.backend, t));
   if (rule.model) {
@@ -1468,7 +1473,7 @@ function renderRoleUnitEditor(
     ? `<span class="hub-tip-wrap is-tip-l" data-tip="${esc(t('laneAgyKeepOne'))}">${deleteBtn}</span>`
     : deleteBtn;
 
-  const executorsHtml = draft.owner === 'subagent'
+  const executorsHtml = draft.owner === 'worker'
     ? [
         '<div class="role-exec-sec">',
         '  <div class="role-exec-head">',
@@ -1484,7 +1489,7 @@ function renderRoleUnitEditor(
             priority: idx + 1,
             match_description: draft.match_description,
             path_globs: draft.path_globs,
-            owner: 'subagent',
+            owner: 'worker',
             backend: ex.backend,
             gateway_id: ex.gateway_id,
             model: ex.model,
@@ -1552,13 +1557,43 @@ function renderRoleUnitEditor(
     `    <span class="lane-editor-lbl">${esc(t('rolesRuleNotes'))}</span>`,
     `    <input type="text" name="notes" class="ctrl-input" value="${esc(draft.notes)}" placeholder="${esc(t('rolesRuleNotesPh'))}" data-testid="resp-role-notes">`,
     '  </label>',
-    draft.owner === 'subagent' ? [
+    draft.owner === 'worker' ? [
       '  <div class="role-sandbox-row">',
       `    <span class="lane-editor-lbl">${esc(t('roleEditorSandboxLbl'))}</span>`,
       '    <div class="effort-pill-grid" role="group" data-testid="resp-role-sandbox">',
       ...SANDBOX_MODES.map((sb) => (
         `      <button type="button" class="effort-pill${sb === 'danger-full-access' ? ' is-danger-opt' : ''}" data-action="role-edit-sandbox" data-sandbox="${esc(sb)}" aria-selected="${draft.sandbox === sb}"${state.respSaving ? ' disabled' : ''}>${esc(fmtSandbox(sb, state.lang))}</button>`
       )),
+      '    </div>',
+      '  </div>',
+      '  <div class="role-sandbox-row">',
+      `    <span class="lane-editor-lbl">${esc(t('roleVerifyModeLbl'))}</span>`,
+      '    <div class="effort-pill-grid" role="group" data-testid="resp-role-verify-mode">',
+      ...RULE_VERIFY_MODES.map((vm) => {
+        const lbl = vm === 'none'
+          ? t('roleVerifyNone')
+          : vm === 'local_check'
+            ? t('roleVerifyLocalCheck')
+            : vm === 'risk_test'
+              ? t('roleVerifyRiskTest')
+              : t('roleVerifyInherit');
+        const active = (draft.verify_mode || 'inherit') === vm;
+        return `      <button type="button" class="effort-pill" data-action="role-edit-verify-mode" data-val="${vm}" aria-selected="${active}"${state.respSaving ? ' disabled' : ''}>${esc(lbl)}</button>`;
+      }),
+      '    </div>',
+      '  </div>',
+      '  <div class="role-sandbox-row">',
+      `    <span class="lane-editor-lbl">${esc(t('roleWorkspaceLbl'))}</span>`,
+      '    <div class="effort-pill-grid" role="group" data-testid="resp-role-workspace">',
+      ...RULE_WORKSPACE_MODES.map((ws) => {
+        const lbl = ws === 'inherit'
+          ? t('roleWorkspaceInherit')
+          : ws === 'worktree'
+            ? t('roleWorkspaceWorktree')
+            : t('roleWorkspaceAuto');
+        const active = (draft.workspace || 'auto') === ws;
+        return `      <button type="button" class="effort-pill" data-action="role-edit-workspace" data-val="${ws}" aria-selected="${active}"${state.respSaving ? ' disabled' : ''}>${esc(lbl)}</button>`;
+      }),
       '    </div>',
       '  </div>',
       '  <div class="role-sandbox-row">',
@@ -1696,8 +1731,14 @@ function renderSingleRoleUnit(
     includeDefaultModel: true,
   });
   const poolBadgeHtml = formatPoolBadgeHtml(rule, state, t);
-  const isReadOnly = rule.owner === 'subagent' && rule.sandbox === 'read-only';
-  const makeGroupBtn = rule.owner === 'subagent'
+  const isReadOnly = rule.owner === 'worker' && rule.sandbox === 'read-only';
+  const verifyTag = rule.owner === 'worker' && rule.verify_mode && rule.verify_mode !== 'inherit'
+    ? `<span class="role-ro-tag">${esc(rule.verify_mode === 'none' ? t('roleVerifyNone') : rule.verify_mode === 'risk_test' ? t('roleVerifyRiskTest') : t('roleVerifyLocalCheck'))}</span>`
+    : '';
+  const workspaceTag = rule.owner === 'worker' && rule.workspace && rule.workspace !== 'auto'
+    ? `<span class="role-ro-tag">${esc(rule.workspace === 'inherit' ? t('roleWorkspaceInherit') : t('roleWorkspaceWorktree'))}</span>`
+    : '';
+  const makeGroupBtn = rule.owner === 'worker'
     ? `<button type="button" class="quiet-btn role-add-sub-btn" data-action="resp-make-group" data-rule-id="${esc(rule.id)}" data-testid="resp-make-group-${esc(rule.id)}" aria-label="${esc(t('respMakeGroupBtn'))}" title="${esc(t('respMakeGroupBtn'))}"${state.respSaving ? ' disabled' : ''}>+</button>`
     : '';
   const delBtn = canDelete
@@ -1717,35 +1758,13 @@ function renderSingleRoleUnit(
     `    <span class="lane-grip${canDrag ? '' : ' is-locked'}" aria-hidden="true">${GRIP_SVG}</span>`,
     `    ${wrappedToggle}`,
     `    <button type="button" class="role-main-btn" data-action="resp-edit-unit" data-unit-key="${esc(unitKey)}"${state.respSaving ? ' disabled' : ''}>`,
-    `      <span class="role-name-wrap"><span class="lane-item-name ellipsis">${esc(rule.name)}</span>${isReadOnly ? `<span class="role-ro-tag">${esc(t('respReadOnlyTag'))}</span>` : ''}</span>`,
+    `      <span class="role-name-wrap"><span class="lane-item-name ellipsis">${esc(rule.name)}</span>${isReadOnly ? `<span class="role-ro-tag">${esc(t('respReadOnlyTag'))}</span>` : ''}${verifyTag}${workspaceTag}</span>`,
     `      <span class="role-single-trail">${chainBadgeHtml}<span class="role-route-summary"><span class="conc-dot ${routeDotClass(rule)}" aria-hidden="true"></span><span class="ellipsis">${esc(routeText)}</span></span>${poolBadgeHtml}</span>`,
     '    </button>',
     (makeGroupBtn || delBtn) ? `    <div class="role-hover-acts">${makeGroupBtn}${delBtn}</div>` : '',
     '  </div>',
     '</div>',
   ].filter(Boolean).join('\n');
-}
-
-/** Max characters accepted by the custom execution-baseline textarea. */
-export const BASELINE_MAX_CHARS = 2000;
-
-export const DEFAULT_WEB_BASELINE_PRESETS: Record<'lean' | 'risk_tested', Record<Lang, string>> = {
-  lean: {
-    zh: '按任务性质路由并保持最小改动，不擅自重构或增加抽象层；按风险做针对性验证，不弱化已有断言，无关历史失败只报告不越界修改；子代理仅运行分配范围内的局部检查，合流、全量验证与实机验收由主控完成；两轮受阻或返工后暂停并汇报根因与选项。',
-    en: 'Route by task nature with minimal edits and no unsolicited refactors; verify by risk without relaxing assertions and report unrelated failures without out-of-scope edits; subagents run only assigned local checks while the main assistant handles integration, full fast suites, and live smoke; pause after 2 blocked or rework rounds to report root cause and options.',
-  },
-  risk_tested: {
-    zh: '按任务性质路由并保持最小改动，不擅自重构或增加抽象层；按风险写测试：纯 UI/配置/文档免单测（以类型检查、构建和实机冒烟收口），非显而易见 Bug 或核心状态/并发改动补 1 条最小 Red→Green 行为用例，避免过度 mock、测内部细节或弱化断言；按「typecheck/lint → 受影响测试 → build」快失败执行并保持精简输出；子代理内循环只跑局部检查，合流或改共享核心后由主控跑一次全量快测，非明确要求不跑慢 E2E 或付费 API 测试；无关历史失败只报不改；两轮受阻或返工后暂停并汇报根因与选项。',
-    en: 'Route by task nature with minimal edits and no unsolicited refactors; write risk-targeted tests only: skip unit tests for pure UI/config/docs (close with typecheck, build, and live smoke), and add 1 minimal Red->Green behavior test for non-obvious bugs or core/state/concurrency changes without over-mocking, testing internals, or relaxing assertions; fail fast via typecheck/lint -> affected tests -> build with concise output; subagents run only assigned local checks while the main assistant runs one full fast suite after integration or shared-core changes (avoid slow E2E or live paid API tests unless requested); report unrelated failures without out-of-scope edits; pause after 2 blocked or rework rounds to report root cause and options.',
-  },
-};
-
-export function resolveBaselinePresetText(
-  preset: 'lean' | 'risk_tested',
-  state: Pick<AppState, 'respBaselinePresets' | 'lang'>,
-): string {
-  const map = state.respBaselinePresets || DEFAULT_WEB_BASELINE_PRESETS;
-  return map[preset]?.[state.lang] || DEFAULT_WEB_BASELINE_PRESETS[preset][state.lang];
 }
 
 function estimateClientTokens(text: string): number {
@@ -1797,75 +1816,8 @@ function renderPromptPreviewPanel(
   ].filter(Boolean).join('\n');
 }
 
-function renderExecutionBaselineBox(
-  cfg: ResponsibilityConfig,
-  state: AppState,
-  t: Translator,
-): string {
-  const baseline: ExecutionBaselineConfig = cfg.execution_baseline || { enabled: true, preset: 'lean' };
-  const enabled = baseline.enabled !== false;
-  const preset: ExecutionBaselinePreset = baseline.preset === 'risk_tested' || baseline.preset === 'custom'
-    ? baseline.preset
-    : 'lean';
-  const presets: Array<{ id: ExecutionBaselinePreset; label: string }> = [
-    { id: 'lean', label: t('respBaselineLean') },
-    { id: 'risk_tested', label: t('respBaselineRiskTested') },
-    { id: 'custom', label: t('respBaselineCustom') },
-  ];
-  const disabledAttr = state.respSaving ? ' disabled' : '';
-
-  let bodyHtml = '';
-  if (!enabled) {
-    bodyHtml = `  <p class="usage-priority-desc">${esc(t('respBaselineDisabledHint'))}</p>`;
-  } else {
-    const segBtns = presets.map((opt) => (
-      `<button type="button" class="seg-btn" data-action="resp-baseline-preset" data-preset="${opt.id}" data-testid="resp-baseline-${opt.id}" aria-selected="${preset === opt.id}"${disabledAttr}>${esc(opt.label)}</button>`
-    )).join('');
-
-    let detailHtml = '';
-    if (preset === 'custom') {
-      const draftVal = state.respBaselineDraft !== undefined
-        ? state.respBaselineDraft
-        : (baseline.custom_text || resolveBaselinePresetText('lean', state));
-      detailHtml = [
-        `  <textarea id="resp-baseline-textarea" class="lane-editor-textarea resp-baseline-textarea" rows="4" maxlength="${BASELINE_MAX_CHARS}" placeholder="${esc(t('respBaselineCustomPh'))}" data-testid="resp-baseline-textarea"${disabledAttr}>${esc(draftVal)}</textarea>`,
-        '  <div class="resp-baseline-acts">',
-        `    <span id="resp-baseline-count" class="resp-baseline-count num" data-testid="resp-baseline-count">${draftVal.length} / ${BASELINE_MAX_CHARS}</span>`,
-        `    <button type="button" class="quiet-btn" data-action="resp-baseline-reset" data-testid="resp-baseline-reset"${disabledAttr}>${esc(t('respBaselineReset'))}</button>`,
-        `    <button type="button" class="btn-xs btn-primary" data-action="resp-baseline-save" data-testid="resp-baseline-save"${disabledAttr}>${esc(t('respBaselineSave'))}</button>`,
-        '  </div>',
-      ].join('\n');
-    } else {
-      const previewTxt = resolveBaselinePresetText(preset, state);
-      detailHtml = [
-        `  <p class="resp-baseline-preview" data-testid="resp-baseline-text">${esc(previewTxt)}</p>`,
-        '  <div class="resp-baseline-acts">',
-        `    <button type="button" class="quiet-btn" data-action="resp-baseline-customize" data-testid="resp-baseline-customize"${disabledAttr}>${esc(t('respBaselineCustomize'))}</button>`,
-        '  </div>',
-      ].join('\n');
-    }
-
-    bodyHtml = [
-      `  <div class="seg seg-3" role="group">${segBtns}</div>`,
-      detailHtml,
-    ].join('\n');
-  }
-
-  return [
-    '<div class="usage-priority-box resp-baseline-box" data-testid="resp-baseline-box">',
-    '  <div class="usage-priority-head">',
-    `    <span class="usage-priority-lbl">${esc(t('respBaselineTitle'))}</span>`,
-    `    <button type="button" class="wake-toggle" role="switch" aria-checked="${enabled}" aria-label="${esc(t('respBaselineEnableAria'))}" data-action="resp-baseline-toggle" data-testid="resp-baseline-toggle"${disabledAttr}>`,
-    '      <span class="switch-track" aria-hidden="true"></span>',
-    '    </button>',
-    '  </div>',
-    bodyHtml,
-    '</div>',
-  ].join('\n');
-}
-
 function formatPriorityShort(priority: UsagePriority, t: Translator): string {
-  if (priority === 'antigravity') return t('usagePriorityAgy');
+  if (priority === 'host') return t('usagePriorityAgy');
   if (priority === 'codex') return t('usagePriorityCodex');
   if (priority === 'dsh') return t('usagePriorityDsh');
   return t('usagePriorityMatrix');
@@ -1896,7 +1848,7 @@ export function renderRolesPane(state: AppState, t: Translator): string {
   const rules = [...baseRules].sort((a, b) => a.priority - b.priority);
   const slots = collectNestedTreeSlots(state, rules);
 
-  const agyRules = rules.filter((r) => r.owner === 'antigravity');
+  const agyRules = rules.filter((r) => r.owner === 'host');
 
   const enabledAgyCount = agyRules.filter((r) => r.enabled).length;
   const laneGuards: LaneGuardInfo = { agyTotal: agyRules.length, enabledAgyCount };
@@ -2039,7 +1991,7 @@ export function renderRolesPane(state: AppState, t: Translator): string {
   const hasCodexReset = resetCreditCount > 0;
   const priorityOpts: Array<{ id: UsagePriority; label: string; desc: string }> = [
     { id: 'matrix', label: t('usagePriorityMatrix'), desc: t('usagePriorityDescMatrix') },
-    { id: 'antigravity', label: t('usagePriorityAgy'), desc: t('usagePriorityDescAgy') },
+    { id: 'host', label: t('usagePriorityAgy'), desc: t('usagePriorityDescAgy') },
     { id: 'codex', label: t('usagePriorityCodex'), desc: t('usagePriorityDescCodex') },
     { id: 'dsh', label: t('usagePriorityDsh'), desc: t('usagePriorityDescDsh') },
   ];
@@ -2075,7 +2027,7 @@ export function renderRolesPane(state: AppState, t: Translator): string {
   const units: RoleUnit[] = [];
   const groupUnitMap = new Map<string, Extract<RoleUnit, { kind: 'group' }>>();
   for (const r of rules) {
-    const g = r.owner === 'subagent' ? (r.exclusive_group?.trim() || '') : '';
+    const g = r.owner === 'worker' ? (r.exclusive_group?.trim() || '') : '';
     if (g) {
       let grp = groupUnitMap.get(g);
       if (!grp) {
@@ -2088,7 +2040,7 @@ export function renderRolesPane(state: AppState, t: Translator): string {
       units.push({ kind: 'single', key: `rule:${r.id}`, rule: r });
     }
   }
-  if (newRuleDraft && newRuleDraft.owner === 'subagent' && newRuleDraft.exclusive_group?.trim()) {
+  if (newRuleDraft && newRuleDraft.owner === 'worker' && newRuleDraft.exclusive_group?.trim()) {
     const g = newRuleDraft.exclusive_group.trim();
     if (!groupUnitMap.has(g)) {
       const grp: Extract<RoleUnit, { kind: 'group' }> = { kind: 'group', key: `group:${g}`, groupId: g, items: [] };
@@ -2152,7 +2104,7 @@ export function renderRolesPane(state: AppState, t: Translator): string {
   const newRoleEditor = state.respEditingRole?.isNew
     ? `<div class="role-unit is-editing" data-testid="resp-role-new-editor">${renderRoleUnitEditor(state.respEditingRole, slots, state, t, false)}</div>`
     : '';
-  const newStandaloneEditor = newRuleDraft && (!newRuleDraft.exclusive_group?.trim() || newRuleDraft.owner === 'antigravity')
+  const newStandaloneEditor = newRuleDraft && (!newRuleDraft.exclusive_group?.trim() || newRuleDraft.owner === 'host')
     ? renderRuleEditor(newRuleDraft, slots, state, t, false)
     : '';
 
@@ -2173,7 +2125,7 @@ export function renderRolesPane(state: AppState, t: Translator): string {
     addingQuick ? renderQuickForm(state.respQuickAddTarget, t) : '',
     newRoleEditor || newStandaloneEditor,
     `  <div class="role-list" data-testid="resp-rules-list">${unitsHtml || `<div class="lane-empty">${esc(t('laneEmptyHint'))}</div>`}</div>`,
-    renderExecutionBaselineBox(cfg, state, t),
+    renderUserGuidelinesBox(cfg, state, t),
     '</section>',
   ].filter(Boolean).join('\n');
 }

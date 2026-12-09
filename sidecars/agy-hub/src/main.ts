@@ -101,7 +101,6 @@ import {
 } from '../../../dist/core/gateways.js';
 import { runDiff, runFiles } from '../../../dist/core/git.js';
 import { readAllowedImageAsDataUrl, saveUploadedImage, validateAttachmentImagePaths } from '../../../dist/core/media.js';
-import { adaptConfigsForV2 } from '../../../dist/core/migration.js';
 import {
   applyLiveness,
   buildSessionTree,
@@ -129,7 +128,6 @@ import { clearScopeBinding, listAvailableScopeTemplates, loadScopesStore, saveSc
 import {
   applyResponsibilityPreset,
   buildBuiltinPresetsMap,
-  BUILTIN_EXECUTION_BASELINES,
   compileAgentsRoutingBlock,
   compileQuotaPolicy,
   isCodexAvailable,
@@ -139,7 +137,7 @@ import {
   saveCustomTemplates,
   saveResponsibilities,
   setAutoSubstitute,
-  setExecutionBaseline,
+  setUserGuidelines,
   syncStoredRoutingPolicy,
   validateResponsibilityConfig,
   type AvailableModelPool,
@@ -483,16 +481,9 @@ export async function startSidecarApp(
             backend: DEFAULT_RUNTIME_CONFIG.default_backend,
             gateway_id: DEFAULT_RUNTIME_CONFIG.default_gateway_id,
             model: DEFAULT_RUNTIME_CONFIG.default_model,
-            reasoning_effort: DEFAULT_RUNTIME_CONFIG.default_reasoning_effort,
             sandbox: DEFAULT_RUNTIME_CONFIG.default_sandbox,
             timeout_seconds: DEFAULT_RUNTIME_CONFIG.timeout_seconds,
-            delegation_model: DEFAULT_RUNTIME_CONFIG.delegation_model,
-            wait_mode: DEFAULT_RUNTIME_CONFIG.wait_mode,
-            lock_model: DEFAULT_RUNTIME_CONFIG.lock_model,
-            lock_reasoning_effort: DEFAULT_RUNTIME_CONFIG.lock_reasoning_effort,
-            param_priority: DEFAULT_RUNTIME_CONFIG.param_priority,
             auto_update_engines: DEFAULT_RUNTIME_CONFIG.auto_update_engines,
-            codex_network_access: DEFAULT_RUNTIME_CONFIG.codex_network_access,
             sandbox_network_access: DEFAULT_RUNTIME_CONFIG.sandbox_network_access,
             mcp_auto_approve: DEFAULT_RUNTIME_CONFIG.mcp_auto_approve,
             engine_enabled: DEFAULT_RUNTIME_CONFIG.engine_enabled,
@@ -500,8 +491,9 @@ export async function startSidecarApp(
             browser_policy: DEFAULT_RUNTIME_CONFIG.browser_policy,
             subagent_policy: DEFAULT_RUNTIME_CONFIG.subagent_policy,
             worktree_policy: DEFAULT_RUNTIME_CONFIG.worktree_policy,
+            verification_policy: DEFAULT_RUNTIME_CONFIG.verification_policy,
+            max_nesting_depth: DEFAULT_RUNTIME_CONFIG.max_nesting_depth,
             dsh_approval_policy: DEFAULT_RUNTIME_CONFIG.dsh_approval_policy,
-            dsh_browser_enabled: DEFAULT_RUNTIME_CONFIG.dsh_browser_enabled,
             browser_path: DEFAULT_RUNTIME_CONFIG.browser_path,
             model_params: DEFAULT_RUNTIME_CONFIG.model_params,
           },
@@ -537,7 +529,10 @@ export async function startSidecarApp(
   for (const action of ['bind', 'clear']) {
     app.api('/api/scopes/' + action, (data, ctx) => {
       try {
-        const { scope_type, key, template_id, codex_account_id, usage_priority, workspace_key, label } = mergePayload(data, ctx);
+        const {
+          scope_type, key, template_id, codex_account_id, usage_priority,
+          verification_policy, worktree_policy, extra_guidelines, workspace_key, label,
+        } = mergePayload(data, ctx);
         if ((scope_type !== 'workspace' && scope_type !== 'session') || typeof key !== 'string' || !key.trim()) {
           throw new Error('Expected a workspace or session scope and a non-empty key.');
         }
@@ -545,6 +540,9 @@ export async function startSidecarApp(
         if (action === 'clear') return jsonResponse({ ok: true, scopes: clearScopeBinding(dir, { scope_type, key }) });
         if ((template_id != null && typeof template_id !== 'string') ||
             (usage_priority != null && typeof usage_priority !== 'string') ||
+            (verification_policy != null && typeof verification_policy !== 'string') ||
+            (worktree_policy != null && typeof worktree_policy !== 'string') ||
+            (extra_guidelines != null && typeof extra_guidelines !== 'string') ||
             (workspace_key !== undefined && typeof workspace_key !== 'string') ||
             (codex_account_id != null && typeof codex_account_id !== 'string') ||
             (label !== undefined && typeof label !== 'string')) throw new Error('Invalid scope binding fields.');
@@ -552,6 +550,9 @@ export async function startSidecarApp(
         const scopes = saveScopeBinding(dir, {
           scope_type, key, template_id, codex_account_id, label, workspace_key, pool,
           usage_priority: usage_priority as UsagePriority | '' | null | undefined,
+          verification_policy: verification_policy as ConfigPatch['verification_policy'] | '' | null | undefined,
+          worktree_policy: worktree_policy as ConfigPatch['worktree_policy'] | '' | null | undefined,
+          extra_guidelines: extra_guidelines as string | null | undefined,
         });
         return jsonResponse({ ok: true, scopes, templates: listAvailableScopeTemplates(dir, pool) });
       } catch (err) {
@@ -564,12 +565,14 @@ export async function startSidecarApp(
     const guard = readQuotaGuard(dataDir);
     const codexAvailable = !guard && isCodexAvailable(dataDir);
     const dshAvailable = isDshAvailable(dataDir);
-    const lang = loadRuntimeConfig({ dataDir }).prompt_lang || 'zh';
+    const runtimeCfg = loadRuntimeConfig({ dataDir });
+    const lang = runtimeCfg.prompt_lang || 'zh';
+    const verificationPolicy = runtimeCfg.verification_policy || 'minimal';
     return {
-      compiled_preview: guard ? compileQuotaPolicy(config, guard, dshAvailable, { lang, mode: 'full' })
-        : compileAgentsRoutingBlock(config, { codexAvailable, dshAvailable, lang, mode: 'full' }),
+      compiled_preview: guard
+        ? compileQuotaPolicy(config, guard, dshAvailable, { lang, mode: 'full', verificationPolicy })
+        : compileAgentsRoutingBlock(config, { codexAvailable, dshAvailable, lang, mode: 'full', verificationPolicy }),
       prompt_lang: lang,
-      baseline_presets: BUILTIN_EXECUTION_BASELINES,
       dsh_model_efforts: resolveDshModelEfforts(dataDir),
       codex_available: codexAvailable,
       dsh_available: dshAvailable,
@@ -628,12 +631,12 @@ export async function startSidecarApp(
     }
   }, 'POST');
 
-  app.api('/api/responsibilities/baseline', async (data, ctx) => {
+  app.api('/api/responsibilities/guidelines', async (data, ctx) => {
     try {
       const payload = mergePayload(data, ctx);
-      const baseline = payload.execution_baseline ?? payload;
+      const guidelines = payload.user_guidelines ?? payload;
       const dataDir = resolveDataDir();
-      const saved = setExecutionBaseline(dataDir, PLUGIN_ROOT, baseline);
+      const saved = setUserGuidelines(dataDir, PLUGIN_ROOT, guidelines);
       patchCachedDoctor(dataDir, PLUGIN_ROOT, { responsibilities: saved });
       return responsibilityResponse(dataDir, saved, collectAvailableModelPool(dataDir));
     } catch (err) {
@@ -673,7 +676,7 @@ export async function startSidecarApp(
     try {
       const payload = mergePayload(data, ctx);
       const preset = String(payload.preset || '').trim().toLowerCase() as Exclude<ResponsibilityPreset, 'custom'>;
-      if (!['flagship', 'balanced', 'budget', 'main-dsh', 'ultra-dsh', 'max-offload', 'conservative', 'dual-engine'].includes(preset)) {
+      if (!['flagship', 'balanced', 'budget'].includes(preset)) {
         return jsonResponse({ ok: false, error: 'invalid_preset', message: `Unsupported preset: ${preset}` }, 400);
       }
       const dataDir = resolveDataDir();
@@ -1283,7 +1286,7 @@ export async function startSidecarApp(
         patch.model_params = {
           [payload.key.trim()]: {
             reasoning_effort: typeof payload.reasoning_effort === 'string'
-              ? (payload.reasoning_effort.trim().toLowerCase() as ConfigPatch['reasoning_effort'])
+              ? (payload.reasoning_effort.trim().toLowerCase() as NonNullable<NonNullable<ConfigPatch['model_params']>[string]>['reasoning_effort'])
               : '',
             override_caller: payload.override_caller === undefined ? true : Boolean(payload.override_caller),
           },
@@ -1294,12 +1297,6 @@ export async function startSidecarApp(
       }
       if (typeof payload.auto_update_engines === 'boolean') {
         patch.auto_update_engines = payload.auto_update_engines;
-      }
-      if (payload.codex_network_access !== undefined) {
-        if (typeof payload.codex_network_access !== 'boolean') {
-          return jsonResponse({ ok: false, error: 'invalid_config', message: 'codex_network_access must be a boolean' }, 400);
-        }
-        patch.codex_network_access = payload.codex_network_access;
       }
       if (payload.sandbox_network_access !== undefined) {
         if (typeof payload.sandbox_network_access !== 'boolean') {
@@ -1453,7 +1450,6 @@ export async function startSidecarApp(
       },
       host_codex_login_available: hasHostCodexLogin(),
       auto_update_engines: config.auto_update_engines,
-      codex_network_access: config.codex_network_access,
       sandbox_network_access: config.sandbox_network_access,
       engine_enabled: config.engine_enabled,
       dsh_session_mode: config.dsh_session_mode,
@@ -2223,7 +2219,7 @@ export async function startSidecarApp(
     }
 
     try {
-      if (payload.engine_enabled !== undefined || payload.prompt_lang !== undefined) {
+      if (payload.engine_enabled !== undefined || payload.prompt_lang !== undefined || payload.verification_policy !== undefined) {
         syncStoredRoutingPolicy(dataDir, PLUGIN_ROOT);
       }
       const doctor = patchCachedDoctor(dataDir, PLUGIN_ROOT, { config });
@@ -2374,9 +2370,9 @@ export async function startSidecarApp(
   }, 'POST');
 
   try {
-    adaptConfigsForV2(quotaDataDir, PLUGIN_ROOT);
+    syncStoredRoutingPolicy(quotaDataDir, PLUGIN_ROOT);
   } catch (err) {
-    console.error('Could not adapt v2 configs / synchronize responsibilities to AGENTS.md on boot:', err);
+    console.error('Could not synchronize responsibilities to AGENTS.md on boot:', err);
   }
 
   const reconcileQuota = async () => {

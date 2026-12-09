@@ -1030,7 +1030,7 @@ test('routing resolves pool IDs, aliases and responsibilities while honoring exp
   assert.equal(slot.pool_strategy, 'least_busy');
   assert.equal(slot.model, 'shared');
   assert.equal(collectAvailableModelPool(dir).dshGateways[0].id, 'pool:main');
-  assert.equal(isRuleEngineAvailable({ owner: 'subagent', backend: 'auto', gateway_id: 'pool:main' },
+  assert.equal(isRuleEngineAvailable({ owner: 'worker', backend: 'auto', gateway_id: 'pool:main' },
     { codexAvailable: true, dshAvailable: false }), false);
   api.saveDshPool(dir, { id: 'main', enabled: false });
   assert.throws(() => route({ requestedGatewayId: 'pool:main' }), /disabled/i);

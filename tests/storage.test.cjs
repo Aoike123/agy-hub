@@ -190,90 +190,55 @@ test('runtime resolution recovers an interrupted swap and removal retires leftov
   assert.equal(resolveBackendBinary('codex', options).found, false);
 });
 
-for (const [file, flag, panelValue] of [
-  ['config.json', 'copied_config', { default_model: 'panel-model' }],
-  ['responsibilities.json', 'created_responsibilities', { preset: 'conservative', rules: [] }],
-]) {
-  test('migration respects a concurrent panel save holding the lock on ' + file, async t => {
-    const { migrateFromLegacyAgyCodex } = await import('../dist/core/migration.js');
-    const targetDataDir = fixture(t);
-    const legacyDataDir = join(targetDataDir, 'legacy');
-    mkdirSync(legacyDataDir);
-    writeFileSync(join(legacyDataDir, 'config.json'), JSON.stringify({ default_model: 'legacy' }));
-    const target = join(targetDataDir, file);
-    const panel = spawn(process.execPath, ['--input-type=module', '-e', `
-      import { existsSync, readdirSync } from 'node:fs';
-      import { withFileLock, atomicWriteJson } from './dist/core/fs-atomic.js';
-      const [target, value] = process.argv.slice(1);
-      withFileLock(target, () => {
-        process.send('locked');
-        const deadline = Date.now() + 5000;
-        const wait = new Int32Array(new SharedArrayBuffer(4));
-        while (!existsSync(target) && readdirSync(target + '.lock.d').length === 1) {
-          if (Date.now() > deadline) throw new Error('Migration never reached the panel file');
-          Atomics.wait(wait, 0, 0, 5);
-        }
-        atomicWriteJson(target, JSON.parse(value));
-      });
-    `, target, JSON.stringify(panelValue)], { cwd: join(__dirname, '..'), stdio: ['ignore', 'ignore', 'inherit', 'ipc'], windowsHide: true });
-    t.after(() => panel.kill());
-    const exited = once(panel, 'exit');
-    await Promise.race([once(panel, 'message'), exited.then(() => { throw new Error('Panel exited before locking'); })]);
-    const report = migrateFromLegacyAgyCodex({ targetDataDir, legacyDataDir, pluginRoot: targetDataDir, env: {} });
-    assert.equal((await exited)[0], 0);
-    assert.equal(report[flag], false);
-    assert.deepEqual(JSON.parse(readFileSync(target, 'utf8')), panelValue);
-  });
-}
-
-test('the browser and subagent policies default cleanly and retain file and environment overrides across config updates', async t => {
+test('the browser, subagent, verification and nesting policies default cleanly and retain file and environment overrides across config updates', async t => {
   const { loadRuntimeConfig, updateRuntimeConfig } = await import('../dist/core/config.js');
   const dataDir = fixture(t);
   const options = { dataDir, pluginRoot: dataDir, includeToml: false, env: {} };
   const cfg = () => loadRuntimeConfig(options);
+  assert.equal(cfg().schema_version, 3);
   assert.equal(cfg().browser_policy, 'on_demand');
   assert.equal(cfg().subagent_policy, 'auto');
-  assert.equal(cfg().dsh_browser_enabled, false);
-  options.env.AGY_HUB_DSH_BROWSER_ENABLED = 'true';
+  assert.equal(cfg().verification_policy, 'minimal');
+  assert.equal(cfg().max_nesting_depth, 1);
+  options.env.AGY_HUB_BROWSER_POLICY = 'always';
   assert.equal(cfg().browser_policy, 'always');
-  assert.equal(cfg().dsh_browser_enabled, true);
   updateRuntimeConfig({ timeout_seconds: 90 }, options);
-  delete options.env.AGY_HUB_DSH_BROWSER_ENABLED;
+  delete options.env.AGY_HUB_BROWSER_POLICY;
   assert.equal(cfg().browser_policy, 'on_demand');
-  assert.equal(cfg().dsh_browser_enabled, false);
-  updateRuntimeConfig({ browser_policy: 'always', subagent_policy: 'off' }, options);
-  options.env.AGY_HUB_DSH_BROWSER_ENABLED = 'false';
+  updateRuntimeConfig({ browser_policy: 'always', subagent_policy: 'off', verification_policy: 'risk_tested', max_nesting_depth: 2 }, options);
+  options.env.AGY_HUB_BROWSER_POLICY = 'off';
   assert.equal(cfg().browser_policy, 'always');
-  assert.equal(cfg().dsh_browser_enabled, true);
   assert.equal(cfg().subagent_policy, 'off');
+  assert.equal(cfg().verification_policy, 'risk_tested');
+  assert.equal(cfg().max_nesting_depth, 2);
 
   // Strict type validation, trimmed case normalization, and env subagent override preservation across unrelated saves
   const freshDir = fixture(t);
   const freshOpts = { dataDir: freshDir, pluginRoot: freshDir, includeToml: false, env: {} };
   assert.throws(() => updateRuntimeConfig({ browser_policy: ['off'] }, freshOpts), /Unsupported browser_policy/);
   assert.throws(() => updateRuntimeConfig({ subagent_policy: ['off'] }, freshOpts), /Unsupported subagent_policy/);
+  assert.throws(() => updateRuntimeConfig({ verification_policy: 'bad' }, freshOpts), /Unsupported verification_policy/);
+  assert.throws(() => updateRuntimeConfig({ max_nesting_depth: 9 }, freshOpts), /max_nesting_depth/);
   updateRuntimeConfig({ timeout_seconds: 120 }, freshOpts);
   freshOpts.env.AGY_HUB_SUBAGENT_POLICY = 'off';
   assert.equal(loadRuntimeConfig(freshOpts).subagent_policy, 'off');
   const norm = updateRuntimeConfig({ browser_policy: ' ALWAYS ' }, freshOpts);
   assert.equal(norm.browser_policy, 'always');
-  assert.equal(norm.dsh_browser_enabled, true);
   delete freshOpts.env.AGY_HUB_SUBAGENT_POLICY;
   const reloaded = loadRuntimeConfig(freshOpts);
   assert.equal(reloaded.browser_policy, 'always');
-  assert.equal(reloaded.dsh_browser_enabled, true);
 
   const netDir = fixture(t);
   const netOpts = { dataDir: netDir, pluginRoot: netDir, includeToml: false, env: {} };
-  assert.equal(loadRuntimeConfig(netOpts).codex_network_access, true);
-  netOpts.env.AGY_HUB_CODEX_NETWORK_ACCESS = 'false';
-  assert.equal(loadRuntimeConfig(netOpts).codex_network_access, false);
-  delete netOpts.env.AGY_HUB_CODEX_NETWORK_ACCESS;
-  assert.throws(() => updateRuntimeConfig({ codex_network_access: 'false' }, netOpts), /codex_network_access must be a boolean/);
-  const disabledNet = updateRuntimeConfig({ codex_network_access: false }, netOpts);
-  assert.equal(disabledNet.codex_network_access, false);
-  netOpts.env.AGY_HUB_CODEX_NETWORK_ACCESS = 'true';
-  assert.equal(loadRuntimeConfig(netOpts).codex_network_access, false);
+  assert.equal(loadRuntimeConfig(netOpts).sandbox_network_access, true);
+  netOpts.env.AGY_HUB_SANDBOX_NETWORK_ACCESS = 'false';
+  assert.equal(loadRuntimeConfig(netOpts).sandbox_network_access, false);
+  delete netOpts.env.AGY_HUB_SANDBOX_NETWORK_ACCESS;
+  assert.throws(() => updateRuntimeConfig({ sandbox_network_access: 'false' }, netOpts), /sandbox_network_access must be a boolean/);
+  const disabledNet = updateRuntimeConfig({ sandbox_network_access: false }, netOpts);
+  assert.equal(disabledNet.sandbox_network_access, false);
+  netOpts.env.AGY_HUB_SANDBOX_NETWORK_ACCESS = 'true';
+  assert.equal(loadRuntimeConfig(netOpts).sandbox_network_access, false);
 
   const mcpDir = fixture(t);
   const mcpOpts = { dataDir: mcpDir, pluginRoot: mcpDir, includeToml: false, env: {} };
@@ -289,58 +254,32 @@ test('the browser and subagent policies default cleanly and retain file and envi
   assert.equal(loadRuntimeConfig(mcpOpts).mcp_auto_approve, 'off');
 });
 
-test('sandbox network access aliases legacy codex network access bidirectionally with stored precedence', async t => {
-  const { loadRuntimeConfig, updateRuntimeConfig } = await import('../dist/core/config.js');
-  const dir = fixture(t);
-  const configPath = join(dir, 'config.json');
-  const options = { dataDir: dir, pluginRoot: dir, includeToml: false, env: {} };
-  const pair = () => {
-    const cfg = loadRuntimeConfig(options);
-    return [cfg.sandbox_network_access, cfg.codex_network_access];
-  };
-  assert.deepEqual(pair(), [true, true]);
-  writeFileSync(configPath, JSON.stringify({ codex_network_access: false }));
-  assert.deepEqual(pair(), [false, false]);
-  writeFileSync(configPath, JSON.stringify({ sandbox_network_access: false, codex_network_access: true }));
-  assert.deepEqual(pair(), [false, false], 'the canonical sandbox key wins over the legacy alias');
-  writeFileSync(configPath, JSON.stringify({ sandbox_network_access: true, codex_network_access: false }));
-  assert.deepEqual(pair(), [true, true]);
-
-  writeFileSync(configPath, '{}');
-  options.env.AGY_HUB_CODEX_NETWORK_ACCESS = 'false';
-  assert.deepEqual(pair(), [false, false]);
-  options.env.AGY_HUB_SANDBOX_NETWORK_ACCESS = 'true';
-  assert.deepEqual(pair(), [true, true], 'the canonical sandbox env var wins over the legacy alias');
-  delete options.env.AGY_HUB_SANDBOX_NETWORK_ACCESS;
-  delete options.env.AGY_HUB_CODEX_NETWORK_ACCESS;
-  for (const patch of [{ sandbox_network_access: 'false' }, { codex_network_access: 'false' }]) {
-    const key = Object.keys(patch)[0];
-    assert.throws(() => updateRuntimeConfig(patch, options), new RegExp(`${key} must be a boolean`));
-  }
-
-  const legacyWrite = updateRuntimeConfig({ codex_network_access: false }, options);
-  assert.deepEqual([legacyWrite.sandbox_network_access, legacyWrite.codex_network_access], [false, false]);
-  const stored = JSON.parse(readFileSync(configPath, 'utf8'));
-  assert.deepEqual([stored.sandbox_network_access, stored.codex_network_access], [false, false]);
-  const canonicalWrite = updateRuntimeConfig({ sandbox_network_access: true }, options);
-  assert.deepEqual([canonicalWrite.sandbox_network_access, canonicalWrite.codex_network_access], [true, true]);
-});
-
-test('config updates drop legacy lock, priority and delegation keys from disk', async t => {
+test('config reads ignore obsolete legacy keys and writes clean v3 schema', async t => {
   const { loadRuntimeConfig, updateRuntimeConfig } = await import('../dist/core/config.js');
   const dir = fixture(t);
   const options = { dataDir: dir, pluginRoot: dir, includeToml: false, env: {} };
-  updateRuntimeConfig({
-    timeout_seconds: 42, lock_model: true, lock_reasoning_effort: true,
-    default_reasoning_effort: 'max', param_priority: 'panel', delegation_model: 'inherit', wait_mode: 'mcp_wait',
-  }, options);
+  writeFileSync(join(dir, 'config.json'), JSON.stringify({
+    timeout_seconds: 100,
+    lock_model: true,
+    lock_reasoning_effort: true,
+    default_reasoning_effort: 'max',
+    param_priority: 'panel',
+    delegation_model: 'inherit',
+    wait_mode: 'mcp_wait',
+    codex_network_access: false,
+    dsh_browser_enabled: true,
+  }));
+  const ignoredRead = loadRuntimeConfig(options);
+  assert.equal(ignoredRead.sandbox_network_access, true);
+  assert.equal(ignoredRead.browser_policy, 'on_demand');
+
+  updateRuntimeConfig({ timeout_seconds: 42 }, options);
   const stored = JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8'));
-  for (const key of ['lock_model', 'lock_reasoning_effort', 'default_reasoning_effort', 'param_priority', 'delegation_model', 'wait_mode']) {
+  assert.equal(stored.schema_version, 3);
+  for (const key of ['lock_model', 'lock_reasoning_effort', 'default_reasoning_effort', 'param_priority', 'delegation_model', 'wait_mode', 'codex_network_access', 'dsh_browser_enabled']) {
     assert.equal(Object.hasOwn(stored, key), false, `${key} must not be persisted`);
   }
-  const cfg = loadRuntimeConfig(options);
-  assert.equal(cfg.timeout_seconds, 42);
-  assert.equal(cfg.param_priority, 'panel');
+  assert.equal(stored.timeout_seconds, 42);
 });
 
 test('DSH pools default to least_busy and persist an explicitly chosen strategy', async t => {
@@ -1068,10 +1007,10 @@ test('Codex priority reroutes standalone roles and group winners without a Codex
   assert.deepEqual(config.rules, original);
 });
 
-test('Antigravity dispatch keeps routine work local and describes explicit external handoffs', async () => {
+test('Host dispatch keeps routine work local and describes explicit external handoffs', async () => {
   const { buildPresetConfig, compileAgentsRoutingBlock } = await import('../dist/core/responsibilities.js');
-  const blockZh = compileAgentsRoutingBlock(buildPresetConfig('flagship', { usage_priority: 'antigravity' }));
-  assert.match(blockZh, /当前宿主优先/);
+  const blockZh = compileAgentsRoutingBlock(buildPresetConfig('flagship', { usage_priority: 'host' }));
+  assert.match(blockZh, /仅当前宿主/);
   assert.match(blockZh, /常规任务由当前宿主直接处理/);
   assert.match(blockZh, /显式指定引擎、网关或模型时.*dispatch/);
   assert.match(blockZh, /可用引擎：`codex`、`dsh`/);
@@ -1080,25 +1019,11 @@ test('Antigravity dispatch keeps routine work local and describes explicit exter
   const matrixZh = compileAgentsRoutingBlock(buildPresetConfig('flagship', { usage_priority: 'matrix' }));
   assert.ok(blockZh.length < matrixZh.length * 0.65);
 
-  const blockEn = compileAgentsRoutingBlock(buildPresetConfig('flagship', { usage_priority: 'antigravity' }), { lang: 'en' });
+  const blockEn = compileAgentsRoutingBlock(buildPresetConfig('flagship', { usage_priority: 'host' }), { lang: 'en' });
   assert.match(blockEn, /routine work in the current host/i);
   assert.match(blockEn, /dispatch.*explicitly specifies an engine, gateway, or model/i);
   assert.match(blockEn, /Engines: `codex`, `dsh`/);
   assert.doesNotMatch(blockEn, /Dispatch Guide|Collaboration|Failure Boundary|MUST be dispatched|\| ID \|/);
-});
-
-test('migration retries when the legacy data arrives after a prior empty check', async (t) => {
-  const { migrateFromLegacyAgyCodex } = await import('../dist/core/migration.js');
-  const dir = fixture(t);
-  const dataDir = join(dir, 'new');
-  const legacyDir = join(dir, 'old');
-  const opts = { targetDataDir: dataDir, legacyDataDir: legacyDir, pluginRoot: dir, env: {} };
-  assert.equal(migrateFromLegacyAgyCodex(opts).migrated, false);
-  mkdirSync(legacyDir);
-  writeFileSync(join(legacyDir, 'history.jsonl'), '{"run_id":"legacy"}\n');
-  assert.equal(migrateFromLegacyAgyCodex(opts).copied_history, true);
-  assert.equal(readFileSync(join(dataDir, 'history.jsonl'), 'utf8'), '{"run_id":"legacy"}\n');
-  assert.equal(migrateFromLegacyAgyCodex(opts).already_migrated, true);
 });
 
 test('exclusive groups are validated in stored rules and custom templates by priority', async () => {
@@ -1151,7 +1076,6 @@ test('effective rules substitute the highest priority alternative and preserve s
   assert.match(normal, /优先消耗 Codex/);
   assert.doesNotMatch(normal, /\| `hard-fix-dsh`|\| `later`/);
   assert.doesNotMatch(normal, /替补|Codex 暂不可用/);
-  assert.equal(compileAgentsRoutingBlock(config, 'legacy-dir'), normal);
 });
 
 test('a DSH-first chain promotes available Codex in priority order and skips disabled candidates', async () => {
@@ -1194,8 +1118,8 @@ test('Codex quota pause preserves available DSH and main priority without a fall
   const guard = { resets_at: Date.now() + 60_000 };
   assert.match(compileQuotaPolicy(config, guard, true), /优先消耗 DSH/);
   assert.doesNotMatch(compileQuotaPolicy(config, guard, false), /优先消耗 DSH/);
-  assert.match(compileQuotaPolicy({ ...config, usage_priority: 'antigravity' }, guard, false),
-    /当前宿主优先/);
+  assert.match(compileQuotaPolicy({ ...config, usage_priority: 'host' }, guard, false),
+    /仅当前宿主/);
 });
 
 test('quota pause stays in the routing rules across saves, presets and startup, then restores the latest rules', async (t) => {
@@ -1278,7 +1202,7 @@ test('custom responsibility templates persist across saves, edits, and preset sw
       priority: 99,
       match_description: 'Extra DSH task',
       path_globs: [],
-      owner: 'subagent',
+      owner: 'worker',
       backend: 'dsh',
       gateway_id: '',
       model: '',
@@ -1331,7 +1255,7 @@ test('global apply preserves template changes made after the client snapshot', a
   const toggled = setAutoSubstitute(dir, dir, false);
   assert.equal(toggled.auto_substitute, false);
   assert.deepEqual(toggled.custom_templates, concurrent.custom_templates);
-  const edit = { ...snapshot, preserve_templates: true, usage_priority: 'codex', fallback_owner: 'subagent', rules: buildPresetConfig('flagship').rules };
+  const edit = { ...snapshot, preserve_templates: true, usage_priority: 'codex', fallback_owner: 'worker', rules: buildPresetConfig('flagship').rules };
   const applied = saveResponsibilities(dir, dir, edit);
   assert.deepEqual(applied.custom_templates, [
     { ...concurrent.custom_templates[0], usage_priority: edit.usage_priority, fallback_owner: edit.fallback_owner, rules: edit.rules, updated_at: applied.updated_at },
@@ -1577,7 +1501,7 @@ test('compileAgentsRoutingBlock avoids duplicate name: name cells and preserves 
       priority: 40,
       match_description: '非视觉逻辑实现',
       path_globs: [],
-      owner: 'subagent',
+      owner: 'worker',
       backend: 'codex',
       gateway_id: '',
       model: '',
@@ -1593,7 +1517,7 @@ test('compileAgentsRoutingBlock avoids duplicate name: name cells and preserves 
       priority: 50,
       match_description: '所有非界面视觉的功能代码与数据处理',
       path_globs: [],
-      owner: 'subagent',
+      owner: 'worker',
       backend: 'codex',
       gateway_id: '',
       model: '',
@@ -1611,9 +1535,9 @@ test('compileAgentsRoutingBlock avoids duplicate name: name cells and preserves 
   assert.match(compiled, /立即停止并向用户报告；未经明确同意不得回退当前宿主本地修改/);
 });
 
-test('builtin presets share notes within fallback groups, omit legacy model hacks, and support bilingual + baseline compilation', async (t) => {
+test('builtin presets share notes within fallback groups, omit legacy model hacks, and support bilingual + verification policy & stacked guidelines compilation', async (t) => {
   const {
-    BUILTIN_EXECUTION_BASELINES, buildPresetConfig, compileAgentsRoutingBlock, setExecutionBaseline,
+    buildPresetConfig, compileAgentsRoutingBlock, setUserGuidelines,
   } = await import('../dist/core/responsibilities.js');
   const flagship = buildPresetConfig('flagship');
   const hard = flagship.rules.filter(r => r.exclusive_group === 'hard');
@@ -1625,42 +1549,39 @@ test('builtin presets share notes within fallback groups, omit legacy model hack
   assert.doesNotMatch(review[0].notes, /minimax-m4|kimi-k3\.1-pro/);
   assert.doesNotMatch(hard[1].notes, /31K/);
 
-  // Legacy stored notes map cleanly to upgraded bilingual wording while custom rules stay intact.
-  const legacyCfg = structuredClone(flagship);
-  legacyCfg.rules.find(r => r.id === 'code-review').notes =
-    '只读审查：只报告 P0/P1 阻断问题、并发安全问题与缺失的关键回归验证；每条须附文件行号、触发条件与影响，不确定的标注待验证；被审代码由 minimax-m4 编写时改派 kimi-k3.1-pro 审查';
-  legacyCfg.rules.push({
+  // Builtin EN/ZH localization matches canonical strings while custom rules stay intact.
+  const bilingualCfg = structuredClone(flagship);
+  bilingualCfg.rules.push({
     id: 'custom-role', name: '我的自定义规则', enabled: true, priority: 90,
-    match_description: '自定义触发', path_globs: [], owner: 'subagent', backend: 'dsh',
+    match_description: '自定义触发', path_globs: [], owner: 'worker', backend: 'dsh',
     gateway_id: '', model: '', sandbox: 'workspace-write', reasoning_effort: 'high', strict_guard: false,
     notes: '保持我的自定义备注',
   });
-  const enCompiled = compileAgentsRoutingBlock(legacyCfg, { lang: 'en' });
-  assert.doesNotMatch(enCompiled, /minimax-m4/);
+  const enCompiled = compileAgentsRoutingBlock(bilingualCfg, { lang: 'en', verificationPolicy: 'minimal' });
   assert.match(enCompiled, /Critical diff review & deep audit/);
   assert.match(enCompiled, /\| `custom-role` \| 我的自定义规则: 自定义触发 \(保持我的自定义备注\) \|/);
-  assert.match(enCompiled, new RegExp(BUILTIN_EXECUTION_BASELINES.lean.en.slice(0, 40).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.match(enCompiled, /Verification Discipline/);
 
-  // Execution baseline variants and delta mode.
-  const riskCompiled = compileAgentsRoutingBlock({ ...flagship, execution_baseline: { enabled: true, preset: 'risk_tested' } });
-  assert.match(riskCompiled, /Red→Green/);
-  const disabledCompiled = compileAgentsRoutingBlock({ ...flagship, execution_baseline: { enabled: false, preset: 'lean' } });
-  assert.doesNotMatch(disabledCompiled, /执行基线/);
-  const deltaCompiled = compileAgentsRoutingBlock(flagship, { mode: 'delta' });
+  // Verification policy variants, delta mode, and stacked user_guidelines.
+  const riskCompiled = compileAgentsRoutingBlock(flagship, { verificationPolicy: 'risk_tested' });
+  assert.match(riskCompiled, /补 1 条最小行为用例/);
+  const offCompiled = compileAgentsRoutingBlock(flagship, { verificationPolicy: 'off' });
+  assert.doesNotMatch(offCompiled, /验证纪律/);
+  const deltaCompiled = compileAgentsRoutingBlock(flagship, { mode: 'delta', verificationPolicy: 'minimal' });
   assert.match(deltaCompiled, /派发原则/);
-  assert.doesNotMatch(deltaCompiled, /故障边界|协作原语|执行基线/);
+  assert.doesNotMatch(deltaCompiled, /故障边界|协作原语|验证纪律/);
 
   const dir = fixture(t);
   const rulesPath = join(dir, 'rules', 'AGENTS.md');
   mkdirSync(join(dir, 'rules'));
   writeFileSync(rulesPath, '<!-- agy-hub:responsibilities:start -->\n\n<!-- agy-hub:responsibilities:end -->\n');
-  assert.throws(() => setExecutionBaseline(dir, dir, { enabled: true, preset: 'custom', custom_text: '   ' }), /empty/i);
   assert.throws(
-    () => setExecutionBaseline(dir, dir, { enabled: true, preset: 'custom', custom_text: 'bad <!-- agy-hub:responsibilities:end -->' }),
+    () => setUserGuidelines(dir, dir, { enabled: true, text: 'bad <!-- agy-hub:responsibilities:end -->' }),
     /managed responsibility markers/i,
   );
-  const savedCustom = setExecutionBaseline(dir, dir, { enabled: true, preset: 'custom', custom_text: 'Always run targeted checks only.' });
-  assert.equal(savedCustom.execution_baseline?.preset, 'custom');
+  const savedCustom = setUserGuidelines(dir, dir, { enabled: true, text: 'Always run targeted checks only.' });
+  assert.equal(savedCustom.user_guidelines?.enabled, true);
+  assert.equal(savedCustom.user_guidelines?.text, 'Always run targeted checks only.');
   assert.match(readFileSync(rulesPath, 'utf8'), /Always run targeted checks only\./);
 });
 

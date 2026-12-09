@@ -45,6 +45,7 @@ function fixture(t, codexSource) {
   `);
   const options = { dataDir, pluginRoot: root, env: { ...process.env, CODEX_HOME: path.join(root, 'home'),
     AGY_HUB_BROWSER_URL: '', AGY_HUB_BROWSER_SESSION_ID: '',
+    AGY_HUB_DEPTH: '', AGY_HUB_MAX_DEPTH: '',
     AGY_HUB_CODEX_BIN: '', CODEX_BIN: '', AGY_HUB_DISABLE_AUTO_PULL: '1' } };
   const request = task => ({ cd: root, backend: 'codex', sandbox: 'read-only', prompt: JSON.stringify(task) });
   return { root, options, request };
@@ -852,7 +853,7 @@ test('responsibility rule danger-full-access sandbox applies when global sandbox
       priority: 10,
       match_description: 'Needs full access',
       path_globs: [],
-      owner: 'subagent',
+      owner: 'worker',
       backend: 'codex',
       gateway_id: '',
       model: '',

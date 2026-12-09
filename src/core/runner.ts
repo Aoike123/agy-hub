@@ -45,6 +45,7 @@ import {
   resolvePluginRoot,
 } from './paths.js';
 import { readQuotaGuard, syncPoolQuotaGuard, writeQuotaGuard } from './quota-guard.js';
+import { applyChildNestingEnv, checkNestingDepth } from './nesting.js';
 import { quotaGuardPath } from './quota-state.js';
 import { findResponsibilityRule, isRuleEngineAvailable, resolveEffectiveRules } from './responsibilities.js';
 import { resolveEffectiveScope } from './scopes.js';
@@ -172,6 +173,7 @@ export interface ExecuteRequest {
   image?: string[];
   browser?: boolean;
   subagent?: boolean;
+  parallel_wave?: boolean;
   browser_session_id?: string;
   browser_source_run_id?: string;
   approval_policy?: ApprovalPolicy;
@@ -327,7 +329,7 @@ function inferRuleEffortFallback(
   effectiveSandbox: SandboxMode,
 ): ReasoningEffort {
   const candidates = respConfig.rules
-    .filter((r) => r.enabled && r.owner === 'subagent' && r.backend === backend && Boolean(r.reasoning_effort))
+    .filter((r) => r.enabled && r.owner === 'worker' && r.backend === backend && Boolean(r.reasoning_effort))
     .sort((a, b) => a.priority - b.priority);
   if (candidates.length === 0) return '';
 
@@ -373,6 +375,10 @@ export function prepareRunSetup(
   const dataDir = options.dataDir || resolveDataDir(env);
   const pluginRoot = options.pluginRoot || resolvePluginRoot(env);
   const config = loadRuntimeConfig({ dataDir, env });
+  const depthCheck = checkNestingDepth(env, config.max_nesting_depth);
+  if (!depthCheck.ok) {
+    throw new Error(depthCheck.error);
+  }
   const scope = resolveEffectiveScope({ dataDir, conversationId: req.conversation_id || env.ANTIGRAVITY_CONVERSATION_ID, cd: req.cd });
   const codexAvailable = config.engine_enabled?.codex !== false && !readQuotaGuard(dataDir);
   const dshAvailable = config.engine_enabled?.dsh !== false;
@@ -409,7 +415,7 @@ export function prepareRunSetup(
   if (!hasExplicitTarget && (usagePriority === 'codex' || usagePriority === 'dsh')
     && availableBackends.has(usagePriority) && config.engine_enabled?.[usagePriority] !== false) {
     prioritizedBackend = usagePriority;
-    if (effectiveResponsibility?.owner === 'subagent' && effectiveResponsibility.backend !== usagePriority) {
+    if (effectiveResponsibility?.owner === 'worker' && effectiveResponsibility.backend !== usagePriority) {
       effectiveResponsibility = { ...effectiveResponsibility, backend: usagePriority, gateway_id: '', model: '', reasoning_effort: '' };
     }
   }
@@ -502,7 +508,7 @@ export function prepareRunSetup(
   const teamworkAutoSubagent = config.subagent_policy === 'auto'
     && req.subagent === undefined
     && effectiveResponsibility?.subagent === undefined
-    && resolveCallSource(req.source, req.prompt) === 'teamwork';
+    && (Boolean(req.parallel_wave) || resolveCallSource(req.source, req.prompt) === 'teamwork');
   const effectiveSubagent = teamworkAutoSubagent
     ? false
     : config.subagent_policy === 'off'
@@ -574,6 +580,12 @@ function buildRecoveryHint(
     return {
       retryable: true,
       recovery_hint: 'Retry with subagent: false to disable nested subagent delegation.',
+    };
+  }
+  if (/nesting depth limit reached/i.test(msg)) {
+    return {
+      retryable: false,
+      recovery_hint: 'Complete the assigned scope directly within this worker instead of dispatching further agy-hub subagents. Only raise AGY_HUB_MAX_DEPTH explicitly if multi-level orchestration is intended.',
     };
   }
   if (isProviderPolicyRefusal(msg)) {
@@ -704,8 +716,8 @@ async function prepareBackendProcess(req: ExecuteRequest, setup: ReturnType<type
   const baseEnv = buildModernCliEnv(env, pluginRoot);
   delete baseEnv.AGY_HUB_WORKER_BROWSER;
   delete baseEnv.AGY_HUB_WORKER_APPROVAL_POLICY;
-  const networkAccess = (setup.config as { sandbox_network_access?: boolean }).sandbox_network_access
-    ?? setup.config.codex_network_access;
+  applyChildNestingEnv(baseEnv, env, req.run_id);
+  const networkAccess = setup.config.sandbox_network_access;
   const prepared = adapter.prepareIsolation({
     dataDir,
     gateway: setup.gateway,

@@ -115,7 +115,6 @@ function buildInputFingerprint(dataDir: string, pluginRoot: string, sandbox: San
     statStamp(join(dataDir, 'gateway-models-cache.json')),
     process.env.AGY_HUB_BROWSER_POLICY || '',
     process.env.AGY_HUB_SUBAGENT_POLICY || '',
-    process.env.AGY_HUB_DSH_BROWSER_ENABLED || '',
     process.env.AGY_HUB_DSH_SESSION_MODE || '',
     sandbox,
   ];

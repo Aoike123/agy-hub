@@ -6,7 +6,6 @@ import { readJsonSafe } from './fs-atomic.js';
 import type { BackendId } from './types.js';
 
 export const PLUGIN_NAME = 'agy-hub';
-export const LEGACY_PLUGIN_NAME = 'agy-codex';
 
 export function expandHome(rawPath: string): string {
   const s = String(rawPath || '').trim();
@@ -72,18 +71,6 @@ export function resolveDataDir(env: NodeJS.ProcessEnv = process.env): string {
   }
 
   return join(homedir(), '.gemini', 'antigravity', 'plugin_data', PLUGIN_NAME);
-}
-
-export function resolveLegacyCodexDataDir(env: NodeJS.ProcessEnv = process.env): string {
-  const explicit = env.AGY_CODEX_DATA_DIR?.trim();
-  if (explicit) {
-    return resolve(expandHome(explicit));
-  }
-  const appDataDir = env.ANTIGRAVITY_APP_DATA_DIR?.trim();
-  if (appDataDir) {
-    return resolve(expandHome(appDataDir), 'plugin_data', LEGACY_PLUGIN_NAME);
-  }
-  return join(homedir(), '.gemini', 'antigravity', 'plugin_data', LEGACY_PLUGIN_NAME);
 }
 
 export function resolvePluginRoot(

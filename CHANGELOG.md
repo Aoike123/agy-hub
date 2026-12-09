@@ -4,6 +4,13 @@
 
 ---
 
+## [v2.1.0] - 2026-12-09
+
+- **子代理深嵌套护栏与扁平协作（`src/core/nesting.ts`）**：新增全局最大嵌套深度配置 `max_nesting_depth`（`0–3`，默认 `1`）与环境变量 `AGY_HUB_MAX_DEPTH` / `AGY_HUB_DEPTH` 全链路透传；在 MCP、编排器、Runner、Worktree、波次白板与 DSH 后端统一拦阻超深递归派发，保障子代理平级协作。
+- **轻量验证纪律体系（`src/core/verification-policy.ts`）**：新增全局验证纪律 `verification_policy`（`minimal` 默认对齐 `/swarm` 轻量策略，不顺手堆砌防御性单测 / `risk_tested` / `off`，支持 `AGY_HUB_VERIFICATION_POLICY`），支持单条规则 `verify_mode`（`inherit` / `none` / `local_check` / `risk_test`）及派单入参 `dispatch.verify` 逐级覆写。
+- **Config v3 破坏性重构与旧契约清理**：全面升级至四层严格配置契约——`config.json` v3、`responsibilities.json` v2（宿主无关归属 `host` / `worker` 与独立叠加规范 `user_guidelines`）、`scopes.json` v2（支持工作区/会话级覆写 `verification_policy`、`worktree_policy` 与 `extra_guidelines`）；彻底删除 `src/core/migration.ts` 及所有 v1/v2 兼容别名（`agy-codex` 迁移、`dsh_browser_enabled`、`codex_network_access`、`execution_baseline`、`antigravity`/`subagent` 归属及旧预设别名、`agyCodex.*` 本地存储回退）。
+- **侧边栏配置面板与任务树适配**：新增 `sidecars/agy-hub/web/views/guidelines-section.ts` 管理叠加研发规范编辑与预览；更新配置页策略控制、规则验证档位、协作树展示及侧边栏接口全面对接 Config v3。
+
 ## [v2.0.0] - 2026-12-09
 
 - **宿主无关 5 工具面协作协议（`dispatch / send / board / doctor / stats`）**：全面收敛工具接口并移除旧别名死代码，支持聚合 `wait --wave --receipt` 批量等待与结构化回执，以及波次白板 `#seq` / `from` diff 跨角色精准传递。

@@ -16,65 +16,57 @@ import {
   REASONING_EFFORT_VALUES,
   SANDBOX_MODES,
   SUBAGENT_POLICIES,
+  VERIFICATION_POLICIES,
   WORKTREE_POLICIES,
   type BackendId,
   type BackendSelection,
   type BrowserPolicy,
   type ConfigPatch,
-  type DelegationModel,
   type DshSessionMode,
   type McpAutoApproveMode,
   type ModelParamConfig,
-  type ParamPriority,
   type PromptLang,
   type ReasoningEffort,
   type ReasoningSummary,
   type RuntimeConfig,
   type SandboxMode,
   type SubagentPolicy,
-  type WaitMode,
+  type VerificationPolicy,
   type WorktreePolicy,
 } from './types.js';
+import { DEFAULT_MAX_NESTING_DEPTH, HARD_MAX_NESTING_DEPTH } from './nesting.js';
 
 export const ALLOWED_SANDBOXES = new Set<string>(SANDBOX_MODES);
 export const ALLOWED_REASONING_EFFORTS = new Set<string>(REASONING_EFFORT_VALUES);
 export const ALLOWED_BACKENDS = new Set<string>(['', 'auto', 'codex', 'dsh']);
 export const ALLOWED_REASONING_SUMMARIES = new Set<string>(['auto', 'concise', 'detailed', 'none']);
-export const ALLOWED_DELEGATION_MODELS = new Set<string>(['flash_lite', 'flash', 'inherit']);
-export const ALLOWED_WAIT_MODES = new Set<string>(['native_wait', 'mcp_wait']);
-export const ALLOWED_PARAM_PRIORITIES = new Set<string>(['panel', 'role', 'call']);
 export const ALLOWED_DSH_SESSION_MODES = new Set<string>(DSH_SESSION_MODES);
 export const ALLOWED_BROWSER_POLICIES = new Set<string>(BROWSER_POLICIES);
 export const ALLOWED_SUBAGENT_POLICIES = new Set<string>(SUBAGENT_POLICIES);
 export const ALLOWED_WORKTREE_POLICIES = new Set<string>(WORKTREE_POLICIES);
+export const ALLOWED_VERIFICATION_POLICIES = new Set<string>(VERIFICATION_POLICIES);
 export const ALLOWED_MCP_AUTO_APPROVE_MODES = new Set<string>(MCP_AUTO_APPROVE_MODES);
 export const ALLOWED_PROMPT_LANGS = new Set<string>(['zh', 'en']);
 
 export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = {
-  schema_version: 2,
+  schema_version: 3,
   default_backend: 'auto',
   default_gateway_id: '',
   default_model: '',
-  default_reasoning_effort: '',
   default_sandbox: 'workspace-write',
   timeout_seconds: 600,
-  lock_model: false,
-  lock_reasoning_effort: false,
   reasoning_summary: 'detailed',
-  delegation_model: 'flash_lite',
-  wait_mode: 'native_wait',
   guard_dirs: ['backend', 'server', 'api', 'migrations'],
-  param_priority: 'panel',
   auto_update_engines: true,
   sandbox_network_access: true,
-  codex_network_access: true,
   mcp_auto_approve: 'safe',
   engine_enabled: { dsh: true, codex: true },
   dsh_session_mode: 'standard',
   browser_policy: 'on_demand',
   subagent_policy: 'auto',
   worktree_policy: 'auto',
-  dsh_browser_enabled: false,
+  verification_policy: 'minimal',
+  max_nesting_depth: DEFAULT_MAX_NESTING_DEPTH,
   dsh_approval_policy: 'never',
   model_params: {},
   prompt_lang: 'zh',
@@ -301,8 +293,6 @@ export function loadRuntimeConfig(options: LoadConfigOptions = {}): RuntimeConfi
     ? stored.default_model.trim()
     : (envModel || (default_backend !== 'dsh' ? (toml.model || '') : ''));
 
-  const default_reasoning_effort: ReasoningEffort = '';
-
   const rawSandbox = typeof stored.default_sandbox === 'string'
     ? stored.default_sandbox.trim()
     : ((env.AGY_HUB_DEFAULT_SANDBOX || '').trim());
@@ -328,20 +318,6 @@ export function loadRuntimeConfig(options: LoadConfigOptions = {}): RuntimeConfi
     ? (rawSummary as ReasoningSummary)
     : DEFAULT_RUNTIME_CONFIG.reasoning_summary;
 
-  const rawDelModel = typeof stored.delegation_model === 'string'
-    ? stored.delegation_model.trim().toLowerCase()
-    : DEFAULT_RUNTIME_CONFIG.delegation_model;
-  const delegation_model: DelegationModel = ALLOWED_DELEGATION_MODELS.has(rawDelModel)
-    ? (rawDelModel as DelegationModel)
-    : DEFAULT_RUNTIME_CONFIG.delegation_model;
-
-  const rawWaitMode = typeof stored.wait_mode === 'string'
-    ? stored.wait_mode.trim().toLowerCase()
-    : DEFAULT_RUNTIME_CONFIG.wait_mode;
-  const wait_mode: WaitMode = ALLOWED_WAIT_MODES.has(rawWaitMode)
-    ? (rawWaitMode as WaitMode)
-    : DEFAULT_RUNTIME_CONFIG.wait_mode;
-
   let guard_dirs = [...DEFAULT_RUNTIME_CONFIG.guard_dirs];
   if (Array.isArray(stored.guard_dirs)) {
     try {
@@ -357,13 +333,6 @@ export function loadRuntimeConfig(options: LoadConfigOptions = {}): RuntimeConfi
       .filter(Boolean);
   }
 
-  const rawPriority = typeof stored.param_priority === 'string'
-    ? stored.param_priority.trim().toLowerCase()
-    : ((env.AGY_HUB_PARAM_PRIORITY || '').trim().toLowerCase());
-  const param_priority: ParamPriority = ALLOWED_PARAM_PRIORITIES.has(rawPriority)
-    ? (rawPriority as ParamPriority)
-    : DEFAULT_RUNTIME_CONFIG.param_priority;
-
   const rawDshMode = typeof stored.dsh_session_mode === 'string'
     ? stored.dsh_session_mode.trim().toLowerCase()
     : ((env.AGY_HUB_DSH_SESSION_MODE || '').trim().toLowerCase());
@@ -374,19 +343,9 @@ export function loadRuntimeConfig(options: LoadConfigOptions = {}): RuntimeConfi
   const rawBrowserPolicy = typeof stored.browser_policy === 'string'
     ? stored.browser_policy.trim().toLowerCase()
     : ((env.AGY_HUB_BROWSER_POLICY || '').trim().toLowerCase());
-  const legacyEnvBrowser = env.AGY_HUB_DSH_BROWSER_ENABLED !== undefined
-    ? parseBool(env.AGY_HUB_DSH_BROWSER_ENABLED, false)
-    : undefined;
-  const legacyStoredBrowser = stored.dsh_browser_enabled !== undefined
-    ? parseBool(stored.dsh_browser_enabled, false)
-    : undefined;
   const browser_policy: BrowserPolicy = ALLOWED_BROWSER_POLICIES.has(rawBrowserPolicy)
     ? (rawBrowserPolicy as BrowserPolicy)
-    : legacyStoredBrowser !== undefined
-      ? (legacyStoredBrowser ? 'always' : 'on_demand')
-      : legacyEnvBrowser !== undefined
-        ? (legacyEnvBrowser ? 'always' : 'on_demand')
-        : DEFAULT_RUNTIME_CONFIG.browser_policy;
+    : DEFAULT_RUNTIME_CONFIG.browser_policy;
 
   const rawSubagentPolicy = typeof stored.subagent_policy === 'string'
     ? stored.subagent_policy.trim().toLowerCase()
@@ -401,6 +360,22 @@ export function loadRuntimeConfig(options: LoadConfigOptions = {}): RuntimeConfi
   const worktree_policy: WorktreePolicy = ALLOWED_WORKTREE_POLICIES.has(rawWorktreePolicy)
     ? (rawWorktreePolicy as WorktreePolicy)
     : DEFAULT_RUNTIME_CONFIG.worktree_policy;
+
+  const rawVerificationPolicy = typeof stored.verification_policy === 'string'
+    ? stored.verification_policy.trim().toLowerCase()
+    : ((env.AGY_HUB_VERIFICATION_POLICY || '').trim().toLowerCase());
+  const verification_policy: VerificationPolicy = ALLOWED_VERIFICATION_POLICIES.has(rawVerificationPolicy)
+    ? (rawVerificationPolicy as VerificationPolicy)
+    : DEFAULT_RUNTIME_CONFIG.verification_policy;
+
+  const rawMaxDepth = typeof stored.max_nesting_depth === 'number'
+    ? stored.max_nesting_depth
+    : (env.AGY_HUB_MAX_DEPTH !== undefined && String(env.AGY_HUB_MAX_DEPTH).trim() !== ''
+        ? Number(env.AGY_HUB_MAX_DEPTH)
+        : DEFAULT_RUNTIME_CONFIG.max_nesting_depth);
+  const max_nesting_depth = Number.isInteger(rawMaxDepth) && rawMaxDepth >= 0
+    ? Math.min(rawMaxDepth, HARD_MAX_NESTING_DEPTH)
+    : DEFAULT_RUNTIME_CONFIG.max_nesting_depth;
 
   const rawMcpAutoApprove = typeof stored.mcp_auto_approve === 'string'
     ? stored.mcp_auto_approve.trim().toLowerCase()
@@ -420,35 +395,29 @@ export function loadRuntimeConfig(options: LoadConfigOptions = {}): RuntimeConfi
   const dsh_image_models = normalizeDshImageModels(stored.dsh_image_models);
 
   const sandbox_network_access = parseBool(
-    stored.sandbox_network_access ?? stored.codex_network_access,
-    parseBool(env.AGY_HUB_SANDBOX_NETWORK_ACCESS ?? env.AGY_HUB_CODEX_NETWORK_ACCESS, true),
+    stored.sandbox_network_access,
+    parseBool(env.AGY_HUB_SANDBOX_NETWORK_ACCESS, true),
   );
 
   return {
-    schema_version: 2,
+    schema_version: 3,
     default_backend,
     default_gateway_id,
     default_model,
-    default_reasoning_effort,
     default_sandbox,
     timeout_seconds,
-    lock_model: false,
-    lock_reasoning_effort: false,
     reasoning_summary,
-    delegation_model,
-    wait_mode,
     guard_dirs,
-    param_priority,
     auto_update_engines: parseBool(stored.auto_update_engines, parseBool(env.AGY_HUB_AUTO_UPDATE_ENGINES, true)),
     sandbox_network_access,
-    codex_network_access: sandbox_network_access,
     mcp_auto_approve,
     engine_enabled: normalizeEngineEnabled(stored.engine_enabled),
     dsh_session_mode,
     browser_policy,
     subagent_policy,
     worktree_policy,
-    dsh_browser_enabled: browser_policy === 'always',
+    verification_policy,
+    max_nesting_depth,
     dsh_approval_policy: stored.dsh_approval_policy === 'ask' ? 'ask' : 'never',
     ...(typeof stored.browser_path === 'string' && stored.browser_path.trim()
       ? { browser_path: stored.browser_path.trim() } : {}),
@@ -517,7 +486,7 @@ function applyConfigPatch(
 ): RuntimeConfig & { hook_enabled: boolean } {
   const current = loadRuntimeConfig({ dataDir, env, includeToml: false });
 
-  const next: RuntimeConfig = { ...current, schema_version: 2 };
+  const next: RuntimeConfig = { ...current, schema_version: 3 };
 
   if (patch.default_backend !== undefined) {
     const val = String(patch.default_backend).trim().toLowerCase();
@@ -539,15 +508,6 @@ function applyConfigPatch(
     next.default_model = val;
   }
 
-  const rawEffort = patch.default_reasoning_effort ?? patch.reasoning_effort;
-  if (rawEffort !== undefined) {
-    const val = String(rawEffort).trim().toLowerCase();
-    if (!ALLOWED_REASONING_EFFORTS.has(val)) {
-      throw new Error(`Unsupported reasoning_effort: ${rawEffort}`);
-    }
-    next.default_reasoning_effort = val as ReasoningEffort;
-  }
-
   if (patch.default_sandbox !== undefined) {
     const val = String(patch.default_sandbox).trim();
     if (!ALLOWED_SANDBOXES.has(val)) {
@@ -564,18 +524,6 @@ function applyConfigPatch(
     next.timeout_seconds = Math.round(n);
   }
 
-  if (patch.lock_model !== undefined) {
-    if (typeof patch.lock_model !== 'boolean') {
-      throw new Error('lock_model must be a boolean');
-    }
-    next.lock_model = patch.lock_model;
-  }
-  if (patch.lock_reasoning_effort !== undefined) {
-    if (typeof patch.lock_reasoning_effort !== 'boolean') {
-      throw new Error('lock_reasoning_effort must be a boolean');
-    }
-    next.lock_reasoning_effort = patch.lock_reasoning_effort;
-  }
   if (patch.reasoning_summary !== undefined) {
     const val = String(patch.reasoning_summary).trim().toLowerCase();
     if (!ALLOWED_REASONING_SUMMARIES.has(val)) {
@@ -583,43 +531,17 @@ function applyConfigPatch(
     }
     next.reasoning_summary = val as ReasoningSummary;
   }
-  if (patch.delegation_model !== undefined) {
-    const val = String(patch.delegation_model).trim().toLowerCase();
-    if (!ALLOWED_DELEGATION_MODELS.has(val)) {
-      throw new Error(`Unsupported delegation_model: ${patch.delegation_model}`);
-    }
-    next.delegation_model = val as DelegationModel;
-  }
-  if (patch.wait_mode !== undefined) {
-    const val = String(patch.wait_mode).trim().toLowerCase();
-    if (!ALLOWED_WAIT_MODES.has(val)) {
-      throw new Error(`Unsupported wait_mode: ${patch.wait_mode}`);
-    }
-    next.wait_mode = val as WaitMode;
-  }
   if (patch.guard_dirs !== undefined) {
     next.guard_dirs = normalizeGuardDirs(patch.guard_dirs);
-  }
-  if (patch.param_priority !== undefined) {
-    const val = String(patch.param_priority).trim().toLowerCase();
-    if (!ALLOWED_PARAM_PRIORITIES.has(val)) {
-      throw new Error(`Unsupported param_priority: ${patch.param_priority}`);
-    }
-    next.param_priority = val as ParamPriority;
   }
   if (patch.auto_update_engines !== undefined) {
     next.auto_update_engines = Boolean(patch.auto_update_engines);
   }
-  if (patch.sandbox_network_access !== undefined && typeof patch.sandbox_network_access !== 'boolean') {
-    throw new Error('sandbox_network_access must be a boolean');
-  }
-  if (patch.codex_network_access !== undefined && typeof patch.codex_network_access !== 'boolean') {
-    throw new Error('codex_network_access must be a boolean');
-  }
-  const networkAccess = patch.sandbox_network_access ?? patch.codex_network_access;
-  if (networkAccess !== undefined) {
-    next.sandbox_network_access = networkAccess;
-    next.codex_network_access = networkAccess;
+  if (patch.sandbox_network_access !== undefined) {
+    if (typeof patch.sandbox_network_access !== 'boolean') {
+      throw new Error('sandbox_network_access must be a boolean');
+    }
+    next.sandbox_network_access = patch.sandbox_network_access;
   }
   if (patch.mcp_auto_approve !== undefined) {
     if (typeof patch.mcp_auto_approve !== 'string') {
@@ -660,11 +582,6 @@ function applyConfigPatch(
       throw new Error(`Unsupported browser_policy: ${patch.browser_policy}`);
     }
     next.browser_policy = val as BrowserPolicy;
-    next.dsh_browser_enabled = val === 'always';
-  } else if (patch.dsh_browser_enabled !== undefined) {
-    if (typeof patch.dsh_browser_enabled !== 'boolean') throw new Error('dsh_browser_enabled must be a boolean');
-    next.dsh_browser_enabled = patch.dsh_browser_enabled;
-    next.browser_policy = patch.dsh_browser_enabled ? 'always' : 'on_demand';
   }
   if (patch.subagent_policy !== undefined) {
     if (typeof patch.subagent_policy !== 'string') {
@@ -685,6 +602,23 @@ function applyConfigPatch(
       throw new Error(`Unsupported worktree_policy: ${patch.worktree_policy}`);
     }
     next.worktree_policy = val as WorktreePolicy;
+  }
+  if (patch.verification_policy !== undefined) {
+    if (typeof patch.verification_policy !== 'string') {
+      throw new Error(`Unsupported verification_policy: ${patch.verification_policy}`);
+    }
+    const val = patch.verification_policy.trim().toLowerCase();
+    if (!ALLOWED_VERIFICATION_POLICIES.has(val)) {
+      throw new Error(`Unsupported verification_policy: ${patch.verification_policy}`);
+    }
+    next.verification_policy = val as VerificationPolicy;
+  }
+  if (patch.max_nesting_depth !== undefined) {
+    if (typeof patch.max_nesting_depth !== 'number' || !Number.isInteger(patch.max_nesting_depth)
+      || patch.max_nesting_depth < 0 || patch.max_nesting_depth > HARD_MAX_NESTING_DEPTH) {
+      throw new Error(`max_nesting_depth must be an integer between 0 and ${HARD_MAX_NESTING_DEPTH}`);
+    }
+    next.max_nesting_depth = patch.max_nesting_depth;
   }
   if (patch.dsh_approval_policy !== undefined) {
     if (patch.dsh_approval_policy !== 'ask' && patch.dsh_approval_policy !== 'never') {
@@ -757,25 +691,24 @@ function applyConfigPatch(
   }
 
   next.updated_at = new Date().toISOString();
-  // An unrelated panel change must not turn the browser environment fallback into a stored override.
+  // An unrelated panel change must not turn an environment fallback into a stored override.
   const configPath = getConfigFilePath(dataDir);
   const existingStored = readJsonSafe<ConfigPatch>(configPath);
-  const storedBrowser = patch.dsh_browser_enabled !== undefined
-    ? patch.dsh_browser_enabled
-    : patch.browser_policy !== undefined
-      ? next.dsh_browser_enabled
-      : existingStored?.dsh_browser_enabled;
   const storedBrowserPolicy = patch.browser_policy !== undefined
     ? next.browser_policy
-    : patch.dsh_browser_enabled !== undefined
-      ? next.browser_policy
-      : existingStored?.browser_policy;
+    : existingStored?.browser_policy;
   const storedSubagentPolicy = patch.subagent_policy !== undefined
     ? next.subagent_policy
     : existingStored?.subagent_policy;
   const storedWorktreePolicy = patch.worktree_policy !== undefined
     ? next.worktree_policy
     : existingStored?.worktree_policy;
+  const storedVerificationPolicy = patch.verification_policy !== undefined
+    ? next.verification_policy
+    : existingStored?.verification_policy;
+  const storedMaxNestingDepth = patch.max_nesting_depth !== undefined
+    ? next.max_nesting_depth
+    : existingStored?.max_nesting_depth;
   const storedMcpAutoApprove = patch.mcp_auto_approve !== undefined
     ? next.mcp_auto_approve
     : existingStored?.mcp_auto_approve;
@@ -784,19 +717,10 @@ function applyConfigPatch(
     browser_policy: storedBrowserPolicy,
     subagent_policy: storedSubagentPolicy,
     worktree_policy: storedWorktreePolicy,
+    verification_policy: storedVerificationPolicy,
+    max_nesting_depth: storedMaxNestingDepth,
     mcp_auto_approve: storedMcpAutoApprove,
-    dsh_browser_enabled: storedBrowser,
   };
-  for (const key of [
-    'lock_model',
-    'lock_reasoning_effort',
-    'default_reasoning_effort',
-    'param_priority',
-    'delegation_model',
-    'wait_mode',
-  ]) {
-    delete storedConfig[key];
-  }
   atomicWriteJson(configPath, storedConfig);
 
   let hookEnabled = readHooksState(pluginRoot).enabled;

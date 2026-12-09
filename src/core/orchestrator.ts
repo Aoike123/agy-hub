@@ -3,9 +3,12 @@ import { resolve } from 'node:path';
 import { loadRuntimeConfig } from './config.js';
 import { applyLiveness, makeRunId, readHistoryRuns, readPendingRun } from './history.js';
 import { resolveDataDir, resolvePluginRoot } from './paths.js';
+import { checkNestingDepth } from './nesting.js';
 import { cancelRun, prepareRunSetup, startRunBackground } from './runner.js';
+import { resolveEffectiveScope } from './scopes.js';
 import { enqueueSteerMessage, waitForSteerAck } from './steer.js';
 import { REASONING_EFFORT_VALUES, type ReasoningEffort, type ResponseMode, SANDBOX_MODES, type SandboxMode } from './types.js';
+import { resolveWorkerVerifyDirective } from './verification-policy.js';
 import { buildWaveWaitCommand } from './wait-command.js';
 import {
   buildWorkerPromptPack, createWave, findWorker, makeWaveId, postAndUpdateWave,
@@ -21,7 +24,7 @@ interface NormalizedTask {
   backend?: string; gateway?: string; model?: string; reasoning_effort?: ReasoningEffort | null;
   sandbox?: SandboxMode | null; response_mode: ResponseMode; timeout_seconds?: number | null;
   title?: string; return_all_messages: boolean; image: string[];
-  browser?: boolean; subagent?: boolean; allowed_paths?: string[]; workspace?: WorkspacePolicy;
+  browser?: boolean; subagent?: boolean; allowed_paths?: string[]; workspace?: WorkspacePolicy; verify?: string;
 }
 
 const VALID_BACKENDS = new Set(['', 'auto', 'codex', 'dsh']);
@@ -121,6 +124,7 @@ function parseTaskSpec(
     if (raw[flag] !== undefined && typeof raw[flag] !== 'boolean') return { ok: false, error: `Invalid arguments: "${flag}" must be boolean.` };
   }
   const title = typeof raw.title === 'string' ? Array.from(raw.title.trim().split(/[\r\n]/, 1)[0]).slice(0, 40).join('') : undefined;
+  const verify = typeof raw.verify === 'string' && raw.verify.trim() ? raw.verify.trim() : undefined;
   return {
     ok: true,
     task: {
@@ -134,6 +138,7 @@ function parseTaskSpec(
       ...(raw.browser !== undefined ? { browser: raw.browser as boolean } : {}),
       ...(raw.subagent !== undefined ? { subagent: raw.subagent as boolean } : {}),
       allowed_paths: allowedPaths.list, workspace: ws.value ?? defaults.workspace,
+      ...(verify ? { verify } : {}),
     },
   };
 }
@@ -150,6 +155,15 @@ export async function handleDispatch(args: Record<string, unknown>, ctx: Orchest
   const env = ctx.env || process.env;
   const dataDir = ctx.dataDir || resolveDataDir(env);
   const pluginRoot = ctx.pluginRoot || resolvePluginRoot(env);
+  const runtimeCfg = loadRuntimeConfig({ dataDir, env, includeToml: false });
+  const depthCheck = checkNestingDepth(env, runtimeCfg.max_nesting_depth);
+  if (!depthCheck.ok) {
+    return errRes('nesting_depth_exceeded', depthCheck.error || 'Subagent nesting depth limit reached.', {
+      retryable: false,
+      recovery_hint: depthCheck.recovery_hint,
+      extra: { depth: depthCheck.depth, max_depth: depthCheck.maxDepth },
+    });
+  }
 
   const rawCd = typeof args.cd === 'string' ? args.cd.trim() : '';
   if (!rawCd || !existsSync(rawCd) || !statSync(rawCd).isDirectory()) {
@@ -203,6 +217,9 @@ export async function handleDispatch(args: Record<string, unknown>, ctx: Orchest
     tasks.push(parsed.task);
   }
 
+  const totalWaveWorkers = (existingWave ? Object.keys(existingWave.workers).length : 0) + tasks.length;
+  const isParallelWave = (hasTasks && tasks.length >= 2) || totalWaveWorkers >= 2;
+
   const setups: ReturnType<typeof prepareRunSetup>[] = [];
   for (const task of tasks) {
     try {
@@ -211,6 +228,7 @@ export async function handleDispatch(args: Record<string, unknown>, ctx: Orchest
         responsibility_id: task.responsibility_id, sandbox: task.sandbox, model: task.model,
         reasoning_effort: task.reasoning_effort, timeout_seconds: task.timeout_seconds,
         source, conversation_id: conversationId, browser: task.browser, subagent: task.subagent,
+        parallel_wave: isParallelWave,
       }, { dataDir, pluginRoot, env }));
     } catch (err) {
       return errRes('dispatch_failed', err instanceof Error ? err.message : String(err));
@@ -218,18 +236,24 @@ export async function handleDispatch(args: Record<string, unknown>, ctx: Orchest
   }
 
   const waveId = existingWave ? existingWave.wave_id : makeWaveId();
+  const scope = resolveEffectiveScope({ dataDir, conversationId, cd: baseCd });
   const writableCount = setups.filter((s) => s.effectiveSandbox !== 'read-only').length;
   const prepared: Array<{ task: NormalizedTask; worker: WorkerState; runId: string; fallbackReason?: string }> = [];
 
   for (let i = 0; i < tasks.length; i += 1) {
     const task = tasks[i];
     const setup = setups[i];
-    const globalWtPolicy = setup.config.worktree_policy || 'auto';
+    const ruleWs = setup.responsibility?.workspace;
+    const effectiveWtPolicy = scope.worktree_policy || 'auto';
     const wantsWorktree = setup.effectiveSandbox !== 'read-only' && (
       task.workspace === 'worktree'
       || (task.workspace === 'auto' && writableCount >= 2)
       || (task.workspace === undefined && (
-        globalWtPolicy === 'always' || (globalWtPolicy === 'auto' && writableCount >= 2)
+        ruleWs === 'worktree'
+          ? true
+          : ruleWs === 'inherit'
+            ? false
+            : (effectiveWtPolicy === 'always' || (effectiveWtPolicy === 'auto' && writableCount >= 2))
       ))
     );
 
@@ -253,6 +277,9 @@ export async function handleDispatch(args: Record<string, unknown>, ctx: Orchest
         ...(task.responsibility_id ? { responsibility_id: task.responsibility_id } : {}),
         model: setup.effectiveModel, reasoning_effort: setup.effectiveEffort, sandbox: setup.effectiveSandbox,
         response_mode: task.response_mode, timeout_seconds: task.timeout_seconds ?? null, source,
+        ...(task.subagent !== undefined ? { subagent: task.subagent } : {}),
+        ...(task.verify ? { verify: task.verify } : {}),
+        ...(setup.responsibility?.verify_mode ? { verify_mode: setup.responsibility.verify_mode } : {}),
         workspace, effective_cd: effectiveCd, ...(worktree ? { worktree } : {}), worktree_status: worktreeStatus,
         ...(task.allowed_paths?.length ? { allowed_paths: task.allowed_paths } : {}),
         last_status: 'running',
@@ -286,14 +313,23 @@ export async function handleDispatch(args: Record<string, unknown>, ctx: Orchest
   const workerReceipts: Array<Record<string, unknown>> = [];
   let launchedCount = 0;
   for (const { task, worker, runId, fallbackReason } of prepared) {
-    const packedPrompt = await buildWorkerPromptPack({ dataDir, wave, worker, taskPrompt: task.prompt, fromRefs: task.from });
+    const verifyDirective = resolveWorkerVerifyDirective({
+      explicitVerify: task.verify,
+      ruleVerifyMode: worker.verify_mode,
+      verificationPolicy: scope.verification_policy,
+      sandbox: worker.sandbox ?? 'workspace-write',
+    });
+    const packedPrompt = await buildWorkerPromptPack({
+      dataDir, wave, worker, taskPrompt: task.prompt, fromRefs: task.from,
+      verifyDirective, explicitVerify: Boolean(task.verify),
+    });
     const startRes = await startRunBackground({
       run_id: runId, prompt: packedPrompt, cd: worker.effective_cd, backend: task.backend, gateway: task.gateway,
       responsibility_id: task.responsibility_id, sandbox: task.sandbox, model: task.model,
       reasoning_effort: task.reasoning_effort, response_mode: task.response_mode, timeout_seconds: task.timeout_seconds,
       source, conversation_id: conversationId, title: task.title || worker.name,
       return_all_messages: task.return_all_messages, image: task.image, browser: task.browser, subagent: task.subagent,
-      skip_git_repo_check: true,
+      parallel_wave: isParallelWave, skip_git_repo_check: true,
     }, { dataDir, pluginRoot, env });
 
     if (startRes.success) {
@@ -342,6 +378,15 @@ export async function handleSend(args: Record<string, unknown>, ctx: Orchestrato
   const env = ctx.env || process.env;
   const dataDir = ctx.dataDir || resolveDataDir(env);
   const pluginRoot = ctx.pluginRoot || resolvePluginRoot(env);
+  const runtimeCfg = loadRuntimeConfig({ dataDir, env, includeToml: false });
+  const depthCheck = checkNestingDepth(env, runtimeCfg.max_nesting_depth);
+  if (!depthCheck.ok) {
+    return errRes('nesting_depth_exceeded', depthCheck.error || 'Subagent nesting depth limit reached.', {
+      retryable: false,
+      recovery_hint: depthCheck.recovery_hint,
+      extra: { depth: depthCheck.depth, max_depth: depthCheck.maxDepth },
+    });
+  }
 
   const rawName = typeof args.name === 'string' ? args.name.trim() : '';
   const message = typeof args.message === 'string' ? args.message : '';
@@ -393,8 +438,17 @@ export async function handleSend(args: Record<string, unknown>, ctx: Orchestrato
   const targetCd = (fresh.worktree_status === 'merged' || fresh.worktree_status === 'discarded' || !existsSync(fresh.effective_cd))
     ? wave.base_cd : fresh.effective_cd;
   const sessionResetFallback = !fresh.session_id;
+  const sendScope = resolveEffectiveScope({ dataDir, conversationId: wave.conversation_id, cd: wave.base_cd });
+  const effectiveSendSandbox = sandboxParsed.value ?? fresh.sandbox ?? 'workspace-write';
+  const sendVerifyDirective = resolveWorkerVerifyDirective({
+    explicitVerify: fresh.verify,
+    ruleVerifyMode: fresh.verify_mode,
+    verificationPolicy: sendScope.verification_policy,
+    sandbox: effectiveSendSandbox,
+  });
   const packedPrompt = await buildWorkerPromptPack({
     dataDir, wave, worker: fresh, taskPrompt: message, fromRefs: fromParsed.list, sessionResetFallback,
+    verifyDirective: sendVerifyDirective, explicitVerify: Boolean(fresh.verify),
   });
 
   const runId = makeRunId();
@@ -413,7 +467,9 @@ export async function handleSend(args: Record<string, unknown>, ctx: Orchestrato
     session_id: fresh.session_id || '', model: fresh.model,
     response_mode: (args.response_mode === 'full' || args.response_mode === 'summary') ? args.response_mode : (fresh.response_mode ?? 'summary'),
     timeout_seconds: typeof args.timeout_seconds === 'number' ? args.timeout_seconds : fresh.timeout_seconds,
-    source: fresh.source || 'delegate', conversation_id: wave.conversation_id || '', title: fresh.name, skip_git_repo_check: true,
+    source: fresh.source || 'delegate', conversation_id: wave.conversation_id || '', title: fresh.name,
+    ...(fresh.subagent !== undefined ? { subagent: fresh.subagent } : {}),
+    parallel_wave: Object.keys(wave.workers).length >= 2, skip_git_repo_check: true,
   }, { dataDir, pluginRoot, env });
 
   if (!startRes.success) {

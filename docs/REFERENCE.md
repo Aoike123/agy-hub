@@ -7,7 +7,7 @@
   <a href="RESPONSIBILITY_GROUPS.md">职责配置组指南</a>
 </p>
 
-> **读者说明**：如果你只是日常使用 Agy Hub，直接通过侧边栏「配置」和「引擎」页面可视化操作即可；本页主要面向需要深度定制环境变量、排障或参与本地开发构建的进阶用户与开发者（对应 **`v2.0.0`**）。
+> **读者说明**：如果你只是日常使用 Agy Hub，直接通过侧边栏「配置」和「引擎」页面可视化操作即可；本页主要面向需要深度定制环境变量、排障或参与本地开发构建的进阶用户与开发者（对应 **`v2.1.0`**）。
 
 ---
 
@@ -22,7 +22,7 @@
 | 参数 | 类型 | 必填 | 可选值 / 默认值 | 说明 |
 | :--- | :--- | :---: | :--- | :--- |
 | `prompt` | `string` | 单任务时必填 | 非空 | 任务指令（可直接使用当前对话语言撰写，无需强制翻译成英文）。 |
-| `tasks` | `array` | 批量时必填 | 1–16 项任务对象数组 | 并发波次列表；每项必填 `prompt`，支持 `name`、`from`、`responsibility_id`、`backend`、`gateway`、`model`、`reasoning_effort`、`sandbox`、`allowed_paths`、`workspace`、`response_mode`、`timeout_seconds`、`title`、`return_all_messages`、`browser`、`subagent`、`image`。 |
+| `tasks` | `array` | 批量时必填 | 1–16 项任务对象数组 | 并发波次列表；每项必填 `prompt`，支持 `name`、`from`、`responsibility_id`、`backend`、`gateway`、`model`、`reasoning_effort`、`sandbox`、`verify`、`allowed_paths`、`workspace`、`response_mode`、`timeout_seconds`、`title`、`return_all_messages`、`browser`、`subagent`、`image`。 |
 | `name` | `string` | 否 | `^[a-z0-9][a-z0-9_-]{0,31}$` | 单任务时的 worker 名称（保留字 `all` / `host` 不可用）。 |
 | `wave_id` | `string` | 否 | — | 可选将新任务追加到已有波次。 |
 | `goal` / `contract` | `string` | 否 | — | 波次共享目标与契约说明（自动注入所有 worker 上下文）。 |
@@ -32,8 +32,9 @@
 | `backend` | `string` | 否 | `""` \| `"auto"` \| `"codex"` \| `"dsh"` | 指定执行引擎；省略则按职责矩阵或优先级匹配。 |
 | `responsibility_id` | `string` | 否 | 职责规则 `id` | 继承对应职责的引擎、网关、模型、权限、思考深度与路径约束。 |
 | `gateway` | `string` | 否 | `gateways.json` 中的网关 `id` | 指定 DSH / Responses 网关。 |
-| `model` | `string` | 否 | 模型标识 | 可选覆盖模型；受 `param_priority` 策略控制。 |
-| `reasoning_effort` | `string` | 否 | `none` \| `minimal` \| `low` \| `medium` \| `high` \| `xhigh` \| `max` \| `ultra` | 覆盖推理深度（受 `param_priority` 策略控制）。 |
+| `model` | `string` | 否 | 模型标识 | 可选覆盖模型。 |
+| `reasoning_effort` | `string` | 否 | `none` \| `minimal` \| `low` \| `medium` \| `high` \| `xhigh` \| `max` \| `ultra` | 覆盖推理深度。 |
+| `verify` | `string` | 否 | `"none"` 或单条局部检查命令 | 控制 worker 验证指令（`"none"` 不跑验证直接交付；省略时按规则 `verify_mode` 与全局/作用域 `verification_policy` 决定）。 |
 | `sandbox` | `string` | 否 | `read-only` \| `workspace-write` \| `danger-full-access` | 沙箱写入权限。 |
 | `from` | `string[]` | 否 | 上游 worker 名或 `#seq` | 下游审查/接力任务传入上游 worker 名（如 `["worker-a"]`）或白板序号（`"#2"`），自动附带其隔离 worktree diff 或帖子内容。 |
 | `allowed_paths` | `string[]` | 否 | 路径或通配符列表 | 限定允许改动的路径范围，结束后并在 `--receipt` 与 `board(merge)` 中校验越界文件。 |
@@ -97,21 +98,20 @@
 | `wait` | `wait <run_id> \| --wave <wave_id> [--timeout s] [--poll-ms 250] [--full \| --receipt] [--data-dir path]` | 阻塞等待单任务或整波次（`--wave`）结束并输出 JSON；`--receipt` 返回精简结构化回执（含各 worker 状态、`changed_files`、越界文件校验、输出路径与恢复提示）。退出码：`0` 全部成功、`1` 存在失败、`124` 等待超时（带 `wait_timed_out: true`）。 |
 | `result` | `result <run_id> [--data-dir path]` | 无损输出对应 `.final.md` 完整原文（兼容历史任务与旧版记录迁移恢复）。 |
 | `worker` | `worker`（内部使用，通过 `stdin` 接收 JSON 请求） | 独立后台工作进程入口，负责构建隔离 HOME 并执行对应后端。 |
-| `migrate` | `migrate` | 手动触发一次从旧版 `agy-codex` 到 `agy-hub` 的幂等迁移。 |
 | `runtime` | `runtime <status\|install\|upgrade\|upgrade-all\|remove> [codex\|dsh\|all] [--json]` | 检查、安装、更新或卸载受管 CLI 运行时（暂存校验、失败自动保留原版）。 |
 | `doctor` | `doctor [--refresh]` | 在命令行直接输出完整诊断 JSON，诊断正常返回 `0`，存在问题返回 `1`。 |
 | `--version` / `-v` | `--version` | 读取并打印当前 `plugin.json` 版本号。 |
 
 ---
 
-## 三、配置优先级与环境变量全表
+## 三、配置架构 v3、策略优先级与环境变量
 
-### 1. 参数优先级 (`param_priority`)
+### 1. 四层配置体系（Config v3）
 
-在 **配置 -> 执行设置 -> 参数优先级** 中可选三种解析模式：
-- **`panel`（配置优先，默认）**：面板全局锁定的默认模型 / 思考深度直接生效。
-- **`role`（规则优先）**：命中的职责矩阵规则配置优先于面板全局默认值。
-- **`call`（对话优先）**：单次会话或工具调用参数（`model` / `reasoning_effort`）优先于规则与全局配置。
+- **基础设施配置（`config.json` v3）**：仅保留运行时基础设施、超时间隔与协同策略（`schema_version: 3`、`verification_policy`、`max_nesting_depth`、`worktree_policy`、`subagent_policy`、`browser_policy`、`sandbox_network_access` 等）。
+- **验证纪律（`verification_policy`）**：支持 `minimal`（默认，对齐 `/swarm` 轻量策略：只跑指定局部检查，不额外堆砌防御性单测或全仓测试）、`risk_tested`（高风险改动允许按风险补 1 条最小行为用例）与 `off`（不注入额外验证纪律）。可被单条规则 `verify_mode`（`inherit` / `none` / `local_check` / `risk_test`）及派单参数 `dispatch.verify` 逐级细化。
+- **嵌套护栏（`max_nesting_depth`）**：限制全局允许的最大嵌套深度的默认上限（`0–3`，默认 `1`），可通过环境变量 `AGY_HUB_MAX_DEPTH` 覆写。
+- **叠加规范与作用域覆盖（`user_guidelines` & `scopes.json` v2）**：全局自定义附加规范 `user_guidelines`（`{ enabled, text }`，独立叠加于 `verification_policy` 下方）；`scopes.json` v2 支持工作区与会话级覆写 `template_id`、`usage_priority`、`verification_policy`、`worktree_policy` 与 `extra_guidelines`。
 
 ### 2. 环境变量参考
 
@@ -126,16 +126,15 @@
 | `AGY_HUB_DEFAULT_BACKEND` | 默认引擎后备值 (`auto` / `codex` / `dsh`)。 |
 | `AGY_HUB_DEFAULT_GATEWAY` | 默认网关 ID 后备值。 |
 | `AGY_HUB_DEFAULT_MODEL` | 默认模型后备值。 |
-| `AGY_HUB_DEFAULT_REASONING_EFFORT` | 默认思考深度后备值（若未设定且 `config.toml` 有值则兼容读取）。 |
 | `AGY_HUB_DEFAULT_SANDBOX` | 默认沙箱权限（`mcp_config.json` 中默认设 `workspace-write`）。 |
+| `AGY_HUB_VERIFICATION_POLICY` | 全局验证纪律后备值（`minimal` 默认 / `risk_tested` / `off`）。 |
+| `AGY_HUB_MAX_DEPTH` | 覆盖全局最大子代理嵌套深度上限（`0–3`，默认 `1`）。 |
 | `AGY_HUB_WORKTREE_POLICY` | 全局 Git Worktree 并发隔离策略（`config.json` 中对应 `worktree_policy`，可选 `auto`（默认，同波次 ≥2 条可写任务自动隔离）\| `always`（所有可写任务均自动隔离）\| `off`（仅显式 `workspace: "worktree"` 时隔离））。 |
 | `AGY_HUB_TIMEOUT_SECONDS` | 无输出空闲超时后备秒数（`mcp_config.json` 中默认设 `600`）。 |
 | `AGY_HUB_REASONING_SUMMARY` | 推理摘要级别（`auto` / `concise` / `detailed` / `none`，默认 `detailed`）。 |
 | `AGY_HUB_GUARD_DIRS` | 逗号分隔的默认防误改保护目录（默认 `backend,server,api,migrations`）。 |
-| `AGY_HUB_PARAM_PRIORITY` | 参数优先级后备值（`panel` / `role` / `call`）。 |
-| `AGY_HUB_LOCK_MODEL` / `AGY_HUB_LOCK_EFFORT` | 是否默认锁定全局模型或思考深度。 |
 | `AGY_HUB_AUTO_UPDATE_ENGINES` | 是否自动检查并更新 CLI 运行时（默认 `true`）。 |
-| `AGY_HUB_SANDBOX_NETWORK_ACCESS` | 全引擎 `workspace-write` 沙箱下是否允许联网，同时作用于 Codex 与 DSH 联网工具（默认 `true`，向下兼容旧环境变量 `AGY_HUB_CODEX_NETWORK_ACCESS`）。 |
+| `AGY_HUB_SANDBOX_NETWORK_ACCESS` | 全引擎 `workspace-write` 沙箱下是否允许联网，同时作用于 Codex 与 DSH 联网工具（默认 `true`）。 |
 | `AGY_HUB_MCP_AUTO_APPROVE` | 默认模式（Request Review / Auto）下 `PreToolUse` Hook 自动放行 `agy-hub_mcp` 工具调用的策略（`safe` 默认 / `readonly` / `off`：`doctor`/`stats` 及非 `merge` 的 `board` 操作在非 `off` 时放行；`board(action="merge")` 仅在 `safe` 下放行；`dispatch`/`send` 检查顶层及 `tasks[]` 的 `sandbox`，含 `danger-full-access` 时始终人工确认）。 |
 | `AGY_HUB_DSH_RETRY_BASE_MS` | DSH 瞬态重试基础退避毫秒数（默认 `1500`）。 |
 | `AGY_HUB_DSH_RETRY_MAX_DELAY_MS` | DSH 重试单次退避上限毫秒数（默认 `15000`）。 |
@@ -150,10 +149,11 @@
 
 ```text
 ~/.gemini/antigravity/plugin_data/agy-hub/
-├── config.json                 # 全局执行配置、超时间隔与面板开关
+├── config.json                 # 全局基础设施配置与协同策略（v3）
 ├── gateways.json               # DSH / Codex 网关配置与模型列表
 ├── secrets.json                # API 密钥存储（权限 0o600，绝不输出到日志）
-├── responsibilities.json       # 分工规则、自定义方案与优先级配置（兼容保守/双引擎等旧预设名映射）
+├── responsibilities.json       # 宿主无关职责矩阵、user_guidelines 与自定义方案（v2）
+├── scopes.json                 # 工作区/会话级策略覆写与额外规范（v2）
 ├── history.jsonl               # 历史任务索引（文件锁安全写入与恢复）
 ├── runs/
 │   ├── <run_id>.jsonl          # 单次运行完整事件流
@@ -197,13 +197,6 @@
 <summary><strong>4. 为什么 Codex 统计数据合并了宿主机 <code>~/.codex</code> 但切号后清零？</strong></summary>
 
 Agy Hub 通过解析登录账号 `account_id` 判定身份：当插件独立账号与宿主机 `~/.codex` 属于**同一账号**时，会自动合并 `~/.codex/sessions` 并按 `session_id` 去重，确保消费额度统计完整；当检测到**切换账号**时，则会严格隔离跨账号数据并重置本地周期账本以防串号。
-
-</details>
-
-<details>
-<summary><strong>5. 如何从旧版 <code>agy-codex</code> 迁移历史记录与设置？</strong></summary>
-
-安装脚本和首次启动会自动检测 `~/.gemini/antigravity/plugin_data/agy-codex` 并执行一次性幂等迁移；若历史目录是在迁移后才手动拷入，重新打开插件或执行 `node bin/run-node.cjs dist/cli.mjs migrate` 会自动补全。
 
 </details>
 

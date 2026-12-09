@@ -226,7 +226,7 @@ test('responsibility rule editor displays and binds match_description field', as
     priority: 25,
     match_description: '除前端视觉界面以外的所有逻辑开发',
     path_globs: [],
-    owner: 'subagent',
+    owner: 'worker',
     backend: 'codex',
     gateway_id: '',
     model: 'gpt-6.2-astra',
@@ -247,12 +247,10 @@ test('responsibility rule editor displays and binds match_description field', as
     expandedPrompts: new Set(),
     workspaceUris: [],
     responsibilities: {
-      schema_version: 1,
+      schema_version: 2,
       preset: 'custom',
       usage_priority: 'matrix',
-      default_delegation_model: 'flash_lite',
-      default_wait_mode: 'native_wait',
-      fallback_owner: 'antigravity',
+      fallback_owner: 'host',
       rules: [rule],
     },
     respEditingRule: { ...rule },
@@ -286,7 +284,7 @@ test('collectRuleEffortChoices reflects real per-engine and per-model supported 
     priority: 10,
     match_description: 'Logic tasks',
     path_globs: [],
-    owner: 'subagent',
+    owner: 'worker',
     backend: 'codex',
     gateway_id: '',
     model: 'gpt-6.2-astra',
@@ -311,7 +309,7 @@ test('collectRuleEffortChoices reflects real per-engine and per-model supported 
   assert.equal(dshUltraInfo.currentUnsupported, true);
   assert.equal(dshUltraInfo.suggestedEffort, 'max');
 
-  const agyInfo = collectRuleEffortChoices({ ...baseRule, owner: 'antigravity', backend: '', model: '' }, state);
+  const agyInfo = collectRuleEffortChoices({ ...baseRule, owner: 'host', backend: '', model: '' }, state);
   assert.deepEqual(agyInfo.choices, []);
   assert.equal(agyInfo.currentUnsupported, false);
 });
@@ -396,14 +394,14 @@ test('planCrossEngineTransfer detects non-portable options and renders migration
 
   // DSH (step-5 + max) -> Codex Sol should report effort downgrade without model reset
   const dshMaxRule = { ...codexUltraRule, backend: 'dsh', gateway_id: 'wb', model: 'step-5', reasoning_effort: 'max' };
-  const toCodexSol = planCrossEngineTransfer(dshMaxRule, 'subagent|codex||gpt-6.2-sol', { doctor, lang: 'zh' });
+  const toCodexSol = planCrossEngineTransfer(dshMaxRule, 'worker|codex||gpt-6.2-sol', { doctor, lang: 'zh' });
   assert.ok(toCodexSol.migration);
   assert.deepEqual(toCodexSol.migration.issues.map((i) => i.kind), ['effort']);
   assert.equal(toCodexSol.migration.issues[0].suggestedValue, 'high');
 
-  // Codex read-only rule -> Antigravity should report model, effort, sandbox
-  const codexReadonlyRule = { ...codexUltraRule, sandbox: 'read-only', reasoning_effort: 'high' };
-  const toAgy = planCrossEngineTransfer(codexReadonlyRule, 'antigravity', { doctor, lang: 'zh' });
+  // Codex read-only rule -> Host should report model, effort, sandbox
+  const codexReadonlyRule = { ...codexUltraRule, owner: 'worker', sandbox: 'read-only', reasoning_effort: 'high' };
+  const toAgy = planCrossEngineTransfer(codexReadonlyRule, 'host', { doctor, lang: 'zh' });
   assert.ok(toAgy.migration);
   assert.deepEqual(toAgy.migration.issues.map((i) => i.kind), ['model', 'effort', 'sandbox']);
   assert.equal(toAgy.nextRule.model, '');
@@ -411,8 +409,8 @@ test('planCrossEngineTransfer detects non-portable options and renders migration
   assert.equal(toAgy.nextRule.sandbox, 'workspace-write');
 
   // Compatible move: Codex default model + high effort -> DSH
-  const compatRule = { ...codexUltraRule, model: '', reasoning_effort: 'high' };
-  const toDshCompat = planCrossEngineTransfer(compatRule, 'subagent|dsh||', { doctor, lang: 'zh' });
+  const compatRule = { ...codexUltraRule, owner: 'worker', model: '', reasoning_effort: 'high' };
+  const toDshCompat = planCrossEngineTransfer(compatRule, 'worker|dsh||', { doctor, lang: 'zh' });
   assert.equal(toDshCompat.migration, null);
 });
 
@@ -1465,25 +1463,25 @@ test('fallback chain helpers, DSH effort filtering, and legacy main-dsh renderin
 
   const agyRule = {
     id: 'main-daily', name: '主控日常', enabled: true, priority: 10,
-    match_description: '日常', path_globs: [], owner: 'antigravity',
+    match_description: '日常', path_globs: [], owner: 'host',
     backend: '', gateway_id: '', model: '', sandbox: 'workspace-write',
     reasoning_effort: '', strict_guard: false, notes: '',
   };
   const hardCodex = {
     id: 'hard-fix', exclusive_group: 'hard', name: '疑难攻坚', enabled: true, priority: 20,
-    match_description: '攻坚', path_globs: [], owner: 'subagent',
+    match_description: '攻坚', path_globs: [], owner: 'worker',
     backend: 'codex', gateway_id: '', model: 'gpt-6.2-astra', sandbox: 'workspace-write',
     reasoning_effort: 'max', strict_guard: false, notes: '',
   };
   const hardKimi = {
     id: 'hard-fix-kimi', exclusive_group: 'hard', name: '疑难攻坚', enabled: true, priority: 21,
-    match_description: '攻坚', path_globs: [], owner: 'subagent',
+    match_description: '攻坚', path_globs: [], owner: 'worker',
     backend: 'dsh', gateway_id: 'gw', model: 'kimi-k3.1-pro', sandbox: 'workspace-write',
     reasoning_effort: 'high', strict_guard: false, notes: '',
   };
   const researchDsh = {
     id: 'research-dsh', name: '大仓调研', enabled: true, priority: 40,
-    match_description: '扫库', path_globs: [], owner: 'subagent',
+    match_description: '扫库', path_globs: [], owner: 'worker',
     backend: 'dsh', gateway_id: 'gw', model: 'deepseek-v4.1-flash', sandbox: 'read-only',
     reasoning_effort: 'high', strict_guard: false, notes: '',
   };
@@ -1527,7 +1525,7 @@ test('fallback chain helpers, DSH effort filtering, and legacy main-dsh renderin
   assert.equal(noAutoSubStates.get('hard-fix-kimi').state, 'standby');
 
   const mainOnlyStates = computeRuleChainStates(rules, {
-    codexAvailable: true, dshAvailable: true, autoSubstitute: true, usagePriority: 'antigravity',
+    codexAvailable: true, dshAvailable: true, autoSubstitute: true, usagePriority: 'host',
   });
   assert.equal(mainOnlyStates.get('main-daily').state, 'active');
   assert.equal(mainOnlyStates.get('hard-fix').state, 'dormant');
@@ -1568,13 +1566,11 @@ test('fallback chain helpers, DSH effort filtering, and legacy main-dsh renderin
     respDshAvailable: true,
     respCodexUnavailableReason: '',
     responsibilities: {
-      schema_version: 1,
+      schema_version: 2,
       preset: 'flagship',
       auto_substitute: true,
       usage_priority: 'matrix',
-      default_delegation_model: 'flash_lite',
-      default_wait_mode: 'native_wait',
-      fallback_owner: 'antigravity',
+      fallback_owner: 'host',
       rules,
       updated_at: '',
     },
@@ -1711,8 +1707,8 @@ test('fallback chain helpers, DSH effort filtering, and legacy main-dsh renderin
   assert.match(pausedRolesHtml, /data-testid="resp-paused-hard-fix"[^>]*>[^<]*额度用尽/);
   assert.match(pausedRolesHtml, /data-testid="resp-promoted-hard-fix-kimi"/);
 
-  // 5. Legacy main-dsh binding in scopes displays as 精兵攻坚 (not 模板已删除)
-  const legacyScopeHtml = renderSessionTree({
+  // 5. Canonical flagship scope binding displays as Focused Strike, and removed legacy main-dsh shows deleted notice
+  const canonicalScopeHtml = renderSessionTree({
     lang: 'zh',
     sessions: [],
     gateways: [],
@@ -1727,17 +1723,43 @@ test('fallback chain helpers, DSH effort filtering, and legacy main-dsh renderin
     collapsedProjectGroups: new Set(),
     responsibilities: baseRolesState.responsibilities,
     scopeTemplates: [
-      { id: 'flagship', name: 'Focused Strike', kind: 'builtin', supported_priorities: ['matrix', 'antigravity', 'codex', 'dsh'] },
+      { id: 'flagship', name: 'Focused Strike', kind: 'builtin', supported_priorities: ['matrix', 'host', 'codex', 'dsh'] },
     ],
     scopes: {
-      schema_version: 1,
+      schema_version: 2,
+      workspaces: {},
+      sessions: { 'conv-legacy': { template_id: 'flagship', updated_at: '' } },
+      updated_at: '',
+    },
+  }, t);
+  assert.match(canonicalScopeHtml, /class="scope-bind-btn is-tpl is-bound"[^>]*>\s*<span class="ellipsis">精兵攻坚<\/span>/);
+  assert.doesNotMatch(canonicalScopeHtml, /模板已删除/);
+
+  const unaliasedLegacyHtml = renderSessionTree({
+    lang: 'zh',
+    sessions: [],
+    gateways: [],
+    scopeFilter: 'conversation',
+    sourceFilter: '',
+    onlyErrors: false,
+    searchQuery: '',
+    conversationId: 'conv-legacy',
+    conversations: { 'conv-legacy': { conversation_id: 'conv-legacy', title: 'Legacy', parent_conversation_id: '', root_conversation_id: 'conv-legacy', project_name: 'agy-hub', is_subagent: false } },
+    workspaceUris: ['d:\\Code\\Plugin\\agy-hub'],
+    collapsedConvGroups: new Set(),
+    collapsedProjectGroups: new Set(),
+    responsibilities: baseRolesState.responsibilities,
+    scopeTemplates: [
+      { id: 'flagship', name: 'Focused Strike', kind: 'builtin', supported_priorities: ['matrix', 'host', 'codex', 'dsh'] },
+    ],
+    scopes: {
+      schema_version: 2,
       workspaces: {},
       sessions: { 'conv-legacy': { template_id: 'main-dsh', updated_at: '' } },
       updated_at: '',
     },
   }, t);
-  assert.match(legacyScopeHtml, /class="scope-bind-btn is-tpl is-bound"[^>]*>\s*<span class="ellipsis">精兵攻坚<\/span>/);
-  assert.doesNotMatch(legacyScopeHtml, /模板已删除/);
+  assert.match(unaliasedLegacyHtml, /模板已删除/);
 });
 
 test('markdown & stream render remote, data-url, and local images, thinking thumbnails, and lightbox HTML', async () => {
@@ -3053,8 +3075,8 @@ test('buildDetailStreamItems segments large streaming reasoning with plain tail 
   assert.match(openedFinalHtml, /<strong>bold<\/strong>/);
 });
 
-test('renderRolesPane renders prompt preview panel and dynamic execution baseline controls', async () => {
-  const { renderRolesPane, areRulesEqual } = await import('../sidecars/agy-hub/dist/web/views/responsibilities.js');
+test('renderRolesPane renders prompt preview panel and stacked user guidelines controls', async () => {
+  const { renderRolesPane } = await import('../sidecars/agy-hub/dist/web/views/responsibilities.js');
   const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
   const t = createTranslator('zh');
   const baseState = {
@@ -3077,17 +3099,15 @@ test('renderRolesPane renders prompt preview panel and dynamic execution baselin
     respTemplateRenamingId: '',
     copiedKey: '',
     responsibilities: {
-      schema_version: 1,
+      schema_version: 2,
       preset: 'flagship',
       usage_priority: 'matrix',
-      execution_baseline: { enabled: true, preset: 'risk_tested' },
-      default_delegation_model: 'flash_lite',
-      default_wait_mode: 'native_wait',
-      fallback_owner: 'antigravity',
+      user_guidelines: { enabled: true, text: 'My custom rule' },
+      fallback_owner: 'host',
       rules: [
         {
           id: 'main-daily', name: '主助手', enabled: true, priority: 10,
-          match_description: '日常', path_globs: [], owner: 'antigravity',
+          match_description: '日常', path_globs: [], owner: 'host',
           backend: '', gateway_id: '', model: '', sandbox: 'workspace-write',
           reasoning_effort: '', strict_guard: false, notes: '',
         },
@@ -3100,29 +3120,29 @@ test('renderRolesPane renders prompt preview panel and dynamic execution baselin
   assert.match(html, /data-testid="resp-preview-btn"/);
   assert.match(html, /data-testid="resp-preview-panel"/);
   assert.match(html, /当前模式：\*\*按分工矩阵路由\*\*/);
-  assert.match(html, /data-testid="resp-baseline-box"/);
-  assert.match(html, /data-testid="resp-baseline-risk_tested"[^>]*aria-selected="true"/);
+  assert.match(html, /data-testid="resp-guidelines-box"/);
+  assert.match(html, /aria-checked="true"[^>]*data-testid="resp-guidelines-toggle"/);
+  assert.match(html, /data-testid="resp-guidelines-textarea"[^>]*>My custom rule<\/textarea>/);
+  assert.match(html, /data-testid="resp-guidelines-save"/);
+  assert.match(html, /data-testid="resp-guidelines-clear"/);
 
-  const customHtml = renderRolesPane({
+  const customDraftHtml = renderRolesPane({
     ...baseState,
     respPreviewOpen: false,
-    responsibilities: {
-      ...baseState.responsibilities,
-      execution_baseline: { enabled: true, preset: 'custom', custom_text: 'My custom rule' },
-    },
+    respGuidelinesDraft: 'Unsaved guidelines draft',
   }, t);
-  assert.doesNotMatch(customHtml, /data-testid="resp-preview-panel"/);
-  assert.match(customHtml, /data-testid="resp-baseline-textarea"[^>]*>My custom rule<\/textarea>/);
+  assert.doesNotMatch(customDraftHtml, /data-testid="resp-preview-panel"/);
+  assert.match(customDraftHtml, /data-testid="resp-guidelines-textarea"[^>]*>Unsaved guidelines draft<\/textarea>/);
 
   const offHtml = renderRolesPane({
     ...baseState,
     responsibilities: {
       ...baseState.responsibilities,
-      execution_baseline: { enabled: false, preset: 'lean' },
+      user_guidelines: { enabled: false, text: 'My custom rule' },
     },
   }, t);
-  assert.match(offHtml, /aria-checked="false"[^>]*data-testid="resp-baseline-toggle"/);
-  assert.doesNotMatch(offHtml, /data-testid="resp-baseline-lean"/);
+  assert.match(offHtml, /aria-checked="false"[^>]*data-testid="resp-guidelines-toggle"/);
+  assert.doesNotMatch(offHtml, /data-testid="resp-guidelines-textarea"/);
 });
 
 test('Stats pane renders 3-engine Context Budget section while Config pane renders browser/subagent policies and Engines stays clean', async () => {
@@ -4010,31 +4030,29 @@ test('grouped role sub-row wraps model cell and DSH pool badge inside .role-sub-
     respDshAvailable: true,
     respCodexUnavailableReason: '',
     responsibilities: {
-      schema_version: 1,
+      schema_version: 2,
       preset: 'flagship',
       auto_substitute: true,
       usage_priority: 'matrix',
-      default_delegation_model: 'flash_lite',
-      default_wait_mode: 'native_wait',
-      fallback_owner: 'antigravity',
+      fallback_owner: 'host',
       rules: [
         {
           id: 'main-daily', name: 'Main', enabled: true, priority: 10,
-          match_description: 'Daily', path_globs: [], owner: 'antigravity',
+          match_description: 'Daily', path_globs: [], owner: 'host',
           backend: '', gateway_id: '', model: '', sandbox: 'workspace-write',
           reasoning_effort: '', strict_guard: false, notes: '',
         },
         {
           id: 'grp-pool', name: 'Grouped Worker', enabled: true, priority: 20,
           exclusive_group: 'grp-w',
-          match_description: 'Pool task', path_globs: [], owner: 'subagent',
+          match_description: 'Pool task', path_globs: [], owner: 'worker',
           backend: 'dsh', gateway_id: 'pool:pool-1', model: 'very-long-model-name-for-ellipsis-check',
           sandbox: 'workspace-write', reasoning_effort: 'high', strict_guard: false, notes: '',
         },
         {
           id: 'grp-bak', name: 'Grouped Worker', enabled: true, priority: 30,
           exclusive_group: 'grp-w',
-          match_description: 'Pool task', path_globs: [], owner: 'subagent',
+          match_description: 'Pool task', path_globs: [], owner: 'worker',
           backend: 'codex', gateway_id: '', model: '',
           sandbox: 'workspace-write', reasoning_effort: 'medium', strict_guard: false, notes: '',
         },
@@ -4141,8 +4159,9 @@ test('config pane uses one sandbox network toggle and shows per-engine readiness
       },
       auth: { authenticated: true, status_text: '2 providers ready' },
       defaults: {
-        sandbox_network_access: false, codex_network_access: true, engine_enabled: { codex: true, dsh: true },
-        timeout_seconds: 600, auto_update_engines: true, model: 'gpt-5', reasoning_effort: 'medium', sandbox: 'workspace-write',
+        sandbox_network_access: false, engine_enabled: { codex: true, dsh: true },
+        verification_policy: 'minimal', max_nesting_depth: 1,
+        timeout_seconds: 600, auto_update_engines: true, model: 'gpt-5', sandbox: 'workspace-write',
       },
       codex_cli: { found: true, version: '0.1.0' },
       dsh_cli: { found: true, version: '0.2.2' },
@@ -4154,16 +4173,18 @@ test('config pane uses one sandbox network toggle and shows per-engine readiness
   assert.match(html, /aria-checked="false" data-testid="sandbox-network-access-toggle"/);
   assert.doesNotMatch(html, /data-testid="codex-network-access-toggle"/);
   assert.match(html, /工作区沙箱允许联网/);
+  assert.match(html, /data-testid="verification-policy-group"/);
+  assert.match(html, /data-testid="max-nesting-depth-group"/);
   assert.match(html, /Codex[\s\S]*?0\.1\.0 · 未配置（可选）/);
   assert.match(html, /DSH[\s\S]*?0\.2\.2 · 2 个服务商已就绪/);
   assert.match(html, /class="diag-ico is-muted"[^>]*aria-hidden="true"/);
   assert.match(html, /class="diag-ico is-ok"[^>]*aria-hidden="true"/);
 
-  const legacyHtml = renderConfigPane({
+  const enabledHtml = renderConfigPane({
     ...base,
-    doctor: { ...base.doctor, defaults: { ...base.doctor.defaults, sandbox_network_access: undefined, codex_network_access: false } },
+    doctor: { ...base.doctor, defaults: { ...base.doctor.defaults, sandbox_network_access: true } },
   }, t);
-  assert.match(legacyHtml, /aria-checked="false" data-testid="sandbox-network-access-toggle"/);
+  assert.match(enabledHtml, /aria-checked="true" data-testid="sandbox-network-access-toggle"/);
 });
 
 test('engines Codex header groups add actions behind one quiet menu and keeps refresh disabled', async () => {

@@ -23,7 +23,6 @@ import type {
   DshPoolStrategy,
   DshSessionMode,
   EnginesOverviewPayload,
-  ExecutionBaselineConfig,
   FollowupAction,
   FollowupResponse,
   Lang,
@@ -49,6 +48,9 @@ import type {
   UpdateStatusResponse,
   UnifiedDshModel,
   UsagePriority,
+  UserGuidelinesConfig,
+  VerificationPolicy,
+  WorktreePolicy,
 } from './types.js';
 
 export { esc };
@@ -421,7 +423,6 @@ export interface ResponsibilitiesApiResponse {
   config: ResponsibilityConfig;
   compiled_preview: string;
   prompt_lang?: Lang;
-  baseline_presets?: Record<'lean' | 'risk_tested', Record<Lang, string>>;
   builtin_presets?: Partial<Record<BuiltinPresetId, ResponsibilityRule[]>>;
   dsh_model_efforts?: Record<string, readonly string[]>;
   codex_available?: boolean;
@@ -451,8 +452,8 @@ export function setAutoSubstituteApi(auto_substitute: boolean): Promise<Responsi
   return postJson<ResponsibilitiesApiResponse>('/api/responsibilities/auto-substitute', { auto_substitute });
 }
 
-export function setExecutionBaselineApi(baseline: ExecutionBaselineConfig): Promise<ResponsibilitiesApiResponse> {
-  return postJson<ResponsibilitiesApiResponse>('/api/responsibilities/baseline', baseline);
+export function setUserGuidelinesApi(guidelines: UserGuidelinesConfig): Promise<ResponsibilitiesApiResponse> {
+  return postJson<ResponsibilitiesApiResponse>('/api/responsibilities/guidelines', guidelines);
 }
 
 export function applyResponsibilityPresetApi(preset: Exclude<ResponsibilityPreset, 'custom'>): Promise<ResponsibilitiesApiResponse> {
@@ -638,6 +639,9 @@ export function bindScopeApi(payload: {
   template_id?: string | null;
   usage_priority?: UsagePriority | null;
   codex_account_id?: string | null;
+  verification_policy?: VerificationPolicy | null;
+  worktree_policy?: WorktreePolicy | null;
+  extra_guidelines?: string | null;
   workspace_key?: string;
   label?: string;
 }): Promise<ScopesPayload> {
@@ -669,7 +673,7 @@ export function cancelCodexLoginApi(): Promise<{ ok: boolean; login?: import('./
 export function saveEngineSettingsApi(payload: {
   engine_enabled?: Partial<Record<BackendId, boolean>>;
   auto_update_engines?: boolean;
-  codex_network_access?: boolean;
+  sandbox_network_access?: boolean;
   dsh_session_mode?: DshSessionMode;
 }): Promise<{ ok: boolean; message?: string }> {
   return postJson<{ ok: boolean; message?: string }>('/api/engines/model-params', payload);

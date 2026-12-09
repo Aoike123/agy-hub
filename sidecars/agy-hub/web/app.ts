@@ -61,8 +61,8 @@ import {
   setAutoSubstituteApi,
   setCodexAutoWakeApi,
   setDshPoolStrategy,
-  setExecutionBaselineApi,
   setGlobalDshPoolStrategyApi,
+  setUserGuidelinesApi,
   startCodexLoginApi,
   steerRunApi,
   testGatewayApi,
@@ -110,7 +110,6 @@ import {
   type ConfigPatch,
   type ContextEngineKey,
   type CustomResponsibilityTemplate,
-  type DelegationModel,
   type DshGatewayOccupancy,
   type DshPoolDraft,
   type DshPoolEntry,
@@ -118,8 +117,6 @@ import {
   type DshPoolStrategy,
   type DshProviderDraft,
   type DshSessionMode,
-  type ExecutionBaselineConfig,
-  type ExecutionBaselinePreset,
   type FollowupAction,
   type GatewayProtocol,
   type HistoryRecord,
@@ -134,6 +131,8 @@ import {
   type ResponsibilityOwner,
   type ResponsibilityPreset,
   type ResponsibilityRule,
+  type RuleVerifyMode,
+  type RuleWorkspaceMode,
   type RunDetailResponse,
   type SandboxMode,
   type ScopeFilter,
@@ -148,7 +147,8 @@ import {
   type SwimlaneId,
   type UnifiedDshModel,
   type UsagePriority,
-  type WaitMode,
+  type UserGuidelinesConfig,
+  type VerificationPolicy,
   type WorkedBlock,
   type WorktreePolicy,
 } from './types.js';
@@ -186,10 +186,10 @@ import {
   resolveActiveSessionBrowser,
 } from './views/run-detail.js';
 import { getFilteredSessions, renderSessionTree } from './views/run-tree.js';
+import { USER_GUIDELINES_MAX_CHARS } from './views/guidelines-section.js';
 import {
   applyTargetToRule,
   areRulesEqual,
-  BASELINE_MAX_CHARS,
   buildRoleEditDraft,
   collectReadyModelSlots,
   collectRuleEffortChoices,
@@ -203,7 +203,6 @@ import {
   reorderRoleUnits,
   reorderRuleInGroup,
   resolveGlobalSchemeKey,
-  resolveBaselinePresetText,
   resolveWorkbenchState,
 } from './views/responsibilities.js';
 import {
@@ -308,12 +307,6 @@ function readStorage(key: string, fallback: string): string {
   return fallback;
 }
 
-function readPrefStorage(hubKey: string, legacyKey: string, fallback: string): string {
-  const cur = readStorage(hubKey, '');
-  if (cur) return cur;
-  return readStorage(legacyKey, fallback);
-}
-
 function writeStorage(key: string, val: string): void {
   try {
     if (typeof localStorage !== 'undefined' && typeof localStorage.setItem === 'function') {
@@ -397,20 +390,20 @@ async function boot(): Promise<void> {
   if (!root) return;
 
   const navLang = typeof navigator !== 'undefined' ? (navigator.language || '') : '';
-  const storedLangPref = readPrefStorage('agyHub.lang', 'agyCodex.lang', '');
+  const storedLangPref = readStorage('agyHub.lang', '');
   const initialLang = detectDefaultLang(navLang, storedLangPref);
   const initialConversationId = readSidecarConversationId();
-  const storedWindow = readPrefStorage('agyHub.statsWindow', 'agyCodex.statsWindow', '7d');
+  const storedWindow = readStorage('agyHub.statsWindow', '7d');
   const initialWindow: StatsWindow = (STATS_WINDOWS as readonly string[]).includes(storedWindow)
     ? (storedWindow as StatsWindow)
     : '7d';
-  const storedEngine = readPrefStorage('agyHub.statsEngine', '', 'all');
+  const storedEngine = readStorage('agyHub.statsEngine', 'all');
   const initialStatsEngine: StatsEngineFilter =
     storedEngine === 'codex' || storedEngine === 'dsh' ? storedEngine : 'all';
 
   const state: AppState = {
     lang: initialLang,
-    activeTab: initialConversationId ? 'live' : normalizeTabStorage(readPrefStorage('agyHub.tab', 'agyCodex.tab', 'live')),
+    activeTab: initialConversationId ? 'live' : normalizeTabStorage(readStorage('agyHub.tab', 'live')),
     doctor: null,
     doctorLoading: false,
     doctorError: '',
@@ -444,7 +437,7 @@ async function boot(): Promise<void> {
     selectedRunId: '',
     stickToBottom: false,
     hasNewBelow: false,
-    fullView: !initialConversationId && readPrefStorage('agyHub.fullView', 'agyCodex.fullView', '') === '1',
+    fullView: !initialConversationId && readStorage('agyHub.fullView', '') === '1',
     mobilePane: 'master',
     detailMode: 'run',
     reviewDrawerOpen: false,
@@ -488,7 +481,7 @@ async function boot(): Promise<void> {
     updatingVersion: '',
     updatePreviousVersion: '',
     updateProgress: null,
-    dismissedUpdateVersion: readPrefStorage('agyHub.dismissedUpdate', 'agyCodex.dismissedUpdate', ''),
+    dismissedUpdateVersion: readStorage('agyHub.dismissedUpdate', ''),
     responsibilities: null,
     respBuiltinPresets: {},
     respDshModelEfforts: undefined,
@@ -500,8 +493,7 @@ async function boot(): Promise<void> {
     respDraftPriorityByKey: {},
     respPreview: '',
     respPreviewOpen: false,
-    respBaselineDraft: undefined,
-    respBaselinePresets: undefined,
+    respGuidelinesDraft: undefined,
     respSaving: false,
     respNote: '',
     respNoteErr: false,
@@ -1327,7 +1319,6 @@ async function boot(): Promise<void> {
     state.updateProgress = { active: true, stage: 'checking', pct: null, loaded: 0, total: null, files_done: 0, files_total: 0 };
     state.dismissedUpdateVersion = '';
     removeStorage('agyHub.dismissedUpdate');
-    removeStorage('agyCodex.dismissedUpdate');
     renderUpdateBanner();
     startUpdateProgressPoll();
     try {
@@ -2560,11 +2551,10 @@ async function boot(): Promise<void> {
 
   function applyResponsibilitiesPayload(
     res: Awaited<ReturnType<typeof fetchResponsibilities>>,
-    opts: { syncBaselineDraft?: boolean } = {},
+    opts: { syncGuidelinesDraft?: boolean } = {},
   ): void {
     state.responsibilities = res.config;
     state.respBuiltinPresets = res.builtin_presets || state.respBuiltinPresets;
-    if (res.baseline_presets) state.respBaselinePresets = res.baseline_presets;
     if (res.dsh_model_efforts) state.respDshModelEfforts = res.dsh_model_efforts;
     if (res.codex_available !== undefined) state.respCodexAvailable = res.codex_available;
     if (res.dsh_available !== undefined) state.respDshAvailable = res.dsh_available;
@@ -2579,8 +2569,8 @@ async function boot(): Promise<void> {
       }
     }
     const activeEl = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
-    if (opts.syncBaselineDraft || (state.respBaselineDraft === undefined && activeEl?.id !== 'resp-baseline-textarea')) {
-      state.respBaselineDraft = res.config.execution_baseline?.custom_text;
+    if (opts.syncGuidelinesDraft || (state.respGuidelinesDraft === undefined && activeEl?.id !== 'resp-guidelines-textarea')) {
+      state.respGuidelinesDraft = res.config.user_guidelines?.text;
     }
   }
 
@@ -3489,7 +3479,7 @@ async function boot(): Promise<void> {
     state.openHubMenu = '';
     const { nextRule, migration } = planCrossEngineTransfer(original, targetStr, state);
     const previewRules = wb.viewingRules.map((r) => (r.id === rid ? nextRule : r));
-    if (!hasEnabledInLane(previewRules, 'antigravity')) {
+    if (!hasEnabledInLane(previewRules, 'host')) {
       showAgyKeepOneError();
       return;
     }
@@ -4422,9 +4412,7 @@ async function boot(): Promise<void> {
   ): Promise<void> {
     const seq = ++configPatchSeq;
     const prevDoctor = state.doctor;
-    const networkAccess = patch.sandbox_network_access !== undefined
-      ? patch.sandbox_network_access
-      : patch.codex_network_access;
+    const networkAccess = patch.sandbox_network_access;
     const mergedEngineEnabled = patch.engine_enabled !== undefined
       ? ({ codex: true, dsh: true, ...(state.doctor?.defaults?.engine_enabled || {}), ...patch.engine_enabled } as Record<BackendId, boolean>)
       : undefined;
@@ -4436,19 +4424,17 @@ async function boot(): Promise<void> {
           ...(patch.default_backend !== undefined ? { backend: patch.default_backend } : {}),
           ...(patch.default_gateway_id !== undefined ? { gateway_id: patch.default_gateway_id } : {}),
           ...(patch.default_model !== undefined ? { model: patch.default_model } : {}),
-          ...(patch.default_reasoning_effort !== undefined ? { reasoning_effort: patch.default_reasoning_effort } : {}),
           ...(patch.default_sandbox !== undefined ? { sandbox: patch.default_sandbox } : {}),
           ...(patch.timeout_seconds !== undefined ? { timeout_seconds: patch.timeout_seconds } : {}),
-          ...(patch.lock_model !== undefined ? { lock_model: patch.lock_model } : {}),
-          ...(patch.lock_reasoning_effort !== undefined ? { lock_reasoning_effort: patch.lock_reasoning_effort } : {}),
-          ...(patch.param_priority !== undefined ? { param_priority: patch.param_priority } : {}),
           ...(patch.auto_update_engines !== undefined ? { auto_update_engines: patch.auto_update_engines } : {}),
-          ...(networkAccess !== undefined ? { sandbox_network_access: networkAccess, codex_network_access: networkAccess } : {}),
+          ...(networkAccess !== undefined ? { sandbox_network_access: networkAccess } : {}),
           ...(patch.mcp_auto_approve !== undefined ? { mcp_auto_approve: patch.mcp_auto_approve } : {}),
           ...(patch.dsh_session_mode !== undefined ? { dsh_session_mode: patch.dsh_session_mode } : {}),
-          ...(patch.browser_policy !== undefined ? { browser_policy: patch.browser_policy, dsh_browser_enabled: patch.browser_policy === 'always' } : {}),
+          ...(patch.browser_policy !== undefined ? { browser_policy: patch.browser_policy } : {}),
           ...(patch.subagent_policy !== undefined ? { subagent_policy: patch.subagent_policy } : {}),
           ...(patch.worktree_policy !== undefined ? { worktree_policy: patch.worktree_policy } : {}),
+          ...(patch.verification_policy !== undefined ? { verification_policy: patch.verification_policy } : {}),
+          ...(patch.max_nesting_depth !== undefined ? { max_nesting_depth: patch.max_nesting_depth } : {}),
           ...(patch.dsh_approval_policy !== undefined ? { dsh_approval_policy: patch.dsh_approval_policy } : {}),
           ...(patch.browser_path !== undefined ? { browser_path: patch.browser_path } : {}),
           ...(mergedEngineEnabled !== undefined ? { engine_enabled: mergedEngineEnabled } : {}),
@@ -4472,16 +4458,13 @@ async function boot(): Promise<void> {
         doctorSeq += 1;
         state.doctorLoading = false;
         if (res.doctor) {
-          const doctorNetworkAccess = res.doctor.defaults?.sandbox_network_access
-            ?? res.doctor.defaults?.codex_network_access
-            ?? networkAccess;
+          const doctorNetworkAccess = res.doctor.defaults?.sandbox_network_access ?? networkAccess;
           state.doctor = doctorNetworkAccess !== undefined
             ? {
                 ...res.doctor,
                 defaults: {
                   ...res.doctor.defaults,
                   sandbox_network_access: doctorNetworkAccess,
-                  codex_network_access: doctorNetworkAccess,
                 },
               }
             : res.doctor;
@@ -4490,9 +4473,7 @@ async function boot(): Promise<void> {
           const syncedEngineEnabled = res.config.engine_enabled
             ? ({ codex: true, dsh: true, ...res.config.engine_enabled } as Record<BackendId, boolean>)
             : state.doctor.defaults.engine_enabled;
-          const configNetworkAccess = res.config.sandbox_network_access
-            ?? res.config.codex_network_access
-            ?? networkAccess;
+          const configNetworkAccess = res.config.sandbox_network_access ?? networkAccess;
           state.doctor = {
             ...state.doctor,
             defaults: {
@@ -4500,38 +4481,35 @@ async function boot(): Promise<void> {
               backend: res.config.default_backend,
               gateway_id: res.config.default_gateway_id || state.doctor.defaults.gateway_id,
               model: res.config.default_model,
-              reasoning_effort: res.config.default_reasoning_effort,
               sandbox: res.config.default_sandbox,
               timeout_seconds: res.config.timeout_seconds,
-              lock_model: res.config.lock_model,
-              lock_reasoning_effort: res.config.lock_reasoning_effort,
-              param_priority: res.config.param_priority,
               auto_update_engines: res.config.auto_update_engines,
               sandbox_network_access: configNetworkAccess,
-              codex_network_access: configNetworkAccess,
               mcp_auto_approve: res.config.mcp_auto_approve ?? state.doctor.defaults.mcp_auto_approve,
               engine_enabled: syncedEngineEnabled,
               dsh_session_mode: res.config.dsh_session_mode ?? state.doctor.defaults.dsh_session_mode,
               browser_policy: res.config.browser_policy ?? state.doctor.defaults.browser_policy,
               subagent_policy: res.config.subagent_policy ?? state.doctor.defaults.subagent_policy,
               worktree_policy: res.config.worktree_policy ?? state.doctor.defaults.worktree_policy,
-              dsh_browser_enabled: res.config.dsh_browser_enabled ?? state.doctor.defaults.dsh_browser_enabled,
+              verification_policy: res.config.verification_policy ?? state.doctor.defaults.verification_policy,
+              max_nesting_depth: res.config.max_nesting_depth ?? state.doctor.defaults.max_nesting_depth,
               dsh_approval_policy: res.config.dsh_approval_policy ?? state.doctor.defaults.dsh_approval_policy,
               browser_path: res.config.browser_path ?? state.doctor.defaults.browser_path,
             },
           };
         }
-        const overviewNetworkAccess = res.config?.sandbox_network_access
-          ?? res.config?.codex_network_access
-          ?? networkAccess;
+        const overviewNetworkAccess = res.config?.sandbox_network_access ?? networkAccess;
         if (state.enginesOverview && (mergedEngineEnabled || res.config?.dsh_session_mode || overviewNetworkAccess !== undefined)) {
           state.enginesOverview = {
             ...state.enginesOverview,
             ...(mergedEngineEnabled ? { engine_enabled: mergedEngineEnabled } : {}),
             ...(res.config?.dsh_session_mode ? { dsh_session_mode: res.config.dsh_session_mode } : {}),
-            ...(overviewNetworkAccess !== undefined ? { sandbox_network_access: overviewNetworkAccess, codex_network_access: overviewNetworkAccess } : {}),
+            ...(overviewNetworkAccess !== undefined ? { sandbox_network_access: overviewNetworkAccess } : {}),
           };
           void loadEnginesOverview().then(() => render());
+        }
+        if (patch.verification_policy !== undefined) {
+          void loadResponsibilities().then(() => render());
         }
         if (state.activeTab === 'stats') void loadContextBudget().then(() => render());
         else state.contextBudget = null;
@@ -5325,6 +5303,78 @@ async function boot(): Promise<void> {
         return;
       }
 
+      const bindVerifyBtn = target.closest('[data-action="scope-bind-verification"]') as HTMLElement | null;
+      if (bindVerifyBtn) {
+        if (bindVerifyBtn.hasAttribute('disabled') || bindVerifyBtn.getAttribute('aria-disabled') === 'true') {
+          return;
+        }
+        const scopeType = (bindVerifyBtn.dataset.scopeType === 'workspace' ? 'workspace' : 'session') as ScopeType;
+        const key = bindVerifyBtn.dataset.scopeKey || '';
+        const label = bindVerifyBtn.dataset.scopeLabel || '';
+        const workspaceKey = bindVerifyBtn.dataset.scopeWorkspaceKey || '';
+        const policy = (bindVerifyBtn.dataset.verificationPolicy ?? '') as VerificationPolicy | '';
+        if (key) {
+          state.scopeSavingKey = `${scopeType}:${key}`;
+          state.scopePopover = null;
+          render(true);
+          void bindScopeApi({
+            scope_type: scopeType,
+            key,
+            verification_policy: policy || null,
+            ...(workspaceKey ? { workspace_key: workspaceKey } : {}),
+            ...(label ? { label } : {}),
+          })
+            .then((res) => {
+              if (res?.ok && res.scopes) state.scopes = res.scopes;
+              if (res?.ok && Array.isArray(res.templates)) state.scopeTemplates = res.templates;
+            })
+            .catch((err) => {
+              showRespToast(err instanceof Error ? err.message : String(err), true);
+            })
+            .finally(() => {
+              state.scopeSavingKey = '';
+              render(true);
+            });
+        }
+        return;
+      }
+
+      const bindWorktreeBtn = target.closest('[data-action="scope-bind-worktree"]') as HTMLElement | null;
+      if (bindWorktreeBtn) {
+        if (bindWorktreeBtn.hasAttribute('disabled') || bindWorktreeBtn.getAttribute('aria-disabled') === 'true') {
+          return;
+        }
+        const scopeType = (bindWorktreeBtn.dataset.scopeType === 'workspace' ? 'workspace' : 'session') as ScopeType;
+        const key = bindWorktreeBtn.dataset.scopeKey || '';
+        const label = bindWorktreeBtn.dataset.scopeLabel || '';
+        const workspaceKey = bindWorktreeBtn.dataset.scopeWorkspaceKey || '';
+        const policy = (bindWorktreeBtn.dataset.worktreePolicy ?? '') as WorktreePolicy | '';
+        if (key) {
+          state.scopeSavingKey = `${scopeType}:${key}`;
+          state.scopePopover = null;
+          render(true);
+          void bindScopeApi({
+            scope_type: scopeType,
+            key,
+            worktree_policy: policy || null,
+            ...(workspaceKey ? { workspace_key: workspaceKey } : {}),
+            ...(label ? { label } : {}),
+          })
+            .then((res) => {
+              if (res?.ok && res.scopes) state.scopes = res.scopes;
+              if (res?.ok && Array.isArray(res.templates)) state.scopeTemplates = res.templates;
+            })
+            .catch((err) => {
+              showRespToast(err instanceof Error ? err.message : String(err), true);
+            })
+            .finally(() => {
+              state.scopeSavingKey = '';
+              render(true);
+            });
+        }
+        return;
+      }
+
       const selectQuotaAcctBtn = target.closest('[data-action="select-quota-account"]') as HTMLElement | null;
       if (selectQuotaAcctBtn) {
         const aid = selectQuotaAcctBtn.dataset.accountId || '';
@@ -5904,8 +5954,8 @@ async function boot(): Promise<void> {
         return;
       }
 
-      if (target.closest('[data-testid="sandbox-network-access-toggle"], [data-testid="codex-network-access-toggle"]')) {
-        const cur = (state.doctor?.defaults?.sandbox_network_access ?? state.doctor?.defaults?.codex_network_access) !== false;
+      if (target.closest('[data-testid="sandbox-network-access-toggle"]')) {
+        const cur = state.doctor?.defaults?.sandbox_network_access !== false;
         void applyConfigPatch({ sandbox_network_access: !cur });
         return;
       }
@@ -5946,11 +5996,20 @@ async function boot(): Promise<void> {
         return;
       }
 
-      const prefBtn = target.closest('[data-delegation-pref]') as HTMLElement | null;
-      if (prefBtn && prefBtn.dataset.delegationPref) {
-        const pref = prefBtn.dataset.delegationPref;
-        if (pref === 'conservative' || pref === 'balanced' || pref === 'aggressive') {
-          void applyConfigPatch({ delegation_preference: pref });
+      const verifyPolicyBtn = target.closest('[data-control-verification-policy]') as HTMLElement | null;
+      if (verifyPolicyBtn && verifyPolicyBtn.dataset.controlVerificationPolicy) {
+        const pol = verifyPolicyBtn.dataset.controlVerificationPolicy as VerificationPolicy;
+        if (pol === 'minimal' || pol === 'risk_tested' || pol === 'off') {
+          void applyConfigPatch({ verification_policy: pol });
+        }
+        return;
+      }
+
+      const depthBtn = target.closest('[data-control-max-nesting-depth]') as HTMLElement | null;
+      if (depthBtn && depthBtn.dataset.controlMaxNestingDepth !== undefined) {
+        const depth = Number(depthBtn.dataset.controlMaxNestingDepth);
+        if (Number.isInteger(depth) && depth >= 0 && depth <= 3) {
+          void applyConfigPatch({ max_nesting_depth: depth });
         }
         return;
       }
@@ -6198,7 +6257,7 @@ async function boot(): Promise<void> {
       const hubMoveBtn = target.closest('[data-action="hub-move-target"]') as HTMLElement | null;
       if (hubMoveBtn && hubMoveBtn.dataset.ruleId && state.responsibilities) {
         const rid = hubMoveBtn.dataset.ruleId;
-        const targetStr = hubMoveBtn.dataset.target || 'antigravity';
+        const targetStr = hubMoveBtn.dataset.target || 'host';
         handleRuleRouteTransfer(rid, targetStr);
         return;
       }
@@ -6208,7 +6267,7 @@ async function boot(): Promise<void> {
         syncEditingRuleDraftFromDom();
         const targetStr = editRouteBtn.dataset.target || '';
         const nextRouted = decodeRouteTarget(targetStr);
-        if (state.respEditingRule.owner === 'subagent' && nextRouted.owner === 'subagent') {
+        if (state.respEditingRule.owner === 'worker' && nextRouted.owner === 'worker') {
           if (nextRouted.backend === state.respEditingRule.backend) {
             state.respEditingRule = applyTargetToRule(state.respEditingRule, targetStr);
             if (state.respEditingRule.model && state.respMigration) {
@@ -6270,14 +6329,14 @@ async function boot(): Promise<void> {
       if (toggleGroupBtn && toggleGroupBtn.dataset.groupId && state.responsibilities && !state.respSaving) {
         const gId = toggleGroupBtn.dataset.groupId;
         const wb = resolveWorkbenchState(state);
-        const members = wb.viewingRules.filter((r) => r.owner === 'subagent' && (r.exclusive_group?.trim() || '') === gId);
+        const members = wb.viewingRules.filter((r) => r.owner === 'worker' && (r.exclusive_group?.trim() || '') === gId);
         const anyEnabled = members.some((r) => r.enabled);
         const nextEnabled = !anyEnabled;
         if (state.respEditingRule && (state.respEditingRule.exclusive_group?.trim() || '') === gId) {
           state.respEditingRule = { ...state.respEditingRule, enabled: nextEnabled };
         }
         updateDraftRules(wb.viewingRules.map((r) => (
-          r.owner === 'subagent' && (r.exclusive_group?.trim() || '') === gId
+          r.owner === 'worker' && (r.exclusive_group?.trim() || '') === gId
             ? { ...r, enabled: nextEnabled }
             : r
         )));
@@ -6292,7 +6351,7 @@ async function boot(): Promise<void> {
         if (!curRule) return;
         const nextEnabled = !curRule.enabled;
         const nextRules = viewing.map((r) => (r.id === rid ? { ...r, enabled: nextEnabled } : r));
-        if (!hasEnabledInLane(nextRules, 'antigravity')) {
+        if (!hasEnabledInLane(nextRules, 'host')) {
           showAgyKeepOneError();
           return;
         }
@@ -6344,7 +6403,7 @@ async function boot(): Promise<void> {
         const rid = makeGroupBtn.dataset.ruleId;
         const wb = resolveWorkbenchState(state);
         const draft = buildRoleEditDraft(wb.viewingRules, `rule:${rid}`);
-        if (!draft || draft.owner !== 'subagent') return;
+        if (!draft || draft.owner !== 'worker') return;
         const hasCodex = draft.executors.some((ex) => ex.backend === 'codex');
         draft.executors.push({
           id: `${rid.slice(0, 32)}-b-${Date.now().toString(36)}`,
@@ -6430,12 +6489,30 @@ async function boot(): Promise<void> {
         return;
       }
 
+      const roleVerifyBtn = target.closest('[data-action="role-edit-verify-mode"]') as HTMLElement | null;
+      if (roleVerifyBtn && state.respEditingRole && roleVerifyBtn.dataset.val) {
+        syncRoleEditorInputsFromDom();
+        const val = roleVerifyBtn.dataset.val as RuleVerifyMode;
+        state.respEditingRole.verify_mode = val === 'inherit' ? undefined : val;
+        render(true);
+        return;
+      }
+
+      const roleWorkspaceBtn = target.closest('[data-action="role-edit-workspace"]') as HTMLElement | null;
+      if (roleWorkspaceBtn && state.respEditingRole && roleWorkspaceBtn.dataset.val) {
+        syncRoleEditorInputsFromDom();
+        const val = roleWorkspaceBtn.dataset.val as RuleWorkspaceMode;
+        state.respEditingRole.workspace = val === 'auto' ? undefined : val;
+        render(true);
+        return;
+      }
+
       const roleRouteBtn = target.closest('[data-action="role-exec-route"]') as HTMLElement | null;
       if (roleRouteBtn && state.respEditingRole) {
         const execId = roleRouteBtn.dataset.ruleId || '';
         const targetStr = roleRouteBtn.dataset.target || '';
         const decoded = decodeRouteTarget(targetStr);
-        if (execId && decoded && decoded.owner === 'subagent') {
+        if (execId && decoded && decoded.owner === 'worker') {
           syncRoleEditorInputsFromDom();
           state.respEditingRole.executors = state.respEditingRole.executors.map((ex) => {
             if (ex.id !== execId) return ex;
@@ -6452,7 +6529,7 @@ async function boot(): Promise<void> {
               priority: 10,
               match_description: '',
               path_globs: [],
-              owner: 'subagent',
+              owner: 'worker',
               backend: nextExec.backend,
               gateway_id: nextExec.gateway_id,
               model: nextExec.model,
@@ -6472,7 +6549,7 @@ async function boot(): Promise<void> {
         return;
       }
 
-      if (target.closest('[data-action="role-exec-add"]') && state.respEditingRole && state.respEditingRole.owner === 'subagent') {
+      if (target.closest('[data-action="role-exec-add"]') && state.respEditingRole && state.respEditingRole.owner === 'worker') {
         syncRoleEditorInputsFromDom();
         const hasCodex = state.respEditingRole.executors.some((ex) => ex.backend === 'codex');
         state.respEditingRole.executors = [
@@ -6506,14 +6583,14 @@ async function boot(): Promise<void> {
         const nextRules = wb.viewingRules.filter((r) => {
           if (uKey.startsWith('group:')) {
             const gId = uKey.slice(6).trim();
-            return !(r.owner === 'subagent' && (r.exclusive_group?.trim() || '') === gId);
+            return !(r.owner === 'worker' && (r.exclusive_group?.trim() || '') === gId);
           }
           if (uKey.startsWith('rule:')) {
             return r.id !== uKey.slice(5);
           }
           return true;
         });
-        if (!hasEnabledInLane(nextRules, 'antigravity')) {
+        if (!hasEnabledInLane(nextRules, 'host')) {
           showAgyKeepOneError();
           return;
         }
@@ -6571,19 +6648,19 @@ async function boot(): Promise<void> {
         return;
       }
 
-      const saveBaseline = (nextBaseline: ExecutionBaselineConfig, toastMsg = t('respBaselineSavedToast')) => {
+      const saveGuidelines = (nextGuidelines: UserGuidelinesConfig, toastMsg = t('guidelinesSavedToast')) => {
         if (!state.responsibilities || state.respSaving) return;
         const prevCfg = state.responsibilities;
         const seq = ++respSaveSeq;
         state.respSaving = true;
-        state.responsibilities = { ...prevCfg, execution_baseline: nextBaseline };
+        state.responsibilities = { ...prevCfg, user_guidelines: nextGuidelines };
         showRespToast('', false, 0);
         render(true);
-        void setExecutionBaselineApi(nextBaseline)
+        void setUserGuidelinesApi(nextGuidelines)
           .then((res) => {
             if (!res?.ok) throw new Error('Save failed');
             if (seq === respSaveSeq) {
-              applyResponsibilitiesPayload(res, { syncBaselineDraft: true });
+              applyResponsibilitiesPayload(res, { syncGuidelinesDraft: true });
               showRespToast(toastMsg, false);
               void loadScopes().then(() => render());
             }
@@ -6602,56 +6679,28 @@ async function boot(): Promise<void> {
           });
       };
 
-      if (target.closest('[data-action="resp-baseline-toggle"]') && state.responsibilities && !state.respSaving) {
-        const cur = state.responsibilities.execution_baseline || { enabled: true, preset: 'lean' as const };
-        saveBaseline({ ...cur, enabled: cur.enabled === false });
-        return;
-      }
-
-      const baselinePresetBtn = target.closest('[data-action="resp-baseline-preset"]') as HTMLElement | null;
-      if (baselinePresetBtn && baselinePresetBtn.dataset.preset && state.responsibilities && !state.respSaving) {
-        const nextPreset = baselinePresetBtn.dataset.preset as ExecutionBaselinePreset;
-        const cur = state.responsibilities.execution_baseline || { enabled: true, preset: 'lean' as const };
-        if (nextPreset === 'custom') {
-          const seed = (state.respBaselineDraft ?? cur.custom_text ?? '').trim()
-            || resolveBaselinePresetText(cur.preset === 'risk_tested' ? 'risk_tested' : 'lean', state);
-          state.respBaselineDraft = seed;
-          saveBaseline({ enabled: true, preset: 'custom', custom_text: seed });
-        } else {
-          saveBaseline({
-            enabled: true,
-            preset: nextPreset,
-            ...(cur.custom_text ? { custom_text: cur.custom_text } : {}),
-          });
+      if (target.closest('[data-action="resp-guidelines-toggle"]') && state.responsibilities && !state.respSaving) {
+        const cur = state.responsibilities.user_guidelines || { enabled: false, text: '' };
+        const text = (state.respGuidelinesDraft !== undefined ? state.respGuidelinesDraft : cur.text || '').trim();
+        saveGuidelines({ enabled: !cur.enabled, text });
+        if (!cur.enabled) {
+          requestAnimationFrame(() => (getElById('resp-guidelines-textarea') as HTMLTextAreaElement | null)?.focus());
         }
         return;
       }
 
-      if (target.closest('[data-action="resp-baseline-customize"]') && state.responsibilities && !state.respSaving) {
-        const cur = state.responsibilities.execution_baseline || { enabled: true, preset: 'lean' as const };
-        const sourcePreset = cur.preset === 'risk_tested' ? 'risk_tested' : 'lean';
-        const seed = resolveBaselinePresetText(sourcePreset, state);
-        state.respBaselineDraft = seed;
-        saveBaseline({ enabled: true, preset: 'custom', custom_text: seed });
-        requestAnimationFrame(() => (getElById('resp-baseline-textarea') as HTMLTextAreaElement | null)?.focus());
+      if (target.closest('[data-action="resp-guidelines-clear"]') && state.responsibilities && !state.respSaving) {
+        const cur = state.responsibilities.user_guidelines || { enabled: false, text: '' };
+        state.respGuidelinesDraft = '';
+        saveGuidelines({ enabled: Boolean(cur.enabled), text: '' }, t('guidelinesSavedToast'));
         return;
       }
 
-      if (target.closest('[data-action="resp-baseline-reset"]') && state.responsibilities && !state.respSaving) {
-        state.respBaselineDraft = undefined;
-        saveBaseline({ enabled: true, preset: 'lean' });
-        return;
-      }
-
-      if (target.closest('[data-action="resp-baseline-save"]') && state.responsibilities && !state.respSaving) {
-        const textarea = getElById('resp-baseline-textarea') as HTMLTextAreaElement | null;
-        const text = (textarea ? textarea.value : (state.respBaselineDraft ?? '')).trim();
-        if (!text) {
-          showRespToast(t('respBaselineEmptyErr'), true);
-          return;
-        }
-        state.respBaselineDraft = text;
-        saveBaseline({ enabled: true, preset: 'custom', custom_text: text });
+      if (target.closest('[data-action="resp-guidelines-save"]') && state.responsibilities && !state.respSaving) {
+        const textarea = getElById('resp-guidelines-textarea') as HTMLTextAreaElement | null;
+        const text = (textarea ? textarea.value : (state.respGuidelinesDraft ?? '')).trim();
+        state.respGuidelinesDraft = text;
+        saveGuidelines({ enabled: true, text });
         return;
       }
 
@@ -6728,7 +6777,7 @@ async function boot(): Promise<void> {
       if (target.closest('[data-action="resp-apply-global"]') && state.responsibilities && !state.respSaving) {
         const wb = resolveWorkbenchState(state);
         const rulesCopy = wb.viewingRules.map((r) => ({ ...r, path_globs: [...r.path_globs] }));
-        if (!hasEnabledInLane(rulesCopy, 'antigravity')) {
+        if (!hasEnabledInLane(rulesCopy, 'host')) {
           showAgyKeepOneError();
           return;
         }
@@ -6736,12 +6785,12 @@ async function boot(): Promise<void> {
         const now = new Date().toISOString();
         let nextPreset: ResponsibilityPreset = 'custom';
         let nextActiveTplId = '';
-        let nextFallbackOwner: ResponsibilityOwner = state.responsibilities.fallback_owner || 'antigravity';
+        let nextFallbackOwner: ResponsibilityOwner = state.responsibilities.fallback_owner || 'host';
         let nextTemplates = state.responsibilities.custom_templates || [];
         if (wb.isViewingCustom && wb.activeCustom) {
           nextPreset = 'custom';
           nextActiveTplId = wb.activeCustom.id;
-          nextFallbackOwner = wb.activeCustom.fallback_owner || 'antigravity';
+          nextFallbackOwner = wb.activeCustom.fallback_owner || 'host';
           nextTemplates = nextTemplates.map((tpl) => (
             tpl.id === wb.activeCustom!.id
               ? { ...tpl, usage_priority, fallback_owner: nextFallbackOwner, rules: rulesCopy, updated_at: now }
@@ -6750,11 +6799,11 @@ async function boot(): Promise<void> {
         } else if (wb.isViewingBuiltin && wb.activeBuiltin && !wb.isRulesDirty) {
           nextPreset = wb.activeBuiltin.id;
           nextActiveTplId = '';
-          nextFallbackOwner = wb.activeBuiltin.id === 'budget' ? 'subagent' : 'antigravity';
+          nextFallbackOwner = wb.activeBuiltin.id === 'budget' ? 'worker' : 'host';
         }
         const appliedKey = wb.viewingKey;
         const submittedPriority = state.respDraftPriorityByKey[appliedKey];
-        const { execution_baseline: _keepServerBaseline, ...restResp } = state.responsibilities;
+        const { user_guidelines: _keepServerGuidelines, ...restResp } = state.responsibilities;
         const nextCfg: ResponsibilityConfig = {
           ...restResp,
           preset: nextPreset,
@@ -6946,7 +6995,7 @@ async function boot(): Promise<void> {
 
       if (target.closest('[data-action="lane-add"]')) {
         const laneBtn = target.closest('[data-action="lane-add"]') as HTMLElement | null;
-        const nextTarget = laneBtn?.dataset.target || (laneBtn?.dataset.lane ? (laneBtn.dataset.lane === 'antigravity' ? 'antigravity' : `subagent|${laneBtn.dataset.lane}||`) : '');
+        const nextTarget = laneBtn?.dataset.target || (laneBtn?.dataset.lane ? (laneBtn.dataset.lane === 'host' ? 'host' : `worker|${laneBtn.dataset.lane}||`) : '');
         if (nextTarget) {
           state.respQuickAddTarget = state.respQuickAddTarget === nextTarget ? '' : nextTarget;
           state.respQuickAddLane = null;
@@ -6983,7 +7032,7 @@ async function boot(): Promise<void> {
           priority: maxPri + 10,
           match_description: '',
           path_globs: [],
-          owner: 'subagent',
+          owner: 'worker',
           backend: 'auto',
           gateway_id: '',
           model: '',
@@ -7030,7 +7079,7 @@ async function boot(): Promise<void> {
         const rid = delRuleBtn.dataset.ruleId;
         const wb = resolveWorkbenchState(state);
         const nextRules = wb.viewingRules.filter((r) => r.id !== rid);
-        if (!hasEnabledInLane(nextRules, 'antigravity')) {
+        if (!hasEnabledInLane(nextRules, 'host')) {
           showAgyKeepOneError();
           return;
         }
@@ -7829,18 +7878,14 @@ async function boot(): Promise<void> {
       if (target.matches?.('[data-action="lane-move"]') && state.responsibilities) {
         const rid = target.getAttribute('data-rule-id') || '';
         const nextLane = (target as HTMLSelectElement).value as SwimlaneId;
-        handleRuleRouteTransfer(rid, nextLane === 'antigravity' ? 'antigravity' : `subagent|${nextLane}||`);
+        handleRuleRouteTransfer(rid, nextLane === 'host' ? 'host' : `worker|${nextLane}||`);
         return;
       }
 
       if (target.matches?.('[data-action="resp-global"]') && state.responsibilities) {
         const field = target.getAttribute('data-field');
         const val = (target as HTMLSelectElement).value;
-        if (field === 'default_delegation_model') {
-          void saveResponsibilitiesObject({ ...state.responsibilities, default_delegation_model: val as DelegationModel });
-        } else if (field === 'default_wait_mode') {
-          void saveResponsibilitiesObject({ ...state.responsibilities, default_wait_mode: val as WaitMode });
-        } else if (field === 'fallback_owner') {
+        if (field === 'fallback_owner') {
           void saveResponsibilitiesObject({ ...state.responsibilities, fallback_owner: val as ResponsibilityOwner });
         }
         return;
@@ -7981,8 +8026,8 @@ async function boot(): Promise<void> {
           name,
           usage_priority: wb.viewingPriority,
           fallback_owner: wb.isViewingBuiltin && wb.activeBuiltin
-            ? (wb.activeBuiltin.id === 'budget' ? 'subagent' : 'antigravity')
-            : (wb.activeCustom?.fallback_owner || state.responsibilities.fallback_owner || 'antigravity'),
+            ? (wb.activeBuiltin.id === 'budget' ? 'worker' : 'host')
+            : (wb.activeCustom?.fallback_owner || state.responsibilities.fallback_owner || 'host'),
           rules: newRules,
           created_at: now,
           updated_at: now,
@@ -7991,7 +8036,7 @@ async function boot(): Promise<void> {
         state.respTemplateCreating = false;
         const promoteUnsavedGlobal = wb.viewingKey === 'custom:unsaved' && wb.globalKey === 'custom:unsaved';
         if (promoteUnsavedGlobal) {
-          const { execution_baseline: _keepServerBaseline, ...restResp } = state.responsibilities;
+          const { user_guidelines: _keepServerGuidelines, ...restResp } = state.responsibilities;
           const nextCfg: ResponsibilityConfig = {
             ...restResp,
             preset: 'custom',
@@ -8048,7 +8093,7 @@ async function boot(): Promise<void> {
       }
       if (form.id === 'lane-quick-form' && state.responsibilities) {
         ev.preventDefault();
-        const targetStr = form.dataset.target || (form.dataset.lane ? (form.dataset.lane === 'antigravity' ? 'antigravity' : `subagent|${form.dataset.lane}||`) : 'subagent|auto||');
+        const targetStr = form.dataset.target || (form.dataset.lane ? (form.dataset.lane === 'host' ? 'host' : `worker|${form.dataset.lane}||`) : 'worker|auto||');
         const inp = form.querySelector('#lane-quick-input') as HTMLInputElement | null;
         const label = (inp?.value || '').trim();
         if (!label) return;
@@ -8061,7 +8106,7 @@ async function boot(): Promise<void> {
           priority: maxPri + 10,
           match_description: label,
           path_globs: [],
-          owner: 'subagent',
+          owner: 'worker',
           backend: 'auto',
           gateway_id: '',
           model: '',
@@ -8090,7 +8135,7 @@ async function boot(): Promise<void> {
         };
         const baseRules = resolveWorkbenchState(state).viewingRules;
         const nextRules = commitRoleEditDraft(baseRules, nextDraft, state);
-        if (!hasEnabledInLane(nextRules, 'antigravity')) {
+        if (!hasEnabledInLane(nextRules, 'host')) {
           showAgyKeepOneError();
           return;
         }
@@ -8102,10 +8147,10 @@ async function boot(): Promise<void> {
         const fd = new FormData(form);
         const nameVal = String(fd.get('name') || '').trim();
         const descVal = String(fd.get('match_description') || '').trim();
-        const routeRaw = fd.has('route_target') ? String(fd.get('route_target') || 'antigravity') : '';
+        const routeRaw = fd.has('route_target') ? String(fd.get('route_target') || 'host') : '';
         const routed = routeRaw ? decodeRouteTarget(routeRaw) : null;
         const roCheck = form.querySelector('input[name="read_only"]') as HTMLInputElement | null;
-        const resolvedSandbox: SandboxMode = state.respEditingRule.owner === 'antigravity'
+        const resolvedSandbox: SandboxMode = state.respEditingRule.owner === 'host'
           ? state.respEditingRule.sandbox
           : roCheck
             ? (roCheck.checked ? 'read-only' : 'workspace-write')
@@ -8115,7 +8160,7 @@ async function boot(): Promise<void> {
         const groupRaw = fd.has('exclusive_group')
           ? String(fd.get('exclusive_group') || '').trim()
           : String(state.respEditingRule.exclusive_group || '').trim();
-        const safeGroup = state.respEditingRule.owner === 'antigravity' || routed?.owner === 'antigravity' ? '' : groupRaw;
+        const safeGroup = state.respEditingRule.owner === 'host' || routed?.owner === 'host' ? '' : groupRaw;
         if (
           safeGroup
           && (
@@ -8145,7 +8190,7 @@ async function boot(): Promise<void> {
         if (safeGroup) updatedRule.exclusive_group = safeGroup;
         else delete updatedRule.exclusive_group;
         let adjustedEffortNote: string | undefined;
-        if (updatedRule.owner === 'antigravity') {
+        if (updatedRule.owner === 'host') {
           updatedRule.reasoning_effort = '';
           updatedRule.sandbox = 'workspace-write';
           delete updatedRule.exclusive_group;
@@ -8162,7 +8207,7 @@ async function boot(): Promise<void> {
         const nextRules = existingIdx >= 0
           ? baseRules.map((r, i) => (i === existingIdx ? updatedRule : r))
           : [...baseRules, updatedRule];
-        if (!hasEnabledInLane(nextRules, 'antigravity')) {
+        if (!hasEnabledInLane(nextRules, 'host')) {
           showAgyKeepOneError();
           return;
         }
@@ -8801,14 +8846,14 @@ async function boot(): Promise<void> {
         state.guardDirDraft = (target as HTMLInputElement).value;
         return;
       }
-      if (target.id === 'resp-baseline-textarea') {
+      if (target.id === 'resp-guidelines-textarea') {
         const nextVal = (target as HTMLTextAreaElement).value;
-        state.respBaselineDraft = nextVal;
-        const countEl = getElById('resp-baseline-count');
+        state.respGuidelinesDraft = nextVal;
+        const countEl = getElById('resp-guidelines-count');
         if (countEl) {
-          countEl.textContent = `${nextVal.length} / ${BASELINE_MAX_CHARS}`;
-          countEl.classList.toggle('is-near', nextVal.length >= BASELINE_MAX_CHARS * 0.9 && nextVal.length < BASELINE_MAX_CHARS);
-          countEl.classList.toggle('is-full', nextVal.length >= BASELINE_MAX_CHARS);
+          countEl.textContent = `${nextVal.length} / ${USER_GUIDELINES_MAX_CHARS}`;
+          countEl.classList.toggle('is-near', nextVal.length >= USER_GUIDELINES_MAX_CHARS * 0.9 && nextVal.length < USER_GUIDELINES_MAX_CHARS);
+          countEl.classList.toggle('is-full', nextVal.length >= USER_GUIDELINES_MAX_CHARS);
         }
         return;
       }

@@ -2,7 +2,6 @@ import { readFileSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { ensureRunFinalOutput, readHistoryRuns, readPendingRun } from './core/history.js';
 import { runDoctor } from './core/doctor.js';
-import { adaptConfigsForV2, migrateFromLegacyAgyCodex } from './core/migration.js';
 import { assertSafeRunId, getPendingDirPath, resolveDataDir, resolvePluginRoot } from './core/paths.js';
 import { executeRun, waitForRun } from './core/runner.js';
 import { checkAllRuntimesStatus } from './core/runtime-updater.js';
@@ -358,12 +357,6 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   if (cmd === 'worker') {
     return cmdWorker();
   }
-  if (cmd === 'migrate') {
-    const report = migrateFromLegacyAgyCodex();
-    const v2_adaptation = adaptConfigsForV2(report.target_dir, resolvePluginRoot());
-    process.stdout.write(JSON.stringify({ ...report, v2_adaptation }, null, 2) + '\n');
-    return 0;
-  }
   if (cmd === 'runtime') {
     return cmdRuntime(rest);
   }
@@ -383,6 +376,6 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     return 0;
   }
 
-  process.stderr.write('Usage: cli.mjs <wait|result|worker|migrate|runtime|doctor|--version>\n');
+  process.stderr.write('Usage: cli.mjs <wait|result|worker|runtime|doctor|--version>\n');
   return 1;
 }

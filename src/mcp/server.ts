@@ -27,6 +27,7 @@ const TASK_ITEM_PROPERTIES = {
   sandbox: { type: 'string', enum: ['read-only', 'workspace-write', 'danger-full-access'] },
   allowed_paths: { type: 'array', items: { type: 'string' } },
   workspace: { type: 'string', enum: ['auto', 'inherit', 'worktree'] },
+  verify: { type: 'string' },
   response_mode: { type: 'string', enum: ['summary', 'full'] },
   timeout_seconds: { type: 'number', minimum: 0, maximum: 3600 },
   title: { type: 'string' },

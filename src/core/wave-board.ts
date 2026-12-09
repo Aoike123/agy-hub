@@ -6,7 +6,7 @@ import { atomicWriteJson, readJsonSafe, withFileLock } from './fs-atomic.js';
 import { runDiff } from './git.js';
 import { applyLiveness, ensureRunFinalOutput, normalizeWorkspacePath, readHistoryRuns, readPendingRun, utcIsoNow } from './history.js';
 import { assertSafeId, getRunFinalOutputPath, getWavesDirPath } from './paths.js';
-import type { BackendId, HistoryRecord, ResponseMode, RunStatus, SandboxMode } from './types.js';
+import type { BackendId, HistoryRecord, ResponseMode, RuleVerifyMode, RunStatus, SandboxMode } from './types.js';
 import { checkScopeViolations, getWorktreeChanges, type WorktreeHandle } from './worktree.js';
 
 const MAX_LATEST_ENTRIES = 200;
@@ -34,6 +34,9 @@ export interface WorkerState {
   sandbox?: SandboxMode;
   response_mode?: ResponseMode;
   timeout_seconds?: number | null;
+  subagent?: boolean;
+  verify?: string;
+  verify_mode?: RuleVerifyMode;
   source?: string;
   workspace: 'inherit' | 'worktree';
   effective_cd: string;
@@ -475,16 +478,16 @@ async function renderReferencedOutputs(dataDir: string, wave: WaveState, fromRef
 
 export async function buildWorkerPromptPack(params: {
   dataDir: string; wave: WaveState; worker: WorkerState; taskPrompt: string;
-  fromRefs?: string[]; sessionResetFallback?: boolean;
+  fromRefs?: string[]; sessionResetFallback?: boolean; verifyDirective?: string; explicitVerify?: boolean;
 }): Promise<string> {
-  const { dataDir, wave, worker, taskPrompt, fromRefs, sessionResetFallback } = params;
+  const { dataDir, wave, worker, taskPrompt, fromRefs, sessionResetFallback, verifyDirective, explicitVerify } = params;
   const siblingCount = Object.keys(wave.workers).length;
   const hasContextFiles = Boolean(wave.context_files?.length);
   const hasAllowedPaths = Boolean(worker.allowed_paths?.length);
   const hasFromRefs = Boolean(fromRefs?.length);
   const hasContinuity = Boolean(sessionResetFallback && worker.last_summary);
 
-  if (!wave.goal && !wave.contract && !hasContextFiles && !hasAllowedPaths && siblingCount <= 1 && !hasFromRefs && !hasContinuity) {
+  if (!wave.goal && !wave.contract && !hasContextFiles && !hasAllowedPaths && siblingCount <= 1 && !hasFromRefs && !hasContinuity && !explicitVerify && !worker.responsibility_id) {
     return taskPrompt;
   }
 
@@ -497,6 +500,7 @@ export async function buildWorkerPromptPack(params: {
   if (wave.goal) ctxLines.push(`- Goal: ${wave.goal}`);
   if (wave.contract) ctxLines.push(`- Contract: ${wave.contract}`);
   if (hasAllowedPaths) ctxLines.push(`- Allowed Paths: ${worker.allowed_paths!.join(', ')}`);
+  if (verifyDirective) ctxLines.push(`- Verification: ${verifyDirective}`);
   if (siblingCount > 1) {
     ctxLines.push(`- Siblings: ${Object.values(wave.workers).filter((w) => w.name !== worker.name).map((w) => `${w.name} (${w.last_status})`).join(', ')}`);
   }

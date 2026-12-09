@@ -424,6 +424,8 @@ function mapProtocolToDshApi(protocol: GatewayProtocol): string {
 }
 
 const HEADLESS_ALWAYS_DISABLED_PLUGIN_IDS = [
+  'tool-agent-team',
+  'agent-team',
   'session-title-llm',
   'session-telemetry-otel',
   'llm-deepseek',

@@ -1,17 +1,19 @@
 import { createHash } from 'node:crypto';
 import { loadCodexAccountsStore } from './codex-accounts.js';
-import { loadRuntimeConfig } from './config.js';
+import { ALLOWED_VERIFICATION_POLICIES, ALLOWED_WORKTREE_POLICIES, loadRuntimeConfig } from './config.js';
 import { atomicWriteJson, readJsonSafe, withFileLock } from './fs-atomic.js';
 import { collectAvailableModelPool } from './model-pool.js';
 import { getScopesFilePath, resolveDataDir } from './paths.js';
 import { readQuotaGuard } from './quota-state.js';
 import {
   ALLOWED_USAGE_PRIORITIES, buildPresetConfig, compileAgentsRoutingBlock,
-  canonicalPresetId, compileQuotaPolicy, isCodexAvailable, isDshAvailable,
-  isPriorityEngineAvailable, loadResponsibilities, type AvailableModelPool,
+  canonicalPresetId, compileQuotaPolicy, containsManagedMarkers, isCodexAvailable, isDshAvailable,
+  isPriorityEngineAvailable, loadResponsibilities, normalizeOwner, normalizeUsagePriority,
+  stripManagedMarkers, type AvailableModelPool,
 } from './responsibilities.js';
 import type {
-  ResolvedScope, ResponsibilityConfig, ScopeBinding, ScopesStore, ScopeTemplateOption, ScopeType, UsagePriority,
+  ResolvedScope, ResponsibilityConfig, ScopeBinding, ScopesStore, ScopeTemplateOption,
+  ScopeType, UsagePriority, VerificationPolicy, WorktreePolicy,
 } from './types.js';
 
 // Keep storage keys compatible with the sidecar workspace filter.
@@ -72,9 +74,25 @@ export function normalizeScopeWorkspacePath(raw: string): string {
   return s;
 }
 
+function normalizeScopeBinding(raw: ScopeBinding | undefined): ScopeBinding | undefined {
+  if (!raw || typeof raw !== 'object') return raw;
+  const usage_priority = raw.usage_priority ? normalizeUsagePriority(raw.usage_priority) : undefined;
+  return { ...raw, ...(usage_priority ? { usage_priority } : {}) };
+}
+
 function readScopesStore(path: string): ScopesStore {
-  return readJsonSafe<ScopesStore>(path) ?? {
-    schema_version: 1, workspaces: {}, sessions: {}, updated_at: new Date().toISOString(),
+  const raw = readJsonSafe<Partial<ScopesStore>>(path);
+  if (!raw || typeof raw !== 'object') {
+    return { schema_version: 2, workspaces: {}, sessions: {}, updated_at: new Date().toISOString() };
+  }
+  const mapEntries = (entries: Record<string, ScopeBinding> | undefined) => Object.fromEntries(
+    Object.entries(entries || {}).map(([k, v]) => [k, normalizeScopeBinding(v) ?? v]),
+  );
+  return {
+    schema_version: 2,
+    workspaces: mapEntries(raw.workspaces),
+    sessions: mapEntries(raw.sessions),
+    updated_at: typeof raw.updated_at === 'string' && raw.updated_at ? raw.updated_at : new Date().toISOString(),
   };
 }
 
@@ -94,6 +112,9 @@ type BindingUpdate = BindingKey & {
   template_id?: string | null;
   usage_priority?: UsagePriority | '' | null;
   codex_account_id?: string | null;
+  verification_policy?: VerificationPolicy | '' | null;
+  worktree_policy?: WorktreePolicy | '' | null;
+  extra_guidelines?: string | null;
   workspace_key?: string;
   pool?: AvailableModelPool;
   label?: string;
@@ -134,11 +155,42 @@ export function saveScopeBinding(dataDir: string, input: BindingUpdate): ScopesS
       if (value !== null && typeof value !== 'string') throw new Error('Invalid usage_priority');
       const priority = value?.trim().toLowerCase();
       if (!priority) delete binding.usage_priority;
-      else if (ALLOWED_USAGE_PRIORITIES.has(priority)) binding.usage_priority = priority as UsagePriority;
-      else throw new Error('Invalid usage_priority');
+      else if (ALLOWED_USAGE_PRIORITIES.has(priority)) {
+        binding.usage_priority = normalizeUsagePriority(priority);
+      } else throw new Error('Invalid usage_priority');
     }
-    if (binding.template_id || binding.usage_priority || binding.codex_account_id) store[map] = { ...entries, [key]: binding };
-    else delete entries[key];
+    if (input.verification_policy !== undefined) {
+      const value = input.verification_policy;
+      if (value !== null && typeof value !== 'string') throw new Error('Invalid verification_policy');
+      const pol = value?.trim().toLowerCase();
+      if (!pol) delete binding.verification_policy;
+      else if (ALLOWED_VERIFICATION_POLICIES.has(pol)) binding.verification_policy = pol as VerificationPolicy;
+      else throw new Error('Invalid verification_policy');
+    }
+    if (input.worktree_policy !== undefined) {
+      const value = input.worktree_policy;
+      if (value !== null && typeof value !== 'string') throw new Error('Invalid worktree_policy');
+      const pol = value?.trim().toLowerCase();
+      if (!pol) delete binding.worktree_policy;
+      else if (ALLOWED_WORKTREE_POLICIES.has(pol)) binding.worktree_policy = pol as WorktreePolicy;
+      else throw new Error('Invalid worktree_policy');
+    }
+    if (input.extra_guidelines !== undefined) {
+      const value = input.extra_guidelines;
+      if (value !== null && typeof value !== 'string') throw new Error('Invalid extra_guidelines');
+      const text = value?.trim() || '';
+      if (containsManagedMarkers(text)) throw new Error('extra_guidelines cannot contain managed responsibility markers');
+      if (text.length > 2000) throw new Error('extra_guidelines cannot exceed 2000 characters');
+      const cleaned = stripManagedMarkers(text);
+      if (cleaned) binding.extra_guidelines = cleaned;
+      else delete binding.extra_guidelines;
+    }
+    if (binding.template_id || binding.usage_priority || binding.codex_account_id
+      || binding.verification_policy || binding.worktree_policy || binding.extra_guidelines) {
+      store[map] = { ...entries, [key]: binding };
+    } else {
+      delete entries[key];
+    }
     store.updated_at = updated_at;
     atomicWriteJson(path, store);
     return store;
@@ -146,7 +198,15 @@ export function saveScopeBinding(dataDir: string, input: BindingUpdate): ScopesS
 }
 
 export function clearScopeBinding(dataDir: string, input: BindingKey): ScopesStore {
-  return saveScopeBinding(dataDir, { ...input, template_id: null, usage_priority: null, codex_account_id: null });
+  return saveScopeBinding(dataDir, {
+    ...input,
+    template_id: null,
+    usage_priority: null,
+    codex_account_id: null,
+    verification_policy: null,
+    worktree_policy: null,
+    extra_guidelines: null,
+  });
 }
 
 const builtins = [
@@ -169,11 +229,11 @@ export function listAvailableScopeTemplates(dataDir: string, pool?: AvailableMod
 export function resolveTemplateToConfig(templateId: string, globalResp: ResponsibilityConfig, pool?: AvailableModelPool, dataDir = resolveDataDir()): ResponsibilityConfig | null {
   const preset = canonicalPresetId(templateId);
   if (preset) {
-    const { default_delegation_model, default_wait_mode, execution_baseline } = globalResp;
+    const { user_guidelines } = globalResp;
     const lang = loadRuntimeConfig({ dataDir }).prompt_lang || 'zh';
     const config = buildPresetConfig(
       preset,
-      { default_delegation_model, default_wait_mode, execution_baseline },
+      { user_guidelines },
       pool ?? collectAvailableModelPool(dataDir),
       lang,
     );
@@ -188,8 +248,8 @@ export function resolveTemplateToConfig(templateId: string, globalResp: Responsi
   if (!template) return null;
   return {
     ...globalResp, preset: 'custom', active_template_id: template.id,
-    usage_priority: template.usage_priority ?? 'matrix',
-    fallback_owner: template.fallback_owner ?? 'antigravity', rules: template.rules,
+    usage_priority: normalizeUsagePriority(template.usage_priority, 'matrix'),
+    fallback_owner: normalizeOwner(template.fallback_owner, 'host'), rules: template.rules,
   };
 }
 
@@ -208,6 +268,7 @@ export function resolveEffectiveScope(opts: {
   dataDir: string; conversationId?: string; workspacePaths?: string[]; cd?: string; pool?: AvailableModelPool;
 }): ResolvedScope {
   const store = loadScopesStore(opts.dataDir);
+  const runtimeCfg = loadRuntimeConfig({ dataDir: opts.dataDir, includeToml: false });
   const pool = opts.pool ?? collectAvailableModelPool(opts.dataDir);
   const globalResp = loadResponsibilities(opts.dataDir, pool);
   const cid = opts.conversationId?.trim();
@@ -216,20 +277,31 @@ export function resolveEffectiveScope(opts: {
   const workspace = matched ? store.workspaces[matched] : undefined;
   const { templateSource, templateId, responsibilities, missing } = resolveScopeTemplate(opts.dataDir, globalResp, session, workspace, pool);
   const prioritySource = session?.usage_priority ? 'session' : workspace?.usage_priority ? 'workspace' : 'global';
-  const rawPriority = session?.usage_priority || workspace?.usage_priority || globalResp.usage_priority || 'matrix';
+  const rawPriority = normalizeUsagePriority(session?.usage_priority || workspace?.usage_priority || globalResp.usage_priority, 'matrix');
   let effectivePriority = rawPriority;
   if (rawPriority === 'codex' || rawPriority === 'dsh') {
     const availability = { codexAvailable: isCodexAvailable(opts.dataDir), dshAvailable: isDshAvailable(opts.dataDir) };
     if (!isPriorityEngineAvailable(rawPriority, availability)) effectivePriority = 'matrix';
   }
   const accountSource = session?.codex_account_id ? 'session' : workspace?.codex_account_id ? 'workspace' : 'global';
-  const sources = [templateSource, prioritySource, accountSource];
+  const verifySource = session?.verification_policy ? 'session' : workspace?.verification_policy ? 'workspace' : 'global';
+  const verificationPolicy: VerificationPolicy = session?.verification_policy || workspace?.verification_policy || runtimeCfg.verification_policy || 'minimal';
+  const worktreeSource = session?.worktree_policy ? 'session' : workspace?.worktree_policy ? 'workspace' : 'global';
+  const worktreePolicy: WorktreePolicy = session?.worktree_policy || workspace?.worktree_policy || runtimeCfg.worktree_policy || 'auto';
+  const extraParts = [workspace?.extra_guidelines?.trim(), session?.extra_guidelines?.trim()].filter(Boolean) as string[];
+  const extraGuidelines = extraParts.join('\n\n');
+  const guidelinesSource: ScopeType | 'global' = session?.extra_guidelines?.trim()
+    ? 'session' : workspace?.extra_guidelines?.trim() ? 'workspace' : 'global';
+  const sources = [templateSource, prioritySource, accountSource, verifySource, worktreeSource, guidelinesSource];
   const source = sources.includes('session') ? 'session' : sources.includes('workspace') ? 'workspace' : 'global';
   return {
     source, template_source: templateSource, template_id: templateId,
     template_name: builtins.find(t => t.id === templateId)?.name ?? globalResp.custom_templates?.find(t => t.id === templateId)?.name ?? templateId,
     codex_account_source: accountSource, codex_account_id: session?.codex_account_id || workspace?.codex_account_id || '',
     usage_priority_source: prioritySource, usage_priority: effectivePriority,
+    verification_policy_source: verifySource, verification_policy: verificationPolicy,
+    worktree_policy_source: worktreeSource, worktree_policy: worktreePolicy,
+    ...(extraGuidelines ? { extra_guidelines: extraGuidelines } : {}),
     matched_workspace_key: matched, responsibilities: { ...responsibilities, usage_priority: effectivePriority }, has_override: source !== 'global',
     ...(missing ? { missing_template: true } : {}),
   };
@@ -250,10 +322,26 @@ export function compileScopedInjectionMessage(resolved: ResolvedScope, dataDir: 
       ? `The effective usage priority is \`${resolved.usage_priority}\` for the current ${resolved.usage_priority_source}.`
       : `当前${scopeNameZh(resolved.usage_priority_source)}已覆盖算力模式为 \`${resolved.usage_priority}\`。`);
   }
+  if (resolved.verification_policy_source !== 'global') {
+    lines.push(lang === 'en'
+      ? `The effective verification policy is \`${resolved.verification_policy}\` for the current ${resolved.verification_policy_source}.`
+      : `当前${scopeNameZh(resolved.verification_policy_source)}已覆盖验证策略为 \`${resolved.verification_policy}\`。`);
+  }
+  if (resolved.worktree_policy_source !== 'global') {
+    lines.push(lang === 'en'
+      ? `The effective worktree isolation policy is \`${resolved.worktree_policy}\` for the current ${resolved.worktree_policy_source}.`
+      : `当前${scopeNameZh(resolved.worktree_policy_source)}已覆盖 Worktree 策略为 \`${resolved.worktree_policy}\`。`);
+  }
   const dshAvailable = isDshAvailable(dataDir);
+  const compileOpts = {
+    lang,
+    mode: 'delta' as const,
+    verificationPolicy: resolved.verification_policy,
+    extraGuidelines: resolved.extra_guidelines,
+  };
   lines.push(guard
-    ? compileQuotaPolicy(resolved.responsibilities, guard, dshAvailable, { lang, mode: 'delta' })
-    : compileAgentsRoutingBlock(resolved.responsibilities, { codexAvailable: isCodexAvailable(dataDir), dshAvailable, lang, mode: 'delta' }));
+    ? compileQuotaPolicy(resolved.responsibilities, guard, dshAvailable, compileOpts)
+    : compileAgentsRoutingBlock(resolved.responsibilities, { codexAvailable: isCodexAvailable(dataDir), dshAvailable, ...compileOpts }));
   if (resolved.codex_account_id) {
     const id = resolved.codex_account_id;
     const account = loadCodexAccountsStore(dataDir).accounts.find(a => a.id === id);

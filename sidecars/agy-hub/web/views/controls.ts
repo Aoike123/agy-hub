@@ -15,10 +15,12 @@ import {
 } from '../icons.js';
 import {
   BROWSER_POLICIES,
+  MAX_NESTING_DEPTH_OPTIONS,
   MCP_AUTO_APPROVE_MODES,
   SCOPE_FILTERS,
   SUBAGENT_POLICIES,
   TIMEOUT_PRESETS,
+  VERIFICATION_POLICIES,
   WORKTREE_POLICIES,
   type AppState,
 } from '../types.js';
@@ -104,10 +106,12 @@ export function renderConfigPane(state: AppState, t: Translator): string {
 
   const currentTimeout = doc?.defaults?.timeout_seconds ?? 600;
   const autoUpdateEngines = doc?.defaults?.auto_update_engines !== false;
-  const sandboxNetworkAccess = (doc?.defaults?.sandbox_network_access ?? doc?.defaults?.codex_network_access) !== false;
-  const currentBrowserPolicy = doc?.defaults?.browser_policy || (doc?.defaults?.dsh_browser_enabled ? 'always' : 'on_demand');
+  const sandboxNetworkAccess = doc?.defaults?.sandbox_network_access !== false;
+  const currentBrowserPolicy = doc?.defaults?.browser_policy || 'on_demand';
   const currentSubagentPolicy = doc?.defaults?.subagent_policy || 'auto';
   const currentWorktreePolicy = doc?.defaults?.worktree_policy || 'auto';
+  const currentVerificationPolicy = doc?.defaults?.verification_policy || 'minimal';
+  const currentMaxNestingDepth = doc?.defaults?.max_nesting_depth ?? 1;
   const currentMcpAutoApprove = doc?.defaults?.mcp_auto_approve || 'safe';
   const isTimeoutPreset = TIMEOUT_PRESETS.includes(currentTimeout);
   const timeoutCustomVal = state.settingsTimeoutDraft !== null ? state.settingsTimeoutDraft : String(currentTimeout);
@@ -215,6 +219,25 @@ export function renderConfigPane(state: AppState, t: Translator): string {
     `<button type="button" class="seg-btn" data-control-worktree-policy="${pol}" data-testid="worktree-policy-${pol}" aria-selected="${currentWorktreePolicy === pol}"${disabledAttr}>${esc(worktreePolicyLabels[pol] || pol)}</button>`
   )).join('');
 
+  const verificationPolicyLabels: Record<string, string> = {
+    minimal: t('verificationPolicyMinimal'),
+    risk_tested: t('verificationPolicyRiskTested'),
+    off: t('verificationPolicyOff'),
+  };
+  const verificationPolicyBtns = VERIFICATION_POLICIES.map((pol) => (
+    `<button type="button" class="seg-btn" data-control-verification-policy="${pol}" data-testid="verification-policy-${pol}" aria-selected="${currentVerificationPolicy === pol}"${disabledAttr}>${esc(verificationPolicyLabels[pol] || pol)}</button>`
+  )).join('');
+
+  const maxNestingDepthLabels: Record<number, string> = {
+    0: t('maxNestingDepth0'),
+    1: t('maxNestingDepth1'),
+    2: t('maxNestingDepth2'),
+    3: t('maxNestingDepth3'),
+  };
+  const maxNestingDepthBtns = MAX_NESTING_DEPTH_OPTIONS.map((depth) => (
+    `<button type="button" class="seg-btn num" data-control-max-nesting-depth="${depth}" data-testid="max-nesting-depth-${depth}" aria-selected="${currentMaxNestingDepth === depth}"${disabledAttr}>${esc(maxNestingDepthLabels[depth] || String(depth))}</button>`
+  )).join('');
+
   const mcpAutoApproveLabels: Record<string, string> = {
     safe: t('mcpAutoApproveSafe'),
     readonly: t('mcpAutoApproveReadonly'),
@@ -228,8 +251,32 @@ export function renderConfigPane(state: AppState, t: Translator): string {
   return [
     renderRolesPane(state, t),
     '  <section class="pane-sec" data-testid="param-priority-sec">',
-    `    <h2>${esc(t('paramPriorityTitle'))}</h2>`,
+    `    <h2>${esc(t('collabPolicyTitle'))}</h2>`,
     '    <div class="ctrl-list">',
+    '      <div class="ctrl-stack">',
+    `        <span class="ctrl-lbl">${esc(t('verificationPolicyLbl'))}</span>`,
+    `        <div class="seg seg-3" role="group" data-testid="verification-policy-group">${verificationPolicyBtns}</div>`,
+    `        <p class="ctrl-hint">${esc(t('verificationPolicyHint'))}</p>`,
+    '      </div>',
+    '      <div class="ctrl-stack">',
+    `        <span class="ctrl-lbl">${esc(t('worktreePolicyLbl'))}</span>`,
+    `        <div class="seg seg-3" role="group" data-testid="worktree-policy-group">${worktreePolicyBtns}</div>`,
+    `        <p class="ctrl-hint">${esc(t('worktreePolicyHint'))}</p>`,
+    '      </div>',
+    '      <div class="ctrl-stack">',
+    `        <span class="ctrl-lbl">${esc(t('maxNestingDepthLbl'))}</span>`,
+    `        <div class="seg seg-4" role="group" data-testid="max-nesting-depth-group">${maxNestingDepthBtns}</div>`,
+    `        <p class="ctrl-hint">${esc(t('maxNestingDepthHint'))}</p>`,
+    '      </div>',
+    '      <div class="ctrl-stack">',
+    `        <span class="ctrl-lbl">${esc(t('subagentPolicyLbl'))}</span>`,
+    `        <div class="seg seg-3" role="group" data-testid="subagent-policy-group">${subagentPolicyBtns}</div>`,
+    `        <p class="ctrl-hint">${esc(t('subagentPolicyAutoHint'))}</p>`,
+    '      </div>',
+    '      <div class="ctrl-stack">',
+    `        <span class="ctrl-lbl">${esc(t('browserPolicyLbl'))}</span>`,
+    `        <div class="seg seg-3" role="group" data-testid="browser-policy-group">${browserPolicyBtns}</div>`,
+    '      </div>',
     '      <div class="ctrl-stack">',
     `        <span class="ctrl-lbl">${esc(t('diagTimeout'))}</span>`,
     `        <div class="seg seg-5" role="group">${timeoutBtns}</div>`,
@@ -241,20 +288,6 @@ export function renderConfigPane(state: AppState, t: Translator): string {
           '        </div>',
         ].join('\n')
       : '',
-    '      </div>',
-    '      <div class="ctrl-stack">',
-    `        <span class="ctrl-lbl">${esc(t('browserPolicyLbl'))}</span>`,
-    `        <div class="seg seg-3" role="group" data-testid="browser-policy-group">${browserPolicyBtns}</div>`,
-    '      </div>',
-    '      <div class="ctrl-stack">',
-    `        <span class="ctrl-lbl">${esc(t('subagentPolicyLbl'))}</span>`,
-    `        <div class="seg seg-3" role="group" data-testid="subagent-policy-group">${subagentPolicyBtns}</div>`,
-    `        <p class="ctrl-hint">${esc(t('subagentPolicyAutoHint'))}</p>`,
-    '      </div>',
-    '      <div class="ctrl-stack">',
-    `        <span class="ctrl-lbl">${esc(t('worktreePolicyLbl'))}</span>`,
-    `        <div class="seg seg-3" role="group" data-testid="worktree-policy-group">${worktreePolicyBtns}</div>`,
-    `        <p class="ctrl-hint">${esc(t('worktreePolicyHint'))}</p>`,
     '      </div>',
     '      <div class="ctrl-stack">',
     `        <span class="ctrl-lbl">${esc(t('mcpAutoApproveLbl'))}</span>`,

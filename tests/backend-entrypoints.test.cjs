@@ -200,7 +200,7 @@ test('MCP stays connected and auto-hot-reloads after an on-disk plugin upgrade',
   const root = tempDir(t);
   const dataDir = path.join(root, 'data');
   fs.mkdirSync(dataDir);
-  const engineDefaults = { dsh_session_mode: 'ptc', dsh_browser_enabled: false, dsh_approval_policy: 'ask', browser_path: '/test/chrome' };
+  const engineDefaults = { dsh_session_mode: 'ptc', browser_policy: 'on_demand', dsh_approval_policy: 'ask', browser_path: '/test/chrome' };
   fs.writeFileSync(path.join(dataDir, 'config.json'), JSON.stringify({ ...engineDefaults, timeout_seconds: 90 }));
   const manifest = path.join(root, 'plugin.json');
   fs.writeFileSync(manifest, '{"version":"1.0.0"}');

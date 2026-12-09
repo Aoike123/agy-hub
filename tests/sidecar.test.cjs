@@ -682,15 +682,15 @@ test('sidecar describes configured DSH tools and persists gateway, rule and doct
   const defaultDoc = await get('doctor');
   assert.equal(defaultDoc.defaults.browser_policy, 'on_demand');
   assert.equal(defaultDoc.defaults.subagent_policy, 'auto');
-  assert.equal(defaultDoc.defaults.dsh_browser_enabled, false);
-  assert.equal(defaultDoc.defaults.codex_network_access, true);
+  assert.equal(defaultDoc.defaults.verification_policy, 'minimal');
+  assert.equal(defaultDoc.defaults.max_nesting_depth, 1);
+  assert.equal(defaultDoc.defaults.sandbox_network_access, true);
   assert.ok((await browserRows()).every(row => row.status === 'disabled_by_policy'));
-  const config = { browser_policy: 'always', subagent_policy: 'off', dsh_approval_policy: 'ask', browser_path: 'test/chrome', codex_network_access: false };
+  const config = { browser_policy: 'always', subagent_policy: 'off', verification_policy: 'risk_tested', max_nesting_depth: 2, dsh_approval_policy: 'ask', browser_path: 'test/chrome', sandbox_network_access: false };
   await post('config', config);
   const doctor = await get('doctor');
   for (const [key, value] of Object.entries(config)) assert.equal(doctor.defaults[key], value);
-  assert.equal(doctor.defaults.dsh_browser_enabled, true);
-  assert.equal((await get('engines/overview')).codex_network_access, false);
+  assert.equal((await get('engines/overview')).sandbox_network_access, false);
   assert.ok((await browserRows()).some(row => row.status === 'available'));
   assert.ok((await get('tool-surface')).ok);
   const tools = (await get('tool-surface', { backend: 'dsh', gateway_id: 'vision', model: 'camera',
@@ -703,7 +703,7 @@ test('sidecar describes configured DSH tools and persists gateway, rule and doct
   assert.equal(row('mcp__chrome__navigate_page').status, 'blocked_by_sandbox');
   assert.match(row('pwsh').reason, /per-command approval/);
   const rule = { id: 'browse', name: 'Browser', match_description: 'browser tasks', backend: 'dsh', browser: false, subagent: false, approval_policy: 'never' };
-  const mainRule = { id: 'main', owner: 'antigravity', name: 'Main', match_description: 'main tasks' };
+  const mainRule = { id: 'main', owner: 'host', name: 'Main', match_description: 'main tasks' };
   const saved = await post('responsibilities/save', { preset: 'custom', rules: [rule, mainRule] });
   const templates = await post('responsibilities/templates/save', { custom_templates: [{ id: 'custom-1', name: 'Test', rules: [rule] }] });
   for (const result of [saved.config.rules[0], templates.config.custom_templates[0].rules[0]]) {
@@ -1619,7 +1619,7 @@ test('responsibility API exposes preset rules and saves templates independently 
   mkdirSync(dirname(agents), { recursive: true });
   const policy = '<!-- agy-hub:responsibilities:start -->\nretain routing policy\n<!-- agy-hub:responsibilities:end -->';
   writeFileSync(agents, policy);
-  const rules = initial.builtin_presets.flagship.map(r => ({ ...r, enabled: r.owner === 'antigravity' }));
+  const rules = initial.builtin_presets.flagship.map(r => ({ ...r, enabled: r.owner === 'host' }));
   const template = { id: 'team', name: 'Team', rules };
   for (const body of [{ custom_templates: [template] }, [{ ...template, name: 'Renamed' }]]) {
     const result = await post('responsibilities/templates/save', body);
@@ -1632,17 +1632,17 @@ test('responsibility API exposes preset rules and saves templates independently 
     assert.equal(readFileSync(agents, 'utf8'), policy);
   }
   const { templates } = await get('scopes');
-  assert.deepEqual(templates.find(t => t.id === 'flagship').supported_priorities, ['matrix', 'antigravity', 'codex', 'dsh']);
-  assert.deepEqual(templates.find(t => t.id === 'team').supported_priorities, ['matrix', 'antigravity', 'codex', 'dsh']);
+  assert.deepEqual(templates.find(t => t.id === 'flagship').supported_priorities, ['matrix', 'host', 'codex', 'dsh']);
+  assert.deepEqual(templates.find(t => t.id === 'team').supported_priorities, ['matrix', 'host', 'codex', 'dsh']);
   const workspace = { scope_type: 'workspace', key: '/project', template_id: 'team' };
-  const bound = await post('scopes/bind', { ...workspace, usage_priority: 'antigravity' });
+  const bound = await post('scopes/bind', { ...workspace, usage_priority: 'host' });
   assert.deepEqual(bound.templates, templates);
-  assert.equal(bound.scopes.workspaces['/project'].usage_priority, 'antigravity');
+  assert.equal(bound.scopes.workspaces['/project'].usage_priority, 'host');
   const bind = routes.get('POST /api/scopes/bind');
   const scoped = await bind({ scope_type: 'session', key: 'chat', usage_priority: 'codex', workspace_key: '/project/src' });
   assert.equal(scoped.status, 200);
   assert.equal(scoped.body.scopes.sessions.chat.usage_priority, 'codex');
-  for (const fields of [{ usage_priority: 0 }, { workspace_key: null }, { usage_priority: 'unknown' }]) {
+  for (const fields of [{ usage_priority: 0 }, { workspace_key: null }, { usage_priority: 'antigravity' }, { usage_priority: 'unknown' }]) {
     assert.equal((await bind({ scope_type: 'session', key: 'chat', ...fields })).status, 400);
   }
   await post('config', { engine_enabled: { codex: false } });
@@ -1652,7 +1652,7 @@ test('responsibility API exposes preset rules and saves templates independently 
   await post('config', { engine_enabled: { codex: true } });
   assert.ok(readFileSync(agents, 'utf8').includes(saved.compiled_preview));
   await post('responsibilities/save', { config: { ...saved.config, usage_priority: 'matrix' } });
-  const agyPreview = await post('responsibilities/preview', { usage_priority: 'antigravity' });
+  const agyPreview = await post('responsibilities/preview', { usage_priority: 'host' });
   assert.equal(agyPreview.ok, true);
   assert.doesNotMatch(agyPreview.compiled_preview, /\| ID \|/);
   assert.equal((await get('responsibilities')).config.usage_priority, 'matrix');
@@ -2232,7 +2232,7 @@ test('sidecar /api/gateways/probe migrates legacy secret_ref and edit-save witho
   assert.equal(edited.saved.secret_ref, 'gw:workbuddy-abcd');
 });
 
-test('execution baseline and prompt_lang endpoints update AGENTS.md and previews dynamically', async t => {
+test('verification_policy, user_guidelines and prompt_lang endpoints update AGENTS.md and previews dynamically', async t => {
   const { dir, get, post, routes } = await scopeSidecar(t);
   const agents = join(dir, 'rules', 'AGENTS.md');
   mkdirSync(dirname(agents), { recursive: true });
@@ -2240,33 +2240,46 @@ test('execution baseline and prompt_lang endpoints update AGENTS.md and previews
 
   const initial = await get('responsibilities');
   assert.equal(initial.prompt_lang, 'zh');
-  assert.equal(initial.config.execution_baseline?.preset, 'lean');
-  assert.ok(initial.baseline_presets?.lean?.zh && initial.baseline_presets?.risk_tested?.en);
+  assert.deepEqual(initial.config.user_guidelines, { enabled: false, text: '' });
+  assert.match(initial.compiled_preview, /验证纪律/);
 
-  const risk = await post('responsibilities/baseline', { enabled: true, preset: 'risk_tested' });
-  assert.equal(risk.config.execution_baseline?.preset, 'risk_tested');
-  assert.match(risk.compiled_preview, /Red→Green/);
-  assert.ok(readFileSync(agents, 'utf8').includes(risk.compiled_preview));
+  await post('config', { verification_policy: 'risk_tested' });
+  const riskResp = await get('responsibilities');
+  assert.match(riskResp.compiled_preview, /补 1 条最小行为用例/);
+  assert.ok(readFileSync(agents, 'utf8').includes(riskResp.compiled_preview));
 
-  const badBaseline = await routes.get('POST /api/responsibilities/baseline')({}, { body: { enabled: true, preset: 'custom', custom_text: '' } });
-  assert.equal(badBaseline.status, 400);
-  const markerBaseline = await routes.get('POST /api/responsibilities/baseline')(
-    {}, { body: { enabled: true, preset: 'custom', custom_text: 'x <!-- agy-hub:responsibilities:start -->' } },
+  const customGuidelines = await post('responsibilities/guidelines', {
+    enabled: true,
+    text: 'Custom rule: keep changes small.',
+  });
+  assert.deepEqual(customGuidelines.config.user_guidelines, {
+    enabled: true,
+    text: 'Custom rule: keep changes small.',
+  });
+  assert.match(customGuidelines.compiled_preview, /附加研发规范[\s\S]*Custom rule: keep changes small\./);
+  assert.ok(readFileSync(agents, 'utf8').includes('Custom rule: keep changes small.'));
+
+  const markerGuidelines = await routes.get('POST /api/responsibilities/guidelines')(
+    {}, { body: { enabled: true, text: 'x <!-- agy-hub:responsibilities:start -->' } },
   );
-  assert.equal(markerBaseline.status, 400);
+  assert.equal(markerGuidelines.status, 400);
 
-  // Stale panel save with preserve_templates: true must not clobber newer on-disk execution_baseline.
+  // Stale panel save with preserve_templates: true must not clobber newer on-disk user_guidelines.
   const staleSave = await post('responsibilities/save', {
     preserve_templates: true,
-    config: { ...initial.config, execution_baseline: { enabled: true, preset: 'lean' } },
+    config: { ...initial.config, user_guidelines: { enabled: false, text: '' } },
   });
-  assert.equal(staleSave.config.execution_baseline?.preset, 'risk_tested');
+  assert.deepEqual(staleSave.config.user_guidelines, {
+    enabled: true,
+    text: 'Custom rule: keep changes small.',
+  });
 
-  const disabled = await post('responsibilities/baseline', { enabled: false, preset: 'risk_tested' });
-  assert.equal(disabled.config.execution_baseline?.enabled, false);
-  assert.doesNotMatch(disabled.compiled_preview, /执行基线/);
+  await post('config', { verification_policy: 'off' });
+  const offVerifyResp = await get('responsibilities');
+  assert.doesNotMatch(offVerifyResp.compiled_preview, /验证纪律/);
+  assert.match(offVerifyResp.compiled_preview, /Custom rule: keep changes small\./);
 
-  await post('config', { prompt_lang: 'en' });
+  await post('config', { verification_policy: 'minimal', prompt_lang: 'en' });
   const enResp = await get('responsibilities');
   assert.equal(enResp.prompt_lang, 'en');
   assert.match(enResp.compiled_preview, /Active mode: \*\*By Responsibility Matrix\*\*/);
@@ -2695,7 +2708,7 @@ test('collectReadyModelSlots separates pools from per-provider models', async ()
 
   // Only real pools land in dshPoolModels; the single-provider unified entry does not.
   assert.deepEqual(slots.dshPoolModels.map((s) => s.model), ['shared-flash']);
-  assert.ok(slots.dshPoolModels[0].target.startsWith('subagent|dsh|pool:'));
+  assert.ok(slots.dshPoolModels[0].target.startsWith('worker|dsh|pool:'));
   assert.equal(slots.dshPoolModels[0].poolMemberCount, 2);
   assert.deepEqual(slots.dshPoolModels[0].poolMembers, ['OpenCode Go', 'Workbuddy']);
 
@@ -2707,7 +2720,7 @@ test('collectReadyModelSlots separates pools from per-provider models', async ()
     [...new Set(slots.dshModels.map((s) => s.gatewayName))],
     ['OpenCode Go', 'Workbuddy'],
   );
-  assert.ok(slots.dshModels.some((s) => s.target === 'subagent|dsh|gw-wb|step-5'));
+  assert.ok(slots.dshModels.some((s) => s.target === 'worker|dsh|gw-wb|step-5'));
 });
 
 test('model popover categorizes Codex, pools, each provider and generic routing', async () => {
@@ -2715,13 +2728,13 @@ test('model popover categorizes Codex, pools, each provider and generic routing'
   const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
   const rule = {
     id: 'r1', name: 'Route me', enabled: true, priority: 1, match_description: '', path_globs: [],
-    owner: 'subagent', backend: 'dsh', gateway_id: '', model: '', sandbox: 'workspace-write',
+    owner: 'worker', backend: 'dsh', gateway_id: '', model: '', sandbox: 'workspace-write',
     reasoning_effort: 'high', strict_guard: false, notes: '',
   };
   const html = renderRolesPane({
     responsibilities: {
-      schema_version: 1, preset: 'flagship', rules: [rule], default_delegation_model: 'auto',
-      default_wait_mode: 'blocking', fallback_owner: 'antigravity', updated_at: '',
+      schema_version: 2, preset: 'flagship', rules: [rule],
+      fallback_owner: 'host', updated_at: '',
       custom_templates: [],
     },
     gateways: TRACK_B_GATEWAYS,
@@ -2744,7 +2757,7 @@ test('model popover categorizes Codex, pools, each provider and generic routing'
   assert.match(html, /data-testid="dsh-provider-menu-group-gw-go">OpenCode Go</);
   assert.match(html, /data-testid="dsh-provider-menu-group-gw-wb">Workbuddy</);
   // Pool and provider targets never duplicate each other.
-  assert.doesNotMatch(html, /data-target="subagent\|dsh\|pool:pool-explicit\|step-5"/);
+  assert.doesNotMatch(html, /data-target="worker\|dsh\|pool:pool-explicit\|step-5"/);
 });
 
 test('roles pane exposes rename and delete for the selected custom scheme', async () => {
@@ -2753,9 +2766,9 @@ test('roles pane exposes rename and delete for the selected custom scheme', asyn
   const tpl = { id: 'tpl-1', name: 'My scheme', rules: [] };
   const html = renderRolesPane({
     responsibilities: {
-      schema_version: 1, preset: 'flagship', rules: [], active_template_id: 'tpl-1',
-      custom_templates: [tpl], default_delegation_model: 'auto', default_wait_mode: 'blocking',
-      fallback_owner: 'antigravity', updated_at: '',
+      schema_version: 2, preset: 'flagship', rules: [], active_template_id: 'tpl-1',
+      custom_templates: [tpl],
+      fallback_owner: 'host', updated_at: '',
     },
     respViewingKey: 'tpl:tpl-1',
     gateways: [], dshUnifiedModels: [], dshPools: [], enginesOverview: null, doctor: null,
@@ -2772,24 +2785,25 @@ test('roles pane exposes rename and delete for the selected custom scheme', asyn
   assert.doesNotMatch(html, /data-testid="resp-save-scheme-btn"/);
 });
 
-test('execution baseline box shows a live character counter', async () => {
-  const { renderRolesPane, BASELINE_MAX_CHARS } = await import('../sidecars/agy-hub/dist/web/views/responsibilities.js');
+test('user guidelines box shows a live character counter', async () => {
+  const { renderRolesPane } = await import('../sidecars/agy-hub/dist/web/views/responsibilities.js');
+  const { USER_GUIDELINES_MAX_CHARS } = await import('../sidecars/agy-hub/dist/web/views/guidelines-section.js');
   const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
-  assert.equal(BASELINE_MAX_CHARS, 2000);
+  assert.equal(USER_GUIDELINES_MAX_CHARS, 4000);
   const html = renderRolesPane({
     responsibilities: {
-      schema_version: 1, preset: 'flagship', rules: [], default_delegation_model: 'auto',
-      default_wait_mode: 'blocking', fallback_owner: 'antigravity', updated_at: '',
-      execution_baseline: { enabled: true, preset: 'custom', custom_text: 'abcde' },
+      schema_version: 2, preset: 'flagship', rules: [],
+      fallback_owner: 'host', updated_at: '',
+      user_guidelines: { enabled: true, text: 'abcde' },
     },
     gateways: [], dshUnifiedModels: [], dshPools: [], enginesOverview: null, doctor: null,
     statsEngine: 'all', statsWindow: '7d', scopeFilter: 'all', lang: 'en',
   }, createTranslator('en'));
 
-  // Problem #5: styled textarea plus a counter on the left of the action row.
-  assert.match(html, /id="resp-baseline-textarea" class="lane-editor-textarea resp-baseline-textarea"/);
-  assert.match(html, /id="resp-baseline-count" class="resp-baseline-count num"[^>]*>5 \/ 2000</);
-  assert.match(html, /maxlength="2000"/);
+  // Styled textarea plus a counter on the left of the action row.
+  assert.match(html, /id="resp-guidelines-textarea" class="lane-editor-textarea resp-baseline-textarea"/);
+  assert.match(html, /id="resp-guidelines-count" class="resp-baseline-count num"[^>]*>5 \/ 4000</);
+  assert.match(html, /maxlength="4000"/);
 });
 
 test('stats home drops engine internals and surfaces cross-engine overview', async () => {
@@ -2869,7 +2883,7 @@ test('model popover omits retired models and deleted pools from other rules', as
   const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
   const rule = (overrides) => ({
     id: 'rule', name: 'Rule', enabled: true, priority: 1, match_description: '', path_globs: [],
-    owner: 'subagent', backend: 'dsh', gateway_id: '', model: '', sandbox: 'workspace-write',
+    owner: 'worker', backend: 'dsh', gateway_id: '', model: '', sandbox: 'workspace-write',
     reasoning_effort: 'high', strict_guard: false, notes: '', ...overrides,
   });
   const editing = rule({ id: 'editing', priority: 1 });
@@ -2878,8 +2892,8 @@ test('model popover omits retired models and deleted pools from other rules', as
 
   const html = renderRolesPane({
     responsibilities: {
-      schema_version: 1, preset: 'flagship', rules: [editing, retired, deletedPool],
-      default_delegation_model: 'auto', default_wait_mode: 'blocking', fallback_owner: 'antigravity',
+      schema_version: 2, preset: 'flagship', rules: [editing, retired, deletedPool],
+      fallback_owner: 'host',
       updated_at: '', custom_templates: [],
     },
     gateways: TRACK_B_GATEWAYS,
@@ -2895,9 +2909,9 @@ test('model popover omits retired models and deleted pools from other rules', as
   }, createTranslator('en'));
 
   assert.match(html, /data-testid="move-menu-editing"/);
-  assert.match(html, /data-target="subagent\|dsh\|gw-wb\|step-5"/);
-  assert.doesNotMatch(html, /data-target="subagent\|codex\|\|retired-codex-model"/);
-  assert.doesNotMatch(html, /data-target="subagent\|dsh\|pool:deleted-pool\|deleted-pool-alias"/);
+  assert.match(html, /data-target="worker\|dsh\|gw-wb\|step-5"/);
+  assert.doesNotMatch(html, /data-target="worker\|codex\|\|retired-codex-model"/);
+  assert.doesNotMatch(html, /data-target="worker\|dsh\|pool:deleted-pool\|deleted-pool-alias"/);
 });
 
 test('stats quota glance surfaces custom windows, balances, unavailable and errored providers', async () => {
