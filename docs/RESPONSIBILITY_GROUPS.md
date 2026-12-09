@@ -14,14 +14,14 @@
 
 | 模式 | 降级组内成员 | 无配对独立规则 | `AGENTS.md` 派发语义 |
 | :--- | :--- | :--- | :--- |
-| `matrix`（按分工） | 按拖动 `1 → 2` 选首条可用项 | 按自身配置生效 | 命中外部职责须走 `start` |
-| `codex`（全力 Codex） | 命中组内 `codex` 专属模型；无 Codex 成员则赢家改道 Codex（自动-自动） | 无损改道 `codex`（自动选模 · 默认思考，保留 `sandbox`） | 常规开发也优先 `start(backend="codex")` |
-| `dsh`（全力 DSH） | 命中组内 `dsh` 专属模型；无 DSH 成员则赢家改道 DSH（自动-自动） | 无损改道 `dsh`（自动选模 · 默认思考，保留 `sandbox`） | 常规开发也优先 `start(backend="dsh")` |
-| `antigravity`（全力主助手） | 保留矩阵供参考 | 不强制外派 | 常规任务留主助手，仅显式指定引擎/模型时外派 |
+| `matrix`（按分工） | 按拖动 `1 → 2` 选首条可用项 | 按自身配置生效 | 命中外部职责直接调用 `dispatch` |
+| `codex`（全力 Codex） | 命中组内 `codex` 专属模型；无 Codex 成员则赢家改道 Codex（自动-自动） | 无损改道 `codex`（自动选模 · 默认思考，保留 `sandbox`） | 常规开发也优先 `dispatch(backend="codex")` |
+| `dsh`（全力 DSH） | 命中组内 `dsh` 专属模型；无 DSH 成员则赢家改道 DSH（自动-自动） | 无损改道 `dsh`（自动选模 · 默认思考，保留 `sandbox`） | 常规开发也优先 `dispatch(backend="dsh")` |
+| `antigravity`（当前宿主优先） | 保留矩阵供参考 | 不强制外派 | 常规任务留当前宿主，仅显式指定引擎/模型时调用 `dispatch` |
 
 ## 3. 硬约束与校验铁律
 
-- **主助手保底**：至少保留 1 条 `enabled: true` 的 `antigravity` 规则；`antigravity` 规则不可加入 `exclusive_group`。
+- **当前宿主保底**：至少保留 1 条 `enabled: true` 的 `antigravity` 规则；`antigravity` 规则不可加入 `exclusive_group`。
 - **`exclusive_group` 命名**：匹配 `^[A-Za-z0-9._-]{1,128}$`，禁止 `.`、`..`、路径分隔符及 Windows 保留设备名。
 - **权限一致性**：同一降级组内（尤其是只读审查）成员应保持一致的 `sandbox`（全 `read-only` 或全可写），防止降级切换放宽写权限。
 - **跨引擎自动-自动**：非配对规则跨引擎改道时核心自动清空 `gateway_id`、`model`、`reasoning_effort`，避免带入对方引擎不兼容字段。

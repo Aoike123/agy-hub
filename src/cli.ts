@@ -2,13 +2,14 @@ import { readFileSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { ensureRunFinalOutput, readHistoryRuns, readPendingRun } from './core/history.js';
 import { runDoctor } from './core/doctor.js';
-import { migrateFromLegacyAgyCodex } from './core/migration.js';
+import { adaptConfigsForV2, migrateFromLegacyAgyCodex } from './core/migration.js';
 import { assertSafeRunId, getPendingDirPath, resolveDataDir, resolvePluginRoot } from './core/paths.js';
 import { executeRun, waitForRun } from './core/runner.js';
 import { checkAllRuntimesStatus } from './core/runtime-updater.js';
 import { installOrUpgradeBackend, removeManagedBackend } from './core/runtimes.js';
 import { ALLOWED_DSH_SESSION_MODES, ALLOWED_REASONING_EFFORTS, ALLOWED_SANDBOXES } from './core/config.js';
 import { BACKEND_IDS, type BackendId, type DshSessionMode, type ReasoningEffort, type SandboxMode } from './core/types.js';
+import { formatWaveSummaryBudget, readWave, syncWaveFromRuns } from './core/wave-board.js';
 
 function readStdinUtf8(): Promise<string> {
   return new Promise((resolvePromise, rejectPromise) => {
@@ -47,11 +48,95 @@ function parseArgs(argv: string[]): { flags: Record<string, string | boolean>; p
   return { flags, positionals };
 }
 
+async function cmdWaitWave(waveId: string, flags: Record<string, string | boolean>): Promise<number> {
+  const mode = flags.mode === undefined ? 'all' : String(flags.mode).trim();
+  if (mode !== 'all' && mode !== 'any') {
+    throw new Error('--mode must be "all" or "any".');
+  }
+  const timeoutSec = flags.timeout === undefined ? Infinity : Number(flags.timeout);
+  if (flags.timeout !== undefined && (typeof flags.timeout !== 'string' || !Number.isFinite(timeoutSec) || timeoutSec <= 0)) {
+    throw new Error('--timeout requires a positive number of seconds.');
+  }
+  const pollMsRaw = Number(flags['poll-ms']);
+  const pollMs = Number.isFinite(pollMsRaw) && pollMsRaw > 0 ? Math.max(25, pollMsRaw) : 250;
+  const deadline = Date.now() + timeoutSec * 1000;
+  const dataDir = cliDataDir(flags);
+
+  if (!readWave(dataDir, waveId)) {
+    process.stdout.write(JSON.stringify({ success: false, wave_id: waveId, status: 'not_found', error: `Wave not found: ${waveId}` }) + '\n');
+    return 1;
+  }
+
+  let wave = await syncWaveFromRuns(dataDir, waveId);
+  let settled = false;
+  while (wave) {
+    const workers = Object.values(wave.workers);
+    settled = workers.length === 0 || (mode === 'any'
+      ? workers.some((w) => w.last_status !== 'running')
+      : workers.every((w) => w.last_status !== 'running'));
+    if (settled || Date.now() >= deadline) break;
+    await new Promise((r) => setTimeout(r, Math.min(pollMs, Math.max(10, deadline - Date.now()))));
+    wave = await syncWaveFromRuns(dataDir, waveId);
+  }
+  if (!wave) {
+    process.stdout.write(JSON.stringify({ success: false, wave_id: waveId, status: 'not_found', error: `Wave not found: ${waveId}` }) + '\n');
+    return 1;
+  }
+
+  const workers = Object.values(wave.workers);
+  const budget = formatWaveSummaryBudget(workers.length);
+  const workerItems = workers.map((w) => {
+    const rawSummary = w.last_summary ?? '';
+    const truncated = !flags.full && rawSummary.length > budget;
+    const summary = truncated ? rawSummary.slice(0, budget).trimEnd() + '...' : rawSummary;
+    return {
+      name: w.name,
+      run_id: w.latest_run_id,
+      seq: w.last_done_seq,
+      status: w.last_status,
+      backend: w.backend,
+      model: w.model,
+      duration_ms: w.last_duration_ms,
+      workspace: w.workspace,
+      worktree_status: w.worktree_status,
+      changed_files: w.last_changed_files ?? [],
+      scope_violations: w.last_scope_violations ?? [],
+      summary,
+      truncated,
+      final_output_path: w.final_output_path,
+      ...(w.last_error ? { error: w.last_error } : {}),
+    };
+  });
+
+  if (!settled) {
+    process.stdout.write(JSON.stringify({
+      success: false, wave_id: wave.wave_id, status: 'running', head_seq: wave.head_seq,
+      workers: workerItems, wait_timed_out: true,
+    }) + '\n');
+    return 124;
+  }
+
+  const relevant = mode === 'any' ? workers.filter((w) => w.last_status !== 'running') : workers;
+  const hasError = relevant.some((w) => w.last_status !== 'completed');
+  const status = hasError ? 'error' : (workers.every((w) => w.last_status === 'completed') ? 'completed' : 'partial');
+  process.stdout.write(JSON.stringify({
+    success: !hasError, wave_id: wave.wave_id, status, head_seq: wave.head_seq, workers: workerItems,
+  }) + '\n');
+  return hasError ? 1 : 0;
+}
+
 async function cmdWait(rest: string[]): Promise<number> {
   const { flags, positionals } = parseArgs(rest);
+  if (flags.wave !== undefined) {
+    if (typeof flags.wave !== 'string' || !flags.wave.trim()) {
+      process.stderr.write('Usage: agyhub wait --wave <wave_id> [--mode all|any] [--timeout seconds] [--poll-ms ms] [--full | --receipt] [--data-dir path]\n');
+      return 1;
+    }
+    return cmdWaitWave(flags.wave.trim(), flags);
+  }
   const runId = positionals[0];
   if (!runId) {
-    process.stderr.write('Usage: agyhub wait <run_id> [--timeout seconds] [--poll-ms milliseconds] [--full | --receipt] [--data-dir path]\n');
+    process.stderr.write('Usage: agyhub wait <run_id> | --wave <wave_id> [--mode all|any] [--timeout seconds] [--poll-ms milliseconds] [--full | --receipt] [--data-dir path]\n');
     return 1;
   }
   const timeoutSec = flags.timeout === undefined ? Infinity : Number(flags.timeout);
@@ -69,11 +154,26 @@ async function cmdWait(rest: string[]): Promise<number> {
       pollIntervalMs: Number.isFinite(pollMs) ? pollMs : undefined,
     });
   } while (result.status === 'running' && Date.now() < deadline);
+
+  const rawSummary = result.agent_messages ?? '';
+  const summaryTruncated = Boolean(result.truncated) || rawSummary.length > 1500;
+  const summary = rawSummary.length > 1500 ? rawSummary.slice(0, 1500) : rawSummary;
   const output = flags.receipt ? {
-    success: result.success, run_id: result.run_id, status: result.status,
-    codex_account_id: result.codex_account_id, account_switched: result.account_switched, previous_session_id: result.previous_session_id,
+    success: result.success,
+    run_id: result.run_id,
+    status: result.status,
+    model: result.model,
+    duration_ms: result.duration_ms,
+    changed_files: result.changed_files ?? [],
+    summary,
+    truncated: summaryTruncated,
+    codex_account_id: result.codex_account_id,
+    account_switched: result.account_switched,
+    previous_session_id: result.previous_session_id,
     ...(result.quota_exhausted ? { quota_exhausted: true, resets_at: result.resets_at } : {}),
-    SESSION_ID: result.SESSION_ID, final_output_path: result.final_output_path, events_path: result.events_path,
+    SESSION_ID: result.SESSION_ID,
+    final_output_path: result.final_output_path,
+    events_path: result.events_path,
     ...(result.error ? { error: result.error, retryable: result.retryable, recovery_hint: result.recovery_hint } : {}),
   } : result;
   const expired = result.status === 'running';
@@ -260,7 +360,8 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   }
   if (cmd === 'migrate') {
     const report = migrateFromLegacyAgyCodex();
-    process.stdout.write(JSON.stringify(report, null, 2) + '\n');
+    const v2_adaptation = adaptConfigsForV2(report.target_dir, resolvePluginRoot());
+    process.stdout.write(JSON.stringify({ ...report, v2_adaptation }, null, 2) + '\n');
     return 0;
   }
   if (cmd === 'runtime') {

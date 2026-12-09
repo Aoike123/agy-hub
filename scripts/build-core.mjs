@@ -50,9 +50,22 @@ mkdirSync(join(distDir, 'mcp'), { recursive: true });
 mkdirSync(join(distDir, 'hooks'), { recursive: true });
 
 writeFileSync(
-  join(distDir, 'mcp', 'server.mjs'),
+  join(distDir, 'mcp', 'worker.mjs'),
   [
     "import { main } from './server.js';",
+    'main().catch((err) => {',
+    "  process.stderr.write((err && err.stack ? err.stack : String(err)) + '\\n');",
+    '  process.exit(1);',
+    '});',
+    '',
+  ].join('\n'),
+  'utf8',
+);
+
+writeFileSync(
+  join(distDir, 'mcp', 'server.mjs'),
+  [
+    "import { main } from './supervisor.js';",
     'main().catch((err) => {',
     "  process.stderr.write((err && err.stack ? err.stack : String(err)) + '\\n');",
     '  process.exit(1);',
@@ -94,6 +107,8 @@ const requiredOutputs = [
   'dist/cli.mjs',
   'dist/mcp/server.js',
   'dist/mcp/server.mjs',
+  'dist/mcp/supervisor.js',
+  'dist/mcp/worker.mjs',
   ...hooks.flatMap(hook => [`dist/hooks/${hook}.js`, `dist/hooks/${hook}.mjs`]),
 ];
 

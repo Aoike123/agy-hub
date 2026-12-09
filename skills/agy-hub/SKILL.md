@@ -1,39 +1,38 @@
 ---
 name: agy-hub
 description: >-
-  Multi-engine subagent orchestration hub for Antigravity: schedule Codex and Minimal DSH
-  concurrently by engine + model, enforce dynamic Responsibility Matrix rules, and run
-  zero-poll background tasks via agy-hub MCP.
+  Multi-engine subagent orchestration hub: dispatch Codex and Minimal DSH workers
+  concurrently in isolated worktrees, steer or resume via send, coordinate via board,
+  and run zero-poll wave waits via agy-hub MCP.
 ---
 
 # Agy Hub — Concurrent Multi-Engine Orchestration Guide
 
-`agy-hub` keeps `Codex` and `DSH` (along with enabled provider gateways) concurrently ready in isolated plugin homes under a managed Node 24 runtime (minimum host requirement: Node.js >= 20). The main assistant dispatches by **`responsibility_id`** or **`backend` + `model`** while the dynamic Responsibility Matrix and path guards enforce scope boundaries.
+`agy-hub` keeps `Codex` and `DSH` (along with enabled provider gateways) concurrently ready in isolated plugin homes under a managed Node 24 runtime (minimum host requirement: Node.js >= 20). Dispatch tasks directly via **`responsibility_id`** or **`backend` + `model`** while the Responsibility Matrix, worktree isolation, and path guards enforce scope boundaries.
 
 ## Tools & CLI Reference
 
-| Tool / Command | Purpose | Key Constraints |
+| Tool / Command | Purpose | Key Notes |
 | :--- | :--- | :--- |
-| `start` | Start a background worker directly from main assistant | Requires uppercase `PROMPT` and absolute `cd` (pass `browser: true` for browser verification under `on_demand`). Save returned `run_id` and `wait_command`. |
-| `wait_command` | Register a single background shell wait | Run verbatim in host shell once; exits with a short JSON receipt upon completion. |
-| `node <PLUGIN_ROOT>/bin/run-node.cjs <PLUGIN_ROOT>/dist/cli.mjs result <run_id>` | Export full final response on demand | Works for both new and legacy runs; `final_output_path` can also be read directly. |
-| `run` | Synchronous short-task execution | Same parameters as `start`; if a matched `responsibility_id` pins `model` or `reasoning_effort`, that rule takes precedence over caller overrides. |
-| `wait` | Blocking MCP wait without a shell | Use only if no host shell is available and no waiter was started for the run. |
-| `doctor` | **Inspect ready models & diagnose environment** | Check `models_catalog`, enabled gateways, `running_mcp_version`, and `disk_plugin_version`. |
-| `stats` | Inspect run counts, engine/model/gateway stats, and failures | Supports filtering by `backend`, `gateway`, `source`, and `limit`. |
+| `dispatch` | Dispatch a single task or parallel wave (`tasks=[...]`) | Auto-isolates concurrent writes in Git worktrees; `cd` and `conversation_id` auto-inject when omitted. Pass `from: ["worker"]` to attach upstream diffs for review. Returns a single aggregate `wait_command`. |
+| `wait_command` (`cli.mjs wait --wave <wave_id> --receipt`) | Register one background wave wait | Run once in the host shell; exits on completion with a structured JSON `--receipt` (`changed_files`, scope check, output paths). |
+| `send` | Steer mid-run or resume a finished worker | Target by worker `name` and `message` to adjust direction or request follow-up rework in the same session context. |
+| `board` | Inspect, coordinate, and land wave outputs | Actions: `status`, `read`, `post`, `stop`, `merge` (apply isolated worktree diff cleanly to main repo), `discard` (remove worktree). |
+| `doctor` / `stats` | Diagnostics and usage analytics | `doctor` checks `models_catalog`, gateways, `quota_guard`, and MCP/plugin version parity; `stats` queries counts and recent failures. |
+| `node <PLUGIN_ROOT>/bin/run-node.cjs <PLUGIN_ROOT>/dist/cli.mjs result <run_id>` | Export full final output on demand | Prints the complete `.final.md` file (also readable directly via `final_output_path`). |
 
 ## Quick Routing Table
 
 | Scenario | Preferred Parameters & Flow | Reference |
 | :--- | :--- | :--- |
-| Dynamic role routing / diagnostics / stats | Pass `responsibility_id`; run `doctor` for open-model discovery or troubleshooting | Read `references/delegate.md` |
+| Dynamic role routing / diagnostics / stats | Pass `responsibility_id`; run `doctor` for model discovery or troubleshooting | Read `references/delegate.md` |
 | OpenAI / Anthropic-compatible third-party models | Pass `backend="dsh"` (omit `model` for default, or pick from `doctor`) | Read `references/dsh.md` |
-| Codex native subscription, deep algorithms, or cross-review | Pass `backend="codex"` and target `model` | Read `references/codex.md` |
-| `/plan`, `/swarm`, or `/teamwork` workflows | Annotate external-engine waves in plans; pass isolated workspace/worktree `cd` and `source="teamwork"` for parallel edits | Read `references/teamwork.md` |
+| Codex native OAuth, deep debugging, or audit | Pass `backend="codex"` and target `model` | Read `references/codex.md` |
+| Parallel waves, worktrees, steering & board merges | Batch via `dispatch(tasks=[...])`, coordinate via `send` / `board`, and review via `from` | Read `references/teamwork.md` |
 
 ## Core Dispatch & Recovery Discipline
 
-1. **Role routing & parameter precedence**: Honor explicit user `backend`, `model`, and responsibility assignments, and use `responsibility_id` to inherit configured engine, model, effort, and sandbox defaults (a rule's pinned `model`/`reasoning_effort` overrides caller overrides; `conversation_id` is auto-injected by the `PreToolUse` hook when omitted). Follow the active mode in `rules/AGENTS.md` (and any `[Agy Hub Scope Override]` system injection).
-2. **Direct dispatch & zero-poll waiting**: Call `start` once per unit, then run the returned `wait_command` once in background. Once `task_id` is returned, wait for the exit notification—avoid polling with `schedule`, `manage_task`, duplicate waits, or heartbeats. Use a relay subagent only if host constraints require it, returning solely `run_id`, `SESSION_ID`, and `final_output_path`.
-3. **Concise English pointer prompts & local checks**: Write `PROMPT` in concise English using precise technical terms for the task scope (append `Reply in Chinese.` for Chinese conversations). Include only goal, contract invariants, allowed/forbidden paths, and **local verification commands** (affected tests + typecheck; leave full suites and E2E to the main assistant). Pass `SESSION_ID` for follow-ups.
-4. **Failure handling**: If a benign local engineering task is declined by an upstream policy filter, clarify technical scope and narrow target files (at most 2 attempts); stop and report if still declined (read-only audits may fall back locally to the main assistant). On any non-retryable or blocking MCP/engine failure (`stale_mcp`, quota pause, auth/config/backend errors), STOP immediately and report the blocker to the user—never silently fall back to local edits without explicit user approval. For recoverable parameter errors, follow `retryable` and `recovery_hint` on the same route.
+1. **Role routing & natural-language tasks**: Follow the active mode in `rules/AGENTS.md` (and any `[Agy Hub Scope Override]`). Pass `responsibility_id` to inherit configured engine, model, effort, and sandbox defaults, or honor explicit user `backend`/`model` overrides. Write task instructions directly in the conversation's language (no forced English translation), specifying goal, allowed paths, and local verification commands.
+2. **Batch dispatch & zero-poll waiting**: Call `dispatch` (or `dispatch(tasks=[...])` for parallel units) and run the single returned `wait_command` once in background. Wait for its exit notification—never poll with timers or duplicate waits.
+3. **Steering, board & merge**: Use `send(name, message)` to steer active workers or rework finished ones. Use `board` (`status`/`read`/`post`/`stop`) to inspect or coordinate, pass `from: ["worker"]` to forward diffs to downstream reviewers, and run `board(action="merge" | "discard")` before host-side integration checks.
+4. **Failure handling**: On upstream policy declines for benign local tasks, clarify technical scope and narrow target files (at most 2 attempts); stop and report if still declined (read-only audits may fall back locally). On blocking errors (`stale_mcp`, quota pause, auth/config/backend failure), STOP and report to the user—never silently fall back to local edits without approval.

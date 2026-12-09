@@ -1,6 +1,11 @@
-# Workflow Integration: /plan, /swarm & /teamwork
+# Parallel Waves, Worktrees & Board Collaboration
 
-1. **`/plan` binding**: Check the active mode in `rules/AGENTS.md`. Under matrix/engine-priority modes, annotate phases or waves that match external-engine roles with their intended `start` route (`responsibility_id`, `backend`, `cd`, and local checks) before `Proceed`, while leaving UI/visual steps, small straightforward edits, integration, and final verification on the main assistant.
-2. **`/swarm` coexistence**: Keep `/swarm` as the primary collaboration board. The coordinator or any worker can dispatch specialized sub-units via `agy-hub` `start` using that worker's own isolated workspace path (`share`/`branch`) as `cd` and `source="teamwork"` for parallel edits, without forcing UI or coordination work off native swarm workers.
-3. **`/teamwork` & Git worktree fan-out**: Split non-overlapping modules along the Responsibility Matrix. Assign each parallel code-editing worker an isolated Git worktree absolute path as `cd` with `source="teamwork"` and matching `responsibility_id`, and avoid overlapping edits on the same files across native subagents and external engines.
-4. **Worktree check isolation & handoff**: Worktrees isolate files only—not local ports or shared state—so parallel workers should run only the local typecheck and affected tests specified in their prompt, leaving full builds, port-binding servers, and E2E to the main assistant after merging. Verify each branch's `changed_files` stay within scope and reuse `SESSION_ID` for local rework (pause and report after 2 blocked rounds).
+1. **Batch wave dispatch (`dispatch(tasks=[...])`)**: Split non-overlapping modules along the Responsibility Matrix and launch them in one `dispatch(tasks=[...])` call. Concurrent `workspace-write` workers are automatically isolated in dedicated Git worktrees (with dirty working-tree state synced and dependency directories linked) and constrained by `allowed_paths`.
+2. **Single aggregate wait**: Run the single returned `wait_command` (`cli.mjs wait --wave <wave_id> --receipt`) once in background; it exits when the wave settles with a structured `--receipt` listing per-worker status, `changed_files`, scope violations, and output paths.
+3. **Steering & board control**:
+   - Use `send(name, message)` to correct a worker mid-run or ask a finished worker for targeted rework.
+   - Use `board` with `action="status"` / `"read"` / `"post"` / `"stop"` to track progress, share contract notes, or halt a worker early.
+4. **Downstream diff forwarding & merge**:
+   - Pass `from: ["worker-1", "worker-2"]` on a downstream review task in `dispatch` so `agy-hub` automatically attaches their worktree diffs for review.
+   - Once verified, call `board(action="merge", name="...")` to apply clean diffs back to the main repository (conflicts abort safely without mutating the main repo), or `board(action="discard", name="...")` to drop unwanted changes.
+5. **Verification boundary**: Worktrees isolate files only—not local ports or shared state—so workers should run only assigned local typechecks and affected tests, leaving full builds, port-binding servers, and integration/E2E checks to the host after merging. Pause and report after 2 blocked or rework rounds.

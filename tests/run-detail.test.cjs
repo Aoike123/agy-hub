@@ -3933,41 +3933,136 @@ test('stats pane normalizes inflated cached tokens and rejects percent-scale cac
   assert.match(html, /data-testid="stats-tokens">6\.7M</);
 });
 
-test('custom scheme pill actions stay hidden until hover or focus expansion', async () => {
+test('custom scheme pill reserves fixed action width and keeps edit/del actions visible without hover flicker', async () => {
   const { readFileSync } = require('node:fs');
   const { join } = require('node:path');
   const css = readFileSync(join(__dirname, '../sidecars/agy-hub/web/styles.css'), 'utf8');
 
+  const pillRule = /\.scheme-pill\s*\{([^}]*)\}/.exec(css);
+  assert.ok(pillRule, 'scheme pill rule should exist');
+  assert.match(pillRule[1], /white-space:\s*nowrap;/);
+
   const customRule = /\.scheme-pill\.is-custom\s*\{([^}]*)\}/.exec(css);
   assert.ok(customRule, 'custom scheme pill rule should exist');
-  assert.doesNotMatch(customRule[1], /padding-right:/, 'unselected custom pills must stay compact by default');
-  assert.match(customRule[1], /transition:\s*padding-right 160ms cubic-bezier\(0\.22, 1, 0\.36, 1\),/);
+  assert.match(customRule[1], /padding-right:\s*44px;/, 'custom pills must reserve constant action width');
+  assert.doesNotMatch(customRule[1], /transition:[^;]*padding-right/, 'custom pills must not transition padding-right');
+  assert.doesNotMatch(
+    css,
+    /\.scheme-pill-wrap(?::hover|:focus-within|\.is-selected)[^{]*\.scheme-pill\.is-custom\s*\{[^}]*padding-right:/s,
+    'hover/focus/selected rules must not override padding-right on .scheme-pill.is-custom'
+  );
 
   const actionsRule = /\.scheme-pill-del,\s*\.scheme-pill-edit\s*\{([^}]*)\}/.exec(css);
   assert.ok(actionsRule, 'scheme pill action rule should exist');
-  assert.match(actionsRule[1], /opacity:\s*0;/);
-  assert.match(actionsRule[1], /pointer-events:\s*none;/);
-  assert.match(actionsRule[1], /transform:\s*translateY\(-50%\)\s*scale\(0\.85\);/);
-  assert.match(actionsRule[1], /transition:\s*opacity 140ms ease, transform 160ms cubic-bezier\(0\.22, 1, 0\.36, 1\)/);
+  assert.match(actionsRule[1], /top:\s*0;/);
+  assert.match(actionsRule[1], /bottom:\s*0;/);
+  assert.match(actionsRule[1], /margin:\s*auto 0;/);
+  assert.match(actionsRule[1], /opacity:\s*0\.48;/);
+  assert.match(actionsRule[1], /z-index:\s*2;/);
+  assert.doesNotMatch(actionsRule[1], /opacity:\s*0;/);
+  assert.doesNotMatch(actionsRule[1], /pointer-events:\s*none;/);
+  assert.doesNotMatch(actionsRule[1], /transform:/);
+  assert.match(
+    css,
+    /\.scheme-pill-del:disabled,\s*\.scheme-pill-edit:disabled\s*\{[^}]*pointer-events:\s*none;/s
+  );
+  assert.match(
+    css,
+    /\.scheme-pill-wrap:hover \.scheme-pill-del,[\s\S]*?\.scheme-pill-wrap:focus-within \.scheme-pill-edit\s*\{[^}]*opacity:\s*1;/s
+  );
+  assert.doesNotMatch(
+    css,
+    /\.scheme-pill-wrap:hover \.scheme-pill-del,[\s\S]*?\.scheme-pill-wrap\.is-selected \.scheme-pill-del\s*\{[^}]*transform:/s
+  );
+  assert.match(
+    css,
+    /\.scheme-pill-wrap\.is-selected \.scheme-pill-edit,\s*\.scheme-pill-wrap\.is-selected \.scheme-pill-del\s*\{[^}]*opacity:\s*1;/s,
+    'selected custom pill actions must highlight to full opacity'
+  );
+});
 
+test('grouped role sub-row wraps model cell and DSH pool badge inside .role-sub-model', async () => {
+  const { readFileSync } = require('node:fs');
+  const { join } = require('node:path');
+  const { renderRolesPane } = await import('../sidecars/agy-hub/dist/web/views/responsibilities.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+  const t = createTranslator('en');
+
+  const html = renderRolesPane({
+    lang: 'en',
+    doctor: { ok: true, mode: 'windows', defaults: { model: 'gpt-6.2-astra' }, models_catalog: [], issues: [] },
+    gateways: [],
+    dshPools: [{ id: 'pool-1', name: 'Fast Pool', protocol: 'openai-responses', members: [{ gateway_id: 'gw-1' }, { gateway_id: 'gw-2' }] }],
+    enginesOverview: { engine_models: [] },
+    openHubMenu: '',
+    respSaving: false,
+    respIsNewRule: false,
+    respQuickAddLane: null,
+    respQuickAddTarget: '',
+    respTemplateCreating: false,
+    respTemplateRenamingId: '',
+    respEditingRule: null,
+    respEditingRole: null,
+    respMigration: null,
+    respBuiltinPresets: {},
+    respDshModelEfforts: [],
+    respCodexAvailable: true,
+    respDshAvailable: true,
+    respCodexUnavailableReason: '',
+    responsibilities: {
+      schema_version: 1,
+      preset: 'flagship',
+      auto_substitute: true,
+      usage_priority: 'matrix',
+      default_delegation_model: 'flash_lite',
+      default_wait_mode: 'native_wait',
+      fallback_owner: 'antigravity',
+      rules: [
+        {
+          id: 'main-daily', name: 'Main', enabled: true, priority: 10,
+          match_description: 'Daily', path_globs: [], owner: 'antigravity',
+          backend: '', gateway_id: '', model: '', sandbox: 'workspace-write',
+          reasoning_effort: '', strict_guard: false, notes: '',
+        },
+        {
+          id: 'grp-pool', name: 'Grouped Worker', enabled: true, priority: 20,
+          exclusive_group: 'grp-w',
+          match_description: 'Pool task', path_globs: [], owner: 'subagent',
+          backend: 'dsh', gateway_id: 'pool:pool-1', model: 'very-long-model-name-for-ellipsis-check',
+          sandbox: 'workspace-write', reasoning_effort: 'high', strict_guard: false, notes: '',
+        },
+        {
+          id: 'grp-bak', name: 'Grouped Worker', enabled: true, priority: 30,
+          exclusive_group: 'grp-w',
+          match_description: 'Pool task', path_globs: [], owner: 'subagent',
+          backend: 'codex', gateway_id: '', model: '',
+          sandbox: 'workspace-write', reasoning_effort: 'medium', strict_guard: false, notes: '',
+        },
+      ],
+      updated_at: '',
+    },
+  }, t);
+
+  const subRowStart = html.indexOf('data-testid="resp-rule-grp-pool"');
+  assert.ok(subRowStart >= 0, 'pool sub-row should render');
+  const subRowEnd = html.indexOf('data-testid="resp-rule-grp-bak"');
+  const subRowHtml = html.slice(subRowStart, subRowEnd > subRowStart ? subRowEnd : undefined);
+
+  const infoMatch = /<div class="role-sub-info">([\s\S]*?)<\/div>/.exec(subRowHtml);
+  assert.ok(infoMatch, 'role-sub-info should render');
   assert.match(
-    css,
-    /\.scheme-pill-wrap:hover \.scheme-pill\.is-custom,\s*\.scheme-pill-wrap:focus-within \.scheme-pill\.is-custom\s*\{[^}]*padding-right:\s*44px;/s
+    infoMatch[1],
+    /^\s*<span class="role-eng-cell">[\s\S]*?<\/span>\s*<span class="role-sub-model"><span class="role-model-cell ellipsis" title="[^"]*">[^<]*<\/span><span class="resp-pool-badge" data-testid="resp-pool-badge-grp-pool">[^<]*<\/span><\/span>\s*$/
   );
-  assert.match(
-    css,
-    /\.scheme-pill-wrap:hover \.scheme-pill-del,[\s\S]*?\.scheme-pill-wrap:focus-within \.scheme-pill-edit[\s\S]*?\{[^}]*opacity:\s*1;[^}]*pointer-events:\s*auto;[^}]*transform:\s*translateY\(-50%\)\s*scale\(1\);/s
-  );
-  assert.match(
-    css,
-    /\.scheme-pill-wrap\.is-selected \.scheme-pill\.is-custom\s*\{[^}]*padding-right:\s*44px;/s,
-    'selected custom pills must keep action space reserved'
-  );
-  assert.match(
-    css,
-    /\.scheme-pill-wrap\.is-selected \.scheme-pill-edit,\s*\.scheme-pill-wrap\.is-selected \.scheme-pill-del\s*\{[^}]*opacity:\s*1;[^}]*pointer-events:\s*auto;[^}]*z-index:\s*2;/s,
-    'selected custom pill actions must stay visible and clickable'
-  );
+
+  const css = readFileSync(join(__dirname, '../sidecars/agy-hub/web/styles.css'), 'utf8');
+  const subModelRule = /\.role-sub-model\s*\{([^}]*)\}/.exec(css);
+  assert.ok(subModelRule, '.role-sub-model CSS rule should exist');
+  assert.match(subModelRule[1], /display:\s*flex;/);
+  assert.match(subModelRule[1], /min-width:\s*0;/);
+  const modelCellRule = /(?:^|\r?\n)\.role-model-cell\s*\{([^}]*)\}/.exec(css);
+  assert.ok(modelCellRule, '.role-model-cell CSS rule should exist');
+  assert.match(modelCellRule[1], /flex:\s*0 1 auto;/);
 });
 
 test('running tool rows spin with the dedicated spinner while completed subagent tools stay static', async () => {

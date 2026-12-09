@@ -19,6 +19,7 @@ import {
   SCOPE_FILTERS,
   SUBAGENT_POLICIES,
   TIMEOUT_PRESETS,
+  WORKTREE_POLICIES,
   type AppState,
 } from '../types.js';
 import { sessionMatchesScope } from '../scope.js';
@@ -106,6 +107,7 @@ export function renderConfigPane(state: AppState, t: Translator): string {
   const sandboxNetworkAccess = (doc?.defaults?.sandbox_network_access ?? doc?.defaults?.codex_network_access) !== false;
   const currentBrowserPolicy = doc?.defaults?.browser_policy || (doc?.defaults?.dsh_browser_enabled ? 'always' : 'on_demand');
   const currentSubagentPolicy = doc?.defaults?.subagent_policy || 'auto';
+  const currentWorktreePolicy = doc?.defaults?.worktree_policy || 'auto';
   const currentMcpAutoApprove = doc?.defaults?.mcp_auto_approve || 'safe';
   const isTimeoutPreset = TIMEOUT_PRESETS.includes(currentTimeout);
   const timeoutCustomVal = state.settingsTimeoutDraft !== null ? state.settingsTimeoutDraft : String(currentTimeout);
@@ -204,6 +206,15 @@ export function renderConfigPane(state: AppState, t: Translator): string {
     `<button type="button" class="seg-btn" data-control-subagent-policy="${pol}" data-testid="subagent-policy-${pol}" aria-selected="${currentSubagentPolicy === pol}"${disabledAttr}>${esc(subagentPolicyLabels[pol] || pol)}</button>`
   )).join('');
 
+  const worktreePolicyLabels: Record<string, string> = {
+    auto: t('worktreePolicyAuto'),
+    always: t('worktreePolicyAlways'),
+    off: t('worktreePolicyOff'),
+  };
+  const worktreePolicyBtns = WORKTREE_POLICIES.map((pol) => (
+    `<button type="button" class="seg-btn" data-control-worktree-policy="${pol}" data-testid="worktree-policy-${pol}" aria-selected="${currentWorktreePolicy === pol}"${disabledAttr}>${esc(worktreePolicyLabels[pol] || pol)}</button>`
+  )).join('');
+
   const mcpAutoApproveLabels: Record<string, string> = {
     safe: t('mcpAutoApproveSafe'),
     readonly: t('mcpAutoApproveReadonly'),
@@ -239,6 +250,11 @@ export function renderConfigPane(state: AppState, t: Translator): string {
     `        <span class="ctrl-lbl">${esc(t('subagentPolicyLbl'))}</span>`,
     `        <div class="seg seg-3" role="group" data-testid="subagent-policy-group">${subagentPolicyBtns}</div>`,
     `        <p class="ctrl-hint">${esc(t('subagentPolicyAutoHint'))}</p>`,
+    '      </div>',
+    '      <div class="ctrl-stack">',
+    `        <span class="ctrl-lbl">${esc(t('worktreePolicyLbl'))}</span>`,
+    `        <div class="seg seg-3" role="group" data-testid="worktree-policy-group">${worktreePolicyBtns}</div>`,
+    `        <p class="ctrl-hint">${esc(t('worktreePolicyHint'))}</p>`,
     '      </div>',
     '      <div class="ctrl-stack">',
     `        <span class="ctrl-lbl">${esc(t('mcpAutoApproveLbl'))}</span>`,

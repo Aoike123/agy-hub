@@ -3,6 +3,8 @@ import { lstat, readdir, readFile, rm, unlink } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { atomicWriteText, withFileLock } from './fs-atomic.js';
 import { getActiveDirPath, getHistoryFilePath, getPendingDirPath, getRunsDirPath } from './paths.js';
+import { cleanupStaleWaves, collectProtectedWaveIds } from './wave-board.js';
+import { cleanupStaleWorktrees } from './worktree.js';
 
 const MAX_HISTORY_REWRITE_BYTES = 64 * 1024 * 1024;
 
@@ -22,6 +24,8 @@ interface CleanupResult {
   removedEventLogs: number;
   removedRuns: number;
   removedHistoryRuns: number;
+  removedWaves: number;
+  removedWorktrees: number;
   freedBytes: number;
 }
 
@@ -479,6 +483,8 @@ export async function cleanupStaleDataDir(dataDir: string, options?: CleanupOpti
     removedEventLogs: 0,
     removedRuns: 0,
     removedHistoryRuns: 0,
+    removedWaves: 0,
+    removedWorktrees: 0,
     freedBytes: 0,
   };
   try {
@@ -535,6 +541,11 @@ export async function cleanupStaleDataDir(dataDir: string, options?: CleanupOpti
         minKeepRuns,
         result,
       );
+      const waveCutoff = now - runRetentionDays * 24 * 60 * 60_000;
+      const worktreeCutoff = now - Math.min(runRetentionDays * 24 * 60 * 60_000, 24 * 60 * 60_000);
+      const protectedWaveIds = collectProtectedWaveIds(dataDir, protectedIds);
+      result.removedWorktrees = await cleanupStaleWorktrees(dataDir, protectedWaveIds, worktreeCutoff);
+      result.removedWaves = cleanupStaleWaves(dataDir, protectedIds, waveCutoff);
     }
   } catch {
     // Startup cleanup is best effort.

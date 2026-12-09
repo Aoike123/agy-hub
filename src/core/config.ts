@@ -16,6 +16,7 @@ import {
   REASONING_EFFORT_VALUES,
   SANDBOX_MODES,
   SUBAGENT_POLICIES,
+  WORKTREE_POLICIES,
   type BackendId,
   type BackendSelection,
   type BrowserPolicy,
@@ -32,6 +33,7 @@ import {
   type SandboxMode,
   type SubagentPolicy,
   type WaitMode,
+  type WorktreePolicy,
 } from './types.js';
 
 export const ALLOWED_SANDBOXES = new Set<string>(SANDBOX_MODES);
@@ -44,6 +46,7 @@ export const ALLOWED_PARAM_PRIORITIES = new Set<string>(['panel', 'role', 'call'
 export const ALLOWED_DSH_SESSION_MODES = new Set<string>(DSH_SESSION_MODES);
 export const ALLOWED_BROWSER_POLICIES = new Set<string>(BROWSER_POLICIES);
 export const ALLOWED_SUBAGENT_POLICIES = new Set<string>(SUBAGENT_POLICIES);
+export const ALLOWED_WORKTREE_POLICIES = new Set<string>(WORKTREE_POLICIES);
 export const ALLOWED_MCP_AUTO_APPROVE_MODES = new Set<string>(MCP_AUTO_APPROVE_MODES);
 export const ALLOWED_PROMPT_LANGS = new Set<string>(['zh', 'en']);
 
@@ -70,6 +73,7 @@ export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = {
   dsh_session_mode: 'standard',
   browser_policy: 'on_demand',
   subagent_policy: 'auto',
+  worktree_policy: 'auto',
   dsh_browser_enabled: false,
   dsh_approval_policy: 'never',
   model_params: {},
@@ -391,6 +395,13 @@ export function loadRuntimeConfig(options: LoadConfigOptions = {}): RuntimeConfi
     ? (rawSubagentPolicy as SubagentPolicy)
     : DEFAULT_RUNTIME_CONFIG.subagent_policy;
 
+  const rawWorktreePolicy = typeof stored.worktree_policy === 'string'
+    ? stored.worktree_policy.trim().toLowerCase()
+    : ((env.AGY_HUB_WORKTREE_POLICY || '').trim().toLowerCase());
+  const worktree_policy: WorktreePolicy = ALLOWED_WORKTREE_POLICIES.has(rawWorktreePolicy)
+    ? (rawWorktreePolicy as WorktreePolicy)
+    : DEFAULT_RUNTIME_CONFIG.worktree_policy;
+
   const rawMcpAutoApprove = typeof stored.mcp_auto_approve === 'string'
     ? stored.mcp_auto_approve.trim().toLowerCase()
     : ((env.AGY_HUB_MCP_AUTO_APPROVE || '').trim().toLowerCase());
@@ -436,6 +447,7 @@ export function loadRuntimeConfig(options: LoadConfigOptions = {}): RuntimeConfi
     dsh_session_mode,
     browser_policy,
     subagent_policy,
+    worktree_policy,
     dsh_browser_enabled: browser_policy === 'always',
     dsh_approval_policy: stored.dsh_approval_policy === 'ask' ? 'ask' : 'never',
     ...(typeof stored.browser_path === 'string' && stored.browser_path.trim()
@@ -664,6 +676,16 @@ function applyConfigPatch(
     }
     next.subagent_policy = val as SubagentPolicy;
   }
+  if (patch.worktree_policy !== undefined) {
+    if (typeof patch.worktree_policy !== 'string') {
+      throw new Error(`Unsupported worktree_policy: ${patch.worktree_policy}`);
+    }
+    const val = patch.worktree_policy.trim().toLowerCase();
+    if (!ALLOWED_WORKTREE_POLICIES.has(val)) {
+      throw new Error(`Unsupported worktree_policy: ${patch.worktree_policy}`);
+    }
+    next.worktree_policy = val as WorktreePolicy;
+  }
   if (patch.dsh_approval_policy !== undefined) {
     if (patch.dsh_approval_policy !== 'ask' && patch.dsh_approval_policy !== 'never') {
       throw new Error('dsh_approval_policy must be ask or never');
@@ -751,6 +773,9 @@ function applyConfigPatch(
   const storedSubagentPolicy = patch.subagent_policy !== undefined
     ? next.subagent_policy
     : existingStored?.subagent_policy;
+  const storedWorktreePolicy = patch.worktree_policy !== undefined
+    ? next.worktree_policy
+    : existingStored?.worktree_policy;
   const storedMcpAutoApprove = patch.mcp_auto_approve !== undefined
     ? next.mcp_auto_approve
     : existingStored?.mcp_auto_approve;
@@ -758,6 +783,7 @@ function applyConfigPatch(
     ...next,
     browser_policy: storedBrowserPolicy,
     subagent_policy: storedSubagentPolicy,
+    worktree_policy: storedWorktreePolicy,
     mcp_auto_approve: storedMcpAutoApprove,
     dsh_browser_enabled: storedBrowser,
   };

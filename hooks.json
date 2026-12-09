@@ -21,7 +21,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "call_mcp_tool|mcp_.*agy-hub.*|delegate|delegate_start|delegate_wait|delegate_doctor|delegate_stats",
+        "matcher": "call_mcp_tool|mcp_.*agy-hub.*",
         "hooks": [
           { "type": "command", "command": "node ./bin/run-node.cjs ./dist/hooks/inject-conversation.mjs", "timeout": 5 }
         ]

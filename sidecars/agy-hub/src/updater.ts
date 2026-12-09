@@ -49,6 +49,7 @@ const SENTINEL_FILES: readonly string[] = [
   'backends.manifest.json',
   'bin/run-node.cjs',
   'dist/mcp/server.mjs',
+  'dist/mcp/worker.mjs',
   'dist/cli.mjs',
   'dist/hooks/guard-paths.mjs',
   'sidecars/agy-hub/sidecar.json',

@@ -140,8 +140,8 @@ const ROLE_TEXTS: Record<string, RoleTextEntry> = {
       en: 'Cross-module root-cause debugging, race conditions, complex state machines, and issues unresolved after 2 attempts—NOT routine parallel implementation',
     },
     notes: {
-      zh: '仅限上述疑难场景，常规并行实现一律走 impl-dsh；派单附契约边界与局部验收命令，一步完成定位修复并汇报根因、改动与残留风险',
-      en: 'Reserved for those hard cases; routine parallel implementation belongs to impl-dsh. Include contract boundaries and local check commands; locate and fix end-to-end, reporting root cause, changes, and residual risks',
+      zh: '派单附契约边界与局部验收命令；一步完成定位修复并汇报根因、改动与残留风险',
+      en: 'Include contract boundaries and local check commands; locate and fix end-to-end, reporting root cause, changes, and residual risks',
     },
     legacyMatches: [
       '疑难根因与复杂核心逻辑，以及实现规则两轮未闭环的问题',
@@ -151,8 +151,8 @@ const ROLE_TEXTS: Record<string, RoleTextEntry> = {
     legacyNotes: [
       '先写清契约边界与局部验收命令；一次完成定位、修复与验证，不中途反问；修 Bug 或改核心逻辑时补一条最小 Red→Green 行为用例，保持现有断言强度；结论须写明根因、改动与未验证风险',
       '先写清契约边界与局部验收命令；只做小而精确的改动（输出上限约 31K），需要大段新写时输出补丁方案交由主控或实现规则落地；修 Bug 时补一条最小 Red→Green 行为用例；只读诊断时可单次升到 max',
-      '派单附契约边界与局部验收命令；一步完成定位修复并汇报根因、改动与残留风险',
-      'Include contract boundaries and local check commands; locate and fix end-to-end, reporting root cause, changes, and residual risks',
+      '仅限上述疑难场景，常规并行实现一律走 impl-dsh；派单附契约边界与局部验收命令，一步完成定位修复并汇报根因、改动与残留风险',
+      'Reserved for those hard cases; routine parallel implementation belongs to impl-dsh. Include contract boundaries and local check commands; locate and fix end-to-end, reporting root cause, changes, and residual risks',
     ],
   },
   'core-build': {
@@ -177,8 +177,8 @@ const ROLE_TEXTS: Record<string, RoleTextEntry> = {
       en: 'All well-scoped parallel implementation: frontend/backend features, core modules, 0-to-1 new code, batch edits, scripts/tooling, and documentation/copywriting',
     },
     notes: {
-      zh: '所有并行实现线统一由此规则承接，禁止拆到 hard-fix；仅修改分配文件并跑通局部检查，完成后交审查规则复核',
-      en: 'ALL parallel implementation lanes route here—never split to hard-fix; edit only assigned files, run local checks, and hand off for review',
+      zh: '仅修改分配文件并跑通局部检查，完成后交审查规则复核',
+      en: 'Edit only assigned files, run local checks, and hand off for review',
     },
     legacyNames: ['常规功能实现'],
     legacyMatches: [
@@ -189,8 +189,8 @@ const ROLE_TEXTS: Record<string, RoleTextEntry> = {
     legacyNotes: [
       '只修改分配的文件并保持最小改动；运行指定的局部检查命令；修 Bug 时补一条最小 Red→Green 行为用例，保持现有断言强度；完成后交审查规则复核',
       '只修改分配的文件并保持最小改动；运行指定的局部检查命令；修 Bug 时补一条最小 Red→Green 行为用例，保持现有断言强度',
-      '仅修改分配文件并跑通局部检查，完成后交审查规则复核',
-      'Edit only assigned files, run local checks, and hand off for review',
+      '所有并行实现线统一由此规则承接，禁止拆到 hard-fix；仅修改分配文件并跑通局部检查，完成后交审查规则复核',
+      'ALL parallel implementation lanes route here—never split to hard-fix; edit only assigned files, run local checks, and hand off for review',
     ],
   },
   'longform-dsh': {
@@ -842,8 +842,8 @@ export function compileAgentsRoutingBlock(
     ...(availability.codexAvailable ? ['`codex`'] : []),
     ...(availability.dshAvailable ? ['`dsh`'] : []),
   ];
-  const fallbackZh = config.fallback_owner === 'subagent' ? '并发子代理' : 'Antigravity 主控';
-  const fallbackEn = config.fallback_owner === 'subagent' ? 'concurrent engine subagent' : 'Antigravity main assistant';
+  const fallbackZh = config.fallback_owner === 'subagent' ? '并发子代理' : '当前宿主';
+  const fallbackEn = config.fallback_owner === 'subagent' ? 'concurrent engine subagent' : 'current host';
   const guardResetText = options?.quotaGuard && new Date(options.quotaGuard.resets_at).toLocaleString();
 
   const lines: string[] = [];
@@ -867,20 +867,20 @@ export function compileAgentsRoutingBlock(
   let modeLine = '';
   if (usagePriority === 'antigravity') {
     const enginesSuffixEn = availableEngines.length > 0
-      ? ` Available engines: ${availableEngines.join(', ')}${dormantRuleIds.length ? ` (optional explicit rule IDs: ${dormantRuleIds.join(', ')})` : ''}.`
+      ? ` Engines: ${availableEngines.join(', ')}${dormantRuleIds.length ? ` (rules: ${dormantRuleIds.join(', ')})` : ''}.`
       : '';
     const enginesSuffixZh = availableEngines.length > 0
-      ? `可用引擎：${availableEngines.join('、')}${dormantRuleIds.length ? `（显式外派可选规则：${dormantRuleIds.join('、')}）` : ''}。`
+      ? `可用引擎：${availableEngines.join('、')}${dormantRuleIds.length ? `（规则：${dormantRuleIds.join('、')}）` : ''}。`
       : '';
     modeLine = lang === 'en'
-      ? `Active mode: **Main Assistant First**. Handle routine work directly in the Antigravity main assistant; load the \`agy-hub\` skill and dispatch via \`start\` only when the user explicitly specifies an engine, gateway, or model.${enginesSuffixEn}`
-      : `当前模式：**全力主助手（Antigravity 主控）**。常规任务优先由主控直接处理；仅当用户显式指定引擎、网关或模型时，加载 \`agy-hub\` skill 并通过 \`start\` 派发。${enginesSuffixZh}`;
+      ? `Active mode: **Current Host First**. Handle routine work in the current host; call \`agy-hub_mcp\` \`dispatch\` only when the user explicitly specifies an engine, gateway, or model.${enginesSuffixEn}`
+      : `当前模式：**当前宿主优先**。常规任务由当前宿主直接处理；仅当用户显式指定引擎、网关或模型时，调用 \`agy-hub_mcp\` 的 \`dispatch\` 派发。${enginesSuffixZh}`;
   } else if (usagePriority === 'codex' || usagePriority === 'dsh') {
     const engineLabel = usagePriority === 'codex' ? 'Codex' : 'DSH';
     const otherBackend = usagePriority === 'codex' ? 'dsh' : 'codex';
     modeLine = lang === 'en'
-      ? `Active mode: **${engineLabel} Priority** (\`usage_priority: ${usagePriority}\`). Also route routine tasks via \`start\` with \`backend="${usagePriority}"\` (\`sandbox="read-only"\` for read-only work); explicit \`backend="${otherBackend}"\`/gateway/model calls remain honored; unmatched tasks stay on ${fallbackEn}.`
-      : `当前模式：**优先消耗 ${engineLabel}**（\`usage_priority: ${usagePriority}\`）。除显式指定 \`backend="${otherBackend}"\`/网关/模型外，常规主控规则也优先通过 \`start\` 派发 \`backend="${usagePriority}"\`（只读任务使用 \`sandbox="read-only"\`）；未命中规则归 ${fallbackZh}。`;
+      ? `Active mode: **${engineLabel} Priority** (\`usage_priority: ${usagePriority}\`). Also route routine tasks via \`dispatch\` with \`backend="${usagePriority}"\` (\`sandbox="read-only"\` for read-only work); explicit \`backend="${otherBackend}"\`/gateway/model calls remain honored; unmatched tasks stay on ${fallbackEn}.`
+      : `当前模式：**优先消耗 ${engineLabel}**（\`usage_priority: ${usagePriority}\`）。除显式指定 \`backend="${otherBackend}"\`/网关/模型外，常规宿主规则也优先通过 \`dispatch\` 派发 \`backend="${usagePriority}"\`（只读任务使用 \`sandbox="read-only"\`）；未命中规则归 ${fallbackZh}。`;
   } else {
     const enginesText = lang === 'en'
       ? (availableEngines.length ? availableEngines.join(', ') : 'none available')
@@ -897,24 +897,22 @@ export function compileAgentsRoutingBlock(
   let baselineSection = '';
   if (usagePriority !== 'antigravity' && usesExternal) {
     bullets.push(lang === 'en'
-      ? '- **Routing Rule**: When a task matches an external-engine rule, load the `agy-hub` skill and dispatch via `start` (uppercase `PROMPT`, absolute `cd`, `responsibility_id`)—never silently edit locally instead; honor explicit user `backend`/model overrides.'
-      : '- **路由铁律**：命中外部引擎规则时，先加载 `agy-hub` skill，再通过 `start`（必填大写 `PROMPT`、绝对路径 `cd` 与 `responsibility_id`）派发，禁止主控静默改写本地代码替代；用户显式指定引擎或模型时优先遵循。');
+      ? '- **Dispatch Guide**: Handle small single-file edits (~<30 lines), quick tweaks, and interactive exploration in the current host; when matching parallel modules, deep cross-module debugging, independent read-only review, or large-repo research, call `agy-hub_mcp` `dispatch` directly (no need to preload `SKILL.md` or translate to English).'
+      : '- **派发原则**：单文件小改（约 <30 行）、即时微调或交互探索由当前宿主直接完成；命中多模块并行、跨模块深层排障、独立只读审查或大仓调研时，直接调用 `agy-hub_mcp` 的 `dispatch`（无需先读 `SKILL.md`、无需翻译成英文）。');
   }
   if (hasStrictGuard) {
     bullets.push(lang === 'en'
-      ? '- **Path Guard**: Paths marked 🔒 are strictly guarded; dispatch edits through `start` instead of editing directly.'
-      : '- **路径门禁**：带 🔒 标记的路径受严格保护，主控不得直接修改，须通过 `start` 委派对应规则处理。');
+      ? '- **Path Guard**: Paths marked 🔒 are strictly guarded; dispatch edits through `dispatch` instead of editing directly.'
+      : '- **路径门禁**：带 🔒 标记的路径受严格保护，当前宿主不得直接修改，须通过 `dispatch` 委派对应规则处理。');
   }
   if (mode === 'full') {
     if (usagePriority !== 'antigravity' && usesExternal) {
       bullets.push(lang === 'en'
-        ? '- **Failure Boundary**: On blocking errors (`stale_mcp`, quota exhaustion, auth/config failure, or unavailable backend), STOP and report to the user—never silently fall back to local edits without explicit approval (read-only inspection may fall back locally after 2 policy declines).'
-        : '- **故障边界**：遇 `stale_mcp`、额度耗尽、鉴权/配置错误或引擎不可用等阻断异常时，立即停止并向用户报告；未经明确同意不得回退主控本地修改（只读调研在连续两次策略拒答后可转由主控本地完成）。');
-    }
-    if (usagePriority !== 'antigravity' && usesExternal) {
+        ? '- **Collaboration**: Batch parallel work in one `dispatch(tasks=[...])` (auto-isolates concurrent writes in worktrees) and run the single aggregate `wait_command`; steer mid-run or resume finished workers via `send(name, message)`; use `board` for `status`/`read`/`post`/`stop`/`merge`/`discard` (pass `from: ["worker"]` to forward diffs to reviewers).'
+        : '- **协作原语**：多任务并行用一次 `dispatch(tasks=[...])`（并发写自动隔离 worktree）并执行返回的 1 条聚合 `wait_command`；运行中纠偏或完成后返工用 `send(name, message)`；查进度/读白板/止损/合流用 `board`（下游审查传 `from: ["worker名"]` 自动带入 diff）。');
       bullets.push(lang === 'en'
-        ? '- **Workflow Integration**: In `/plan`, annotate external waves with `start`, `responsibility_id`, and local checks; in `/swarm` and `/teamwork`, pass isolated workspace/worktree paths as `cd` with `source="teamwork"`.'
-        : '- **工作流联动**：`/plan` 在外派阶段标明 `start`、`responsibility_id` 与局部验收命令；`/swarm` 与 `/teamwork` 为并行修改传入隔离工作区/worktree 绝对路径作为 `cd` 并标记 `source="teamwork"`。');
+        ? '- **Failure Boundary**: On blocking errors (`stale_mcp`, quota exhaustion, auth/config failure, or unavailable backend), STOP and report to the user—never silently fall back to local edits without explicit approval (read-only inspection may fall back locally after 2 policy declines).'
+        : '- **故障边界**：遇 `stale_mcp`、额度耗尽、鉴权/配置错误或引擎不可用等阻断异常时，立即停止并向用户报告；未经明确同意不得回退当前宿主本地修改（只读调研在连续两次策略拒答后可转由当前宿主本地完成）。');
     }
     const baselineText = resolveExecutionBaselineText(config, lang);
     if (baselineText) {
@@ -967,7 +965,7 @@ export function compileAgentsRoutingBlock(
     let route: string;
     let execOpts: string;
     if (r.owner === 'antigravity') {
-      route = lang === 'en' ? '**Antigravity Main**' : '**Antigravity 主控**';
+      route = lang === 'en' ? '**Current Host**' : '**当前宿主**';
       execOpts = '—';
     } else {
       const engPrefix = `**${ruleBackend(r) || 'auto'}**${r.gateway_id ? ` @ \`${sanitizeCell(r.gateway_id)}\`` : ''}`;

@@ -135,7 +135,7 @@ export function evaluateHookPayload(
 
   return {
     decision: 'deny',
-    reason: `路径 "${targetPath}" 命中职责面板严格门禁规则 "${matched}"。请通过 \`agy-hub\` MCP 的 \`run\` / \`start\` 委派对应子代理修改，或在 Agy Hub 面板 Roles 中取消该职责的严格门禁 / 关闭 \`agy-hub-path-guard\`。`,
+    reason: `路径 "${targetPath}" 命中职责面板严格门禁规则 "${matched}"。请通过 \`agy-hub\` MCP 的 \`dispatch\` 委派对应子代理修改，或在 Agy Hub 面板 Roles 中取消该职责的严格门禁 / 关闭 \`agy-hub-path-guard\`。`,
   };
 }
 

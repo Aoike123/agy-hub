@@ -142,51 +142,61 @@ test('MCP rejects incomplete tasks before recording them and refuses new work on
     const [line] = await reply;
     const msg = JSON.parse(line);
     assert.equal(msg.id, id);
-    return msg.result;
+    return msg;
   }
-  const call = (name, args) => rpc('tools/call', { name, arguments: args });
-  const { tools } = await rpc('tools/list', {});
-  assert.deepEqual(tools.map(tool => tool.name), ['run', 'start', 'wait', 'doctor', 'stats']);
+  const call = async (name, args) => (await rpc('tools/call', { name, arguments: args })).result;
+  const { tools } = (await rpc('tools/list', {})).result;
+  assert.deepEqual(tools.map(tool => tool.name), ['dispatch', 'send', 'board', 'doctor', 'stats']);
   assert.equal(tools.find(tool => tool.name === 'doctor').annotations.readOnlyHint, true);
   assert.equal(tools.find(tool => tool.name === 'stats').annotations.readOnlyHint, true);
-  assert.equal(tools.find(tool => tool.name === 'wait').annotations.readOnlyHint, true);
-  assert.equal(tools.find(tool => tool.name === 'run').annotations.readOnlyHint, false);
-  assert.equal(tools.find(tool => tool.name === 'start').annotations.readOnlyHint, false);
-  const delegateFields = ['PROMPT', 'cd', 'backend', 'browser', 'gateway', 'responsibility_id', 'sandbox', 'SESSION_ID',
-    'model', 'reasoning_effort', 'response_mode', 'subagent', 'timeout_seconds', 'source', 'conversation_id', 'title',
-    'return_all_messages', 'image'].sort();
-  for (const name of ['run', 'start']) {
-    const tool = tools.find(tool => tool.name === name);
-    assert.deepEqual(Object.keys(tool.inputSchema.properties).sort(), delegateFields, name);
-    assert.equal(tool.inputSchema.additionalProperties, false);
-    for (const field of ['codex_account_id', 'skip_git_repo_check', 'yolo', 'approval_policy']) {
-      const result = await call(name, { PROMPT: 'inspect', cd: root, [field]: true });
-      assert.equal(result.structuredContent.error_code, 'invalid_arguments', field);
-    }
-    for (const boolField of ['browser', 'subagent']) {
-      const bad = await call(name, { PROMPT: 'inspect', cd: root, [boolField]: 'yes' });
-      assert.equal(bad.structuredContent.error_code, 'invalid_arguments', boolField);
-    }
+  assert.equal(tools.find(tool => tool.name === 'dispatch').annotations.readOnlyHint, false);
+  assert.equal(tools.find(tool => tool.name === 'send').annotations.readOnlyHint, false);
+  assert.equal(tools.find(tool => tool.name === 'board').annotations.readOnlyHint, false);
+
+  for (const name of ['dispatch', 'send', 'board']) {
+    assert.equal(tools.find(tool => tool.name === name).inputSchema.additionalProperties, false, name);
   }
-  for (const args of [{ cd: root, title: 'only a title' }, { PROMPT: ' \n ', cd: root },
-    { PROMPT: 'read', cd: root, return_all_messages: 'false' }]) {
-    const result = await call('start', args);
+  const dispatchTool = tools.find(tool => tool.name === 'dispatch');
+  assert.equal(dispatchTool.inputSchema.properties.tasks.items.additionalProperties, false);
+
+  for (const field of ['codex_account_id', 'skip_git_repo_check', 'yolo', 'approval_policy']) {
+    const result = await call('dispatch', { prompt: 'inspect', cd: root, [field]: true });
+    assert.equal(result.structuredContent.error_code, 'invalid_arguments', field);
+  }
+  for (const boolField of ['browser', 'subagent']) {
+    const bad = await call('dispatch', { prompt: 'inspect', cd: root, [boolField]: 'yes' });
+    assert.equal(bad.structuredContent.error_code, 'invalid_arguments', boolField);
+  }
+  for (const args of [{ cd: root, title: 'only a title' }, { prompt: ' \n ', cd: root },
+    { prompt: 'read', cd: root, return_all_messages: 'false' }, { tasks: [{ prompt: 'ok', unknown_field: 1 }], cd: root }]) {
+    const result = await call('dispatch', args);
     assert.equal(result.isError, true);
     assert.equal(result.structuredContent.error_code, 'invalid_arguments');
   }
-  // Legacy aliases remain silently callable in tools/call.
-  assert.equal((await call('delegate_stats', {})).isError, false);
+  // Legacy tool names must be removed and return -32602 Unknown tool.
+  for (const removed of ['start', 'run', 'wait', 'delegate', 'delegate_start', 'delegate_wait', 'delegate_doctor', 'delegate_stats']) {
+    const errMsg = await rpc('tools/call', { name: removed, arguments: {} });
+    assert.equal(errMsg.error.code, -32602, removed);
+    assert.match(errMsg.error.message, /Unknown tool/);
+  }
+  assert.equal((await call('stats', {})).isError, false);
   fs.writeFileSync(manifest, '{"version":"1.0.1"}');
-  const valid = { PROMPT: 'read sample.txt', cd: root };
-  for (const name of ['run', 'start', 'delegate', 'delegate_start']) {
-    const staleRes = await call(name, valid);
-    assert.equal(staleRes.structuredContent.error_code, 'stale_mcp');
+  for (const [name, args] of [
+    ['dispatch', { prompt: 'read sample.txt', cd: root }],
+    ['send', { name: 'w1', message: 'follow up' }],
+    ['board', { action: 'post', message: 'note' }],
+    ['board', { action: 'stop', name: 'w1' }],
+    ['board', { action: 'merge', name: 'w1' }],
+    ['board', { action: 'discard', name: 'w1' }],
+  ]) {
+    const staleRes = await call(name, args);
+    assert.equal(staleRes.structuredContent.error_code, 'stale_mcp', `${name}:${args.action || ''}`);
     assert.match(staleRes.structuredContent.recovery_hint, /do not fall back to local edits/i);
   }
   assert.equal(fs.existsSync(path.join(dataDir, 'history.jsonl')), false);
 });
 
-test('MCP stays connected after an on-disk plugin upgrade instead of self-exiting when idle', async t => {
+test('MCP stays connected and auto-hot-reloads after an on-disk plugin upgrade', async t => {
   const root = tempDir(t);
   const dataDir = path.join(root, 'data');
   fs.mkdirSync(dataDir);
@@ -213,36 +223,71 @@ test('MCP stays connected after an on-disk plugin upgrade instead of self-exitin
   });
   const closed = once(child, 'close');
   const replies = createInterface({ input: child.stdout });
+  const pendingRpc = new Map();
+  const notifications = [];
+  const notifWaiters = [];
+  replies.on('line', (line) => {
+    const msg = JSON.parse(line);
+    if (msg.id !== undefined && msg.id !== null) {
+      const resolveRpc = pendingRpc.get(msg.id);
+      if (resolveRpc) {
+        pendingRpc.delete(msg.id);
+        resolveRpc(msg);
+      }
+      return;
+    }
+    notifications.push(msg);
+    for (let i = notifWaiters.length - 1; i >= 0; i -= 1) {
+      if (notifWaiters[i].method === msg.method) {
+        const [{ resolve }] = notifWaiters.splice(i, 1);
+        resolve(msg);
+      }
+    }
+  });
   try {
     let id = 0;
+    function rpc(method, params) {
+      const reqId = ++id;
+      const reply = new Promise((resolve) => pendingRpc.set(reqId, resolve));
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: reqId, method, params }) + '\n');
+      return reply;
+    }
     async function call(name, args) {
-      const reply = once(replies, 'line');
-      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: ++id, method: 'tools/call', params: { name, arguments: args } }) + '\n');
-      const [line] = await reply;
-      const msg = JSON.parse(line);
-      assert.equal(msg.id, id);
+      const msg = await rpc('tools/call', { name, arguments: args });
       return msg.result.structuredContent;
     }
+    function waitForNotification(method, timeoutMs = 4000) {
+      const idx = notifications.findIndex((n) => n.method === method);
+      if (idx >= 0) return Promise.resolve(notifications.splice(idx, 1)[0]);
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`Timed out waiting for ${method}`)), timeoutMs);
+        notifWaiters.push({ method, resolve: (msg) => { clearTimeout(timer); resolve(msg); } });
+      });
+    }
 
-    const initReply = once(replies, 'line');
-    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: ++id, method: 'initialize', params: { protocolVersion: '2025-03-26' } }) + '\n');
-    assert.equal(JSON.parse((await initReply)[0]).result.serverInfo.version, '1.0.0');
+    const initMsg = await rpc('initialize', { protocolVersion: '2025-03-26' });
+    assert.equal(initMsg.result.serverInfo.version, '1.0.0');
+    assert.equal(initMsg.result.capabilities.tools.listChanged, true);
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
 
-    fs.writeFileSync(manifest, '{"version":"1.0.1"}');
     const firstDoc = await call('doctor', {});
     assert.equal(firstDoc.defaults.timeout_seconds, 90);
     for (const [key, expected] of Object.entries(engineDefaults)) assert.equal(firstDoc.defaults[key], expected, key);
     assert.equal(firstDoc.running_mcp_version, '1.0.0');
-    assert.equal(firstDoc.disk_plugin_version, '1.0.1');
-    assert.ok(firstDoc.issues.some((issue) => /reload/i.test(issue) && !/auto-restart/i.test(issue)));
+    assert.equal(firstDoc.disk_plugin_version, '1.0.0');
+    assert.ok(!firstDoc.issues.some((issue) => /reload|differs from installed plugin/i.test(issue)));
 
-    await new Promise((resolve) => setTimeout(resolve, 350));
+    fs.writeFileSync(manifest, '{"version":"1.0.1"}');
+    const listChanged = await waitForNotification('notifications/tools/list_changed');
+    assert.equal(listChanged.method, 'notifications/tools/list_changed');
     assert.equal(child.exitCode, null);
 
-    const secondDoc = await call('delegate_doctor', {});
-    assert.equal(secondDoc.running_mcp_version, '1.0.0');
-    const stale = await call('start', { PROMPT: 'read sample.txt', cd: root });
-    assert.equal(stale.error_code, 'stale_mcp');
+    const secondDoc = await call('doctor', {});
+    assert.equal(secondDoc.running_mcp_version, '1.0.1');
+    assert.equal(secondDoc.disk_plugin_version, '1.0.1');
+    assert.ok(!secondDoc.issues.some((issue) => /reload|differs from installed plugin/i.test(issue)));
+    const dispatchRes = await call('dispatch', { prompt: 'read sample.txt', cd: root });
+    assert.notEqual(dispatchRes.error_code, 'stale_mcp');
     assert.equal(child.exitCode, null);
   } finally {
     replies.close();

@@ -27,6 +27,7 @@ export interface McpServerOptions {
   stdin?: NodeJS.ReadableStream;
   stdout?: NodeJS.WritableStream;
   onIdleAfterCall?: () => void;
+  listChanged?: boolean;
 }
 
 const SUPPORTED_PROTOCOL_VERSIONS = new Set([
@@ -42,8 +43,8 @@ export class StdioMcpServer {
   private readonly stdin: NodeJS.ReadableStream;
   private readonly stdout: NodeJS.WritableStream;
   private readonly onIdleAfterCall?: () => void;
+  private readonly listChanged: boolean;
   private readonly tools = new Map<string, { def: McpToolDefinition; handler: McpToolHandler }>();
-  private readonly aliases = new Map<string, string>();
   private readonly inFlight = new Map<string | number, AbortController>();
 
   constructor(options: McpServerOptions) {
@@ -52,6 +53,7 @@ export class StdioMcpServer {
     this.stdin = options.stdin || process.stdin;
     this.stdout = options.stdout || process.stdout;
     this.onIdleAfterCall = options.onIdleAfterCall;
+    this.listChanged = Boolean(options.listChanged);
   }
 
   get inFlightCount(): number {
@@ -60,12 +62,6 @@ export class StdioMcpServer {
 
   registerTool(def: McpToolDefinition, handler: McpToolHandler): void {
     this.tools.set(def.name, { def, handler });
-  }
-
-  registerToolAlias(legacyName: string, targetName: string): void {
-    if (legacyName && targetName && legacyName !== targetName) {
-      this.aliases.set(legacyName, targetName);
-    }
   }
 
   private send(msg: Record<string, unknown>): void {
@@ -101,7 +97,7 @@ export class StdioMcpServer {
       this.sendResult(id, {
         protocolVersion,
         capabilities: {
-          tools: { listChanged: false },
+          tools: { listChanged: Boolean(this.listChanged) },
         },
         serverInfo: {
           name: this.name,
@@ -125,8 +121,7 @@ export class StdioMcpServer {
 
     if (method === 'tools/call') {
       const toolName = typeof params.name === 'string' ? params.name : '';
-      const resolvedName = this.tools.has(toolName) ? toolName : (this.aliases.get(toolName) ?? toolName);
-      const tool = this.tools.get(resolvedName);
+      const tool = this.tools.get(toolName);
       if (!tool) {
         this.sendError(id, -32602, `Unknown tool: ${toolName}`);
         return;

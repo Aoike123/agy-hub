@@ -41,6 +41,7 @@ export type HostMode = 'windows' | 'posix';
 export type DshSessionMode = 'compact' | 'standard' | 'ptc';
 export type BrowserPolicy = 'on_demand' | 'always' | 'off';
 export type SubagentPolicy = 'auto' | 'always' | 'off';
+export type WorktreePolicy = 'auto' | 'always' | 'off';
 export type ApprovalPolicy = 'never' | 'ask';
 export type McpAutoApproveMode = 'safe' | 'readonly' | 'off';
 export type ApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable';
@@ -62,6 +63,7 @@ export const BACKEND_IDS: readonly BackendId[] = ['dsh', 'codex'] as const;
 export const DSH_SESSION_MODES: readonly DshSessionMode[] = ['compact', 'standard', 'ptc'] as const;
 export const BROWSER_POLICIES: readonly BrowserPolicy[] = ['on_demand', 'always', 'off'] as const;
 export const SUBAGENT_POLICIES: readonly SubagentPolicy[] = ['auto', 'always', 'off'] as const;
+export const WORKTREE_POLICIES: readonly WorktreePolicy[] = ['auto', 'always', 'off'] as const;
 export const MCP_AUTO_APPROVE_MODES: readonly McpAutoApproveMode[] = ['safe', 'readonly', 'off'] as const;
 export const GATEWAY_PROTOCOLS: readonly GatewayProtocol[] = [
   'native-oauth',
@@ -226,6 +228,7 @@ export interface ModelParamConfig {
 export interface RuntimeConfig {
   browser_policy: BrowserPolicy;
   subagent_policy: SubagentPolicy;
+  worktree_policy: WorktreePolicy;
   dsh_browser_enabled: boolean;
   dsh_approval_policy?: ApprovalPolicy;
   browser_path?: string;
@@ -259,6 +262,7 @@ export interface RuntimeConfig {
 export interface ConfigPatch {
   browser_policy?: BrowserPolicy;
   subagent_policy?: SubagentPolicy;
+  worktree_policy?: WorktreePolicy;
   dsh_browser_enabled?: boolean;
   dsh_approval_policy?: ApprovalPolicy;
   browser_path?: string;
@@ -657,6 +661,7 @@ export interface DoctorReport {
     dsh_session_mode?: DshSessionMode;
     browser_policy?: BrowserPolicy;
     subagent_policy?: SubagentPolicy;
+    worktree_policy?: WorktreePolicy;
     dsh_browser_enabled?: boolean;
     dsh_approval_policy?: ApprovalPolicy;
     browser_path?: string;

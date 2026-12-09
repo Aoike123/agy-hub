@@ -101,6 +101,7 @@ import {
 } from '../../../dist/core/gateways.js';
 import { runDiff, runFiles } from '../../../dist/core/git.js';
 import { readAllowedImageAsDataUrl, saveUploadedImage, validateAttachmentImagePaths } from '../../../dist/core/media.js';
+import { adaptConfigsForV2 } from '../../../dist/core/migration.js';
 import {
   applyLiveness,
   buildSessionTree,
@@ -498,6 +499,7 @@ export async function startSidecarApp(
             dsh_session_mode: DEFAULT_RUNTIME_CONFIG.dsh_session_mode,
             browser_policy: DEFAULT_RUNTIME_CONFIG.browser_policy,
             subagent_policy: DEFAULT_RUNTIME_CONFIG.subagent_policy,
+            worktree_policy: DEFAULT_RUNTIME_CONFIG.worktree_policy,
             dsh_approval_policy: DEFAULT_RUNTIME_CONFIG.dsh_approval_policy,
             dsh_browser_enabled: DEFAULT_RUNTIME_CONFIG.dsh_browser_enabled,
             browser_path: DEFAULT_RUNTIME_CONFIG.browser_path,
@@ -2372,9 +2374,9 @@ export async function startSidecarApp(
   }, 'POST');
 
   try {
-    syncStoredRoutingPolicy(quotaDataDir, PLUGIN_ROOT);
+    adaptConfigsForV2(quotaDataDir, PLUGIN_ROOT);
   } catch (err) {
-    console.error('Could not synchronize responsibilities to AGENTS.md on boot:', err);
+    console.error('Could not adapt v2 configs / synchronize responsibilities to AGENTS.md on boot:', err);
   }
 
   const reconcileQuota = async () => {

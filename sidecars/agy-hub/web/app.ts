@@ -150,6 +150,7 @@ import {
   type UsagePriority,
   type WaitMode,
   type WorkedBlock,
+  type WorktreePolicy,
 } from './types.js';
 import { CHEV_DOWN_SVG } from './icons.js';
 import { browserFrameSrc, findLiveBrowserSession, formatCursorState, isBlankBrowserUrl, renderCursorPillHtml } from './views/browser-pane.js';
@@ -4447,6 +4448,7 @@ async function boot(): Promise<void> {
           ...(patch.dsh_session_mode !== undefined ? { dsh_session_mode: patch.dsh_session_mode } : {}),
           ...(patch.browser_policy !== undefined ? { browser_policy: patch.browser_policy, dsh_browser_enabled: patch.browser_policy === 'always' } : {}),
           ...(patch.subagent_policy !== undefined ? { subagent_policy: patch.subagent_policy } : {}),
+          ...(patch.worktree_policy !== undefined ? { worktree_policy: patch.worktree_policy } : {}),
           ...(patch.dsh_approval_policy !== undefined ? { dsh_approval_policy: patch.dsh_approval_policy } : {}),
           ...(patch.browser_path !== undefined ? { browser_path: patch.browser_path } : {}),
           ...(mergedEngineEnabled !== undefined ? { engine_enabled: mergedEngineEnabled } : {}),
@@ -4512,6 +4514,7 @@ async function boot(): Promise<void> {
               dsh_session_mode: res.config.dsh_session_mode ?? state.doctor.defaults.dsh_session_mode,
               browser_policy: res.config.browser_policy ?? state.doctor.defaults.browser_policy,
               subagent_policy: res.config.subagent_policy ?? state.doctor.defaults.subagent_policy,
+              worktree_policy: res.config.worktree_policy ?? state.doctor.defaults.worktree_policy,
               dsh_browser_enabled: res.config.dsh_browser_enabled ?? state.doctor.defaults.dsh_browser_enabled,
               dsh_approval_policy: res.config.dsh_approval_policy ?? state.doctor.defaults.dsh_approval_policy,
               browser_path: res.config.browser_path ?? state.doctor.defaults.browser_path,
@@ -5921,6 +5924,15 @@ async function boot(): Promise<void> {
         const pol = subagentPolicyBtn.dataset.controlSubagentPolicy as SubagentPolicy;
         if (pol === 'auto' || pol === 'always' || pol === 'off') {
           void applyConfigPatch({ subagent_policy: pol });
+        }
+        return;
+      }
+
+      const worktreePolicyBtn = target.closest('[data-control-worktree-policy]') as HTMLElement | null;
+      if (worktreePolicyBtn && worktreePolicyBtn.dataset.controlWorktreePolicy) {
+        const pol = worktreePolicyBtn.dataset.controlWorktreePolicy as WorktreePolicy;
+        if (pol === 'auto' || pol === 'always' || pol === 'off') {
+          void applyConfigPatch({ worktree_policy: pol });
         }
         return;
       }

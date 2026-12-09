@@ -247,6 +247,14 @@ export function getPendingDirPath(dataDir: string): string {
   return join(resolve(dataDir), 'pending');
 }
 
+export function getWavesDirPath(dataDir: string): string {
+  return join(resolve(dataDir), 'waves');
+}
+
+export function getWorktreesDirPath(dataDir: string): string {
+  return join(resolve(dataDir), 'worktrees');
+}
+
 export function getHooksFilePath(pluginRoot: string): string {
   return join(resolve(pluginRoot), 'hooks.json');
 }

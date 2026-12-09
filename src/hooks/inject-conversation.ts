@@ -3,10 +3,9 @@ import { loadRuntimeConfig } from '../core/config.js';
 import { resolveDataDir } from '../core/paths.js';
 
 const AGY_HUB_SERVER_RE = /^agy-hub(?:_[a-z0-9-]+)?$/i;
-const EAGER_TOOL_RE = /^mcp_(?:plugin_)?agy-hub(?:_[a-z0-9-]+)?_(run|start|wait|doctor|stats|delegate(?:_(?:start|wait|doctor|stats))?)$/i;
-const EXEC_TOOLS = new Set(['run', 'start', 'delegate', 'delegate_start']);
-const READONLY_TOOLS = new Set(['wait', 'doctor', 'stats', 'delegate_wait', 'delegate_doctor', 'delegate_stats']);
-const LEGACY_DIRECT_TOOLS = new Set(['delegate', 'delegate_start', 'delegate_wait', 'delegate_doctor', 'delegate_stats']);
+const EAGER_TOOL_RE = /^mcp_(?:plugin_)?agy-hub(?:_[a-z0-9-]+)?_(dispatch|send|board|doctor|stats)$/i;
+const MATCHED_TOOLS = new Set(['dispatch', 'send', 'board', 'doctor', 'stats']);
+const CONVERSATION_TOOLS = new Set(['dispatch', 'send', 'board']);
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== 'object') return false;
@@ -27,7 +26,7 @@ function resolveAgyHubToolCall(toolName: string, args: Record<string, unknown>):
   if (toolName === 'call_mcp_tool') {
     const serverName = String(args.ServerName || '').trim();
     const innerTool = String(args.ToolName || '').trim();
-    if (!AGY_HUB_SERVER_RE.test(serverName) || (!EXEC_TOOLS.has(innerTool) && !READONLY_TOOLS.has(innerTool))) {
+    if (!AGY_HUB_SERVER_RE.test(serverName) || !MATCHED_TOOLS.has(innerTool)) {
       return { matched: false };
     }
     return {
@@ -41,10 +40,37 @@ function resolveAgyHubToolCall(toolName: string, args: Record<string, unknown>):
   if (eagerMatch) {
     return { matched: true, viaCallMcpTool: false, tool: eagerMatch[1].toLowerCase(), innerArgs: args };
   }
-  if (LEGACY_DIRECT_TOOLS.has(toolName)) {
-    return { matched: true, viaCallMcpTool: false, tool: toolName, innerArgs: args };
-  }
   return { matched: false };
+}
+
+function resolvePayloadCd(payload: Record<string, unknown>): string {
+  const cwd = typeof payload.cwd === 'string' ? payload.cwd.trim() : '';
+  if (cwd) return cwd;
+  if (Array.isArray(payload.workspacePaths)) {
+    const first = payload.workspacePaths[0];
+    if (typeof first === 'string' && first.trim()) {
+      return first.trim();
+    }
+  }
+  return '';
+}
+
+function collectEffectiveSandboxes(
+  tool: string,
+  args: Record<string, unknown>,
+  defaultSandbox: string,
+): string[] {
+  const topSandbox = typeof args.sandbox === 'string' && args.sandbox.trim() ? args.sandbox.trim() : '';
+  const fallback = topSandbox || defaultSandbox;
+  if (tool === 'dispatch' && Array.isArray(args.tasks) && args.tasks.length > 0) {
+    return args.tasks.map((item) => {
+      const itemSandbox = isPlainObject(item) && typeof item.sandbox === 'string' && item.sandbox.trim()
+        ? item.sandbox.trim()
+        : '';
+      return itemSandbox || fallback;
+    });
+  }
+  return [fallback];
 }
 
 export function evaluateInjectConversationPayload(
@@ -63,15 +89,24 @@ export function evaluateInjectConversationPayload(
     return allow;
   }
 
-  const isExec = EXEC_TOOLS.has(resolved.tool);
-  const isReadOnly = READONLY_TOOLS.has(resolved.tool);
+  const baseArgs = resolved.innerArgs ?? {};
+  const patch: Record<string, unknown> = {};
   const conversationId = String(payload.conversationId || '').trim();
+  if (CONVERSATION_TOOLS.has(resolved.tool) && conversationId && !String(baseArgs.conversation_id || '').trim()) {
+    patch.conversation_id = conversationId;
+  }
+  if (resolved.tool === 'dispatch' && !String(baseArgs.cd || '').trim()) {
+    const cd = resolvePayloadCd(payload);
+    if (cd) {
+      patch.cd = cd;
+    }
+  }
 
   let overwrite: Record<string, unknown> | undefined;
-  if (isExec && conversationId && resolved.innerArgs && !String(resolved.innerArgs.conversation_id || '').trim()) {
+  if (Object.keys(patch).length > 0) {
     overwrite = resolved.viaCallMcpTool
-      ? { Arguments: { ...resolved.innerArgs, conversation_id: conversationId } }
-      : { conversation_id: conversationId };
+      ? { Arguments: { ...baseArgs, ...patch } }
+      : patch;
   }
 
   let decision: 'allow' | 'auto_approve' = 'allow';
@@ -82,17 +117,19 @@ export function evaluateInjectConversationPayload(
     const mode = cfg.mcp_auto_approve;
     if (mode === 'off') {
       decision = 'allow';
-    } else if (isReadOnly) {
+    } else if (resolved.tool === 'doctor' || resolved.tool === 'stats') {
       decision = 'auto_approve';
-    } else if (isExec) {
-      const rawSandbox = resolved.innerArgs?.sandbox;
-      const reqSandbox = typeof rawSandbox === 'string' && rawSandbox.trim()
-        ? rawSandbox.trim()
-        : cfg.default_sandbox;
-      if (mode === 'readonly') {
-        decision = reqSandbox === 'read-only' ? 'auto_approve' : 'allow';
+    } else if (resolved.tool === 'board') {
+      const action = typeof baseArgs.action === 'string' ? baseArgs.action.trim().toLowerCase() : '';
+      decision = action === 'merge' && mode === 'readonly' ? 'allow' : 'auto_approve';
+    } else if (resolved.tool === 'dispatch' || resolved.tool === 'send') {
+      const sandboxes = collectEffectiveSandboxes(resolved.tool, baseArgs, cfg.default_sandbox);
+      if (sandboxes.some((s) => s === 'danger-full-access')) {
+        decision = 'allow';
+      } else if (mode === 'readonly') {
+        decision = sandboxes.every((s) => s === 'read-only') ? 'auto_approve' : 'allow';
       } else {
-        decision = reqSandbox === 'danger-full-access' ? 'allow' : 'auto_approve';
+        decision = 'auto_approve';
       }
     }
   } catch {

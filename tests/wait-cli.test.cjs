@@ -71,14 +71,14 @@ function mcpFixture(backendScript) {
   async function start(prompt) {
     const startedLine = once(lines, 'line');
     server.stdin.write(JSON.stringify({
-      jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'delegate_start', arguments: {
-        PROMPT: prompt, cd: root, backend: 'codex', sandbox: 'read-only', response_mode: 'full',
+      jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'dispatch', arguments: {
+        prompt, cd: root, backend: 'codex', sandbox: 'read-only', response_mode: 'full',
       } },
     }) + '\n');
     const [line] = await startedLine;
     const result = JSON.parse(line).result.structuredContent;
     assert.equal(result.status, 'running', result.error);
-    return result;
+    return { ...result, run_id: result.workers[0].run_id };
   }
   return { root, dataDir, cli, env, server, closed, start };
 }
@@ -115,6 +115,7 @@ test('MCP background wait command survives shell quoting and returns a receipt; 
   });
   const report = ' \t审查结果 🧪\r\n' + 'Unicode Ω.\r\n'.repeat(240) + '  \r\n\r\n';
   const started = await start(JSON.stringify({ report, release }));
+  assert.match(started.wait_command, /--wave/);
   assert.match(started.wait_command, /--receipt/);
   const options = { cwd: os.tmpdir(), env: { ...env, AGY_HUB_DATA_DIR: path.join(root, 'other') },
     encoding: 'buffer', windowsHide: true, timeout: 10000 };
@@ -122,7 +123,6 @@ test('MCP background wait command survives shell quoting and returns a receipt; 
     ? ['powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', started.wait_command]]
     : ['/bin/sh', ['-c', started.wait_command]];
 
-  // This is the same single background waiter a host registers. It must not include the report.
   const waiting = exec(command[0], command[1], options);
   const bounded = exec(process.execPath, [cli, 'wait', started.run_id, '--timeout', '0.1', '--data-dir', dataDir], options);
   await assert.rejects(bounded, (err) => {
@@ -132,14 +132,27 @@ test('MCP background wait command survives shell quoting and returns a receipt; 
     return true;
   });
   fs.writeFileSync(release, '');
-  const receipt = JSON.parse((await waiting).stdout);
-  assert.equal(receipt.status, 'completed', receipt.error);
-  assert.equal(receipt.run_id, started.run_id);
-  assert.equal(receipt.SESSION_ID, 'fixture-session');
-  assert.equal(receipt.final_output_path, started.final_output_path);
-  assert.equal(receipt.agent_messages, undefined);
-  assert.ok(!JSON.stringify(receipt).includes('审查结果'));
-  assert.deepEqual(fs.readFileSync(receipt.final_output_path), Buffer.from(report));
+  const waveReceipt = JSON.parse((await waiting).stdout);
+  assert.equal(waveReceipt.success, true, waveReceipt.error);
+  assert.equal(waveReceipt.wave_id, started.wave_id);
+  assert.equal(waveReceipt.status, 'completed');
+  assert.equal(waveReceipt.workers.length, 1);
+  const wReceipt = waveReceipt.workers[0];
+  assert.equal(wReceipt.run_id, started.run_id);
+  assert.equal(wReceipt.status, 'completed');
+  assert.equal(wReceipt.truncated, true);
+  assert.ok(wReceipt.summary.length <= 1503);
+  assert.deepEqual(fs.readFileSync(wReceipt.final_output_path), Buffer.from(report));
+
+  const singleReceipt = JSON.parse((await exec(process.execPath, [cli, 'wait', started.run_id, '--receipt', '--data-dir', dataDir], options)).stdout);
+  assert.equal(singleReceipt.status, 'completed', singleReceipt.error);
+  assert.equal(singleReceipt.run_id, started.run_id);
+  assert.equal(singleReceipt.SESSION_ID, 'fixture-session');
+  assert.equal(singleReceipt.truncated, true);
+  assert.ok(singleReceipt.summary.length <= 1500);
+  assert.ok(Array.isArray(singleReceipt.changed_files));
+  assert.equal(typeof singleReceipt.duration_ms, 'number');
+  assert.equal(singleReceipt.final_output_path, wReceipt.final_output_path);
 
   const result = await exec(process.execPath, [cli, 'result', started.run_id, '--data-dir', dataDir], options);
   assert.deepEqual(result.stdout, Buffer.from(report));
@@ -147,7 +160,7 @@ test('MCP background wait command survives shell quoting and returns a receipt; 
   assert.equal(JSON.parse(inherited.stdout).agent_messages, report);
 });
 
-test('delegate_start survives immediate MCP server termination', async (t) => {
+test('dispatch survives immediate MCP server termination', async (t) => {
   const { root, dataDir, cli, env, server, closed, start } = mcpFixture(`
     setTimeout(() => console.log(JSON.stringify({
       type: 'item.completed', item: { type: 'agent_message', phase: 'final_answer', text: 'survived' }
@@ -161,13 +174,13 @@ test('delegate_start survives immediate MCP server termination', async (t) => {
   const started = await start('Finish after the MCP server exits');
   server.kill('SIGKILL');
   await closed;
-  const { stdout } = await exec(process.execPath, [cli, 'wait', started.run_id, '--timeout', '5', '--data-dir', dataDir], {
+  const { stdout } = await exec(process.execPath, [cli, 'wait', '--wave', started.wave_id, '--timeout', '5', '--receipt', '--data-dir', dataDir], {
     env, windowsHide: true,
   });
-  const result = JSON.parse(stdout);
-  assert.equal(result.status, 'completed', result.error);
-  assert.equal(result.agent_messages, 'survived');
-  assert.equal(fs.readFileSync(started.final_output_path, 'utf8'), 'survived');
+  const receipt = JSON.parse(stdout);
+  assert.equal(receipt.status, 'completed', receipt.error);
+  assert.equal(receipt.workers[0].summary, 'survived');
+  assert.equal(fs.readFileSync(receipt.workers[0].final_output_path, 'utf8'), 'survived');
 });
 
 test('buildWaitCommand always uses standard Node.js even inside an Electron host', async () => {

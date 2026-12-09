@@ -1762,7 +1762,7 @@ function installedFixture(dir) {
 async function releaseFixture(targetVersion, extraFiles = []) {
   const { buildZipBuffer, RUNTIME_FILES } = await import('../scripts/dist/build-release.mjs');
   const archive = buildZipBuffer([
-    ...RUNTIME_FILES, 'dist/mcp/server.mjs', 'dist/cli.mjs', 'dist/hooks/guard-paths.mjs',
+    ...RUNTIME_FILES, 'dist/mcp/server.mjs', 'dist/mcp/worker.mjs', 'dist/cli.mjs', 'dist/hooks/guard-paths.mjs',
     'sidecars/agy-hub/dist/main.mjs', 'sidecars/agy-hub/dist/web/app.js', ...extraFiles,
   ].map(rel => ({
     name: 'agy-hub/' + rel,

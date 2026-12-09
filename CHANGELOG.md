@@ -4,6 +4,14 @@
 
 ---
 
+## [v2.0.0] - 2026-12-09
+
+- **宿主无关 5 工具面协作协议（`dispatch / send / board / doctor / stats`）**：全面收敛工具接口并移除旧别名死代码，支持聚合 `wait --wave --receipt` 批量等待与结构化回执，以及波次白板 `#seq` / `from` diff 跨角色精准传递。
+- **内置自动 Git Worktree 并发隔离**：支持 `worktree_policy` / `AGY_HUB_WORKTREE_POLICY`（`auto` | `always` | `off`）、主区脏改动自动同步、Windows Junction 依赖安全解链、`allowed_paths` 越界门禁拦截、冲突预检 `board(merge / discard)` 与过期工作树自动回收。
+- **Stdio MCP 自动热更新守护壳**：新增 `dist/mcp/server.mjs` 守护壳与 `dist/mcp/worker.mjs` 执行进程分离架构，监听 `plugin.json` 变更自动排空切换并发送标准 `notifications/tools/list_changed`，升级后零 `stale_mcp` 无感热切换。
+- **v2.0.0 幂等配置适配升级与规则减负**：新增 `adaptConfigsForV2` 自动清理废弃配置键并刷新旧内置规则备注，100% 保留全部自定义模板（`custom_templates`）与执行基线（`execution_baseline`）；同步精简 `AGENTS.md`、`SKILL.md` 与 `hooks.json`。
+- **侧边栏界面细节修复**：修复自定义方案胶囊操作位悬停防抖动与降级组模型/号池标签紧凑包裹布局。
+
 ## [v1.10.0] - 2026-12-09
 
 - **动态配置化与 5 角色 MECE 路由重构**：移除代码内硬编码模型排行与思考档位映射，引入 `preset_overrides` 动态覆盖；收敛 5 角色 MECE 预设消除并发歧义，DSH 服务商池默认策略调整为 `least_busy`，并自动清理历史失效配置键与 `auto_substitute` 异常。

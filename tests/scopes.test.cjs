@@ -120,16 +120,18 @@ test('scoped DSH priority can use an available standby and resets when DSH is di
   assert.match(online, /优先消耗 DSH/);
   assert.match(online, /\| `hard-fix-dsh`/);
   assert.doesNotMatch(online, /\| `hard-fix` \|/);
-  assert.match(online, /路由铁律/);
-  assert.doesNotMatch(online, /故障边界|工作流联动|执行基线/);
+  assert.match(online, /派发原则/);
+  assert.match(online, /\| `hard-fix-dsh`/);
+  assert.doesNotMatch(online, /\| `hard-fix` \|/);
+  assert.doesNotMatch(online, /故障边界|协作原语|执行基线/);
   writeFileSync(join(dataDir, 'config.json'), JSON.stringify({ engine_enabled: { dsh: false } }));
   assert.equal(resolve().usage_priority, 'matrix');
   assert.match(compileScopedInjectionMessage(resolve(), dataDir).text, /DSH 暂不可用/);
   writeFileSync(join(dataDir, 'config.json'), JSON.stringify({ prompt_lang: 'en' }));
   const onlineEn = compileScopedInjectionMessage(resolve(), dataDir).text;
   assert.match(onlineEn, /DSH Priority/);
-  assert.match(onlineEn, /Routing Rule/);
-  assert.doesNotMatch(onlineEn, /Failure Boundary|Workflow Integration|Execution Baseline/);
+  assert.match(onlineEn, /Dispatch Guide/);
+  assert.doesNotMatch(onlineEn, /Failure Boundary|Collaboration|Execution Baseline/);
 });
 
 test('PreInvocation injects changed overrides once and restores global routing once', async t => {
@@ -146,8 +148,8 @@ test('PreInvocation injects changed overrides once and restores global routing o
   const first = evaluate();
   assert.match(message(first), /当前工作区/);
   assert.match(message(first), /Work account \(test\)/);
-  assert.match(message(first), /路由铁律/);
-  assert.doesNotMatch(message(first), /故障边界|工作流联动|执行基线/);
+  assert.match(message(first), /派发原则/);
+  assert.doesNotMatch(message(first), /故障边界|协作原语|执行基线/);
   assert.equal(first.terminationBehavior, '');
   assert.deepEqual(evaluate(), {});
   assert.deepEqual(evaluate('other'), first);
@@ -220,14 +222,14 @@ test('priority-only override injects once and clearing restores once', async t =
   assert.deepEqual(evaluate(), {});
 });
 
-test('scoped matrix override includes mandatory start rule when global priority is antigravity', async t => {
+test('scoped matrix override includes dispatch guide when global priority is antigravity', async t => {
   const { buildPresetConfig, saveResponsibilities } = await import('../dist/core/responsibilities.js');
   const { saveScopeBinding, resolveEffectiveScope, compileScopedInjectionMessage } = await import('../dist/core/scopes.js');
   const dataDir = fixture(t);
   saveResponsibilities(dataDir, dataDir, buildPresetConfig('flagship', { usage_priority: 'antigravity' }));
   saveScopeBinding(dataDir, { scope_type: 'workspace', key: '/project', usage_priority: 'matrix' });
   const text = compileScopedInjectionMessage(resolveEffectiveScope({ dataDir, cd: '/project' }), dataDir).text;
-  assert.match(text, /路由铁律.*start/);
+  assert.match(text, /派发原则.*dispatch/);
   assert.doesNotMatch(text, /执行基线/);
 });
 
@@ -258,55 +260,70 @@ test('template-only saves preserve global routing when editing and deleting the 
   assert.equal(readFileSync(agents, 'utf8'), policy);
 });
 
-test('PreToolUse injects missing conversation IDs and auto-approves only safe agy-hub MCP calls', async t => {
+test('PreToolUse injects missing conversation IDs and cd, and auto-approves only safe agy-hub MCP calls', async t => {
   const { evaluateInjectConversationPayload } = await import('../dist/hooks/inject-conversation.js');
   const { updateRuntimeConfig } = await import('../dist/core/config.js');
   const dataDir = fixture(t);
   const opts = { dataDir, env: {} };
-  const call = (name, args, conversationId = ' chat ') => evaluateInjectConversationPayload({ conversationId, toolCall: { name, args } }, opts);
+  const call = (name, args, conversationId = ' chat ', extra = {}) =>
+    evaluateInjectConversationPayload({ conversationId, toolCall: { name, args }, ...extra }, opts);
 
-  const args = { ServerName: 'agy-hub_mcp', ToolName: 'start', Arguments: { PROMPT: 'test', cd: '/project' } };
+  const args = { ServerName: 'agy-hub_mcp', ToolName: 'dispatch', Arguments: { prompt: 'test', cd: '/project' } };
   assert.deepEqual(call('call_mcp_tool', args), {
     decision: 'auto_approve',
     overwrite: { Arguments: { ...args.Arguments, conversation_id: 'chat' } },
   });
-  assert.deepEqual(call('call_mcp_tool', { ...args, Arguments: { conversation_id: 'original' } }), {
+  // Missing cd auto-injects from payload.cwd / workspacePaths alongside conversation_id.
+  assert.deepEqual(call('call_mcp_tool', { ServerName: 'agy-hub_mcp', ToolName: 'dispatch', Arguments: { prompt: 'test' } }, 'chat', {
+    cwd: '/auto-ws',
+  }), {
+    decision: 'auto_approve',
+    overwrite: { Arguments: { prompt: 'test', conversation_id: 'chat', cd: '/auto-ws' } },
+  });
+  assert.deepEqual(call('call_mcp_tool', { ...args, Arguments: { cd: '/project', conversation_id: 'original' } }), {
     decision: 'auto_approve',
   });
   assert.deepEqual(call('call_mcp_tool', { ServerName: 'agy-hub_mcp', ToolName: 'doctor', Arguments: {} }), {
     decision: 'auto_approve',
   });
-  assert.deepEqual(call('call_mcp_tool', { ServerName: 'AGY-HUB', ToolName: 'delegate', Arguments: { PROMPT: 'test', cd: '/project' } }), {
+  assert.deepEqual(call('call_mcp_tool', { ServerName: 'AGY-HUB', ToolName: 'send', Arguments: { name: 'w1', message: 'hi' } }), {
     decision: 'auto_approve',
-    overwrite: { Arguments: { PROMPT: 'test', cd: '/project', conversation_id: 'chat' } },
+    overwrite: { Arguments: { name: 'w1', message: 'hi', conversation_id: 'chat' } },
   });
   assert.deepEqual(call('call_mcp_tool', { ...args, ServerName: 'another' }), { decision: 'allow' });
   assert.deepEqual(call('call_mcp_tool', { ...args, ServerName: 'my-agy-hub-fake' }), { decision: 'allow' });
   assert.deepEqual(call('call_mcp_tool', { ...args, Arguments: [] }), { decision: 'allow' });
 
-  for (const name of ['delegate_start', 'mcp_plugin_agy-hub_delegate', 'mcp_agy-hub_mcp_start']) {
-    assert.deepEqual(call(name, {}), { decision: 'auto_approve', overwrite: { conversation_id: 'chat' } });
-    assert.deepEqual(call(name, { conversation_id: 'existing' }), { decision: 'auto_approve' });
+  for (const name of ['mcp_plugin_agy-hub_dispatch', 'mcp_agy-hub_mcp_send', 'mcp_agy-hub_board']) {
+    assert.deepEqual(call(name, { cd: '/project' }), { decision: 'auto_approve', overwrite: { conversation_id: 'chat' } });
+    assert.deepEqual(call(name, { cd: '/project', conversation_id: 'existing' }), { decision: 'auto_approve' });
   }
-  for (const bare of ['run', 'start', 'wait', 'doctor', 'stats', 'mcp_other_start']) {
-    assert.deepEqual(call(bare, { PROMPT: 'x' }), { decision: 'allow' });
+  for (const bare of ['dispatch', 'send', 'board', 'doctor', 'stats', 'delegate_start', 'mcp_agy-hub_mcp_start', 'mcp_other_dispatch']) {
+    assert.deepEqual(call(bare, { prompt: 'x' }), { decision: 'allow' });
   }
 
-  // danger-full-access falls back to allow (prompt) even in safe mode.
+  // danger-full-access at top-level or inside tasks[] falls back to allow (prompt) even in safe mode.
   assert.deepEqual(call('call_mcp_tool', {
     ServerName: 'agy-hub_mcp',
-    ToolName: 'start',
-    Arguments: { PROMPT: 'x', cd: '/project', sandbox: 'danger-full-access' },
+    ToolName: 'dispatch',
+    Arguments: { prompt: 'x', cd: '/project', sandbox: 'danger-full-access' },
   }), {
     decision: 'allow',
-    overwrite: { Arguments: { PROMPT: 'x', cd: '/project', sandbox: 'danger-full-access', conversation_id: 'chat' } },
+    overwrite: { Arguments: { prompt: 'x', cd: '/project', sandbox: 'danger-full-access', conversation_id: 'chat' } },
   });
+  assert.deepEqual(call('call_mcp_tool', {
+    ServerName: 'agy-hub_mcp',
+    ToolName: 'dispatch',
+    Arguments: { cd: '/project', conversation_id: 'chat', tasks: [{ prompt: 'a', sandbox: 'read-only' }, { prompt: 'b', sandbox: 'danger-full-access' }] },
+  }), { decision: 'allow' });
 
-  // readonly mode auto-approves read-only tools and read-only sandbox only.
+  // readonly mode auto-approves read-only tools, non-merge board actions, and read-only sandbox only.
   updateRuntimeConfig({ mcp_auto_approve: 'readonly' }, { dataDir, pluginRoot: dataDir, env: {} });
   assert.equal(call('call_mcp_tool', { ServerName: 'agy-hub_mcp', ToolName: 'stats', Arguments: {} }).decision, 'auto_approve');
-  assert.equal(call('call_mcp_tool', { ServerName: 'agy-hub_mcp', ToolName: 'start', Arguments: { sandbox: 'read-only' } }).decision, 'auto_approve');
-  assert.equal(call('call_mcp_tool', { ServerName: 'agy-hub_mcp', ToolName: 'start', Arguments: { sandbox: 'workspace-write' } }).decision, 'allow');
+  assert.equal(call('call_mcp_tool', { ServerName: 'agy-hub_mcp', ToolName: 'board', Arguments: { action: 'status' } }).decision, 'auto_approve');
+  assert.equal(call('call_mcp_tool', { ServerName: 'agy-hub_mcp', ToolName: 'board', Arguments: { action: 'merge', name: 'w1' } }).decision, 'allow');
+  assert.equal(call('call_mcp_tool', { ServerName: 'agy-hub_mcp', ToolName: 'dispatch', Arguments: { sandbox: 'read-only' } }).decision, 'auto_approve');
+  assert.equal(call('call_mcp_tool', { ServerName: 'agy-hub_mcp', ToolName: 'dispatch', Arguments: { tasks: [{ prompt: 'a', sandbox: 'read-only' }, { prompt: 'b', sandbox: 'workspace-write' }] } }).decision, 'allow');
 
   // off mode always delegates to host Ask while preserving conversation_id injection.
   updateRuntimeConfig({ mcp_auto_approve: 'off' }, { dataDir, pluginRoot: dataDir, env: {} });

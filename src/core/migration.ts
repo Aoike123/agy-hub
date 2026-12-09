@@ -7,7 +7,8 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
-import { loadRuntimeConfig } from './config.js';
+import { isDeepStrictEqual } from 'node:util';
+import { loadRuntimeConfig, parseBool } from './config.js';
 import { atomicWriteJson, readJsonSafe, withFileLock } from './fs-atomic.js';
 import {
   getConfigFilePath,
@@ -18,8 +19,8 @@ import {
   resolveLegacyCodexDataDir,
   resolvePluginRoot,
 } from './paths.js';
-import { buildPresetConfig, syncStoredRoutingPolicy } from './responsibilities.js';
-import type { ResponsibilityPreset } from './types.js';
+import { buildPresetConfig, localizeBuiltinRuleText, syncStoredRoutingPolicy } from './responsibilities.js';
+import type { ResponsibilityPreset, ResponsibilityRule } from './types.js';
 
 export interface MigrationReport {
   migrated: boolean;
@@ -221,5 +222,125 @@ export function migrateFromLegacyAgyCodex(options: {
     || report.created_responsibilities,
   );
   atomicWriteJson(markerPath, report);
+  return report;
+}
+
+export interface V2AdaptationReport {
+  config_updated: boolean;
+  responsibilities_updated: boolean;
+  agents_synced: boolean;
+  removed_config_keys: string[];
+  upgraded_rule_ids: string[];
+}
+
+const V1_OBSOLETE_CONFIG_KEYS = [
+  'codex_network_access',
+  'dsh_browser_enabled',
+  'delegation_model',
+  'wait_mode',
+  'lock_model',
+  'lock_reasoning_effort',
+  'default_reasoning_effort',
+  'param_priority',
+] as const;
+
+const V1_OBSOLETE_RESP_KEYS = [
+  'default_delegation_model',
+  'default_wait_mode',
+] as const;
+
+export function adaptConfigsForV2(dataDir: string, pluginRoot: string): V2AdaptationReport {
+  const report: V2AdaptationReport = {
+    config_updated: false,
+    responsibilities_updated: false,
+    agents_synced: false,
+    removed_config_keys: [],
+    upgraded_rule_ids: [],
+  };
+
+  const cfgPath = getConfigFilePath(dataDir);
+  if (existsSync(cfgPath)) {
+    withFileLock(cfgPath, () => {
+      if (!existsSync(cfgPath)) return;
+      const raw = readJsonSafe<Record<string, unknown>>(cfgPath);
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+
+      const next: Record<string, unknown> = { ...raw };
+      if (next.sandbox_network_access === undefined && next.codex_network_access !== undefined) {
+        next.sandbox_network_access = parseBool(next.codex_network_access, true);
+      }
+      if (next.browser_policy === undefined && next.dsh_browser_enabled !== undefined) {
+        next.browser_policy = parseBool(next.dsh_browser_enabled, false) ? 'always' : 'on_demand';
+      }
+      for (const key of V1_OBSOLETE_CONFIG_KEYS) {
+        if (Object.hasOwn(next, key)) {
+          delete next[key];
+          report.removed_config_keys.push(key);
+        }
+      }
+      next.schema_version = 2;
+
+      if (!isDeepStrictEqual(raw, next)) {
+        next.updated_at = new Date().toISOString();
+        atomicWriteJson(cfgPath, next);
+        report.config_updated = true;
+      }
+    });
+  }
+
+  const respPath = getResponsibilitiesFilePath(dataDir);
+  if (existsSync(respPath)) {
+    withFileLock(respPath, () => {
+      if (!existsSync(respPath)) return;
+      const raw = readJsonSafe<Record<string, unknown>>(respPath);
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+
+      const promptLang = loadRuntimeConfig({ dataDir, includeToml: false }).prompt_lang || 'zh';
+      const next: Record<string, unknown> = { ...raw };
+      for (const key of V1_OBSOLETE_RESP_KEYS) {
+        if (Object.hasOwn(next, key)) {
+          delete next[key];
+        }
+      }
+
+      if (Array.isArray(next.rules)) {
+        next.rules = next.rules.map((item) => {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+          const rule = item as ResponsibilityRule;
+          const safeRule: ResponsibilityRule = {
+            ...rule,
+            name: typeof rule.name === 'string' ? rule.name : '',
+            match_description: typeof rule.match_description === 'string' ? rule.match_description : '',
+            notes: typeof rule.notes === 'string' ? rule.notes : '',
+          };
+          const localized = localizeBuiltinRuleText(safeRule, promptLang);
+          if (
+            localized.name !== safeRule.name
+            || localized.match_description !== safeRule.match_description
+            || localized.notes !== safeRule.notes
+          ) {
+            if (typeof rule.id === 'string' && rule.id) {
+              report.upgraded_rule_ids.push(rule.id);
+            }
+            return {
+              ...rule,
+              name: localized.name,
+              match_description: localized.match_description,
+              notes: localized.notes,
+            };
+          }
+          return item;
+        });
+      }
+
+      if (!isDeepStrictEqual(raw, next)) {
+        next.updated_at = new Date().toISOString();
+        atomicWriteJson(respPath, next);
+        report.responsibilities_updated = true;
+      }
+    });
+  }
+
+  report.agents_synced = syncStoredRoutingPolicy(dataDir, pluginRoot);
   return report;
 }

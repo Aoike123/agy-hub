@@ -44,6 +44,7 @@ export type DelegationPreference = 'conservative' | 'balanced' | 'aggressive';
 export type DshSessionMode = 'compact' | 'standard' | 'ptc';
 export type BrowserPolicy = 'on_demand' | 'always' | 'off';
 export type SubagentPolicy = 'auto' | 'always' | 'off';
+export type WorktreePolicy = 'auto' | 'always' | 'off';
 export type ContextEngineKey = 'antigravity' | 'codex' | 'dsh';
 
 export interface StreamImageRef {
@@ -202,6 +203,7 @@ export const BACKEND_IDS: readonly BackendId[] = ['dsh', 'codex'] as const;
 export const DSH_SESSION_MODES: readonly DshSessionMode[] = ['compact', 'standard', 'ptc'] as const;
 export const BROWSER_POLICIES: readonly BrowserPolicy[] = ['on_demand', 'always', 'off'] as const;
 export const SUBAGENT_POLICIES: readonly SubagentPolicy[] = ['auto', 'always', 'off'] as const;
+export const WORKTREE_POLICIES: readonly WorktreePolicy[] = ['auto', 'always', 'off'] as const;
 export const MCP_AUTO_APPROVE_MODES: readonly McpAutoApproveMode[] = ['safe', 'readonly', 'off'] as const;
 export const GATEWAY_PROTOCOLS: readonly GatewayProtocol[] = [
   'native-oauth',
@@ -470,6 +472,7 @@ export interface DoctorDefaultsInfo {
   dsh_session_mode?: DshSessionMode;
   browser_policy?: BrowserPolicy;
   subagent_policy?: SubagentPolicy;
+  worktree_policy?: WorktreePolicy;
   dsh_browser_enabled?: boolean;
   dsh_approval_policy?: ApprovalPolicy;
   browser_path?: string;
@@ -693,6 +696,7 @@ export interface RuntimeConfig {
   dsh_session_mode?: DshSessionMode;
   browser_policy?: BrowserPolicy;
   subagent_policy?: SubagentPolicy;
+  worktree_policy?: WorktreePolicy;
   dsh_browser_enabled?: boolean;
   dsh_approval_policy?: ApprovalPolicy;
   browser_path?: string;
@@ -723,6 +727,7 @@ export interface ConfigPatch {
   dsh_session_mode?: DshSessionMode;
   browser_policy?: BrowserPolicy;
   subagent_policy?: SubagentPolicy;
+  worktree_policy?: WorktreePolicy;
   dsh_browser_enabled?: boolean;
   dsh_approval_policy?: ApprovalPolicy;
   browser_path?: string;

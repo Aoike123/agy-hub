@@ -1005,14 +1005,14 @@ test('engine usage priority overrides routine Antigravity rules symmetrically', 
     assert.ok(blockZh.includes('`backend="' + backend + '"`'));
     assert.ok(blockZh.includes('`sandbox="read-only"`'));
     assert.ok(blockZh.includes('`backend="' + other + '"`'));
-    assert.match(blockZh, /未命中规则归 Antigravity 主控/);
+    assert.match(blockZh, /未命中规则归 当前宿主/);
 
     const blockEn = compileAgentsRoutingBlock({ ...buildPresetConfig('balanced'), usage_priority: backend }, { lang: 'en' });
     assert.match(blockEn, new RegExp(`\\*\\*${label} Priority\\*\\*`));
-    assert.ok(blockEn.includes('via `start` with `backend="' + backend + '"`'));
+    assert.ok(blockEn.includes('via `dispatch` with `backend="' + backend + '"`'));
     assert.ok(blockEn.includes('`sandbox="read-only"`'));
     assert.ok(blockEn.includes('explicit `backend="' + other + '"`/gateway/model calls remain honored'));
-    assert.match(blockEn, /unmatched tasks stay on Antigravity main assistant/);
+    assert.match(blockEn, /unmatched tasks stay on current host/);
   }
 });
 
@@ -1071,20 +1071,20 @@ test('Codex priority reroutes standalone roles and group winners without a Codex
 test('Antigravity dispatch keeps routine work local and describes explicit external handoffs', async () => {
   const { buildPresetConfig, compileAgentsRoutingBlock } = await import('../dist/core/responsibilities.js');
   const blockZh = compileAgentsRoutingBlock(buildPresetConfig('flagship', { usage_priority: 'antigravity' }));
-  assert.match(blockZh, /全力主助手/);
-  assert.match(blockZh, /常规任务优先由主控直接处理/);
-  assert.match(blockZh, /显式指定引擎、网关或模型时.*start/);
+  assert.match(blockZh, /当前宿主优先/);
+  assert.match(blockZh, /常规任务由当前宿主直接处理/);
+  assert.match(blockZh, /显式指定引擎、网关或模型时.*dispatch/);
   assert.match(blockZh, /可用引擎：`codex`、`dsh`/);
   assert.match(blockZh, /hard-fix.*code-review.*research-dsh/);
-  assert.doesNotMatch(blockZh, /路由铁律|工作流联动|故障边界|\| ID \|/);
+  assert.doesNotMatch(blockZh, /派发原则|协作原语|故障边界|\| ID \|/);
   const matrixZh = compileAgentsRoutingBlock(buildPresetConfig('flagship', { usage_priority: 'matrix' }));
   assert.ok(blockZh.length < matrixZh.length * 0.65);
 
   const blockEn = compileAgentsRoutingBlock(buildPresetConfig('flagship', { usage_priority: 'antigravity' }), { lang: 'en' });
-  assert.match(blockEn, /routine work directly in (?:the )?Antigravity main assistant/i);
-  assert.match(blockEn, /start.*explicitly specifies an engine, gateway, or model/i);
-  assert.match(blockEn, /Available engines: `codex`, `dsh`/);
-  assert.doesNotMatch(blockEn, /Routing Rule|Workflow Integration|Failure Boundary|MUST be dispatched|\| ID \|/);
+  assert.match(blockEn, /routine work in the current host/i);
+  assert.match(blockEn, /dispatch.*explicitly specifies an engine, gateway, or model/i);
+  assert.match(blockEn, /Engines: `codex`, `dsh`/);
+  assert.doesNotMatch(blockEn, /Dispatch Guide|Collaboration|Failure Boundary|MUST be dispatched|\| ID \|/);
 });
 
 test('migration retries when the legacy data arrives after a prior empty check', async (t) => {
@@ -1195,7 +1195,7 @@ test('Codex quota pause preserves available DSH and main priority without a fall
   assert.match(compileQuotaPolicy(config, guard, true), /优先消耗 DSH/);
   assert.doesNotMatch(compileQuotaPolicy(config, guard, false), /优先消耗 DSH/);
   assert.match(compileQuotaPolicy({ ...config, usage_priority: 'antigravity' }, guard, false),
-    /全力主助手/);
+    /当前宿主优先/);
 });
 
 test('quota pause stays in the routing rules across saves, presets and startup, then restores the latest rules', async (t) => {
@@ -1607,8 +1607,8 @@ test('compileAgentsRoutingBlock avoids duplicate name: name cells and preserves 
   assert.ok(compiled.includes('| `same-desc` | 非视觉逻辑实现 (局部检查) |'));
   assert.ok(!compiled.includes('非视觉逻辑实现: 非视觉逻辑实现'));
   assert.ok(compiled.includes('| `distinct-desc` | 非视觉逻辑: 所有非界面视觉的功能代码与数据处理 |'));
-  assert.match(compiled, /通过 `start`（必填大写 `PROMPT`、绝对路径 `cd` 与 `responsibility_id`）派发/);
-  assert.match(compiled, /立即停止并向用户报告；未经明确同意不得回退主控本地修改/);
+  assert.match(compiled, /直接调用 `agy-hub_mcp` 的 `dispatch`/);
+  assert.match(compiled, /立即停止并向用户报告；未经明确同意不得回退当前宿主本地修改/);
 });
 
 test('builtin presets share notes within fallback groups, omit legacy model hacks, and support bilingual + baseline compilation', async (t) => {
@@ -1647,8 +1647,8 @@ test('builtin presets share notes within fallback groups, omit legacy model hack
   const disabledCompiled = compileAgentsRoutingBlock({ ...flagship, execution_baseline: { enabled: false, preset: 'lean' } });
   assert.doesNotMatch(disabledCompiled, /执行基线/);
   const deltaCompiled = compileAgentsRoutingBlock(flagship, { mode: 'delta' });
-  assert.match(deltaCompiled, /路由铁律/);
-  assert.doesNotMatch(deltaCompiled, /故障边界|工作流联动|执行基线/);
+  assert.match(deltaCompiled, /派发原则/);
+  assert.doesNotMatch(deltaCompiled, /故障边界|协作原语|执行基线/);
 
   const dir = fixture(t);
   const rulesPath = join(dir, 'rules', 'AGENTS.md');
@@ -1698,9 +1698,9 @@ test('builtin presets are five-role MECE schemes with dynamic DSH defaults and l
   const reviewZh = buildPresetConfig('flagship').rules.filter(r => r.exclusive_group === 'review');
   assert.equal(hardZh[0].notes, hardZh[1].notes);
   assert.equal(reviewZh[0].notes, reviewZh[1].notes);
-  assert.match(hardZh[0].notes, /常规并行实现一律走 impl-dsh/);
+  assert.match(hardZh[0].notes, /派单附契约边界与局部验收命令/);
   const hardEn = buildPresetConfig('flagship', {}, pool, 'en').rules.filter(r => r.exclusive_group === 'hard');
-  assert.match(hardEn[0].notes, /routine parallel implementation belongs to impl-dsh/i);
+  assert.match(hardEn[0].notes, /Include contract boundaries and local check commands/i);
   assert.notEqual(hardEn[0].name, hardZh[0].name);
   assert.match(hardEn[0].match_description, /NOT routine parallel implementation/);
 
