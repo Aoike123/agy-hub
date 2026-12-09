@@ -46,7 +46,13 @@ export function renderModelOptionsHtml(
 export function renderIssueActionBtns(rawIssue: string, state: AppState, t: Translator): string {
   const s = String(rawIssue || '');
   const btns: string[] = [];
-  if (/dsh cli not installed|minimal dsh cli/i.test(s)) {
+  if (/no execution engine is authenticated/i.test(s)) {
+    btns.push(`<button type="button" class="btn-xs" data-action="goto-engines">${esc(t('issueGotoEngines'))}</button>`);
+  } else if (/windows workspace acl missing write_owner.*:\s*(.+)$/i.test(s)) {
+    const aclMatch = s.match(/windows workspace acl missing write_owner[^:]*:\s*(.+)$/i);
+    const path = String(aclMatch?.[1] || '').trim();
+    btns.push(`<button type="button" class="btn-xs btn-primary" data-action="repair-windows-acl" data-path="${esc(path)}" data-testid="repair-windows-acl-btn">${esc(t('issueFixWindowsAcl'))}</button>`);
+  } else if (/dsh cli not installed|minimal dsh cli/i.test(s)) {
     const busy = Boolean(state.runtimesProgressByBackend?.dsh?.active);
     btns.push(`<button type="button" class="btn-xs btn-primary" data-action="rt-install" data-backend="dsh"${busy ? ' disabled' : ''}>${esc(busy ? `${t('enginesInstallingBtn')}…` : t('issueFixInstallDsh'))}</button>`);
   } else if (/codex cli.*missing|codex cli not found/i.test(s)) {
@@ -140,11 +146,9 @@ export function renderStatusStrip(state: AppState, t: Translator): string {
     '<section class="conc-band" data-testid="controls-panel">',
     '  <div class="conc-band-head">',
     `    <h2 class="conc-title">${esc(t('enginesTitle'))}</h2>`,
-    '    <div class="conc-band-right">',
-    totalLive > 0 ? `      <div class="conc-inline-pills">${liveChips}</div>` : '',
-    `      <button type="button" class="strip-status-btn${alertText ? ' is-alert' : ''}" data-action="${actionAttr}" data-testid="doctor-badge" data-status="${esc(statusAttr)}" data-quota-paused="${quotaPaused}"${alertText && issueCount > 0 ? ` aria-expanded="${state.stripIssuesOpen}"` : ''}><span class="conc-dot ${dotCls}" aria-hidden="true"></span><span class="num">${esc(statusLabel)}</span>${alertText && issueCount > 0 ? `<span class="strip-chev${state.stripIssuesOpen ? ' is-open' : ''}">${CHEV_DOWN_SVG}</span>` : ''}</button>`,
-    '    </div>',
+    `    <button type="button" class="strip-status-btn${alertText ? ' is-alert' : ''}" data-action="${actionAttr}" data-testid="doctor-badge" data-status="${esc(statusAttr)}" data-quota-paused="${quotaPaused}"${alertText && issueCount > 0 ? ` aria-expanded="${state.stripIssuesOpen}"` : ''}><span class="conc-dot ${dotCls}" aria-hidden="true"></span><span class="num">${esc(statusLabel)}</span>${alertText && issueCount > 0 ? `<span class="strip-chev${state.stripIssuesOpen ? ' is-open' : ''}">${CHEV_DOWN_SVG}</span>` : ''}</button>`,
     '  </div>',
+    totalLive > 0 ? `  <div class="conc-pills">${liveChips}</div>` : '',
     issuesPanelHtml,
     '</section>',
   ].filter(Boolean).join('\n');

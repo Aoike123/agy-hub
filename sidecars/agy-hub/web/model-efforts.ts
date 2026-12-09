@@ -3,6 +3,7 @@ import type { AppState, BackendSelection } from './types.js';
 // Keep the browser table in sync with src/core/model-efforts.ts.
 export const KNOWN_DSH_MODEL_EFFORTS: Record<string, readonly string[]> = {
   'deepseek-v4.1-flash': ['low', 'medium', 'high', 'max'],
+  'deepseek-flash': ['low', 'medium', 'high', 'max'],
   'minimax-m4': ['low', 'medium', 'high', 'xhigh', 'max'],
   'kimi-k3.1-pro': ['low', 'medium', 'high', 'max'],
   'glm-5.3-flash': ['low', 'medium', 'high', 'xhigh', 'max'],
@@ -51,14 +52,20 @@ export function pickNearestEffort(current: string, supported: readonly string[])
   return best;
 }
 
-export function getEffortChoices(backend: BackendSelection, model: string, state: Pick<AppState, 'doctor'>): string[] {
+export function getEffortChoices(
+  backend: BackendSelection,
+  model: string,
+  state: Pick<AppState, 'doctor'> & Partial<Pick<AppState, 'respDshModelEfforts'>>,
+): string[] {
   const slug = model.trim().toLowerCase();
+  const dynamicDshLevels = slug ? state.respDshModelEfforts?.[slug] : undefined;
   // Legacy runs can carry a model without an explicit backend.
   if (slug && (!backend || backend === 'auto')) {
-    if (Object.hasOwn(KNOWN_DSH_MODEL_EFFORTS, slug)) backend = 'dsh';
+    if (dynamicDshLevels?.length || Object.hasOwn(KNOWN_DSH_MODEL_EFFORTS, slug)) backend = 'dsh';
     else if (state.doctor?.models_catalog?.some(entry => entry.slug.toLowerCase() === slug)) backend = 'codex';
   }
   if (backend === 'dsh') {
+    if (dynamicDshLevels?.length) return [...dynamicDshLevels];
     return Object.hasOwn(KNOWN_DSH_MODEL_EFFORTS, slug)
       ? [...KNOWN_DSH_MODEL_EFFORTS[slug]]
       : [...DSH_SUPPORTED_EFFORTS];

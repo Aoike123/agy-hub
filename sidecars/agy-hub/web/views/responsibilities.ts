@@ -1,4 +1,5 @@
 import { compareModelSlugs, esc } from '../api.js';
+import { KNOWN_DSH_MODEL_EFFORTS } from '../model-efforts.js';
 import { fmtEffort, fmtSandbox, type Translator } from '../i18n.js';
 import { CHECK_SVG, CHEV_DOWN_SVG, CROSS_SVG, EDIT_SVG, GRIP_SVG, SWAP_SVG } from '../icons.js';
 import {
@@ -888,13 +889,6 @@ function collectNestedTreeSlots(state: AppState, _rules: ResponsibilityRule[]): 
 
 const EFFORT_ORDER = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
 const DSH_SUPPORTED_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
-const FALLBACK_DSH_MODEL_EFFORTS: Record<string, readonly string[]> = {
-  'deepseek-v4.1-flash': ['low', 'medium', 'high', 'max'],
-  'minimax-m4': ['low', 'medium', 'high', 'xhigh', 'max'],
-  'kimi-k3.1-pro': ['low', 'medium', 'high', 'max'],
-  'glm-5.3-flash': ['low', 'medium', 'high', 'xhigh', 'max'],
-  'step-5': ['low', 'medium', 'high', 'xhigh', 'max'],
-};
 const CODEX_FALLBACK_EFFORTS = ['low', 'medium', 'high', 'xhigh'] as const;
 
 function sortOrderedEfforts(levels: Iterable<string>): string[] {
@@ -970,8 +964,9 @@ export function collectRuleEffortChoices(
     }
   } else if (rule.backend === 'dsh') {
     const modelKey = String(rule.model || '').trim().toLowerCase();
-    const dshMap = state.respDshModelEfforts || FALLBACK_DSH_MODEL_EFFORTS;
-    const knownLevels = modelKey && Object.hasOwn(dshMap, modelKey) ? dshMap[modelKey] : undefined;
+    const knownLevels = modelKey
+      ? state.respDshModelEfforts?.[modelKey] ?? KNOWN_DSH_MODEL_EFFORTS[modelKey]
+      : undefined;
     supported = knownLevels?.length ? sortOrderedEfforts(knownLevels) : [...DSH_SUPPORTED_EFFORTS];
   } else {
     const codexUnion = new Set(collectCodexCatalogUnion(state as AppState));

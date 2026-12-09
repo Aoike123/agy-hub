@@ -171,10 +171,18 @@ export function resolveTemplateToConfig(templateId: string, globalResp: Responsi
   if (preset) {
     const { default_delegation_model, default_wait_mode, execution_baseline } = globalResp;
     const lang = loadRuntimeConfig({ dataDir }).prompt_lang || 'zh';
-    return {
-      ...buildPresetConfig(preset, { default_delegation_model, default_wait_mode, execution_baseline }, pool ?? collectAvailableModelPool(dataDir), lang),
-      auto_substitute: globalResp.auto_substitute !== false,
-    };
+    const config = buildPresetConfig(
+      preset,
+      { default_delegation_model, default_wait_mode, execution_baseline },
+      pool ?? collectAvailableModelPool(dataDir),
+      lang,
+    );
+    const overrideRules = globalResp.preset_overrides?.[preset];
+    if (overrideRules && overrideRules.length > 0) {
+      config.rules = overrideRules.map(rule => ({ ...rule, path_globs: [...rule.path_globs] }));
+    }
+    config.auto_substitute = globalResp.auto_substitute !== false;
+    return config;
   }
   const template = globalResp.custom_templates?.find(t => t.id === templateId);
   if (!template) return null;

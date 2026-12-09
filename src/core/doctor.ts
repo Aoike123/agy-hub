@@ -14,10 +14,11 @@ import {
   resolvePluginRoot,
 } from './paths.js';
 import { readQuotaGuard } from './quota-guard.js';
-import { collectStrictGuardPatterns, loadResponsibilities } from './responsibilities.js';
+import { collectStrictGuardPatterns, loadResponsibilities, resolveEffectiveRules } from './responsibilities.js';
 import { checkAllRuntimesStatus, invalidateRuntimeCheckInFlight, shareInFlightCheck } from './runtime-updater.js';
 import { buildBackendSpawnSpec } from './runtimes.js';
 import { runSubprocess } from './subprocess.js';
+import { checkWindowsWorkspaceAcl } from './windows-sandbox.js';
 import type {
   BackendDoctorInfo,
   BackendId,
@@ -71,7 +72,8 @@ export function patchCachedDoctor(
         lock_reasoning_effort: patch.config.lock_reasoning_effort,
         param_priority: patch.config.param_priority,
         auto_update_engines: patch.config.auto_update_engines,
-        codex_network_access: patch.config.codex_network_access,
+        sandbox_network_access: patch.config.sandbox_network_access,
+        codex_network_access: patch.config.sandbox_network_access,
         mcp_auto_approve: patch.config.mcp_auto_approve,
         engine_enabled: patch.config.engine_enabled,
         dsh_session_mode: patch.config.dsh_session_mode,
@@ -103,30 +105,6 @@ export function patchCachedDoctor(
 
 const DEFAULT_MODEL_REASONING_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 
-const CURATED_MODEL_RANK: Array<[RegExp, number]> = [
-  [/^claude[-_.]?(opus|fable)[-_.]?5/i, 96000],
-  [/^claude[-_.]?sonnet[-_.]?5/i, 95000],
-  // WorkBuddy pool: ordered by 2026-12 benchmark (3-ability average, then communication ease)
-  [/^kimi[-_.]?k3\.1[-_.]?pro/i, 94500],
-  [/^step[-_.]?5$/i, 94300],
-  [/^minimax[-_.]?m4$/i, 94200],
-  [/^deepseek[-_.]?v4\.1[-_.]?flash/i, 94000],
-  [/^glm[-_.]?5\.3[-_.]?flash/i, 93000],
-  [/^hy4std$/i, 91000],
-  [/^glm[-_.]?5\.3$/i, 88000],
-  [/^hy4flash[-_.]?free/i, 87000],
-  // Low-utility / avoid models demoted into "More models" fold (rank <= 54000)
-  [/^hy4flash$/i, 54000],
-  [/^mimo[-_.]?/i, 50000],
-  [/^glm[-_.]?5\.4$/i, 48000],
-  [/^minimax[-_.]?/i, 44000],
-  [/^space[-_.]?bunny$/i, 42000],
-  [/^deepseek[-_.]?v4[-_.]?pro/i, 40000],
-  [/^kimi[-_.]?k2\.8/i, 39000],
-  [/^glm[-_.]?5\.2$/i, 38000],
-  [/^kimi[-_.]?k3([-_.]1)?$/i, 37000],
-];
-
 export function rankModelSlug(slug: string): number {
   const s = String(slug || '').trim().toLowerCase();
   if (!s) return 0;
@@ -144,8 +122,16 @@ export function rankModelSlug(slug: string): number {
     return 100_000 + major * 1000 + minor * 100 + tier;
   }
 
-  for (const [re, score] of CURATED_MODEL_RANK) {
-    if (re.test(s)) return score;
+  const claudeMatch = s.match(/^claude[-_.]?(opus|fable|sonnet|haiku)[-_.]?(\d+)(?:\.(\d+))?/i);
+  if (claudeMatch) {
+    const family = claudeMatch[1].toLowerCase();
+    const major = Number(claudeMatch[2] || 0);
+    const minor = Number(claudeMatch[3] || 0);
+    let tier = 50;
+    if (family === 'opus' || family === 'fable') tier = 90;
+    else if (family === 'sonnet') tier = 70;
+    else if (family === 'haiku') tier = 30;
+    return 90_000 + major * 1000 + minor * 100 + tier;
   }
 
   const verMatch = s.match(/(\d+)(?:\.(\d+))?/);
@@ -154,8 +140,9 @@ export function rankModelSlug(slug: string): number {
     const minor = Number(verMatch[2] || 0);
     let tier = 40;
     if (/(astra|pro|opus|max|reasoner)/i.test(s)) tier = 70;
-    else if (/(sol|sonnet|std)/i.test(s)) tier = 55;
-    else if (/(flash|mini|free|preview|lite)/i.test(s)) tier = 30;
+    else if (/(sol|fable|sonnet|std)/i.test(s)) tier = 55;
+    else if (/(terra|codex)/i.test(s)) tier = 50;
+    else if (/(luna|flash|mini|free|preview|lite)/i.test(s)) tier = 30;
     return 10_000 + major * 1000 + minor * 100 + tier;
   }
 
@@ -257,6 +244,7 @@ interface DoctorOptions {
   env?: NodeJS.ProcessEnv;
   forceRefresh?: boolean;
   skipAuthProbe?: boolean;
+  workspacePath?: string;
 }
 
 export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorReport> {
@@ -354,14 +342,13 @@ async function collectDoctorReport(
     }
   }
 
-  const dshAuthed = Boolean(
-    dshInfo.found && enabledGateways.some(g => g.protocol !== 'native-oauth' && g.has_secret),
-  );
+  const readyDshCount = enabledGateways.filter(g => g.protocol !== 'native-oauth' && g.has_secret).length;
+  const dshAuthed = Boolean(dshInfo.found && readyDshCount > 0);
   const dshAuthText = !dshInfo.found
     ? 'DSH CLI missing'
     : dshAuthed
-      ? 'Gateway API key ready'
-      : 'Configure a gateway API key in Settings';
+      ? `${readyDshCount} provider${readyDshCount === 1 ? '' : 's'} ready`
+      : 'No DSH provider configured';
 
   const nativeReady = codexAuthed && enabledGateways.some(g => g.protocol === 'native-oauth');
   const codexGatewayReady = enabledGateways.some(g => g.protocol === 'openai-responses' && g.has_secret);
@@ -369,6 +356,7 @@ async function collectDoctorReport(
     codex: {
       id: 'codex',
       display_name: codexInfo.display_name,
+      enabled: config.engine_enabled?.codex !== false,
       found: codexInfo.found,
       source: codexInfo.source,
       bin: codexInfo.bin,
@@ -382,6 +370,7 @@ async function collectDoctorReport(
     dsh: {
       id: 'dsh',
       display_name: dshInfo.display_name,
+      enabled: config.engine_enabled?.dsh !== false,
       found: dshInfo.found,
       source: dshInfo.source,
       bin: dshInfo.bin,
@@ -393,6 +382,10 @@ async function collectDoctorReport(
       supported_protocols: dshInfo.supported_protocols,
     },
   };
+
+  const codexReady = Boolean(backends.codex.enabled && codexInfo.found && backends.codex.authenticated);
+  const dshReady = Boolean(backends.dsh.enabled && dshInfo.found && dshAuthed);
+  const anyEngineReady = codexReady || dshReady;
 
   // Merge Codex models_cache.json + user-exposed models from enabled DSH/custom gateways
   const poolCache = active && join(getCodexAccountHomeDir(dataDir, active.id), 'models_cache.json');
@@ -415,28 +408,62 @@ async function collectDoctorReport(
   }
 
   const issues: string[] = [];
+  const anyEnabledCliFound = Boolean(
+    (backends.codex.enabled && codexInfo.found) || (backends.dsh.enabled && dshInfo.found),
+  );
   if (!codexInfo.found && !dshInfo.found) {
     issues.push('No CLI backend installed. Install DSH (minimal) or Codex in Settings -> Runtimes.');
   } else {
-    if (!dshInfo.found) {
-      issues.push('Minimal DSH CLI not installed (recommended for third-party OpenAI/Anthropic gateways).');
+    if (!anyEnabledCliFound) {
+      if (backends.dsh.enabled && !dshInfo.found) {
+        issues.push('Minimal DSH CLI not installed (recommended for third-party OpenAI/Anthropic gateways).');
+      }
+      if (backends.codex.enabled && !codexInfo.found) {
+        issues.push('Codex CLI not installed.');
+      }
     }
-    if (!codexInfo.found) {
-      issues.push('Codex CLI not installed.');
+    if (!anyEngineReady) {
+      issues.push('No execution engine is authenticated yet. Sign in to Codex or configure a DSH provider in Engines.');
     }
-  }
-  if (activeGateway && activeGateway.protocol === 'native-oauth' && codexInfo.found && !codexAuthed) {
-    issues.push('Codex CLI is not logged in (`codex login`) and OPENAI_API_KEY is unset.');
   }
   if (activeGateway && activeGateway.protocol !== 'native-oauth' && !activeGateway.has_secret) {
     issues.push(`Active gateway "${activeGateway.name}" is missing its API key.`);
   }
-  if (quotaGuard) {
+
+  const ruleTargetReady = (rule: ResponsibilityConfig['rules'][number]) => {
+    const backend = rule.gateway_id.startsWith('pool:') ? 'dsh' : rule.backend;
+    if (backend === 'codex' || rule.gateway_id === 'codex-native') return codexReady;
+    if (backend === 'dsh') return dshReady;
+    return codexReady || dshReady;
+  };
+  const effective = resolveEffectiveRules(respConfig, { codexAvailable: codexReady, dshAvailable: dshReady });
+  const readyGroups = new Set(effective.rules
+    .filter(rule => rule.enabled && rule.owner === 'subagent' && rule.exclusive_group && ruleTargetReady(rule))
+    .map(rule => rule.exclusive_group!));
+  const unresolvedRules = anyEngineReady
+    ? respConfig.rules.filter(rule => rule.enabled && rule.owner === 'subagent' && !ruleTargetReady(rule)
+      && !(rule.exclusive_group && readyGroups.has(rule.exclusive_group)))
+    : [];
+  if (unresolvedRules.length > 0) {
+    issues.push(`Enabled subagent rules have no ready engine fallback: ${unresolvedRules.map(rule => rule.id).join(', ')}. Sign in to Codex or configure a DSH provider in Engines.`);
+  }
+
+  const codexRuleWithoutFallback = unresolvedRules.some(rule =>
+    rule.gateway_id === 'codex-native' || (!rule.gateway_id.startsWith('pool:') && rule.backend === 'codex'));
+  if (quotaGuard && (!dshReady || codexRuleWithoutFallback)) {
     issues.push(`Codex native quota exhausted; resets at ${new Date(quotaGuard.resets_at).toLocaleString()}.`);
   }
 
-  const anyEngineReady = (config.engine_enabled?.codex !== false && codexInfo.found && backends.codex.authenticated)
-    || (config.engine_enabled?.dsh !== false && dshInfo.found && dshAuthed);
+  const readyEngines = [
+    ...(dshReady ? [`DSH: ${dshAuthText}`] : []),
+    ...(codexReady ? [`Codex: ${backends.codex.auth_text}`] : []),
+  ];
+  const windowsSandbox = options.workspacePath && process.platform === 'win32' && backends.dsh.enabled && dshInfo.found
+    ? checkWindowsWorkspaceAcl(options.workspacePath, dataDir)
+    : undefined;
+  if (windowsSandbox && !windowsSandbox.ok) {
+    issues.push(`Windows workspace ACL missing WRITE_OWNER for DSH sandbox: ${windowsSandbox.path}`);
+  }
 
   const dshPools = loadDshPoolsStore(dataDir);
   const report: DoctorReport = {
@@ -457,7 +484,7 @@ async function collectDoctorReport(
     },
     auth: {
       authenticated: anyEngineReady,
-      status_text: activeGateway?.protocol === 'native-oauth' ? codexAuthText : (dshAuthed ? dshAuthText : codexAuthText),
+      status_text: readyEngines.length > 0 ? readyEngines.join(' · ') : 'No execution engine ready',
     },
     active_gateway: activeGateway,
     dsh_pools: dshPools.pools,
@@ -477,7 +504,8 @@ async function collectDoctorReport(
       wait_mode: respConfig.default_wait_mode || config.wait_mode,
       param_priority: config.param_priority,
       auto_update_engines: config.auto_update_engines,
-      codex_network_access: config.codex_network_access,
+      sandbox_network_access: config.sandbox_network_access,
+      codex_network_access: config.sandbox_network_access,
       mcp_auto_approve: config.mcp_auto_approve,
       engine_enabled: config.engine_enabled,
       dsh_session_mode: config.dsh_session_mode,
@@ -496,6 +524,7 @@ async function collectDoctorReport(
     data_dir: dataDir,
     quota_guard: quotaGuard,
     models_catalog: combinedCatalog,
+    ...(windowsSandbox ? { windows_sandbox: windowsSandbox } : {}),
     issues,
   };
 
@@ -518,7 +547,8 @@ async function collectDoctorReport(
       wait_mode: latestResp.default_wait_mode || latestCfg.wait_mode,
       param_priority: latestCfg.param_priority,
       auto_update_engines: latestCfg.auto_update_engines,
-      codex_network_access: latestCfg.codex_network_access,
+      sandbox_network_access: latestCfg.sandbox_network_access,
+      codex_network_access: latestCfg.sandbox_network_access,
       mcp_auto_approve: latestCfg.mcp_auto_approve,
       engine_enabled: latestCfg.engine_enabled,
       dsh_session_mode: latestCfg.dsh_session_mode,

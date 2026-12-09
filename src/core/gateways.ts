@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { ALLOWED_REASONING_EFFORTS } from './config.js';
 import { applyGatewayQuotas, clearDshPoolMembersAuthInvalid, isDshPoolGatewayId, listUnifiedDshModels, parseDshPoolId } from './dsh-pools.js';
 import { detectGatewayQuotaKind } from './dsh-quota.js';
 import {
@@ -205,6 +206,15 @@ function normalizeGatewayProfile(raw: unknown): GatewayProfile {
   const preferred_backend: BackendSelection =
     prefRaw === 'codex' || prefRaw === 'dsh' || prefRaw === 'auto' ? prefRaw : 'auto';
 
+  let peak2xWindow: GatewayProfile['peak_2x_window'];
+  if (g.peak_2x_window !== undefined) {
+    const peakRaw = typeof g.peak_2x_window === 'string' ? g.peak_2x_window.trim().toLowerCase() : '';
+    if (peakRaw !== 'auto' && peakRaw !== 'deepseek' && peakRaw !== 'none') {
+      throw new Error('Invalid gateway peak_2x_window: ' + id);
+    }
+    peak2xWindow = peakRaw;
+  }
+
   return {
     id,
     name,
@@ -216,6 +226,7 @@ function normalizeGatewayProfile(raw: unknown): GatewayProfile {
     models,
     extra_headers,
     preferred_backend,
+    ...(peak2xWindow ? { peak_2x_window: peak2xWindow } : {}),
     ...(g.deepseek_official !== undefined ? { deepseek_official: g.deepseek_official === true } : {}),
     enabled: g.enabled !== false,
     order: g.order as number | undefined,
@@ -449,6 +460,7 @@ function saveProfile(dataDir: string, store: GatewaysStore, input: Record<string
     if (input.order === undefined) normalized.order = existing.order;
     if (input.max_concurrency === undefined) normalized.max_concurrency = existing.max_concurrency;
     if (input.quota_url === undefined) normalized.quota_url = existing.quota_url;
+    if (input.peak_2x_window === undefined) normalized.peak_2x_window = existing.peak_2x_window;
     if (!patchId) {
       normalized.last_quota = existing.last_quota;
       normalized.cooldown_until = existing.cooldown_until;
@@ -733,6 +745,16 @@ function firstPoolGateway(pool: DshPoolEntry, store: GatewaysStore) {
     .map(m => available.get(m.gateway_id)).find(g => g !== undefined);
 }
 
+function buildPoolRoute(pool: UnifiedDshModel, store: GatewaysStore): RouteResolution {
+  const member = pool.members.find(m => m.enabled);
+  if (!member) throw new Error('No enabled members in DSH pool: ' + pool.id);
+  const initial: GatewayProfile = firstPoolGateway(pool, store) ?? {
+    id: member.gateway_id, name: pool.name, protocol: 'openai-completions', base_url: '', auth_type: 'secret',
+    secret_ref: '', default_model: member.model, models: [], extra_headers: {}, preferred_backend: 'dsh', enabled: true,
+  };
+  return { backend: 'dsh', gateway: initial, dshPool: pool };
+}
+
 export function exposedGatewayModels(gateway: GatewayProfile, _cache?: ReturnType<typeof readGatewayModelsCache>): string[] {
   const models = [...gateway.models, gateway.default_model];
   return [...new Set(models.map(m => String(m || '').trim()).filter(Boolean))];
@@ -765,6 +787,23 @@ export function resolveRoute(options: {
     if (!inherited || !isProtocolSupportedByBackend(inherited.protocol, 'codex')) candidateGatewayId = '';
   }
 
+  if (!candidateGatewayId && effectiveBackend !== 'codex'
+    && isDshPoolGatewayId(options.config.default_gateway_id)
+    && (effectiveBackend === 'dsh' || !effectiveBackend)) {
+    candidateGatewayId = options.config.default_gateway_id;
+  }
+
+  if (!candidateGatewayId && effectiveBackend === 'dsh' && !reqModel) {
+    const configuredId = options.config.default_gateway_id || store.default_gateway_id;
+    const configured = configuredId ? store.gateways.find(g => g.id === configuredId) : undefined;
+    if (!configuredId || isDshPoolGatewayId(configuredId) || !configured
+      || !isProtocolSupportedByBackend(configured.protocol, 'dsh')) {
+      const explicitPool = listUnifiedDshModels(options.dataDir, undefined, store.gateways)
+        .find(p => p.is_pool && p.is_explicit && p.enabled && p.members.some(m => m.enabled));
+      if (explicitPool) return buildPoolRoute(explicitPool, store);
+    }
+  }
+
   const virtual = isDshPoolGatewayId(candidateGatewayId);
   if (virtual || (!candidateGatewayId && reqModel && effectiveBackend !== 'codex')) {
     const pools = listUnifiedDshModels(options.dataDir, undefined, store.gateways);
@@ -773,13 +812,7 @@ export function resolveRoute(options: {
     if (virtual && !pool?.enabled) throw new Error('Unknown or disabled DSH pool: ' + candidateGatewayId);
     if (pool) {
       if (effectiveBackend === 'codex') throw new Error('DSH pool requires the DSH backend: ' + pool.id);
-      const member = pool.members.find(m => m.enabled);
-      if (!member) throw new Error('No enabled members in DSH pool: ' + pool.id);
-      const initial = firstPoolGateway(pool, store) ?? {
-        id: member.gateway_id, name: pool.name, protocol: 'openai-completions', base_url: '', auth_type: 'secret',
-        secret_ref: '', default_model: member.model, models: [], extra_headers: {}, preferred_backend: 'dsh', enabled: true,
-      };
-      return { backend: 'dsh', gateway: initial, dshPool: pool };
+      return buildPoolRoute(pool, store);
     }
   }
 
@@ -879,7 +912,12 @@ export interface GatewayTestResult {
   error: string;
 }
 
-type GatewayModelsCache = Record<string, { updated_at: string; models: string[]; image_models?: string[] }>;
+type GatewayModelsCache = Record<string, {
+  updated_at: string;
+  models: string[];
+  image_models?: string[];
+  model_efforts?: Record<string, string[]>;
+}>;
 
 export function readGatewayModelsCache(dataDir: string): GatewayModelsCache {
   const path = getGatewayModelsCachePath(dataDir);
@@ -991,6 +1029,7 @@ export async function probeGatewayEndpoint(
     const bodyText = await resp.text();
     const modelIds = new Set<string>();
     const imageModels = new Set<string>();
+    const modelEfforts = new Map<string, string[]>();
     let validList = false;
     try {
       const parsed = JSON.parse(bodyText) as { data?: unknown; models?: unknown };
@@ -1007,6 +1046,26 @@ export async function probeGatewayEndpoint(
         if (entry.supports_images === true ||
           [entry.modalities?.input, entry.input_modalities].some(list => Array.isArray(list) && list.includes('image'))) {
           imageModels.add(id);
+        }
+        const rawLevels = entry && typeof entry === 'object'
+          ? ((entry as Record<string, unknown>).supported_reasoning_levels
+            ?? (entry as Record<string, unknown>).reasoning_efforts
+            ?? (entry as Record<string, unknown>).reasoningEfforts)
+          : undefined;
+        if (Array.isArray(rawLevels)) {
+          const seenLevels = new Set<string>();
+          const levels: string[] = [];
+          for (const level of rawLevels) {
+            const value = typeof level === 'string'
+              ? level.trim().toLowerCase()
+              : (level && typeof level === 'object'
+                ? String((level as Record<string, unknown>).effort || '').trim().toLowerCase()
+                : '');
+            if (!value || !ALLOWED_REASONING_EFFORTS.has(value) || seenLevels.has(value)) continue;
+            seenLevels.add(value);
+            levels.push(value);
+          }
+          if (levels.length > 0) modelEfforts.set(id, levels);
         }
       }
     } catch {
@@ -1032,7 +1091,12 @@ export async function probeGatewayEndpoint(
       const cachePath = getGatewayModelsCachePath(dataDir);
       withFileLock(cachePath, () => {
         const cache = readGatewayModelsCache(dataDir);
-        cache[gatewayId] = { updated_at: new Date().toISOString(), models, image_models: [...imageModels] };
+        cache[gatewayId] = {
+          updated_at: new Date().toISOString(),
+          models,
+          image_models: [...imageModels],
+          ...(modelEfforts.size > 0 ? { model_efforts: Object.fromEntries(modelEfforts) } : {}),
+        };
         atomicWriteJson(cachePath, cache);
       });
     }

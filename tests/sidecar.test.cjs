@@ -1137,7 +1137,7 @@ test('sidecar gateway v2 APIs manage ordering, health, custom quota URLs and glo
     members: [{ id: 'member-g1', gateway_id: 'g1', model: 'shared-auto' }],
   });
   assert.equal(pool.saved.strategy, 'inherit');
-  assert.equal(pool.pool_strategy, 'sequential');
+  assert.equal(pool.pool_strategy, 'least_busy');
   assert.ok(Array.isArray(pool.unified_models));
   assert.equal(typeof pool.gateway_occupancy, 'object');
   assert.equal(typeof pool.is_peak_2x, 'boolean');
@@ -1647,8 +1647,8 @@ test('responsibility API exposes preset rules and saves templates independently 
   }
   await post('config', { engine_enabled: { codex: false } });
   const dshWhenCodexOff = readFileSync(agents, 'utf8');
-  assert.match(dshWhenCodexOff, /\| `core-build-kimi` /);
-  assert.doesNotMatch(dshWhenCodexOff, /\| `core-build-kimi` .* ↪ 替补 \|/);
+  assert.match(dshWhenCodexOff, /\| `hard-fix-dsh` /);
+  assert.doesNotMatch(dshWhenCodexOff, /\| `hard-fix-dsh` .* ↪ 替补 \|/);
   await post('config', { engine_enabled: { codex: true } });
   assert.ok(readFileSync(agents, 'utf8').includes(saved.compiled_preview));
   await post('responsibilities/save', { config: { ...saved.config, usage_priority: 'matrix' } });
@@ -1657,7 +1657,7 @@ test('responsibility API exposes preset rules and saves templates independently 
   assert.doesNotMatch(agyPreview.compiled_preview, /\| ID \|/);
   assert.equal((await get('responsibilities')).config.usage_priority, 'matrix');
   await post('config', { engine_enabled: { codex: false } });
-  assert.match(readFileSync(agents, 'utf8'), /\| `core-build-kimi` .* ↪ 替补 \|/);
+  assert.match(readFileSync(agents, 'utf8'), /\| `hard-fix-dsh` .* ↪ 替补 \|/);
 });
 
 test('both login routes isolate staging homes and clean up on success, error and cancellation', async t => {
@@ -2977,4 +2977,75 @@ test('stats quota glance surfaces custom windows, balances, unavailable and erro
 
   const errorRow = row('gw-error');
   assert.match(errorRow, /class="quota-glance-cell is-err" title="quota timeout">Quota fetch failed</);
+});
+
+test('gateway test refreshes quota and publishes the pool snapshot while offline saves persist', async t => {
+  const { post } = await scopeSidecar(t);
+  setEnv(t, { AGY_HUB_TEST_GATEWAY_KEY: 'fixture-key' });
+  const base = 'https://opencode.ai/inference/go/v1';
+  const gateway = {
+    id: 'quota-test', name: 'Quota test', protocol: 'openai-completions', base_url: base,
+    default_model: 'kimi-k3.1-pro', models: ['kimi-k3.1-pro'],
+    auth_type: 'env', secret_ref: 'AGY_HUB_TEST_GATEWAY_KEY', enabled: true,
+  };
+  const saved = await post('gateways/save', gateway);
+  assert.equal(saved.saved.id, 'quota-test', JSON.stringify(saved));
+  const calls = [];
+  const originalFetch = globalThis.fetch;
+  const resetsAt = new Date(Date.now() + 3600_000).toISOString();
+  globalThis.fetch = async (url) => {
+    calls.push(String(url));
+    if (String(url).endsWith('/v1/models')) return Response.json({ data: [{ id: 'kimi-k3.1-pro' }] });
+    if (String(url).endsWith('/v1/usage')) {
+      return Response.json({ rolling: { status: 'ok', percent: 15, resetsAt }, weekly: null, monthly: null });
+    }
+    return new Response('not found', { status: 404 });
+  };
+  t.after(() => { globalThis.fetch = originalFetch; });
+  const tested = await post('gateways/test', { id: 'quota-test' });
+  assert.equal(tested.ok, true, tested.error);
+  assert.deepEqual(tested.models, ['kimi-k3.1-pro']);
+  assert.ok(Array.isArray(tested.gateways));
+  const refreshed = tested.gateways.find(g => g.id === 'quota-test');
+  assert.equal(refreshed.last_quota.provider_kind, 'opencode-go');
+  assert.equal(refreshed.last_quota.rolling.remaining_percent, 85);
+  assert.equal(typeof tested.is_peak_2x, 'boolean');
+  assert.equal(tested.dsh_pool_strategy, 'least_busy');
+  assert.ok(calls.some(url => url.endsWith('/v1/usage')), 'the test endpoint must refresh gateway quotas');
+
+  const offline = await post('gateways/save', {
+    id: 'offline-test', name: 'Offline test', protocol: 'openai-completions',
+    base_url: 'https://offline.invalid/v1', default_model: 'offline-model', models: ['offline-model'],
+    auth_type: 'env', secret_ref: 'AGY_HUB_TEST_GATEWAY_KEY', enabled: true,
+  });
+  assert.equal(offline.ok, true);
+  assert.equal(offline.saved.base_url, 'https://offline.invalid/v1');
+  globalThis.fetch = async () => { throw new TypeError('fetch failed: offline'); };
+  const failed = await post('gateways/test', { id: 'offline-test' });
+  assert.equal(failed.ok, false);
+  assert.match(failed.error, /offline|fetch failed/i);
+  const patched = await post('gateways/save', { id: 'offline-test', enabled: false });
+  assert.equal(patched.saved.enabled, false);
+  assert.equal(patched.saved.base_url, 'https://offline.invalid/v1');
+  assert.deepEqual(patched.saved.models, ['offline-model']);
+});
+
+test('Windows ACL repair API rejects empty, relative, missing and system paths with 400', async t => {
+  const { routes, dir } = await scopeSidecar(t);
+  const repair = routes.get('POST /api/windows-acl/repair');
+  assert.ok(repair, 'windows ACL repair route is registered');
+  const bodies = [
+    {}, { path: '' }, { path: '   ' }, { path: 'relative/workspace' },
+    { path: join(dir, 'missing-workspace') },
+    ...(process.platform === 'win32'
+      ? [{ path: 'C:\\' }, { path: 'C:\\Windows\\Temp' }, { path: '\\\\server\\share\\' }]
+      : []),
+  ];
+  for (const body of bodies) {
+    const response = await repair({}, { body });
+    assert.equal(response.status, 400, JSON.stringify(body));
+    assert.equal(response.body.ok, false, JSON.stringify(body));
+    assert.equal(typeof response.body.error, 'string');
+    assert.equal(response.body.error.length > 0, true);
+  }
 });

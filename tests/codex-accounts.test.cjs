@@ -145,6 +145,49 @@ test('deleting the last migrated account leaves the pool empty for selection, ex
   assert.equal(report.backends.codex.auth_text, 'No Codex accounts configured');
 });
 
+test('multi-engine doctor accepts a ready DSH engine and only flags rules without a fallback', async t => {
+  const { data, root } = fixture(t);
+  const { env } = fakeRunner(data, root, "console.log('0.0.1');");
+  const dshPkg = path.join(data, 'runtimes', 'dsh', 'node_modules', '@deepseek-ai', 'dsh');
+  fs.mkdirSync(dshPkg, { recursive: true });
+  fs.writeFileSync(path.join(dshPkg, 'package.json'), JSON.stringify({ bin: 'fake.cjs' }));
+  fs.writeFileSync(path.join(dshPkg, 'fake.cjs'), "console.log('0.2.2');");
+  fs.writeFileSync(path.join(data, 'gateways.json'), JSON.stringify({ gateways: [{
+    id: 'dsh-provider', protocol: 'openai-completions', base_url: 'https://dsh.invalid/v1',
+    default_model: 'deepseek-v4.1-flash', models: ['deepseek-v4.1-flash'],
+    auth_type: 'env', secret_ref: 'DSH_FIXTURE_KEY', enabled: true,
+  }] }));
+  const { invalidateDoctorCache, runDoctor } = await import('../dist/core/doctor.js');
+  const options = { dataDir: data, pluginRoot: root, skipAuthProbe: true,
+    env: { ...env, OPENAI_API_KEY: '', DSH_FIXTURE_KEY: 'fixture-key',
+      AGY_HUB_DISABLE_AUTO_PULL: '1', AGY_HUB_DISABLE_UPSTREAM_CHECK: '1' } };
+  invalidateDoctorCache();
+  const ready = await runDoctor(options);
+  assert.equal(ready.backends.dsh.found, true);
+  assert.equal(ready.backends.dsh.authenticated, true);
+  assert.equal(ready.backends.codex.authenticated, false);
+  assert.equal(ready.auth.authenticated, true);
+  assert.equal(ready.ok, true, ready.issues.join('\n'));
+  assert.match(ready.auth.status_text, /DSH: 1 provider ready/);
+  assert.equal(ready.issues.some(issue => /codex.*not logged in/i.test(issue)), false);
+
+  const { buildPresetConfig } = await import('../dist/core/responsibilities.js');
+  const config = buildPresetConfig('flagship');
+  const codexOnly = { ...config, rules: [config.rules.find(rule => rule.id === 'hard-fix')] };
+  fs.writeFileSync(path.join(data, 'responsibilities.json'), JSON.stringify(codexOnly));
+  invalidateDoctorCache();
+  const unresolved = await runDoctor(options);
+  assert.match(unresolved.issues.join('\n'), /no ready engine fallback: hard-fix/);
+
+  fs.writeFileSync(path.join(data, 'config.json'), JSON.stringify({ engine_enabled: { codex: false, dsh: false } }));
+  fs.writeFileSync(path.join(data, 'responsibilities.json'), JSON.stringify(buildPresetConfig('flagship')));
+  invalidateDoctorCache();
+  const none = await runDoctor(options);
+  assert.equal(none.ok, false);
+  assert.equal(none.auth.authenticated, false);
+  assert.match(none.issues.join('\n'), /No execution engine is authenticated/);
+});
+
 test('empty and initialized Codex account stores can be read without creating a lock directory', async t => {
   const { data } = fixture(t);
   const { ensureCodexAccountsMigrated, loadCodexAccountsStore } = await import('../dist/core/codex-accounts.js');

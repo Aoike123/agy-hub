@@ -121,7 +121,8 @@ import {
   resolveHostCodexHome,
   resolvePluginRoot,
 } from '../../../dist/core/paths.js';
-import { KNOWN_DSH_MODEL_EFFORTS } from '../../../dist/core/model-efforts.js';
+import { resolveDshModelEfforts } from '../../../dist/core/model-efforts.js';
+import { repairWindowsWorkspaceAcl } from '../../../dist/core/windows-sandbox.js';
 import { readQuotaGuard, resumeQuotaGuard, syncPoolQuotaGuard, syncQuotaGuard, type QuotaSnapshot } from '../../../dist/core/quota-guard.js';
 import { clearScopeBinding, listAvailableScopeTemplates, loadScopesStore, saveScopeBinding } from '../../../dist/core/scopes.js';
 import {
@@ -463,6 +464,7 @@ export async function startSidecarApp(
         dataDir: resolveDataDir(),
         pluginRoot: PLUGIN_ROOT,
         forceRefresh: truthy(data?.refresh),
+        workspacePath: typeof data?.workspace === 'string' && data.workspace.trim() ? data.workspace.trim() : undefined,
       });
     } catch (err) {
       let guard = null;
@@ -490,6 +492,7 @@ export async function startSidecarApp(
             param_priority: DEFAULT_RUNTIME_CONFIG.param_priority,
             auto_update_engines: DEFAULT_RUNTIME_CONFIG.auto_update_engines,
             codex_network_access: DEFAULT_RUNTIME_CONFIG.codex_network_access,
+            sandbox_network_access: DEFAULT_RUNTIME_CONFIG.sandbox_network_access,
             mcp_auto_approve: DEFAULT_RUNTIME_CONFIG.mcp_auto_approve,
             engine_enabled: DEFAULT_RUNTIME_CONFIG.engine_enabled,
             dsh_session_mode: DEFAULT_RUNTIME_CONFIG.dsh_session_mode,
@@ -511,6 +514,17 @@ export async function startSidecarApp(
       );
     }
   }, 'GET');
+
+  app.api('/api/windows-acl/repair', async (data, ctx) => {
+    const payload = mergePayload(data, ctx);
+    const path = payload.path;
+    if (typeof path !== 'string' || path.trim().length === 0) {
+      return jsonResponse({ ok: false, error: 'invalid_path', message: 'path must be a non-empty string' }, 400);
+    }
+    const res = await repairWindowsWorkspaceAcl(path.trim(), resolveDataDir());
+    invalidateDoctorCache();
+    return jsonResponse(res, res.ok ? 200 : 400);
+  }, 'POST');
 
   // --- Responsibilities API ---
   app.api('/api/scopes', () => {
@@ -554,7 +568,7 @@ export async function startSidecarApp(
         : compileAgentsRoutingBlock(config, { codexAvailable, dshAvailable, lang, mode: 'full' }),
       prompt_lang: lang,
       baseline_presets: BUILTIN_EXECUTION_BASELINES,
-      dsh_model_efforts: KNOWN_DSH_MODEL_EFFORTS,
+      dsh_model_efforts: resolveDshModelEfforts(dataDir),
       codex_available: codexAvailable,
       dsh_available: dshAvailable,
       codex_unavailable_reason: guard ? 'quota' : (codexAvailable ? '' : 'disabled'),
@@ -567,7 +581,7 @@ export async function startSidecarApp(
       ...config,
       rules: config.rules.map((r) => ({ ...r, ...localizeBuiltinRuleText(r, preview.prompt_lang) })),
     };
-    return jsonResponse({ ok: true, config: localizedConfig, ...preview, builtin_presets: buildBuiltinPresetsMap(pool, preview.prompt_lang) });
+    return jsonResponse({ ok: true, config: localizedConfig, ...preview, builtin_presets: buildBuiltinPresetsMap(pool, preview.prompt_lang, config.preset_overrides) });
   }
 
   app.api('/api/responsibilities', async () => {
@@ -712,6 +726,13 @@ export async function startSidecarApp(
       )) {
         throw new Error('order must be a finite integer.');
       }
+      if (payload.peak_2x_window !== undefined && (
+        payload.peak_2x_window !== 'auto'
+        && payload.peak_2x_window !== 'deepseek'
+        && payload.peak_2x_window !== 'none'
+      )) {
+        throw new Error('peak_2x_window must be one of: auto, deepseek, none.');
+      }
       // The engines UI posts sparse updates (for example { id, enabled } to
       // toggle a provider). Patch existing profiles inside the gateways.json
       // lock so a concurrent base_url/secret_ref update is never clobbered by
@@ -775,7 +796,23 @@ export async function startSidecarApp(
   app.api('/api/gateways/test', async (data, ctx) => {
     const payload = mergePayload(data, ctx);
     const id = String(payload.id || '').trim();
-    const res = await testGateway(resolveDataDir(), id);
+    const dataDir = resolveDataDir();
+    const res = await testGateway(dataDir, id);
+    if (res.ok === true) {
+      try { await refreshAllDshGatewayQuotas(dataDir, id); } catch { /* ignore */ }
+      invalidateDoctorCache();
+      const snap = buildPoolsSnapshot(dataDir);
+      return jsonResponse({
+        ...res,
+        ...listMaskedGateways(dataDir),
+        dsh_pools: snap.pools,
+        dsh_unified_models: snap.unified_models,
+        dsh_gateway_occupancy: snap.gateway_occupancy,
+        dsh_pool_occupancy: snap.occupancy,
+        dsh_pool_strategy: snap.pool_strategy,
+        is_peak_2x: snap.is_peak_2x,
+      }, 200);
+    }
     return jsonResponse(res, 200);
   }, 'POST');
 
@@ -1262,6 +1299,12 @@ export async function startSidecarApp(
         }
         patch.codex_network_access = payload.codex_network_access;
       }
+      if (payload.sandbox_network_access !== undefined) {
+        if (typeof payload.sandbox_network_access !== 'boolean') {
+          return jsonResponse({ ok: false, error: 'invalid_config', message: 'sandbox_network_access must be a boolean' }, 400);
+        }
+        patch.sandbox_network_access = payload.sandbox_network_access;
+      }
       if (payload.dsh_session_mode !== undefined) {
         if (typeof payload.dsh_session_mode !== 'string') {
           return jsonResponse({ ok: false, error: 'invalid_config', message: 'dsh_session_mode must be a string' }, 400);
@@ -1409,6 +1452,7 @@ export async function startSidecarApp(
       host_codex_login_available: hasHostCodexLogin(),
       auto_update_engines: config.auto_update_engines,
       codex_network_access: config.codex_network_access,
+      sandbox_network_access: config.sandbox_network_access,
       engine_enabled: config.engine_enabled,
       dsh_session_mode: config.dsh_session_mode,
       node_runtime: {

@@ -8,9 +8,7 @@ import {
   type Translator,
 } from '../i18n.js';
 import {
-  CHECK_SVG,
   CHEV_SVG,
-  CROSS_SVG,
   FOLDER_SVG,
   STOP_SVG,
 } from '../icons.js';
@@ -349,12 +347,9 @@ function renderSessionItemHtml(
   const sid = sess.session_id || '';
   const shortSid = shortSessionId(sid);
 
-  const confirmingCancel = Boolean(runningTurn && state.cancelConfirmRunId === runningTurn.run_id);
   const cancelling = Boolean(runningTurn && state.cancellingRunId === runningTurn.run_id);
   const stopBtnHtml = runningTurn
-    ? confirmingCancel
-      ? `<span class="inline-confirm"><button type="button" class="icon-btn stop-confirm-btn" data-action="confirm-cancel-run" data-run-id="${esc(runningTurn.run_id)}" data-testid="list-confirm-stop-${esc(runningTurn.run_id)}" title="${esc(cancelling ? t('stopping') : t('confirmStop'))}" aria-label="${esc(t('confirmStop'))}"${cancelling ? ' disabled' : ''}>${CHECK_SVG}</button><button type="button" class="icon-btn stop-abort-btn" data-action="abort-cancel-run" title="${esc(t('cancelStop'))}" aria-label="${esc(t('cancelStop'))}">${CROSS_SVG}</button></span>`
-      : `<button type="button" class="icon-btn stop-icon-btn" data-action="request-cancel-run" data-run-id="${esc(runningTurn.run_id)}" data-testid="list-stop-${esc(runningTurn.run_id)}" title="${esc(t('stopRun'))}" aria-label="${esc(t('stopRun'))}">${STOP_SVG}</button>`
+    ? `<button type="button" class="icon-btn stop-icon-btn" data-action="confirm-cancel-run" data-run-id="${esc(runningTurn.run_id)}" data-testid="list-stop-${esc(runningTurn.run_id)}" title="${esc(cancelling ? t('stopping') : t('stopRun'))}" aria-label="${esc(cancelling ? t('stopping') : t('stopRun'))}"${cancelling ? ' disabled' : ''}>${STOP_SVG}</button>`
     : '';
 
   const subBits = [

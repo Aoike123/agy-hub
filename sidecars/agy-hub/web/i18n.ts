@@ -216,6 +216,8 @@ const DICT = {
     autoUpdateEnginesLbl: 'Auto-update engines',
     codexNetworkAccessLbl: 'Allow network in workspace-write (Codex)',
     codexNetworkAccessHint: 'Permits Codex to access the network during workspace-write runs while keeping filesystem sandbox isolation.',
+    sandboxNetworkAccessLbl: 'Allow network in workspace-write',
+    sandboxNetworkAccessHint: 'Controls network access in workspace-write mode (package installs, web lookup): Codex blocks sandboxed process networking and DSH disables built-in web search/fetch tools, while preserving filesystem write isolation.',
     mcpAutoApproveLbl: 'Default-mode MCP approval',
     mcpAutoApproveSafe: 'Safe auto',
     mcpAutoApproveReadonly: 'Read-only only',
@@ -535,6 +537,8 @@ const DICT = {
     enginesInstallBtn: 'Install',
     enginesInstallingBtn: 'Installing',
     enginesMissing: 'Not installed',
+    engineOptionalMuted: 'Not set (optional)',
+    engineDisabledMuted: 'Disabled',
     enginesRemovingBtn: 'Remove',
     engineStageCleaning: 'Preparing workspace…',
     engineStageInstalling: 'Downloading & installing…',
@@ -558,6 +562,8 @@ const DICT = {
     codexLoginCancel: 'Cancel',
     codexPoolTitle: 'Accounts',
     codexAddAccountBtn: '+ Account',
+    codexAddMenuBtn: '+ Add',
+    codexBrowserLoginBtn: 'Browser login',
     codexImportJsonBtn: 'Import JSON',
     codexImportJsonPh: 'Paste auth.json contents here…',
     codexImportJsonLabelPh: 'Account label (optional)',
@@ -621,6 +627,7 @@ const DICT = {
     issueFixInstallCodex: 'Install Codex',
     issueFixLoginCodex: 'Sign in Codex',
     issueFixImportCodex: 'Import local',
+    issueFixWindowsAcl: 'Repair folder permissions',
     issueGotoEngines: 'Open Engines',
     laneDefaultModel: 'Default model (auto)',
     laneTemplatesBtn: 'Templates',
@@ -1140,6 +1147,8 @@ const DICT = {
     autoUpdateEnginesLbl: '自动检查并更新引擎',
     codexNetworkAccessLbl: 'Codex 工作区沙箱允许联网',
     codexNetworkAccessHint: '在 workspace-write 沙箱模式下允许 Codex 访问网络（如拉取依赖或联网检索），仍保持文件系统写隔离。',
+    sandboxNetworkAccessLbl: '工作区沙箱允许联网',
+    sandboxNetworkAccessHint: '在 workspace-write 沙箱模式下控制联网能力（如拉取依赖或联网检索）：关闭时 Codex 拦截子进程联网，DSH 同步禁用内置联网搜索与网页抓取工具，仍保持文件系统写隔离。',
     mcpAutoApproveLbl: '默认模式 MCP 免许可弹窗',
     mcpAutoApproveSafe: '安全自动放行',
     mcpAutoApproveReadonly: '仅只读工具',
@@ -1459,6 +1468,8 @@ const DICT = {
     enginesInstallBtn: '自动安装',
     enginesInstallingBtn: '安装中',
     enginesMissing: '未安装',
+    engineOptionalMuted: '未配置（可选）',
+    engineDisabledMuted: '已停用',
     enginesRemovingBtn: '卸载',
     engineStageCleaning: '准备隔离环境…',
     engineStageInstalling: '正在下载安装…',
@@ -1482,6 +1493,8 @@ const DICT = {
     codexLoginCancel: '取消',
     codexPoolTitle: '账号池',
     codexAddAccountBtn: '+ 添加账号',
+    codexAddMenuBtn: '+ 添加',
+    codexBrowserLoginBtn: '浏览器登录',
     codexImportJsonBtn: '导入 JSON',
     codexImportJsonPh: '粘贴 auth.json 内容…',
     codexImportJsonLabelPh: '账号备注名（可选）',
@@ -1545,6 +1558,7 @@ const DICT = {
     issueFixInstallCodex: '立即安装 Codex',
     issueFixLoginCodex: '登录 Codex',
     issueFixImportCodex: '导入本机',
+    issueFixWindowsAcl: '修复工作区权限',
     issueGotoEngines: '前往引擎页',
     laneDefaultModel: '默认模型（自动）',
     laneTemplatesBtn: '套用模板',
@@ -1957,7 +1971,15 @@ export function fmtRunStatus(status: RunStatus, lang: Lang): string {
 export function fmtAuthStatus(statusText: string, authenticated: boolean, lang: Lang): string {
   const raw = String(statusText || '').trim();
   const isNotLoggedOrErr = /not\s+logged\s+in|unauthenticated|login\s+required|logged\s+out|error loading configuration|CODEX_HOME points to|does not exist/i.test(raw);
+  const providersReady = raw.match(/^(\d+)\s+providers?\s+ready$/i);
+  const noEnabledAccount = raw.match(/codex accounts:\s*0\/(\d+)/i);
+  const enabledAccounts = raw.match(/codex accounts:\s*(\d+)\/(\d+)/i);
   if (lang === 'zh') {
+    if (providersReady) return `${providersReady[1]} 个服务商已就绪`;
+    if (/no dsh provider configured/i.test(raw)) return '未配置服务商';
+    if (/no codex accounts configured/i.test(raw)) return '未配置账号';
+    if (noEnabledAccount) return '未启用账号';
+    if (enabledAccounts) return `已启用 ${enabledAccounts[1]}/${enabledAccounts[2]} 个账号`;
     if (/logged in using chatgpt/i.test(raw)) return '已登录（ChatGPT）';
     if (/logged in using api\s*key/i.test(raw)) return '已配置密钥';
     if (/(?:^|\n)\s*logged in\s*(?:$|\n)/i.test(raw)) return '已登录';
@@ -1967,6 +1989,11 @@ export function fmtAuthStatus(statusText: string, authenticated: boolean, lang: 
     if (!raw || /^warning:/i.test(raw)) return authenticated ? '已就绪' : '未登录';
     return raw;
   }
+  if (providersReady) return `${providersReady[1]} providers ready`;
+  if (/no dsh provider configured/i.test(raw)) return 'No DSH provider configured';
+  if (/no codex accounts configured/i.test(raw)) return 'No Codex accounts configured';
+  if (noEnabledAccount) return 'No enabled account';
+  if (enabledAccounts) return `${enabledAccounts[1]}/${enabledAccounts[2]} enabled`;
   if (/logged in using chatgpt/i.test(raw)) return 'Signed in (ChatGPT)';
   if (/logged in using api\s*key/i.test(raw)) return 'API Key ready';
   if (isNotLoggedOrErr) return 'Not signed in';
@@ -1979,6 +2006,16 @@ export function fmtAuthStatus(statusText: string, authenticated: boolean, lang: 
 export function fmtDoctorIssue(issue: string, lang: Lang): string {
   const raw = String(issue || '').trim();
   if (!raw) return '';
+  if (/no execution engine is authenticated/i.test(raw)) {
+    return lang === 'zh'
+      ? '尚未配置可用的执行引擎，请前往「引擎」页登录 Codex 或接入 DSH 服务商。'
+      : 'No execution engine is ready yet. Sign in to Codex or add a DSH provider in Engines.';
+  }
+  if (/windows workspace acl missing write_owner/i.test(raw)) {
+    return lang === 'zh'
+      ? '当前工作区目录缺少 Windows 修改权限标记，DSH 沙箱无法运行终端命令。点击下方按钮可执行 DSH 官方可回滚修复。'
+      : 'This workspace lacks required Windows permission flags for DSH sandboxed commands. Click below to run DSH reversible permission repair.';
+  }
   if (/not authenticated|not\s+logged\s+in|unauthenticated|not logged in/i.test(raw)) {
     return lang === 'zh'
       ? 'Codex 尚未登录，请前往「引擎」页点击导入本机登录，或使用 DSH 接入服务商。'

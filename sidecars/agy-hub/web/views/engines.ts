@@ -233,7 +233,23 @@ function renderDshProviderRow(gw: MaskedGatewayProfile, state: AppState, t: Tran
     ? `<span class="dsh-pool-conc num${maxConc > 0 && inFlight >= maxConc ? ' is-full' : inFlight > 0 ? ' is-busy' : ''}" title="${esc(t('dshGwMaxConcurrencyLbl'))}">${esc(maxConc > 0 ? `${inFlight}/${maxConc}` : `${inFlight}/∞`)}</span>`
     : '';
 
-  const peakBadge = state.dshPoolIsPeak2x && (kind === 'opencode-go' || kind === 'deepseek-official' || /workbuddy/i.test(`${gw.name} ${gw.base_url}`))
+  const hasDeepSeekModel = [gw.default_model, ...(gw.models || [])].some(
+    (m) => /^deepseek/i.test(String(m || '').trim()),
+  );
+  const peakBadge = gw.peak_2x_window !== 'none'
+    && (
+      gw.last_quota?.is_peak_2x === true
+      || (
+        state.dshPoolIsPeak2x
+        && (
+          gw.peak_2x_window === 'deepseek'
+          || kind === 'opencode-go'
+          || kind === 'deepseek-official'
+          || /workbuddy/i.test((gw.name || '') + ' ' + (gw.base_url || ''))
+          || hasDeepSeekModel
+        )
+      )
+    )
     ? `<span class="dsh-pool-badge is-peak" data-testid="dsh-gw-peak-${esc(gw.id)}">${esc(t('dshPoolPeakBadge'))}</span>`
     : '';
 
@@ -475,34 +491,30 @@ export function renderEnginesPane(state: AppState, t: Translator): string {
     ? `<p class="${noticeErr ? 'error' : 'ctrl-note'}" style="padding:8px 14px 0;margin:0;" data-testid="engines-note">${esc(noticeText)}</p>`
     : '';
 
-  const codexAcctActs = codexAuthed
+  const codexAddOpen = Boolean(state.codexAddMenuOpen || codexAccounts.length === 0);
+  const codexAcctActs = [
+    `<button type="button" class="quiet-btn" data-action="codex-toggle-add-menu" data-testid="codex-add-menu-btn" aria-expanded="${codexAddOpen}">${esc(t('codexAddMenuBtn'))}</button>`,
+    codexAccounts.length > 0
+      ? `<button type="button" class="quiet-btn" data-action="codex-refresh-accounts" data-testid="codex-refresh-accounts-btn"${state.codexAccountsRefreshing ? ' disabled' : ''}>${REFRESH_SVG}<span>${esc(t('codexRefreshQuotaBtn'))}</span></button>`
+      : '',
+  ].filter(Boolean).join('');
+
+  const codexAddBarHtml = codexAddOpen
     ? [
+        '<div class="codex-add-bar" data-testid="codex-add-bar">',
         codexInfo?.found
-          ? `<button type="button" class="quiet-btn" data-action="codex-login" data-mode="browser" data-testid="codex-login-btn"${codexLoginBusy ? ' disabled' : ''}>${esc(codexAccounts.length > 0 ? t('codexAddAccountBtn') : t('codexSwitchAccountBtn'))}</button>`
+          ? `  <button type="button" class="quiet-btn" data-action="codex-login" data-mode="browser" data-testid="codex-login-btn"${codexLoginBusy ? ' disabled' : ''}>${esc(t('codexBrowserLoginBtn'))}</button>`
           : '',
         codexInfo?.found
-          ? `<button type="button" class="quiet-btn" data-action="codex-login" data-mode="device" data-testid="codex-device-login-btn"${codexLoginBusy ? ' disabled' : ''}>${esc(t('codexDeviceLoginBtn'))}</button>`
+          ? `  <button type="button" class="quiet-btn" data-action="codex-login" data-mode="device" data-testid="codex-device-login-btn"${codexLoginBusy ? ' disabled' : ''}>${esc(t('codexDeviceLoginBtn'))}</button>`
           : '',
         hostLoginAvail
-          ? `<button type="button" class="quiet-btn" data-action="import-codex-login" data-testid="import-codex-login-btn"${state.codexImporting ? ' disabled' : ''}>${esc(state.codexImporting ? t('codexImportingBtn') : t('codexImportLoginBtn'))}</button>`
+          ? `  <button type="button" class="quiet-btn" data-action="import-codex-login" data-testid="import-codex-login-btn"${state.codexImporting ? ' disabled' : ''}>${esc(state.codexImporting ? t('codexImportingBtn') : t('codexImportLoginBtn'))}</button>`
           : '',
-        `<button type="button" class="quiet-btn" data-action="codex-toggle-import-json" data-testid="codex-import-json-btn">${esc(t('codexImportJsonBtn'))}</button>`,
-        codexAccounts.length > 0
-          ? `<button type="button" class="quiet-btn" data-action="codex-refresh-accounts" data-testid="codex-refresh-accounts-btn"${state.codexAccountsRefreshing ? ' disabled' : ''}>${REFRESH_SVG}<span>${esc(t('codexRefreshQuotaBtn'))}</span></button>`
-          : '',
-      ].filter(Boolean).join('')
-    : [
-        codexInfo?.found
-          ? `<button type="button" class="btn-xs btn-primary" data-action="codex-login" data-mode="browser" data-testid="codex-login-btn"${codexLoginBusy ? ' disabled' : ''}>${esc(t('codexLoginBtn'))}</button>`
-          : '',
-        codexInfo?.found
-          ? `<button type="button" class="quiet-btn" data-action="codex-login" data-mode="device" data-testid="codex-device-login-btn"${codexLoginBusy ? ' disabled' : ''}>${esc(t('codexDeviceLoginBtn'))}</button>`
-          : '',
-        hostLoginAvail
-          ? `<button type="button" class="quiet-btn" data-action="import-codex-login" data-testid="import-codex-login-btn"${state.codexImporting ? ' disabled' : ''}>${esc(state.codexImporting ? t('codexImportingBtn') : t('codexImportLoginBtn'))}</button>`
-          : '',
-        `<button type="button" class="quiet-btn" data-action="codex-toggle-import-json" data-testid="codex-import-json-btn">${esc(t('codexImportJsonBtn'))}</button>`,
-      ].filter(Boolean).join('');
+        `  <button type="button" class="quiet-btn" data-action="codex-toggle-import-json" data-testid="codex-import-json-btn">${esc(t('codexImportJsonBtn'))}</button>`,
+        '</div>',
+      ].filter(Boolean).join('\n')
+    : '';
 
   const importJsonBoxHtml = state.codexImportJsonOpen
     ? [
@@ -581,9 +593,10 @@ export function renderEnginesPane(state: AppState, t: Translator): string {
     '    </div>',
     renderEngineProgress('codex', state, t),
     '    <div class="eng-acct-row">',
-    `      <span>${esc(codexAccounts.length > 0 ? `${t('codexPoolTitle')} (${codexAccounts.length})` : (codexAuthed ? t('codexAccountSignedIn') : t('codexAccountSignedOut')))}</span>`,
+    `      <span>${esc(codexAccounts.length > 0 ? t('codexPoolTitle') + ' (' + codexAccounts.length + ')' : (codexAuthed ? t('codexAccountSignedIn') : t('codexAccountSignedOut')))}</span>`,
     `      <div class="codex-acct-acts">${codexAcctActs}</div>`,
     '    </div>',
+    codexAddBarHtml,
     codexLoginBoxHtml,
     importJsonBoxHtml,
     codexStrategyBarHtml,
@@ -830,7 +843,7 @@ const DSH_POOL_STRATEGY_META: Record<DshPoolStrategy, {
 export function normalizeDshPoolStrategy(raw: string | undefined): DshPoolStrategy {
   return (DSH_POOL_STRATEGIES as readonly string[]).includes(String(raw || ''))
     ? (raw as DshPoolStrategy)
-    : 'sequential';
+    : 'least_busy';
 }
 
 /** Configured DSH (non Codex-native) gateways that can back pool members. */

@@ -55,44 +55,34 @@ export const RESPONSIBILITIES_END_MARKER = '<!-- agy-hub:responsibilities:end --
 export interface AvailableModelPool {
   codexModels?: string[];
   dshGateways?: Array<{ id: string; models: string[]; default_model?: string }>;
+  preferredDshGatewayId?: string;
 }
 
-function matchCandidateModel(candidates: string[], pattern: string): string {
-  const p = pattern.trim().toLowerCase();
-  if (!p) return '';
-  const exact = candidates.find((c) => c.trim().toLowerCase() === p);
-  if (exact) return exact.trim();
-  const partial = candidates.find((c) => c.trim().toLowerCase().includes(p));
-  return partial ? partial.trim() : '';
-}
-
-function pickModelFromPool(
-  backend: 'codex' | 'dsh',
-  preferredPatterns: string[],
+function pickCodexDefault(
+  tier: 'hard' | 'review',
   pool?: AvailableModelPool,
 ): { gateway_id: string; model: string } {
-  if (pool === undefined) return { gateway_id: '', model: preferredPatterns[0] || '' };
-  if (backend === 'codex') {
-    const candidates = (pool.codexModels || []).filter(Boolean);
-    for (const pat of preferredPatterns) {
-      const hit = matchCandidateModel(candidates, pat);
-      if (hit) return { gateway_id: 'codex-native', model: hit };
-    }
-    return { gateway_id: 'codex-native', model: '' };
-  }
+  if (pool === undefined) return { gateway_id: '', model: '' };
+  const codexModels = (pool.codexModels || []).map(model => String(model || '').trim()).filter(Boolean);
+  const pattern = tier === 'hard' ? /(astra|pro|opus|max)/i : /(sol|sonnet|fable)/i;
+  const hit = codexModels.find(model => pattern.test(model));
+  const model = tier === 'hard'
+    ? (hit || codexModels[0] || '')
+    : (hit || codexModels[1] || codexModels[0] || '');
+  return { gateway_id: 'codex-native', model };
+}
 
+function pickDshDefault(pool?: AvailableModelPool): { gateway_id: string; model: string } {
+  if (pool === undefined) return { gateway_id: '', model: '' };
   const gateways = pool.dshGateways || [];
-  for (const pat of preferredPatterns) {
-    // Prefer an exact unified alias before a partial match on any provider.
-    const exact = gateways.find(gw => isDshPoolGatewayId(gw.id) && gw.default_model?.toLowerCase() === pat.toLowerCase());
-    if (exact?.default_model) return { gateway_id: exact.id, model: exact.default_model };
-    for (const gw of gateways) {
-      const list = [gw.default_model || '', ...(gw.models || [])].filter(Boolean);
-      const hit = matchCandidateModel(list, pat);
-      if (hit) return { gateway_id: gw.id, model: hit };
-    }
-  }
-  return { gateway_id: '', model: '' };
+  const preferred = pool.preferredDshGatewayId
+    ? gateways.find(gw => gw.id === pool.preferredDshGatewayId)
+    : undefined;
+  const gateway = preferred
+    || gateways.find(gw => isDshPoolGatewayId(gw.id))
+    || gateways[0];
+  if (!gateway) return { gateway_id: '', model: '' };
+  return { gateway_id: gateway.id, model: String(gateway.default_model || gateway.models[0] || '').trim() };
 }
 
 type BilingualText = Record<PromptLang, string>;
@@ -146,17 +136,23 @@ const ROLE_TEXTS: Record<string, RoleTextEntry> = {
   'hard-fix': {
     name: { zh: '疑难攻坚与深层根因', en: 'Hard fixes & deep root-cause debugging' },
     match: {
-      zh: '跨模块疑难 Bug、并发竞态、复杂状态机与深层根因定位修复，以及主控两轮未解决的问题',
-      en: 'Cross-module bugs, concurrency races, complex state machines, deep root-cause fixes, and issues unresolved after 2 local attempts',
+      zh: '跨模块根因调试、并发竞态、复杂状态机，以及两次尝试后仍未解决的问题；不承接常规并行实现',
+      en: 'Cross-module root-cause debugging, race conditions, complex state machines, and issues unresolved after 2 attempts—NOT routine parallel implementation',
     },
     notes: {
-      zh: '派单附契约边界与局部验收命令；一步完成定位修复并汇报根因、改动与残留风险',
-      en: 'Include contract boundaries and local check commands; locate and fix end-to-end, reporting root cause, changes, and residual risks',
+      zh: '仅限上述疑难场景，常规并行实现一律走 impl-dsh；派单附契约边界与局部验收命令，一步完成定位修复并汇报根因、改动与残留风险',
+      en: 'Reserved for those hard cases; routine parallel implementation belongs to impl-dsh. Include contract boundaries and local check commands; locate and fix end-to-end, reporting root cause, changes, and residual risks',
     },
-    legacyMatches: ['疑难根因与复杂核心逻辑，以及实现规则两轮未闭环的问题'],
+    legacyMatches: [
+      '疑难根因与复杂核心逻辑，以及实现规则两轮未闭环的问题',
+      '跨模块疑难 Bug、并发竞态、复杂状态机与深层根因定位修复，以及主控两轮未解决的问题',
+      'Cross-module bugs, concurrency races, complex state machines, deep root-cause fixes, and issues unresolved after 2 local attempts',
+    ],
     legacyNotes: [
       '先写清契约边界与局部验收命令；一次完成定位、修复与验证，不中途反问；修 Bug 或改核心逻辑时补一条最小 Red→Green 行为用例，保持现有断言强度；结论须写明根因、改动与未验证风险',
       '先写清契约边界与局部验收命令；只做小而精确的改动（输出上限约 31K），需要大段新写时输出补丁方案交由主控或实现规则落地；修 Bug 时补一条最小 Red→Green 行为用例；只读诊断时可单次升到 max',
+      '派单附契约边界与局部验收命令；一步完成定位修复并汇报根因、改动与残留风险',
+      'Include contract boundaries and local check commands; locate and fix end-to-end, reporting root cause, changes, and residual risks',
     ],
   },
   'core-build': {
@@ -177,18 +173,24 @@ const ROLE_TEXTS: Record<string, RoleTextEntry> = {
   'impl-dsh': {
     name: { zh: '常规功能并行实现', en: 'Parallel routine implementation' },
     match: {
-      zh: '契约明确的常规前后端功能、批量改造与脚本工具',
-      en: 'Well-scoped frontend/backend features, batch edits, and scripts/tooling',
+      zh: '所有边界明确的并行实现：前后端功能、核心模块、0→1 新代码、批量改造、脚本工具，以及文档与文案撰写润色',
+      en: 'All well-scoped parallel implementation: frontend/backend features, core modules, 0-to-1 new code, batch edits, scripts/tooling, and documentation/copywriting',
     },
     notes: {
-      zh: '仅修改分配文件并跑通局部检查，完成后交审查规则复核',
-      en: 'Edit only assigned files, run local checks, and hand off for review',
+      zh: '所有并行实现线统一由此规则承接，禁止拆到 hard-fix；仅修改分配文件并跑通局部检查，完成后交审查规则复核',
+      en: 'ALL parallel implementation lanes route here—never split to hard-fix; edit only assigned files, run local checks, and hand off for review',
     },
     legacyNames: ['常规功能实现'],
-    legacyMatches: ['常规前后端功能、批量改造与脚本工具'],
+    legacyMatches: [
+      '常规前后端功能、批量改造与脚本工具',
+      '契约明确的常规前后端功能、批量改造与脚本工具',
+      'Well-scoped frontend/backend features, batch edits, and scripts/tooling',
+    ],
     legacyNotes: [
       '只修改分配的文件并保持最小改动；运行指定的局部检查命令；修 Bug 时补一条最小 Red→Green 行为用例，保持现有断言强度；完成后交审查规则复核',
       '只修改分配的文件并保持最小改动；运行指定的局部检查命令；修 Bug 时补一条最小 Red→Green 行为用例，保持现有断言强度',
+      '仅修改分配文件并跑通局部检查，完成后交审查规则复核',
+      'Edit only assigned files, run local checks, and hand off for review',
     ],
   },
   'longform-dsh': {
@@ -265,13 +267,13 @@ const ROLE_TEXTS: Record<string, RoleTextEntry> = {
 };
 
 function resolveRoleTextKey(rule: ResponsibilityRule): string | undefined {
-  if (rule.id === 'code-review' || rule.id === 'code-review-m4') {
+  if (rule.id === 'code-review' || rule.id === 'code-review-m4' || rule.id === 'code-review-dsh') {
     const balanced = ROLE_TEXTS['code-review-balanced'];
     const candidates = [balanced.name.zh, balanced.name.en, ...(balanced.legacyNames || [])];
     if (candidates.includes(rule.name)) return 'code-review-balanced';
     return 'code-review';
   }
-  if (rule.id === 'hard-fix-kimi') return 'hard-fix';
+  if (rule.id === 'hard-fix-kimi' || rule.id === 'hard-fix-dsh') return 'hard-fix';
   if (rule.id === 'core-build-kimi') return 'core-build';
   return Object.hasOwn(ROLE_TEXTS, rule.id) ? rule.id : undefined;
 }
@@ -322,15 +324,13 @@ export function canonicalPresetId(id: string): typeof BUILTIN_PRESET_IDS[number]
 }
 
 function makePresetRules(preset: PresetId, pool?: AvailableModelPool, lang: PromptLang = 'zh'): ResponsibilityRule[] {
+  const dshDefault = pickDshDefault(pool);
   const routes = {
-    main: { owner: 'antigravity', backend: '', gateway_id: '', model: '' },
-    astra: { owner: 'subagent', backend: 'codex', ...pickModelFromPool('codex', ['gpt-6.2-astra', 'astra'], pool) },
-    sol: { owner: 'subagent', backend: 'codex', ...pickModelFromPool('codex', ['gpt-6.2-sol', 'sol'], pool) },
-    flash: { owner: 'subagent', backend: 'dsh', ...pickModelFromPool('dsh', ['deepseek-v4.1-flash', 'step-5'], pool) },
-    m4: { owner: 'subagent', backend: 'dsh', ...pickModelFromPool('dsh', ['minimax-m4', 'step-5'], pool) },
-    kimi: { owner: 'subagent', backend: 'dsh', ...pickModelFromPool('dsh', ['kimi-k3.1-pro', 'step-5'], pool) },
-    writer: { owner: 'subagent', backend: 'dsh', ...pickModelFromPool('dsh', ['glm-5.3-flash', 'step-5', 'kimi-k3.1-pro'], pool) },
-  } as const;
+    main: { owner: 'antigravity' as ResponsibilityOwner, backend: '' as BackendSelection, gateway_id: '', model: '' },
+    codexHard: { owner: 'subagent' as ResponsibilityOwner, backend: 'codex' as BackendSelection, ...pickCodexDefault('hard', pool) },
+    codexReview: { owner: 'subagent' as ResponsibilityOwner, backend: 'codex' as BackendSelection, ...pickCodexDefault('review', pool) },
+    dsh: { owner: 'subagent' as ResponsibilityOwner, backend: 'dsh' as BackendSelection, ...dshDefault },
+  };
 
   function rule(
     priority: number, id: string, textKey: keyof typeof ROLE_TEXTS, route: keyof typeof routes,
@@ -352,17 +352,17 @@ function makePresetRules(preset: PresetId, pool?: AvailableModelPool, lang: Prom
     };
   }
 
-  function hardPair(priority: number, id: 'hard-fix' | 'core-build', effort: ReasoningEffort): ResponsibilityRule[] {
+  function hardPair(priority: number, codexEffort: ReasoningEffort): ResponsibilityRule[] {
     return [
-      { ...rule(priority, id, id, 'astra', effort), exclusive_group: 'hard' },
-      { ...rule(priority + 1, `${id}-kimi`, id, 'kimi', 'high'), exclusive_group: 'hard' },
+      { ...rule(priority, 'hard-fix', 'hard-fix', 'codexHard', codexEffort), exclusive_group: 'hard' },
+      { ...rule(priority + 1, 'hard-fix-dsh', 'hard-fix', 'dsh', 'max'), exclusive_group: 'hard' },
     ];
   }
 
   function reviewPair(priority: number, textKey: 'code-review' | 'code-review-balanced'): ResponsibilityRule[] {
     return [
-      { ...rule(priority, 'code-review', textKey, 'sol', 'max', 'read-only'), exclusive_group: 'review' },
-      { ...rule(priority + 1, 'code-review-m4', textKey, 'm4', 'max', 'read-only'), exclusive_group: 'review' },
+      { ...rule(priority, 'code-review', textKey, 'codexReview', 'max', 'read-only'), exclusive_group: 'review' },
+      { ...rule(priority + 1, 'code-review-dsh', textKey, 'dsh', 'max', 'read-only'), exclusive_group: 'review' },
     ];
   }
 
@@ -370,37 +370,39 @@ function makePresetRules(preset: PresetId, pool?: AvailableModelPool, lang: Prom
     case 'balanced':
       return [
         rule(10, 'main-orchestrate', 'main-orchestrate', 'main', ''),
-        ...hardPair(20, 'core-build', 'high'),
-        rule(30, 'impl-dsh', 'impl-dsh', 'flash', 'max'),
-        rule(35, 'longform-dsh', 'longform-dsh', 'm4', 'xhigh'),
+        rule(20, 'impl-dsh', 'impl-dsh', 'dsh', 'max'),
+        rule(30, 'research-dsh', 'research-dsh', 'dsh', 'max', 'read-only'),
         ...reviewPair(40, 'code-review-balanced'),
-        rule(45, 'docs-dsh', 'docs-dsh', 'writer', 'high'),
-        rule(50, 'research-dsh', 'research-dsh', 'flash', 'max', 'read-only'),
+        ...hardPair(50, 'high'),
       ];
     case 'budget':
       return [
         rule(10, 'main-lite', 'main-lite', 'main', ''),
-        rule(20, 'impl-dsh', 'impl-dsh', 'flash', 'max'),
-        rule(25, 'longform-dsh', 'longform-dsh', 'm4', 'xhigh'),
-        ...hardPair(30, 'hard-fix', 'max'),
+        rule(20, 'impl-dsh', 'impl-dsh', 'dsh', 'max'),
+        rule(30, 'research-dsh', 'research-dsh', 'dsh', 'max', 'read-only'),
         ...reviewPair(40, 'code-review'),
-        rule(45, 'docs-dsh', 'docs-dsh', 'writer', 'high'),
-        rule(50, 'research-dsh', 'research-dsh', 'flash', 'max', 'read-only'),
+        ...hardPair(50, 'max'),
       ];
     default:
       return [
         rule(10, 'main-daily', 'main-daily', 'main', ''),
-        ...hardPair(20, 'hard-fix', 'max'),
+        ...hardPair(20, 'max'),
         ...reviewPair(30, 'code-review'),
-        rule(40, 'research-dsh', 'research-dsh', 'flash', 'max', 'read-only'),
+        rule(40, 'research-dsh', 'research-dsh', 'dsh', 'max', 'read-only'),
       ];
   }
 }
 
-export function buildBuiltinPresetsMap(pool?: AvailableModelPool, lang: PromptLang = 'zh'): Record<typeof BUILTIN_PRESET_IDS[number], ResponsibilityRule[]> {
-  return Object.fromEntries(BUILTIN_PRESET_IDS.map(id => [
-    id, makePresetRules(id, pool, lang).map(normalizeResponsibilityRule),
-  ])) as Record<typeof BUILTIN_PRESET_IDS[number], ResponsibilityRule[]>;
+export function buildBuiltinPresetsMap(
+  pool?: AvailableModelPool,
+  lang: PromptLang = 'zh',
+  overrides?: ResponsibilityConfig['preset_overrides'],
+): Record<typeof BUILTIN_PRESET_IDS[number], ResponsibilityRule[]> {
+  return Object.fromEntries(BUILTIN_PRESET_IDS.map(id => {
+    const override = overrides?.[id];
+    const rules = override && override.length > 0 ? override : makePresetRules(id, pool, lang);
+    return [id, rules.map((rule, index) => normalizeResponsibilityRule(rule, index))];
+  })) as Record<typeof BUILTIN_PRESET_IDS[number], ResponsibilityRule[]>;
 }
 
 export function buildPresetConfig(
@@ -535,6 +537,28 @@ function normalizeTemplateRules(rawRules: unknown): ResponsibilityRule[] {
     return rule;
   });
   return rules.sort((a, b) => a.priority - b.priority);
+}
+
+function normalizePresetOverrides(
+  raw: unknown,
+  strict = false,
+): ResponsibilityConfig['preset_overrides'] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    if (strict) throw new Error('preset_overrides must be an object');
+    return undefined;
+  }
+  const out: Partial<Record<typeof BUILTIN_PRESET_IDS[number], ResponsibilityRule[]>> = {};
+  for (const id of BUILTIN_PRESET_IDS) {
+    const value = (raw as Record<string, unknown>)[id];
+    if (value === undefined) continue;
+    try {
+      out[id] = normalizeTemplateRules(value);
+    } catch (err) {
+      if (strict) throw err;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 function normalizeCustomTemplates(raw: unknown, strict = false): CustomResponsibilityTemplate[] {
@@ -681,6 +705,7 @@ export function validateResponsibilityConfig(
 
   const rules = normalizeTemplateRules(c.rules);
   const custom_templates = normalizeCustomTemplates(c.custom_templates, Boolean(options.strict));
+  const preset_overrides = normalizePresetOverrides(c.preset_overrides, Boolean(options.strict));
   const rawActiveId = typeof c.active_template_id === 'string' ? c.active_template_id.trim() : '';
   const active_template_id = rawActiveId && custom_templates.some((t) => t.id === rawActiveId)
     ? rawActiveId
@@ -698,6 +723,7 @@ export function validateResponsibilityConfig(
     auto_substitute: c.auto_substitute !== false,
     ...(active_template_id ? { active_template_id } : {}),
     ...(custom_templates.length > 0 ? { custom_templates } : {}),
+    ...(preset_overrides ? { preset_overrides } : {}),
     usage_priority,
     execution_baseline,
     default_delegation_model,
@@ -723,10 +749,6 @@ export function loadResponsibilities(dataDir: string, pool?: AvailableModelPool)
 
 function ruleBackend(rule: ResponsibilityRule): BackendSelection {
   return isDshPoolGatewayId(rule.gateway_id) ? 'dsh' : rule.backend;
-}
-
-function isCodexRule(rule: ResponsibilityRule): boolean {
-  return rule.owner === 'subagent' && ruleBackend(rule) === 'codex';
 }
 
 type RuleEngineAvailability = { codexAvailable: boolean; dshAvailable?: boolean };
@@ -872,6 +894,7 @@ export function compileAgentsRoutingBlock(
 
   const usesExternal = hasEnabledExternal || usagePriority === 'codex' || usagePriority === 'dsh';
   const bullets: string[] = [];
+  let baselineSection = '';
   if (usagePriority !== 'antigravity' && usesExternal) {
     bullets.push(lang === 'en'
       ? '- **Routing Rule**: When a task matches an external-engine rule, load the `agy-hub` skill and dispatch via `start` (uppercase `PROMPT`, absolute `cd`, `responsibility_id`)—never silently edit locally instead; honor explicit user `backend`/model overrides.'
@@ -895,13 +918,22 @@ export function compileAgentsRoutingBlock(
     }
     const baselineText = resolveExecutionBaselineText(config, lang);
     if (baselineText) {
-      bullets.push(lang === 'en'
-        ? `- **Execution Baseline**: ${baselineText}`
-        : `- **执行基线**：${baselineText}`);
+      if (/[\r\n]/.test(baselineText) || /^#+\s/.test(baselineText)) {
+        baselineSection = lang === 'en'
+          ? `### Execution Baseline\n\n${baselineText}`
+          : `### 执行基线\n\n${baselineText}`;
+      } else {
+        bullets.push(lang === 'en'
+          ? `- **Execution Baseline**: ${baselineText}`
+          : `- **执行基线**：${baselineText}`);
+      }
     }
   }
   if (bullets.length) {
     lines.push('', ...bullets);
+  }
+  if (baselineSection) {
+    lines.push('', baselineSection);
   }
   if (usagePriority === 'antigravity') {
     return lines.join('\n');
@@ -1022,8 +1054,7 @@ export function compileQuotaPolicy(
 
   const { rules, substituted } = resolveEffectiveRules(config, { codexAvailable: false, dshAvailable });
   const hasActiveSubagent = rules.some(r => r.enabled && r.owner === 'subagent');
-  const hasGroupedAlternative = config.rules.some(r => r.enabled && r.exclusive_group && !isCodexRule(r));
-  return substituted.length || (hasActiveSubagent && hasGroupedAlternative)
+  return substituted.length > 0 || hasActiveSubagent
     ? compileAgentsRoutingBlock(config, options) : quotaRoutingBlock(guard, lang);
 }
 
@@ -1161,6 +1192,8 @@ export function saveResponsibilities(
         ...(deleted ? { active_template_id: undefined, preset: 'custom' } : {}),
         ...((preserveBaseline || incoming.execution_baseline === undefined) && existing.execution_baseline
           ? { execution_baseline: existing.execution_baseline } : {}),
+        ...(incoming.preset_overrides === undefined && existing.preset_overrides
+          ? { preset_overrides: existing.preset_overrides } : {}),
       };
     }
     const validated = validateResponsibilityConfig(input, { strict: true });
@@ -1193,6 +1226,12 @@ export function applyResponsibilityPreset(
       execution_baseline: existing.execution_baseline,
     }, pool, prompt_lang || 'zh');
     config.auto_substitute = existing.auto_substitute !== false;
+    if (existing.preset_overrides) config.preset_overrides = existing.preset_overrides;
+    const canonical = canonicalPresetId(preset) ?? 'flagship';
+    const overrideRules = existing.preset_overrides?.[canonical];
+    if (overrideRules && overrideRules.length > 0) {
+      config.rules = overrideRules.map((rule, index) => normalizeResponsibilityRule(rule, index));
+    }
     if (existing.custom_templates?.length) config.custom_templates = existing.custom_templates;
     return config;
   });

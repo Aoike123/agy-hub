@@ -63,6 +63,7 @@ export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = {
   guard_dirs: ['backend', 'server', 'api', 'migrations'],
   param_priority: 'panel',
   auto_update_engines: true,
+  sandbox_network_access: true,
   codex_network_access: true,
   mcp_auto_approve: 'safe',
   engine_enabled: { dsh: true, codex: true },
@@ -225,6 +226,46 @@ function normalizeModelParams(raw: unknown): Record<string, ModelParamConfig> {
   return out;
 }
 
+function normalizeEffortList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const effort = item.trim().toLowerCase();
+    if (!effort || !ALLOWED_REASONING_EFFORTS.has(effort) || seen.has(effort)) continue;
+    seen.add(effort);
+    out.push(effort);
+  }
+  return out;
+}
+
+function normalizeDshModelEfforts(raw: unknown): Record<string, string[]> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, string[]> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    const model = String(key || '').trim().toLowerCase();
+    if (!model) continue;
+    const efforts = normalizeEffortList(value);
+    if (efforts.length > 0) out[model] = efforts;
+  }
+  return out;
+}
+
+function normalizeDshImageModels(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const model = item.trim();
+    if (!model || seen.has(model)) continue;
+    seen.add(model);
+    out.push(model);
+  }
+  return out;
+}
+
 export interface LoadConfigOptions {
   dataDir?: string;
   env?: NodeJS.ProcessEnv;
@@ -364,6 +405,14 @@ export function loadRuntimeConfig(options: LoadConfigOptions = {}): RuntimeConfi
     ? (rawPromptLang as PromptLang)
     : 'zh';
 
+  const dsh_model_efforts = normalizeDshModelEfforts(stored.dsh_model_efforts);
+  const dsh_image_models = normalizeDshImageModels(stored.dsh_image_models);
+
+  const sandbox_network_access = parseBool(
+    stored.sandbox_network_access ?? stored.codex_network_access,
+    parseBool(env.AGY_HUB_SANDBOX_NETWORK_ACCESS ?? env.AGY_HUB_CODEX_NETWORK_ACCESS, true),
+  );
+
   return {
     schema_version: 2,
     default_backend,
@@ -380,7 +429,8 @@ export function loadRuntimeConfig(options: LoadConfigOptions = {}): RuntimeConfi
     guard_dirs,
     param_priority,
     auto_update_engines: parseBool(stored.auto_update_engines, parseBool(env.AGY_HUB_AUTO_UPDATE_ENGINES, true)),
-    codex_network_access: parseBool(stored.codex_network_access, parseBool(env.AGY_HUB_CODEX_NETWORK_ACCESS, true)),
+    sandbox_network_access,
+    codex_network_access: sandbox_network_access,
     mcp_auto_approve,
     engine_enabled: normalizeEngineEnabled(stored.engine_enabled),
     dsh_session_mode,
@@ -391,6 +441,8 @@ export function loadRuntimeConfig(options: LoadConfigOptions = {}): RuntimeConfi
     ...(typeof stored.browser_path === 'string' && stored.browser_path.trim()
       ? { browser_path: stored.browser_path.trim() } : {}),
     model_params: normalizeModelParams(stored.model_params),
+    ...(dsh_model_efforts !== undefined ? { dsh_model_efforts } : {}),
+    ...(dsh_image_models !== undefined ? { dsh_image_models } : {}),
     prompt_lang,
     updated_at: typeof stored.updated_at === 'string' ? stored.updated_at : '',
   };
@@ -546,11 +598,16 @@ function applyConfigPatch(
   if (patch.auto_update_engines !== undefined) {
     next.auto_update_engines = Boolean(patch.auto_update_engines);
   }
-  if (patch.codex_network_access !== undefined) {
-    if (typeof patch.codex_network_access !== 'boolean') {
-      throw new Error('codex_network_access must be a boolean');
-    }
-    next.codex_network_access = patch.codex_network_access;
+  if (patch.sandbox_network_access !== undefined && typeof patch.sandbox_network_access !== 'boolean') {
+    throw new Error('sandbox_network_access must be a boolean');
+  }
+  if (patch.codex_network_access !== undefined && typeof patch.codex_network_access !== 'boolean') {
+    throw new Error('codex_network_access must be a boolean');
+  }
+  const networkAccess = patch.sandbox_network_access ?? patch.codex_network_access;
+  if (networkAccess !== undefined) {
+    next.sandbox_network_access = networkAccess;
+    next.codex_network_access = networkAccess;
   }
   if (patch.mcp_auto_approve !== undefined) {
     if (typeof patch.mcp_auto_approve !== 'string') {
@@ -639,6 +696,36 @@ function applyConfigPatch(
     }
     next.model_params = merged;
   }
+  if (patch.dsh_model_efforts !== undefined) {
+    if (patch.dsh_model_efforts === null) {
+      delete next.dsh_model_efforts;
+    } else if (typeof patch.dsh_model_efforts === 'object' && !Array.isArray(patch.dsh_model_efforts)) {
+      const merged: Record<string, string[]> = { ...(next.dsh_model_efforts || {}) };
+      for (const [key, value] of Object.entries(patch.dsh_model_efforts)) {
+        const model = String(key || '').trim().toLowerCase();
+        if (!model) continue;
+        if (value === null) {
+          delete merged[model];
+          continue;
+        }
+        if (!Array.isArray(value)) continue;
+        const efforts = normalizeEffortList(value);
+        if (efforts.length > 0) merged[model] = efforts;
+        else delete merged[model];
+      }
+      if (Object.keys(merged).length > 0) next.dsh_model_efforts = merged;
+      else delete next.dsh_model_efforts;
+    }
+  }
+  if (patch.dsh_image_models !== undefined) {
+    if (patch.dsh_image_models === null) {
+      delete next.dsh_image_models;
+    } else if (Array.isArray(patch.dsh_image_models)) {
+      next.dsh_image_models = normalizeDshImageModels(patch.dsh_image_models);
+    } else {
+      throw new Error('dsh_image_models must be an array of strings or null');
+    }
+  }
   if (patch.prompt_lang !== undefined) {
     const val = typeof patch.prompt_lang === 'string' ? patch.prompt_lang.trim().toLowerCase() : '';
     if (!ALLOWED_PROMPT_LANGS.has(val)) {
@@ -667,13 +754,24 @@ function applyConfigPatch(
   const storedMcpAutoApprove = patch.mcp_auto_approve !== undefined
     ? next.mcp_auto_approve
     : existingStored?.mcp_auto_approve;
-  atomicWriteJson(configPath, {
+  const storedConfig: Record<string, unknown> = {
     ...next,
     browser_policy: storedBrowserPolicy,
     subagent_policy: storedSubagentPolicy,
     mcp_auto_approve: storedMcpAutoApprove,
     dsh_browser_enabled: storedBrowser,
-  });
+  };
+  for (const key of [
+    'lock_model',
+    'lock_reasoning_effort',
+    'default_reasoning_effort',
+    'param_priority',
+    'delegation_model',
+    'wait_mode',
+  ]) {
+    delete storedConfig[key];
+  }
+  atomicWriteJson(configPath, storedConfig);
 
   let hookEnabled = readHooksState(pluginRoot).enabled;
   if (patch.hook_enabled !== undefined) {

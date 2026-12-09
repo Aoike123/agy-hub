@@ -51,6 +51,39 @@ test('official search follows the marked gateway independently of chat and masks
   absent(prepare({ baseEnv: { OFFICIAL_KEY: key } }));
 });
 
+test('network-disabled workspace-write DSH patches disable web plugins and omit the search key', async t => {
+  const { dshAdapter } = await import('../dist/backends/dsh.js');
+  const { saveGatewayProfile } = await import('../dist/core/gateways.js');
+  const input = fixture(t);
+  const key = 'network-off-search-key';
+  const official = { ...input.gateway, id: 'official', deepseek_official: true, auth_type: 'env',
+    secret_ref: 'OFFICIAL_KEY', base_url: 'https://api.deepseek.com/v1' };
+  saveGatewayProfile(input.dataDir, official);
+  const prepare = overrides => {
+    const prepared = dshAdapter.prepareIsolation({ ...input, gateway: official, secret: key,
+      baseEnv: { OFFICIAL_KEY: key }, ...overrides });
+    return { ...prepared, yaml: fs.readFileSync(prepared.patchFilePath, 'utf8') };
+  };
+
+  const offline = prepare({ networkAccess: false });
+  assert.equal(offline.env.AGY_HUB_DEEPSEEK_SEARCH_KEY, undefined);
+  assert.doesNotMatch(offline.yaml, /AGY_HUB_DEEPSEEK_SEARCH_KEY/);
+  assert.doesNotMatch(offline.yaml, /- id: web-search-deepseek\r?\n\s+config:/);
+  for (const id of ['tool-web', 'web', 'web-search-deepseek', 'web-deepseek-api', 'web-fetch-http']) {
+    assert.match(offline.yaml, new RegExp(`- id: ${id}\\r?\\n\\s+disabled: true`), id);
+  }
+
+  const online = prepare({ networkAccess: true });
+  assert.equal(online.env.AGY_HUB_DEEPSEEK_SEARCH_KEY, key);
+  assert.match(online.yaml, /- id: web-search-deepseek\n  config:\n    apiKeyEnv: "AGY_HUB_DEEPSEEK_SEARCH_KEY"/);
+  assert.doesNotMatch(online.yaml, /- id: (?:tool-web|web|web-search-deepseek|web-deepseek-api|web-fetch-http)\r?\n\s+disabled: true/);
+
+  // The explicit danger-full-access override remains a network escape hatch.
+  const dangerous = prepare({ networkAccess: false, sandbox: 'danger-full-access' });
+  assert.equal(dangerous.env.AGY_HUB_DEEPSEEK_SEARCH_KEY, key);
+  assert.doesNotMatch(dangerous.yaml, /- id: web-fetch-http\r?\n\s+disabled: true/);
+});
+
 test('gateway probe caches image modalities per gateway and declares only supported model inputs', async t => {
   const { probeGatewayEndpoint, readGatewayModelsCache } = await import('../dist/core/gateways.js');
   const { isDshImageModel } = await import('../dist/core/model-pool.js');

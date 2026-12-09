@@ -339,6 +339,44 @@ test('off_peak changes provider priority at UTC weekday boundaries', async t => 
   assert.equal(member('weekend', { now: Date.parse('2026-12-06T02:00Z') }), 'go');
 });
 
+test('peak 2x detection covers OpenCode Go, DeepSeek, WorkBuddy and DeepSeek-model gateways', async () => {
+  const { isGatewayInPeak2x } = await pools;
+  const base = { name: 'Gateway', base_url: 'https://generic.example/v1', models: [], default_model: 'model' };
+  const cases = [
+    ['opencode-go', { base_url: 'https://opencode.ai/inference/go/v1' }],
+    ['deepseek-official URL', { base_url: 'https://api.deepseek.com/v1' }],
+    ['WorkBuddy name', { name: 'WorkBuddy API' }],
+    ['WorkBuddy URL', { base_url: 'https://api.workbuddy.example/v1' }],
+    ['DeepSeek default model', { default_model: 'deepseek-v4.1-flash' }],
+    ['DeepSeek exposed model', { models: ['gpt-5', 'deepseek-chat'], default_model: 'gpt-5' }],
+  ];
+  for (const [label, patch] of cases) {
+    assert.equal(isGatewayInPeak2x({ ...base, ...patch }, peak), true, label);
+    assert.equal(isGatewayInPeak2x({ ...base, ...patch }, peak + 3 * 3600_000), false, label + ' off peak');
+  }
+  assert.equal(isGatewayInPeak2x({ ...base, base_url: 'https://generic.example/v1' }, peak), false);
+  assert.equal(isGatewayInPeak2x({
+    ...base, base_url: 'https://opencode.ai/inference/go/v1', peak_2x_window: 'none',
+    last_quota: { is_peak_2x: true, fetched_at: new Date(peak).toISOString() },
+  }, peak), false, 'peak_2x_window=none forces the badge off');
+  assert.equal(isGatewayInPeak2x({
+    ...base, base_url: 'https://generic.example/v1', peak_2x_window: 'deepseek',
+    last_quota: { is_peak_2x: false, fetched_at: new Date(peak).toISOString() },
+  }, peak), true, 'an explicit deepseek window follows the local clock');
+  assert.equal(isGatewayInPeak2x({
+    ...base, base_url: 'https://generic.example/v1',
+    last_quota: { is_peak_2x: true, fetched_at: new Date(peak - 10 * 60_000).toISOString() },
+  }, peak), true, 'a fresh quota snapshot is authoritative');
+  assert.equal(isGatewayInPeak2x({
+    ...base, base_url: 'https://generic.example/v1',
+    last_quota: { is_peak_2x: true, fetched_at: new Date(peak - 31 * 60_000).toISOString() },
+  }, peak), false, 'a stale quota snapshot is ignored');
+  assert.equal(isGatewayInPeak2x({
+    ...base, base_url: 'https://opencode.ai/inference/go/v1',
+    last_quota: { is_peak_2x: false, fetched_at: new Date(peak - 60_000).toISOString() },
+  }, peak), false, 'a fresh explicit snapshot can suppress the provider fallback');
+});
+
 test('sticky affinity survives soft caps, and reports exhaustion for unavailable or reconfigured members', async t => {
   const { dir, api, acquire } = await fixture(t, { members: members.map(m => ({ ...m, max_concurrency: 1 })) });
   api.bindSessionToDshPoolMember(dir, 'main', 'session', 'go');
@@ -358,7 +396,7 @@ test('sticky affinity survives soft caps, and reports exhaustion for unavailable
 });
 
 test('lease reaping drops dead PIDs, orphaned six-hour leases and duplicate run IDs', async t => {
-  const { dir, api, member, occupancy } = await fixture(t);
+  const { dir, api, member, occupancy } = await fixture(t, { strategy: 'sequential' });
   const lease = { pool_id: 'main', member_id: 'proxy', gateway_id: 'proxy', model: 'model-0',
     pid: process.pid, acquired_at: new Date(peak - 6 * 3600_000 - 1).toISOString() };
   const child = await promisify(execFile)(process.execPath, ['-p', 'process.pid']);
@@ -406,7 +444,9 @@ test('quota fetchers map windows and balances, redact errors and refresh shared 
   assert.equal(usage.weekly.remaining_percent, 0);
   assert.equal(usage.monthly, null);
   assert.equal(usage.is_peak_2x, true);
-  assert.deepEqual((await fetchDshGatewayQuota(dir, ds, opts)).balances, [balance]);
+  const deepseekBalance = await fetchDshGatewayQuota(dir, ds, opts);
+  assert.deepEqual(deepseekBalance.balances, [balance]);
+  assert.equal(deepseekBalance.is_peak_2x, true);
   assert.deepEqual(await fetchDshGatewayQuota(dir, generic, opts), { provider_kind: 'generic', fetched_at: new Date(now).toISOString() });
   for (const fetchFn of [async () => { throw Error('failed ' + secret); }, async () => new Response(secret, { status: 403 })]) {
     const failure = await fetchDshGatewayQuota(dir, go, { ...opts, fetchFn });
@@ -987,7 +1027,7 @@ test('routing resolves pool IDs, aliases and responsibilities while honoring exp
   const slot = listAvailableEngineModels(dir, {})[0];
   assert.equal(slot.is_pool, true);
   assert.equal(slot.pool_member_count, 3);
-  assert.equal(slot.pool_strategy, 'sequential');
+  assert.equal(slot.pool_strategy, 'least_busy');
   assert.equal(slot.model, 'shared');
   assert.equal(collectAvailableModelPool(dir).dshGateways[0].id, 'pool:main');
   assert.equal(isRuleEngineAvailable({ owner: 'subagent', backend: 'auto', gateway_id: 'pool:main' },

@@ -93,19 +93,19 @@ test('legacy presets resolve through the scoped model pool and dispatch the conf
     assert.equal(resolved.template_id, 'flagship');
     assert.equal(resolved.missing_template, undefined);
     assert.deepEqual(resolved.responsibilities.rules, buildPresetConfig('flagship', {}, pool).rules);
-    assert.deepEqual(resolved.responsibilities.rules.map(r => r.model), ['', 'test-astra', 'kimi-k3.1-pro', 'test-sol', 'minimax-m4', '']);
+    assert.deepEqual(resolved.responsibilities.rules.map(r => r.model), ['', 'test-astra', 'other', 'test-sol', 'other', 'other']);
   }
   writeFileSync(join(dataDir, 'config.json'), JSON.stringify({ engine_enabled: { codex: false } }));
-  const setup = prepareRunSetup({ cd: dataDir, responsibility_id: 'hard-fix-kimi' }, { dataDir, pluginRoot: dataDir });
-  assert.deepEqual([setup.backend, setup.gateway.id, setup.effectiveModel, setup.effectiveEffort], ['dsh', 'gw', 'kimi-k3.1-pro', 'high']);
-  const redirected = prepareRunSetup({ cd: dataDir, responsibility_id: 'hard-fix' }, { dataDir, pluginRoot: dataDir });
+  const setup = prepareRunSetup({ cd: dataDir, prompt: 'test', responsibility_id: 'hard-fix' }, { dataDir, pluginRoot: dataDir });
+  assert.deepEqual([setup.backend, setup.gateway.id, setup.effectiveModel, setup.effectiveEffort], ['dsh', 'gw', 'other', 'max']);
+  const redirected = prepareRunSetup({ cd: dataDir, prompt: 'test', responsibility_id: 'hard-fix-dsh' }, { dataDir, pluginRoot: dataDir });
   assert.deepEqual([redirected.backend, redirected.gateway.id, redirected.effectiveModel, redirected.effectiveEffort],
-    ['dsh', 'gw', 'kimi-k3.1-pro', 'high']);
-  const standby = () => prepareRunSetup({ cd: dataDir, responsibility_id: 'hard-fix-kimi' }, { dataDir, pluginRoot: dataDir });
+    ['dsh', 'gw', 'other', 'max']);
+  const standby = () => prepareRunSetup({ cd: dataDir, prompt: 'test', responsibility_id: 'hard-fix-dsh' }, { dataDir, pluginRoot: dataDir });
   writeFileSync(join(dataDir, 'config.json'), JSON.stringify({ engine_enabled: { dsh: false } }));
-  assert.throws(standby, /DSH 暂不可用，职责 "hard-fix-kimi" 已暂停派发/);
+  assert.throws(standby, /DSH 暂不可用，职责 "hard-fix-dsh" 已暂停派发/);
   writeFileSync(join(dataDir, 'config.json'), '{}');
-  assert.equal(standby().effectiveModel, 'kimi-k3.1-pro');
+  assert.equal(standby().effectiveModel, 'other');
 });
 
 test('scoped DSH priority can use an available standby and resets when DSH is disabled', async t => {
@@ -118,7 +118,7 @@ test('scoped DSH priority can use an available standby and resets when DSH is di
   assert.equal(resolve().usage_priority, 'dsh');
   const online = compileScopedInjectionMessage(resolve(), dataDir).text;
   assert.match(online, /优先消耗 DSH/);
-  assert.match(online, /\| `hard-fix-kimi`/);
+  assert.match(online, /\| `hard-fix-dsh`/);
   assert.doesNotMatch(online, /\| `hard-fix` \|/);
   assert.match(online, /路由铁律/);
   assert.doesNotMatch(online, /故障边界|工作流联动|执行基线/);
@@ -158,7 +158,8 @@ test('PreInvocation injects changed overrides once and restores global routing o
   writeFileSync(join(dataDir, 'quota-guard.json'), JSON.stringify({ paused: true, resets_at: Date.now() + 60_000 }));
   const paused = message(evaluate());
   assert.match(paused, /Codex 暂不可用/);
-  assert.match(paused, /\| `core-build-kimi` .* ↪ 替补 \|/);
+  assert.match(paused, /\| `hard-fix-dsh` .* ↪ 替补 \|/);
+  assert.match(paused, /\| `code-review-dsh` .* ↪ 替补 \|/);
   clearScopeBinding(dataDir, session);
   clearScopeBinding(dataDir, workspace);
   assert.equal(message(evaluate()), '[Agy Hub Scope Restored] Scoped override cleared; follow global rules/AGENTS.md Responsibility Matrix.');
@@ -359,7 +360,7 @@ test('runner and path guard use scoped custom rules and runner accepts an explic
   assert.deepEqual([builtin.default_delegation_model, builtin.default_wait_mode], ['inherit', 'mcp_wait']);
   saveScopeBinding(dataDir, { scope_type: 'session', key: 'chat', template_id: 'restricted' });
   const options = { dataDir, pluginRoot: dataDir, env: { ...process.env, ANTIGRAVITY_CONVERSATION_ID: 'chat' } };
-  const req = { cd: dataDir, backend: 'codex', responsibility_id: rule.id };
+  const req = { cd: dataDir, prompt: 'scope guard test', backend: 'codex', responsibility_id: rule.id };
   const setup = prepareRunSetup(req, options);
   assert.deepEqual([setup.effectiveModel, setup.effectiveEffort, setup.pinnedAccountId], ['custom-model', 'high', 'work']);
   assert.equal(prepareRunSetup({ ...req, codex_account_id: 'explicit' }, options).pinnedAccountId, 'explicit');

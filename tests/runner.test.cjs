@@ -809,10 +809,10 @@ test('dispatching a grouped role uses the active member under DSH priority and C
   const config = buildPresetConfig('flagship', { usage_priority: 'dsh' });
   const configPath = path.join(options.dataDir, 'responsibilities.json');
   const dispatch = () => {
-    const setup = prepareRunSetup({ cd: root, responsibility_id: 'hard-fix' }, options);
+    const setup = prepareRunSetup({ cd: root, prompt: 'dispatch', responsibility_id: 'hard-fix' }, options);
     return [setup.responsibility.id, setup.backend, setup.gateway.id, setup.effectiveModel, setup.effectiveEffort];
   };
-  const kimi = ['hard-fix-kimi', 'dsh', 'gw', 'kimi-k3.1-pro', 'high'];
+  const kimi = ['hard-fix-dsh', 'dsh', 'gw', '', 'max'];
   fs.writeFileSync(configPath, JSON.stringify(config));
   assert.deepEqual(dispatch(), kimi);
   fs.writeFileSync(configPath, JSON.stringify({ ...config, usage_priority: 'codex' }));
@@ -1198,6 +1198,49 @@ test('DSH keeps leading whitespace and resets each stream at its own boundaries'
   assert.deepEqual(parse('thinking_delta', '  '), []);
   parse('stream_reset');
   assert.deepEqual(parse('thinking_delta', 'R'), [['item.updated', 'R']]);
+});
+
+test('teamwork auto subagent defaults to false while delegate and explicit overrides stay honored', async t => {
+  const { options, root } = fixture(t);
+  const { prepareRunSetup } = await runner;
+  const { updateRuntimeConfig } = await import('../dist/core/config.js');
+  updateRuntimeConfig({ subagent_policy: 'auto' }, { dataDir: options.dataDir, pluginRoot: options.pluginRoot, env: options.env });
+  const base = { cd: root, prompt: 'parallel implementation', backend: 'codex', sandbox: 'workspace-write' };
+  assert.equal(prepareRunSetup({ ...base, source: 'teamwork' }, options).subagentEnabled, false);
+  assert.equal(prepareRunSetup({ ...base, prompt: '<!-- teamwork-source -->\n## 契约与不变量\n## 文件边界', source: undefined }, options).subagentEnabled, false);
+  assert.equal(prepareRunSetup({ ...base, source: 'teamwork', subagent: true }, options).subagentEnabled, true);
+  assert.equal(prepareRunSetup({ ...base, source: 'delegate' }, options).subagentEnabled, true);
+  updateRuntimeConfig({ subagent_policy: 'always' }, { dataDir: options.dataDir, pluginRoot: options.pluginRoot, env: options.env });
+  assert.equal(prepareRunSetup({ ...base, source: 'teamwork' }, options).subagentEnabled, true);
+});
+
+test('wait_agent deadlock circuit breaker terminates hung waits with a retryable recovery hint', async t => {
+  const { options, request } = fixture(t, `
+    let task = '';
+    process.stdin.setEncoding('utf8').on('data', text => task += text).on('end', () => {
+      const wait = id => {
+        console.log(JSON.stringify({ type: 'item.started', item: { id, type: 'mcp_tool_call', tool: 'wait_agent', arguments: {} } }));
+        setTimeout(() => {
+          console.log(JSON.stringify({ type: 'item.completed', item: { id, type: 'mcp_tool_call', tool: 'wait_agent',
+            status: 'completed', result: { content: [{ type: 'text', text: '{"timedOut":true}' }] } } }));
+        }, 25);
+      };
+      wait('wait-1');
+      setTimeout(() => wait('wait-2'), 35);
+      setInterval(() => {}, 1000);
+    });
+  `);
+  options.env.AGY_HUB_WAIT_DEADLOCK_LIMIT = '2';
+  options.env.AGY_HUB_WAIT_DEADLOCK_MS = '40';
+  const { executeRun } = await runner;
+  const result = await executeRun(request({}), options);
+  assert.equal(result.status, 'error');
+  assert.match(result.error, /Subagent wait_agent deadlock detected \(2 consecutive timeouts over \d+s\)/i);
+  assert.match(result.error, /subagent: false/i);
+  assert.equal(result.retryable, true);
+  assert.match(result.recovery_hint, /Retry with subagent: false/i);
+  const receipt = JSON.parse(fs.readFileSync(result.events_path.replace(/\.jsonl$/, '.result.json'), 'utf8'));
+  assert.deepEqual([receipt.retryable, /subagent: false/.test(receipt.recovery_hint)], [true, true]);
 });
 
 test('dsh_session_mode persists in config and locks continuations to original session mode', async t => {

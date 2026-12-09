@@ -1,4 +1,4 @@
-import { applyGatewayQuotas, isOpenCodeGoPeakWindow, listUnifiedDshModels, loadDshPoolsStore } from './dsh-pools.js';
+import { applyGatewayQuotas, isDeepSeekPeakWindow, isOpenCodeGoPeakWindow, listUnifiedDshModels, loadDshPoolsStore } from './dsh-pools.js';
 import {
   loadGatewaysStore, redactSecrets, resolveDedicatedGatewayQuotaToken, resolveGatewayQuotaSecret,
   resolveGatewaySecret, updateGatewayQuota,
@@ -255,7 +255,8 @@ function parseQuota({ value, peak }: ReturnType<typeof unwrapQuota>, summary: Ds
       currency: redact(b.currency), total_balance: redact(b.total_balance),
       granted_balance: redact(b.granted_balance), topped_up_balance: redact(b.topped_up_balance),
     })) : [];
-    return result({ ...summary, is_available: typeof value.is_available === 'boolean' ? value.is_available : undefined, balances });
+    return result({ ...summary, is_available: typeof value.is_available === 'boolean' ? value.is_available : undefined, balances,
+      is_peak_2x: isDeepSeekPeakWindow(now) });
   }
   if (Array.isArray(value.windows)) {
     const windows = value.windows.filter(object).flatMap(w => {

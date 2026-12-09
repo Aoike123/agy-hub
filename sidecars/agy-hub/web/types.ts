@@ -463,6 +463,7 @@ export interface DoctorDefaultsInfo {
   lock_reasoning_effort?: boolean;
   param_priority?: ParamPriority;
   auto_update_engines?: boolean;
+  sandbox_network_access?: boolean;
   codex_network_access?: boolean;
   mcp_auto_approve?: McpAutoApproveMode;
   engine_enabled?: Record<BackendId, boolean>;
@@ -502,6 +503,7 @@ export interface QuotaGuardState {
 }
 
 export interface MaskedGatewayProfile {
+  peak_2x_window?: 'auto' | 'deepseek' | 'none';
   deepseek_official?: boolean;
   id: string;
   name: string;
@@ -625,6 +627,7 @@ export interface RuntimeInstallProgress {
 }
 
 export interface BackendDoctorInfo {
+  enabled?: boolean;
   id: BackendId;
   display_name: string;
   found: boolean;
@@ -656,6 +659,13 @@ export interface DoctorReport {
   data_dir: string;
   issues: string[];
   quota_guard?: QuotaGuardState | null;
+  windows_sandbox?: {
+    supported: boolean;
+    ok: boolean;
+    path: string;
+    detail?: string;
+    repair_script_path?: string;
+  };
 }
 
 export interface RuntimeConfig {
@@ -676,6 +686,7 @@ export interface RuntimeConfig {
   guard_dirs?: string[];
   param_priority?: ParamPriority;
   auto_update_engines?: boolean;
+  sandbox_network_access?: boolean;
   codex_network_access?: boolean;
   mcp_auto_approve?: McpAutoApproveMode;
   engine_enabled?: Partial<Record<BackendId, boolean>>;
@@ -705,6 +716,7 @@ export interface ConfigPatch {
   guard_dirs?: string[];
   param_priority?: ParamPriority;
   auto_update_engines?: boolean;
+  sandbox_network_access?: boolean;
   codex_network_access?: boolean;
   mcp_auto_approve?: McpAutoApproveMode;
   engine_enabled?: Partial<Record<BackendId, boolean>>;
@@ -765,6 +777,7 @@ export interface EnginesOverviewPayload {
   };
   host_codex_login_available: boolean;
   auto_update_engines: boolean;
+  sandbox_network_access?: boolean;
   codex_network_access?: boolean;
   engine_enabled: Record<BackendId, boolean>;
   dsh_session_mode?: DshSessionMode;
@@ -1413,6 +1426,7 @@ export interface AppState {
   codexActiveAccountId?: string;
   codexAccountsRefreshing?: boolean;
   codexAccountsBusyId?: string;
+  codexAddMenuOpen?: boolean;
   codexImportJsonOpen?: boolean;
   codexImportJsonText?: string;
   codexImportJsonLabel?: string;

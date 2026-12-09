@@ -289,6 +289,72 @@ test('the browser and subagent policies default cleanly and retain file and envi
   assert.equal(loadRuntimeConfig(mcpOpts).mcp_auto_approve, 'off');
 });
 
+test('sandbox network access aliases legacy codex network access bidirectionally with stored precedence', async t => {
+  const { loadRuntimeConfig, updateRuntimeConfig } = await import('../dist/core/config.js');
+  const dir = fixture(t);
+  const configPath = join(dir, 'config.json');
+  const options = { dataDir: dir, pluginRoot: dir, includeToml: false, env: {} };
+  const pair = () => {
+    const cfg = loadRuntimeConfig(options);
+    return [cfg.sandbox_network_access, cfg.codex_network_access];
+  };
+  assert.deepEqual(pair(), [true, true]);
+  writeFileSync(configPath, JSON.stringify({ codex_network_access: false }));
+  assert.deepEqual(pair(), [false, false]);
+  writeFileSync(configPath, JSON.stringify({ sandbox_network_access: false, codex_network_access: true }));
+  assert.deepEqual(pair(), [false, false], 'the canonical sandbox key wins over the legacy alias');
+  writeFileSync(configPath, JSON.stringify({ sandbox_network_access: true, codex_network_access: false }));
+  assert.deepEqual(pair(), [true, true]);
+
+  writeFileSync(configPath, '{}');
+  options.env.AGY_HUB_CODEX_NETWORK_ACCESS = 'false';
+  assert.deepEqual(pair(), [false, false]);
+  options.env.AGY_HUB_SANDBOX_NETWORK_ACCESS = 'true';
+  assert.deepEqual(pair(), [true, true], 'the canonical sandbox env var wins over the legacy alias');
+  delete options.env.AGY_HUB_SANDBOX_NETWORK_ACCESS;
+  delete options.env.AGY_HUB_CODEX_NETWORK_ACCESS;
+  for (const patch of [{ sandbox_network_access: 'false' }, { codex_network_access: 'false' }]) {
+    const key = Object.keys(patch)[0];
+    assert.throws(() => updateRuntimeConfig(patch, options), new RegExp(`${key} must be a boolean`));
+  }
+
+  const legacyWrite = updateRuntimeConfig({ codex_network_access: false }, options);
+  assert.deepEqual([legacyWrite.sandbox_network_access, legacyWrite.codex_network_access], [false, false]);
+  const stored = JSON.parse(readFileSync(configPath, 'utf8'));
+  assert.deepEqual([stored.sandbox_network_access, stored.codex_network_access], [false, false]);
+  const canonicalWrite = updateRuntimeConfig({ sandbox_network_access: true }, options);
+  assert.deepEqual([canonicalWrite.sandbox_network_access, canonicalWrite.codex_network_access], [true, true]);
+});
+
+test('config updates drop legacy lock, priority and delegation keys from disk', async t => {
+  const { loadRuntimeConfig, updateRuntimeConfig } = await import('../dist/core/config.js');
+  const dir = fixture(t);
+  const options = { dataDir: dir, pluginRoot: dir, includeToml: false, env: {} };
+  updateRuntimeConfig({
+    timeout_seconds: 42, lock_model: true, lock_reasoning_effort: true,
+    default_reasoning_effort: 'max', param_priority: 'panel', delegation_model: 'inherit', wait_mode: 'mcp_wait',
+  }, options);
+  const stored = JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8'));
+  for (const key of ['lock_model', 'lock_reasoning_effort', 'default_reasoning_effort', 'param_priority', 'delegation_model', 'wait_mode']) {
+    assert.equal(Object.hasOwn(stored, key), false, `${key} must not be persisted`);
+  }
+  const cfg = loadRuntimeConfig(options);
+  assert.equal(cfg.timeout_seconds, 42);
+  assert.equal(cfg.param_priority, 'panel');
+});
+
+test('DSH pools default to least_busy and persist an explicitly chosen strategy', async t => {
+  const { loadDshPoolsStore, resolveEffectivePoolStrategy, setDshGlobalStrategy } = await import('../dist/core/dsh-pools.js');
+  const dir = fixture(t);
+  const store = loadDshPoolsStore(dir);
+  assert.equal(store.default_strategy, 'least_busy');
+  assert.equal(resolveEffectivePoolStrategy(store, { strategy: 'inherit' }), 'least_busy');
+  assert.equal(resolveEffectivePoolStrategy(store, { strategy: 'sequential' }), 'sequential');
+  setDshGlobalStrategy(dir, 'round_robin');
+  assert.equal(loadDshPoolsStore(dir).default_strategy, 'round_robin');
+  assert.equal(resolveEffectivePoolStrategy(loadDshPoolsStore(dir), { strategy: 'inherit' }), 'round_robin');
+});
+
 test('overlapping config patches retain both changes', async (t) => {
   const { loadRuntimeConfig, updateRuntimeConfig } = await import('../dist/core/config.js');
   const dir = fixture(t);
@@ -975,7 +1041,7 @@ test('DSH priority selects enabled group members with their pinned routes intact
   });
   const original = structuredClone(config.rules);
   const result = resolveEffectiveRules(config, { codexAvailable: true });
-  assert.deepEqual(result.prioritySelected, ['hard-fix-kimi', 'code-review-m4']);
+  assert.deepEqual(result.prioritySelected, ['hard-fix-dsh', 'code-review-dsh']);
   assert.deepEqual(result.substituted, []);
   assert.deepEqual(result.rerouted, []);
   assert.deepEqual(result.rules.filter(r => r.enabled && r.exclusive_group),
@@ -992,7 +1058,7 @@ test('Codex priority reroutes standalone roles and group winners without a Codex
   Object.assign(research, { gateway_id: 'research', path_globs: ['src/**'], strict_guard: true });
   const original = structuredClone(config.rules);
   const result = resolveEffectiveRules(config, { codexAvailable: true });
-  assert.deepEqual(result.rerouted.sort(), ['code-review-m4', 'research-dsh']);
+  assert.deepEqual(result.rerouted.sort(), ['code-review-dsh', 'research-dsh']);
   for (const id of result.rerouted) {
     assert.deepEqual(result.rules.find(r => r.id === id), {
       ...original.find(r => r.id === id), backend: 'codex', gateway_id: '', model: '', reasoning_effort: '', sandbox: 'read-only',
@@ -1059,17 +1125,17 @@ test('exclusive groups are validated in stored rules and custom templates by pri
 test('effective rules substitute the highest priority alternative and preserve stored rules', async () => {
   const { buildPresetConfig, resolveEffectiveRules, compileAgentsRoutingBlock } = await import('../dist/core/responsibilities.js');
   const config = buildPresetConfig('flagship', { usage_priority: 'codex' });
-  const hard = config.rules.find(r => r.id === 'hard-fix-kimi');
-  config.rules.unshift({ ...hard, id: 'later', priority: 99 });
-  config.rules = config.rules.filter(r => r.id !== 'code-review-m4');
+  const hard = config.rules.find(r => r.id === 'hard-fix-dsh');
+  config.rules.unshift({ ...hard, id: 'later', priority: 99, path_globs: [...hard.path_globs] });
+  config.rules = config.rules.filter(r => r.id !== 'code-review-dsh');
   const original = structuredClone(config.rules);
   const off = { codexAvailable: false };
   const effective = resolveEffectiveRules(config, off);
-  assert.deepEqual(effective.substituted, ['hard-fix-kimi']);
+  assert.deepEqual(effective.substituted, ['hard-fix-dsh']);
   assert.deepEqual(effective.prioritySelected, []);
   assert.deepEqual(effective.rerouted, []);
   assert.deepEqual(effective.rules.find(r => r.id === 'research-dsh'), original.find(r => r.id === 'research-dsh'));
-  assert.deepEqual(effective.rules.filter(r => r.enabled).map(r => r.id), ['main-daily', 'hard-fix-kimi', 'research-dsh']);
+  assert.deepEqual(effective.rules.filter(r => r.enabled).map(r => r.id), ['main-daily', 'hard-fix-dsh', 'research-dsh']);
   assert.deepEqual(config.rules, original);
   const paused = resolveEffectiveRules({ ...config, auto_substitute: false }, off);
   assert.deepEqual(paused.substituted, []);
@@ -1079,11 +1145,11 @@ test('effective rules substitute the highest priority alternative and preserve s
   assert.deepEqual(online.rules.filter(r => r.enabled).map(r => r.id), ['main-daily', 'hard-fix', 'code-review', 'research-dsh']);
   const block = compileAgentsRoutingBlock(config, off);
   assert.match(block, /> \*\*Codex 暂不可用\*\*（引擎已停用）/);
-  assert.match(block, /\| `hard-fix-kimi` .* ↪ 替补 \|/);
-  assert.doesNotMatch(block, /优先消耗 Codex|\| `hard-fix`|\| `code-review`/);
+  assert.match(block, /\| `hard-fix-dsh` .* ↪ 替补 \|/);
+  assert.doesNotMatch(block, /优先消耗 Codex|\| `hard-fix` \|/);
   const normal = compileAgentsRoutingBlock(config);
   assert.match(normal, /优先消耗 Codex/);
-  assert.doesNotMatch(normal, /\| `hard-fix-kimi`|\| `later`/);
+  assert.doesNotMatch(normal, /\| `hard-fix-dsh`|\| `later`/);
   assert.doesNotMatch(normal, /替补|Codex 暂不可用/);
   assert.equal(compileAgentsRoutingBlock(config, 'legacy-dir'), normal);
 });
@@ -1159,7 +1225,10 @@ test('quota pause stays in the routing rules across saves, presets and startup, 
     if (inactive.auto_substitute === false) {
       assert.equal(applyResponsibilityPreset(dir, dir, 'budget').auto_substitute, false);
     }
-    assert.equal(readFileSync(rules, 'utf8'), initial.replace('\n\n', '\n\n' + quotaRoutingBlock(guard) + '\n\n'));
+    const expectedBlock = inactive.auto_substitute === false
+      ? quotaRoutingBlock(guard)
+      : compileAgentsRoutingBlock(inactive, { codexAvailable: false, quotaGuard: guard });
+    assert.ok(readFileSync(rules, 'utf8').includes(expectedBlock.trim()));
   }
   const preset = applyResponsibilityPreset(dir, dir, 'balanced');
   const balancedText = initial.replace('\n\n', '\n\n' + compileAgentsRoutingBlock(preset, { codexAvailable: false, quotaGuard: guard }) + '\n\n');
@@ -1595,11 +1664,134 @@ test('builtin presets share notes within fallback groups, omit legacy model hack
   assert.match(readFileSync(rulesPath, 'utf8'), /Always run targeted checks only\./);
 });
 
-test('builtin presets pick docs writer by benchmark order', async () => {
+test('builtin presets are five-role MECE schemes with dynamic DSH defaults and localized notes', async () => {
   const { buildPresetConfig } = await import('../dist/core/responsibilities.js');
-  const pick = (models) => buildPresetConfig('balanced', {}, { codexModels: [], dshGateways: [{ id: 'gw', models }] }).rules.find(r => r.id === 'docs-dsh');
-  assert.equal(pick(['glm-5.3-flash', 'step-5']).model, 'glm-5.3-flash');
-  assert.equal(pick(['kimi-k3.1-pro', 'step-5']).model, 'step-5');
-  assert.equal(buildPresetConfig('budget').rules.some(r => r.id === 'docs-dsh'), true);
-  assert.equal(buildPresetConfig('flagship').rules.some(r => r.id === 'docs-dsh'), false);
+  const pool = {
+    codexModels: ['gpt-astra', 'gpt-sol'],
+    dshGateways: [
+      { id: 'first-provider', default_model: 'first-model', models: ['first-model'] },
+      { id: 'preferred-provider', default_model: 'preferred-model', models: ['preferred-model', 'preferred-alt'] },
+    ],
+    preferredDshGatewayId: 'preferred-provider',
+  };
+  const expectedIds = {
+    flagship: ['main-daily', 'hard-fix', 'hard-fix-dsh', 'code-review', 'code-review-dsh', 'research-dsh'],
+    balanced: ['main-orchestrate', 'impl-dsh', 'research-dsh', 'code-review', 'code-review-dsh', 'hard-fix', 'hard-fix-dsh'],
+    budget: ['main-lite', 'impl-dsh', 'research-dsh', 'code-review', 'code-review-dsh', 'hard-fix', 'hard-fix-dsh'],
+  };
+  for (const [preset, ids] of Object.entries(expectedIds)) {
+    const config = buildPresetConfig(preset, {}, pool);
+    assert.deepEqual(config.rules.map(r => r.id), ids, preset);
+    assert.deepEqual(config.rules.filter(r => r.backend === 'dsh').map(r => [r.gateway_id, r.model]),
+      config.rules.filter(r => r.backend === 'dsh').map(() => ['preferred-provider', 'preferred-model']));
+    for (const removed of ['core-build', 'core-build-kimi', 'longform-dsh', 'docs-dsh']) {
+      assert.equal(config.rules.some(r => r.id === removed), false, `${preset} must not restore ${removed}`);
+    }
+    assert.deepEqual(config.rules.filter(r => r.backend === 'codex').map(r => r.model),
+      ids.filter(id => ['hard-fix', 'code-review'].includes(id)).map(id => id === 'hard-fix' ? 'gpt-astra' : 'gpt-sol'));
+  }
+  assert.equal(buildPresetConfig('flagship').rules.some(r => r.id === 'impl-dsh'), false);
+  assert.ok(buildPresetConfig('balanced').rules.some(r => r.id === 'impl-dsh'));
+  assert.ok(buildPresetConfig('budget').rules.some(r => r.id === 'impl-dsh'));
+
+  const hardZh = buildPresetConfig('flagship').rules.filter(r => r.exclusive_group === 'hard');
+  const reviewZh = buildPresetConfig('flagship').rules.filter(r => r.exclusive_group === 'review');
+  assert.equal(hardZh[0].notes, hardZh[1].notes);
+  assert.equal(reviewZh[0].notes, reviewZh[1].notes);
+  assert.match(hardZh[0].notes, /常规并行实现一律走 impl-dsh/);
+  const hardEn = buildPresetConfig('flagship', {}, pool, 'en').rules.filter(r => r.exclusive_group === 'hard');
+  assert.match(hardEn[0].notes, /routine parallel implementation belongs to impl-dsh/i);
+  assert.notEqual(hardEn[0].name, hardZh[0].name);
+  assert.match(hardEn[0].match_description, /NOT routine parallel implementation/);
+
+  // A DSH default gateway without an explicit preference still resolves to the first provider.
+  const fallback = buildPresetConfig('flagship', {}, { codexModels: [], dshGateways: [{ id: 'only', models: ['only-model'] }] });
+  assert.deepEqual(fallback.rules.filter(r => r.backend === 'dsh').map(r => [r.gateway_id, r.model]),
+    ['hard-fix-dsh', 'code-review-dsh', 'research-dsh'].map(() => ['only', 'only-model']));
+});
+
+test('presets prefer a configured virtual DeepSeek pool for DSH routes and fallbacks', async t => {
+  const { buildPresetConfig, compileAgentsRoutingBlock, resolveEffectiveRules } = await import('../dist/core/responsibilities.js');
+  const { collectAvailableModelPool } = await import('../dist/core/model-pool.js');
+  const { updateRuntimeConfig } = await import('../dist/core/config.js');
+  const dir = fixture(t);
+  const gateway = id => ({
+    id, name: id.toUpperCase(), protocol: 'openai-completions', base_url: `https://${id}.invalid/v1`,
+    auth_type: 'env', secret_ref: `${id.toUpperCase()}_KEY`, enabled: true, order: 0,
+    default_model: 'deepseek-v4.1-flash', models: ['deepseek-v4.1-flash'],
+  });
+  writeFileSync(join(dir, 'gateways.json'), JSON.stringify({ gateways: [gateway('primary'), gateway('backup')] }));
+  updateRuntimeConfig({ default_gateway_id: 'pool:deepseek-v4.1-flash' },
+    { dataDir: dir, pluginRoot: dir, includeToml: false, env: {} });
+  const pool = collectAvailableModelPool(dir);
+  assert.equal(pool.preferredDshGatewayId, 'pool:deepseek-v4.1-flash');
+  assert.ok(pool.dshGateways.some(g => g.id === 'pool:deepseek-v4.1-flash'));
+
+  const config = buildPresetConfig('flagship', {}, pool);
+  const dshRules = config.rules.filter(rule => rule.backend === 'dsh');
+  assert.deepEqual(dshRules.map(rule => [rule.id, rule.gateway_id, rule.model]), ['hard-fix-dsh', 'code-review-dsh', 'research-dsh']
+    .map(id => [id, 'pool:deepseek-v4.1-flash', 'deepseek-v4.1-flash']));
+  const fallback = resolveEffectiveRules(config, { codexAvailable: false, dshAvailable: true });
+  assert.deepEqual(fallback.substituted, ['hard-fix-dsh', 'code-review-dsh']);
+  assert.deepEqual(fallback.rules.filter(rule => rule.enabled).map(rule => rule.id),
+    ['main-daily', 'hard-fix-dsh', 'code-review-dsh', 'research-dsh']);
+  const block = compileAgentsRoutingBlock(config, { codexAvailable: false });
+  assert.match(block, /\*\*dsh\*\* @ `pool:deepseek-v4\.1-flash`/);
+  assert.match(block, /\| `hard-fix-dsh` .* ↪ 替补 \|/);
+});
+
+test('preset overrides survive validation, saves and preset application', async t => {
+  const { applyResponsibilityPreset, buildBuiltinPresetsMap, buildPresetConfig, loadResponsibilities,
+    resolveEffectiveRules, saveResponsibilities, validateResponsibilityConfig } = await import('../dist/core/responsibilities.js');
+  const { saveScopeBinding, resolveEffectiveScope } = await import('../dist/core/scopes.js');
+  const dir = fixture(t);
+  const base = buildPresetConfig('flagship');
+  const override = {
+    ...base.rules.find(r => r.id === 'main-daily'),
+    id: 'custom-main', name: 'Custom main', priority: 5,
+    match_description: 'Custom scoped main rule', path_globs: ['scoped/**'],
+  };
+  const validated = validateResponsibilityConfig({ ...base, preset_overrides: { flagship: [override] } }, { strict: true });
+  assert.deepEqual(validated.preset_overrides.flagship.map(r => [r.id, r.priority]), [['custom-main', 5]]);
+  const saved = saveResponsibilities(dir, dir, validated);
+  assert.deepEqual(saved.preset_overrides.flagship.map(r => r.id), ['custom-main']);
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, 'responsibilities.json'), 'utf8')).preset_overrides.flagship[0].id, 'custom-main');
+  const built = buildBuiltinPresetsMap(undefined, 'zh', saved.preset_overrides);
+  assert.deepEqual(built.flagship.map(r => r.id), ['custom-main']);
+  assert.ok(built.balanced.length > 1, 'other presets keep their built-in rules');
+
+  const applied = applyResponsibilityPreset(dir, dir, 'flagship');
+  assert.equal(applied.preset, 'flagship');
+  assert.deepEqual(applied.rules.map(r => r.id), ['custom-main']);
+  assert.deepEqual(applied.preset_overrides.flagship.map(r => r.id), ['custom-main']);
+  assert.deepEqual(loadResponsibilities(dir).rules.map(r => r.id), ['custom-main']);
+
+  saveScopeBinding(dir, { scope_type: 'workspace', key: dir, template_id: 'flagship' });
+  const scoped = resolveEffectiveScope({ dataDir: dir, cd: dir });
+  assert.deepEqual(scoped.responsibilities.rules.map(r => r.id), ['custom-main']);
+  assert.deepEqual(resolveEffectiveRules(scoped.responsibilities, { codexAvailable: true }).rules.map(r => r.id), ['custom-main']);
+});
+
+test('DSH model effort resolution merges known, probed, and user-configured levels', async t => {
+  const { clampDshEffort, resolveDshModelEfforts } = await import('../dist/core/model-efforts.js');
+  const dir = fixture(t);
+  writeFileSync(join(dir, 'gateway-models-cache.json'), JSON.stringify({
+    gw: {
+      updated_at: new Date().toISOString(), models: ['probed-model'],
+      model_efforts: { 'probed-model': ['MINIMAL', 'high', 'high', 'bogus'], 'probed-only': ['low', 'max'] },
+    },
+  }));
+  writeFileSync(join(dir, 'config.json'), JSON.stringify({
+    dsh_model_efforts: { 'probed-model': ['medium', 'xhigh'], 'configured-only': ['low'], 'deepseek-v4.1-flash': ['max'] },
+  }));
+  const efforts = resolveDshModelEfforts(dir);
+  assert.deepEqual(efforts['probed-model'], ['medium', 'xhigh']);
+  assert.deepEqual(efforts['probed-only'], ['low', 'max']);
+  assert.deepEqual(efforts['configured-only'], ['low']);
+  assert.deepEqual(efforts['deepseek-v4.1-flash'], ['max']);
+  assert.ok(efforts['kimi-k3.1-pro'].includes('max'), 'the known table remains available');
+  assert.equal(clampDshEffort('probed-model', 'max', efforts), 'xhigh');
+  assert.equal(clampDshEffort('probed-model', 'low', efforts), 'medium');
+  assert.equal(clampDshEffort('probed-only', 'high', efforts), 'max');
+  assert.equal(clampDshEffort('unknown-model', 'ultra', efforts), 'ultra');
 });

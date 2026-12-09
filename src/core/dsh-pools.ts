@@ -26,11 +26,11 @@ export function toDshPoolGatewayId(poolId: string): string {
 
 export function loadDshPoolsStore(dataDir: string): DshPoolsStore {
   const store = readJsonSafe<DshPoolsStore>(getDshPoolsFilePath(dataDir));
-  return { default_strategy: 'sequential', ...(store ?? { schema_version: 1, pools: [], updated_at: '' }) };
+  return { default_strategy: 'least_busy', ...(store ?? { schema_version: 1, pools: [], updated_at: '' }) };
 }
 
 export function resolveEffectivePoolStrategy(store: DshPoolsStore, pool: Pick<DshPoolEntry, 'strategy'>): DshPoolStrategy {
-  return pool.strategy === 'inherit' ? store.default_strategy ?? 'sequential' : pool.strategy;
+  return pool.strategy === 'inherit' ? store.default_strategy ?? 'least_busy' : pool.strategy;
 }
 
 export function setDshGlobalStrategy(dataDir: string, strategy: DshPoolStrategy) {
@@ -82,7 +82,7 @@ export function listUnifiedDshModels(dataDir: string, store = loadDshPoolsStore(
     const pooled = group.length > 1;
     const runtime = store.implicit_runtime && Object.hasOwn(store.implicit_runtime, id) ? store.implicit_runtime[id] : undefined;
     result.push({
-      id, name: slug, model_alias: slug, enabled: true, strategy: 'inherit', effective_strategy: store.default_strategy ?? 'sequential',
+      id, name: slug, model_alias: slug, enabled: true, strategy: 'inherit', effective_strategy: store.default_strategy ?? 'least_busy',
       gateway_id: pooled ? toDshPoolGatewayId(id) : group[0].id, is_pool: pooled, is_explicit: false,
       rr_cursor: runtime?.rr_cursor ?? 0, session_bindings: runtime?.session_bindings ?? {}, created_at: '', updated_at: '',
       members: group.map(g => ({
@@ -309,6 +309,28 @@ export function isOpenCodeGoPeakWindow(nowMs: number): boolean {
 
 export const isDeepSeekPeakWindow = isOpenCodeGoPeakWindow;
 
+const PEAK_QUOTA_FRESHNESS_MS = 30 * 60_000;
+
+export function isGatewayInPeak2x(
+  gw: Pick<GatewayProfile, 'name' | 'base_url' | 'models' | 'default_model' | 'last_quota' | 'peak_2x_window'>,
+  nowMs = Date.now(),
+): boolean {
+  if (gw.peak_2x_window === 'none') return false;
+  if (gw.peak_2x_window === 'deepseek') return isDeepSeekPeakWindow(nowMs);
+  const quota = gw.last_quota;
+  if (quota && typeof quota.is_peak_2x === 'boolean') {
+    const fetchedAt = Date.parse(quota.fetched_at);
+    if (Number.isFinite(fetchedAt) && Math.abs(nowMs - fetchedAt) <= PEAK_QUOTA_FRESHNESS_MS) {
+      return quota.is_peak_2x;
+    }
+  }
+  const kind = detectGatewayQuotaKind(gw);
+  const deepSeekFamily = kind === 'opencode-go' || kind === 'deepseek-official'
+    || /workbuddy/i.test(gw.name + ' ' + gw.base_url)
+    || [gw.default_model, ...(gw.models || [])].some(model => /^deepseek/i.test(model || ''));
+  return deepSeekFamily && isDeepSeekPeakWindow(nowMs);
+}
+
 function saveImplicitRuntime(store: DshPoolsStore, pool: DshPoolEntry) {
   store.implicit_runtime = { ...store.implicit_runtime, [pool.id]: { rr_cursor: pool.rr_cursor, session_bindings: pool.session_bindings } };
 }
@@ -473,7 +495,9 @@ function rankMembers(pool: DshPoolEntry, strategy: DshPoolStrategy, ordered: Dsh
     case 'off_peak': {
       const peak = isOpenCodeGoPeakWindow(now);
       const tiers = { 'deepseek-official': 2, 'opencode-go': peak ? 1 : 0, generic: peak ? 0 : 1, custom: peak ? 0 : 1 };
-      return underCap.sort((a, b) => tiers[kind(a)] - tiers[kind(b)] || byFlight(a, b))[0];
+      const inPeak2x = (m: DshPoolMember) => isGatewayInPeak2x(gateways.get(m.gateway_id)!, now) ? 1 : 0;
+      return underCap.sort((a, b) => inPeak2x(a) - inPeak2x(b)
+        || tiers[kind(a)] - tiers[kind(b)] || byFlight(a, b))[0];
     }
     case 'sequential': return underCap[0];
   }

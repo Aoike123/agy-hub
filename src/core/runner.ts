@@ -12,7 +12,7 @@ import { cleanupRunSteerDir } from './steer.js';
 import { BrowserSessionOwnershipError } from './browser-types.js';
 import { dshImageModels, isDshImageModel } from './model-pool.js';
 import {
-  acquireDirectDshLease, acquireDshPoolMember, bindSessionToDshPoolMember, markDshPoolMemberAuthInvalid,
+  acquireDirectDshLease, acquireDshPoolMember, bindSessionToDshPoolMember, isDshPoolGatewayId, markDshPoolMemberAuthInvalid,
   markDshPoolMemberCooldown, releaseDshPoolLease, toDshPoolGatewayId,
 } from './dsh-pools.js';
 import {
@@ -24,7 +24,7 @@ import {
   collectRedactionSecrets, exposedGatewayModels, maskSecretValue, readGatewayModelsCache,
   redactSecrets, redactWithSecrets, resolveGatewaySecret, resolveRoute, updateGatewayRuntimeHealth,
 } from './gateways.js';
-import { clampDshEffort } from './model-efforts.js';
+import { clampDshEffort, resolveDshModelEfforts } from './model-efforts.js';
 import { captureGitSnapshot, diffGitSnapshots } from './git.js';
 import {
   applyLiveness,
@@ -437,7 +437,13 @@ export function prepareRunSetup(
 
   const requestedModel = String(req.model || '').trim();
   const requestedEffort = req.reasoning_effort ?? undefined;
-  const effectiveModel = route.dshPool?.model_alias || pinnedRuleModel || requestedModel || route.gateway.default_model || config.default_model;
+  const defaultModelUsable = config.default_backend === route.backend
+    || ((!config.default_backend || config.default_backend === 'auto')
+      && ((route.backend === 'dsh' && isDshPoolGatewayId(config.default_gateway_id))
+        || !config.default_gateway_id
+        || config.default_gateway_id === route.gateway.id));
+  const effectiveModel = route.dshPool?.model_alias || pinnedRuleModel || requestedModel
+    || route.gateway.default_model || (defaultModelUsable ? config.default_model : '');
 
   const overridesApplied: string[] = [];
   if (pinnedRuleModel && requestedModel && requestedModel !== pinnedRuleModel) {
@@ -458,7 +464,7 @@ export function prepareRunSetup(
     || inferredEffort
     || '';
   const effectiveEffort = route.backend === 'dsh' && !route.dshPool
-    ? clampDshEffort(effectiveModel, selectedEffort) as ReasoningEffort
+    ? clampDshEffort(effectiveModel, selectedEffort, resolveDshModelEfforts(dataDir)) as ReasoningEffort
     : selectedEffort;
 
   if (requestedEffort !== undefined && requestedEffort !== effectiveEffort) {
@@ -493,17 +499,23 @@ export function prepareRunSetup(
         ? Boolean(effectiveResponsibility.browser)
         : config.browser_policy === 'always');
 
-  const effectiveSubagent = config.subagent_policy === 'off'
+  const teamworkAutoSubagent = config.subagent_policy === 'auto'
+    && req.subagent === undefined
+    && effectiveResponsibility?.subagent === undefined
+    && resolveCallSource(req.source, req.prompt) === 'teamwork';
+  const effectiveSubagent = teamworkAutoSubagent
     ? false
-    : (route.backend === 'dsh' && effectiveDshSessionMode === 'compact')
+    : config.subagent_policy === 'off'
       ? false
-      : req.subagent !== undefined
-        ? Boolean(req.subagent)
-        : effectiveResponsibility?.subagent !== undefined
-          ? Boolean(effectiveResponsibility.subagent)
-          : config.subagent_policy === 'always'
-            ? true
-            : effectiveSandbox !== 'read-only';
+      : (route.backend === 'dsh' && effectiveDshSessionMode === 'compact')
+        ? false
+        : req.subagent !== undefined
+          ? Boolean(req.subagent)
+          : effectiveResponsibility?.subagent !== undefined
+            ? Boolean(effectiveResponsibility.subagent)
+            : config.subagent_policy === 'always'
+              ? true
+              : effectiveSandbox !== 'read-only';
 
   return {
     env,
@@ -556,6 +568,12 @@ function buildRecoveryHint(
     return {
       retryable: false,
       recovery_hint: 'Run was cancelled; start a new run only if the user re-requests it.',
+    };
+  }
+  if (/Subagent wait_agent deadlock detected/i.test(msg)) {
+    return {
+      retryable: true,
+      recovery_hint: 'Retry with subagent: false to disable nested subagent delegation.',
     };
   }
   if (isProviderPolicyRefusal(msg)) {
@@ -686,12 +704,15 @@ async function prepareBackendProcess(req: ExecuteRequest, setup: ReturnType<type
   const baseEnv = buildModernCliEnv(env, pluginRoot);
   delete baseEnv.AGY_HUB_WORKER_BROWSER;
   delete baseEnv.AGY_HUB_WORKER_APPROVAL_POLICY;
+  const networkAccess = (setup.config as { sandbox_network_access?: boolean }).sandbox_network_access
+    ?? setup.config.codex_network_access;
   const prepared = adapter.prepareIsolation({
     dataDir,
     gateway: setup.gateway,
     secret,
     model: setup.effectiveModel,
     sandbox: setup.reportedSandbox,
+    networkAccess,
     reasoningEffort: setup.effectiveEffort,
     dshSessionMode: setup.effectiveDshSessionMode,
     baseEnv,
@@ -716,7 +737,7 @@ async function prepareBackendProcess(req: ExecuteRequest, setup: ReturnType<type
         reasoningSummary: setup.config.reasoning_summary,
         skipGitRepoCheck: req.skip_git_repo_check !== false,
         yolo: Boolean(req.yolo && setup.reportedSandbox === 'danger-full-access'),
-        networkAccess: setup.config.codex_network_access,
+        networkAccess,
         image: req.image || [],
         approvalPolicy: setup.approvalPolicy,
         gateway: setup.gateway,
@@ -1232,6 +1253,11 @@ async function runProcessExecution(
     const errors: string[] = [];
     const stderrLines: string[] = [];
     const streamState = createAdapterStreamState();
+    let consecutiveWaitTimeouts = 0;
+    let waitTimeoutAccumMs = 0;
+    let deadlockError = '';
+    const maxWaitTimeouts = Number(prepared.env.AGY_HUB_WAIT_DEADLOCK_LIMIT || 3);
+    const maxWaitMs = Number(prepared.env.AGY_HUB_WAIT_DEADLOCK_MS || 300_000);
 
     function confirmSession(id: string) {
       if (!id || (sessionConfirmed && id === resolvedSessionId)) return;
@@ -1408,6 +1434,19 @@ async function runProcessExecution(
             recorder.advancePhase();
           }
           if (event) emitStreamEvent(event);
+          if (ev.kind === 'command_output' && ev.tool === 'wait_agent' && /"timedOut"\s*:\s*true/i.test(ev.text || '')) {
+            consecutiveWaitTimeouts += 1;
+            waitTimeoutAccumMs += ev.duration_ms || 0;
+            if (!deadlockError && consecutiveWaitTimeouts >= maxWaitTimeouts && waitTimeoutAccumMs >= maxWaitMs) {
+              deadlockError = `Subagent wait_agent deadlock detected (${consecutiveWaitTimeouts} consecutive timeouts over ${Math.round(waitTimeoutAccumMs / 1000)}s). Re-run with subagent: false.`;
+              emitStreamEvent({ kind: 'error', title: 'Error', text: deadlockError, raw_type: 'wait_agent_deadlock' });
+              killProcessTree(child.pid);
+            }
+          } else if (ev.raw_type === 'subagent_end' || ev.kind === 'message'
+            || (ev.kind === 'command_output' && ev.exit_code === 0)) {
+            consecutiveWaitTimeouts = 0;
+            waitTimeoutAccumMs = 0;
+          }
         }
         if (parsed.completed || parsed.finalOutput !== undefined) {
           deltaRedactor.discardCompleted('');
@@ -1472,6 +1511,10 @@ async function runProcessExecution(
       errorMsg = timeoutElapsedMs - setup.effectiveTimeout * 1000 >= 2000
         ? `Execution timed out after no output (configured idle limit ${setup.effectiveTimeout}s, idle ${Math.round(timeoutElapsedMs / 1000)}s before termination was requested).`
         : `Execution timed out after ${setup.effectiveTimeout}s without output.`;
+    } else if (deadlockError) {
+      status = 'error';
+      success = false;
+      errorMsg = deadlockError;
     } else if (exitCode !== 0 || errors.length > 0) {
       status = 'error';
       success = false;
@@ -1499,7 +1542,7 @@ async function runProcessExecution(
     const { member, gateway } = selected;
     setup.gateway = gateway;
     setup.effectiveModel = member.model;
-    setup.effectiveEffort = clampDshEffort(member.model, poolEffort) as ReasoningEffort;
+    setup.effectiveEffort = clampDshEffort(member.model, poolEffort, resolveDshModelEfforts(dataDir)) as ReasoningEffort;
     if (selected.stickyExhausted || triedMembers.size) {
       if (cleanedSession) recorder.accountRouting.previous_session_id = cleanedSession;
       recorder.accountRouting.account_switched = true;
@@ -1549,6 +1592,7 @@ async function runProcessExecution(
       registerActiveMarker(dataDir, runId, null, recorder.startedAt, recorder.accountRouting);
       if (outcome.cancelled || options.signal?.aborted || isRunCancelled(dataDir, runId)) return cancelledFailure();
       const reason = outcome.errorMsg;
+      if (/Subagent wait_agent deadlock detected/i.test(reason)) break;
       const failure = classifyDshFailure(reason);
       if (!failure) break;
       let switched = false;

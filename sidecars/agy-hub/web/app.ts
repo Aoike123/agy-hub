@@ -42,6 +42,7 @@ import {
   probeGatewayApi,
   refreshDshPoolQuotas,
   refreshGatewayQuotasApi,
+  repairWindowsWorkspaceAclApi,
   reorderDshPoolMembers,
   reorderGatewaysApi,
   resumeQuotaGuardApi,
@@ -81,7 +82,7 @@ import {
   localeFor,
   normalizeLang,
 } from './i18n.js';
-import { normalizeWorkspaceList, resolveDefaultScope } from './scope.js';
+import { normalizeWorkspaceList, normalizeWorkspacePath, resolveDefaultScope } from './scope.js';
 import {
   ALLOWED_CLIENT_IMAGE_TYPES,
   hydrateLocalImages,
@@ -539,6 +540,7 @@ async function boot(): Promise<void> {
     codexActiveAccountId: '',
     codexAccountsRefreshing: false,
     codexAccountsBusyId: '',
+    codexAddMenuOpen: false,
     codexImportJsonOpen: false,
     codexImportJsonText: '',
     codexImportJsonLabel: '',
@@ -2537,8 +2539,9 @@ async function boot(): Promise<void> {
   async function loadDoctor(force = false): Promise<void> {
     const seq = ++doctorSeq;
     state.doctorLoading = true;
+    const workspace = normalizeWorkspacePath(state.workspaceUris[0] || '');
     try {
-      const report = await fetchDoctor(force);
+      const report = await fetchDoctor(force, workspace || undefined);
       if (seq === doctorSeq) {
         state.doctor = report;
         state.doctorError = '';
@@ -2645,6 +2648,7 @@ async function boot(): Promise<void> {
     if (state.enginesOverview) {
       state.enginesOverview = {
         ...state.enginesOverview,
+        ...(Array.isArray(res.gateways) ? { gateways: state.gateways } : {}),
         dsh_pools: state.dshPools,
         dsh_pool_occupancy: state.dshPoolOccupancy,
         dsh_gateway_occupancy: state.dshGatewayOccupancy,
@@ -4417,6 +4421,9 @@ async function boot(): Promise<void> {
   ): Promise<void> {
     const seq = ++configPatchSeq;
     const prevDoctor = state.doctor;
+    const networkAccess = patch.sandbox_network_access !== undefined
+      ? patch.sandbox_network_access
+      : patch.codex_network_access;
     const mergedEngineEnabled = patch.engine_enabled !== undefined
       ? ({ codex: true, dsh: true, ...(state.doctor?.defaults?.engine_enabled || {}), ...patch.engine_enabled } as Record<BackendId, boolean>)
       : undefined;
@@ -4435,7 +4442,7 @@ async function boot(): Promise<void> {
           ...(patch.lock_reasoning_effort !== undefined ? { lock_reasoning_effort: patch.lock_reasoning_effort } : {}),
           ...(patch.param_priority !== undefined ? { param_priority: patch.param_priority } : {}),
           ...(patch.auto_update_engines !== undefined ? { auto_update_engines: patch.auto_update_engines } : {}),
-          ...(patch.codex_network_access !== undefined ? { codex_network_access: patch.codex_network_access } : {}),
+          ...(networkAccess !== undefined ? { sandbox_network_access: networkAccess, codex_network_access: networkAccess } : {}),
           ...(patch.mcp_auto_approve !== undefined ? { mcp_auto_approve: patch.mcp_auto_approve } : {}),
           ...(patch.dsh_session_mode !== undefined ? { dsh_session_mode: patch.dsh_session_mode } : {}),
           ...(patch.browser_policy !== undefined ? { browser_policy: patch.browser_policy, dsh_browser_enabled: patch.browser_policy === 'always' } : {}),
@@ -4463,12 +4470,27 @@ async function boot(): Promise<void> {
         doctorSeq += 1;
         state.doctorLoading = false;
         if (res.doctor) {
-          state.doctor = res.doctor;
+          const doctorNetworkAccess = res.doctor.defaults?.sandbox_network_access
+            ?? res.doctor.defaults?.codex_network_access
+            ?? networkAccess;
+          state.doctor = doctorNetworkAccess !== undefined
+            ? {
+                ...res.doctor,
+                defaults: {
+                  ...res.doctor.defaults,
+                  sandbox_network_access: doctorNetworkAccess,
+                  codex_network_access: doctorNetworkAccess,
+                },
+              }
+            : res.doctor;
           state.doctorError = '';
         } else if (res.config && state.doctor?.defaults) {
           const syncedEngineEnabled = res.config.engine_enabled
             ? ({ codex: true, dsh: true, ...res.config.engine_enabled } as Record<BackendId, boolean>)
             : state.doctor.defaults.engine_enabled;
+          const configNetworkAccess = res.config.sandbox_network_access
+            ?? res.config.codex_network_access
+            ?? networkAccess;
           state.doctor = {
             ...state.doctor,
             defaults: {
@@ -4483,7 +4505,8 @@ async function boot(): Promise<void> {
               lock_reasoning_effort: res.config.lock_reasoning_effort,
               param_priority: res.config.param_priority,
               auto_update_engines: res.config.auto_update_engines,
-              codex_network_access: res.config.codex_network_access,
+              sandbox_network_access: configNetworkAccess,
+              codex_network_access: configNetworkAccess,
               mcp_auto_approve: res.config.mcp_auto_approve ?? state.doctor.defaults.mcp_auto_approve,
               engine_enabled: syncedEngineEnabled,
               dsh_session_mode: res.config.dsh_session_mode ?? state.doctor.defaults.dsh_session_mode,
@@ -4495,12 +4518,15 @@ async function boot(): Promise<void> {
             },
           };
         }
-        if (state.enginesOverview && (mergedEngineEnabled || res.config?.dsh_session_mode || res.config?.codex_network_access !== undefined)) {
+        const overviewNetworkAccess = res.config?.sandbox_network_access
+          ?? res.config?.codex_network_access
+          ?? networkAccess;
+        if (state.enginesOverview && (mergedEngineEnabled || res.config?.dsh_session_mode || overviewNetworkAccess !== undefined)) {
           state.enginesOverview = {
             ...state.enginesOverview,
             ...(mergedEngineEnabled ? { engine_enabled: mergedEngineEnabled } : {}),
             ...(res.config?.dsh_session_mode ? { dsh_session_mode: res.config.dsh_session_mode } : {}),
-            ...(res.config?.codex_network_access !== undefined ? { codex_network_access: res.config.codex_network_access } : {}),
+            ...(overviewNetworkAccess !== undefined ? { sandbox_network_access: overviewNetworkAccess, codex_network_access: overviewNetworkAccess } : {}),
           };
           void loadEnginesOverview().then(() => render());
         }
@@ -5070,6 +5096,31 @@ async function boot(): Promise<void> {
         return;
       }
 
+      if (target.closest('[data-action="repair-windows-acl"]')) {
+        const btn = target.closest('[data-action="repair-windows-acl"]') as HTMLElement | null;
+        const path = btn?.dataset.path || state.workspaceUris[0] || '';
+        if (!path) return;
+        state.configNoteKey = '';
+        state.configNoteRaw = '';
+        state.configNoteErr = false;
+        render(true);
+        void repairWindowsWorkspaceAclApi(path)
+          .then(async (res) => {
+            if (!res?.ok) throw new Error(res?.message || res?.error || 'Repair failed');
+            state.configNoteRaw = res.message || t('saved');
+            state.configNoteErr = false;
+            await loadDoctor(true);
+          })
+          .catch((err) => {
+            state.configNoteRaw = err instanceof Error ? err.message : String(err);
+            state.configNoteErr = true;
+          })
+          .finally(() => {
+            render(true);
+          });
+        return;
+      }
+
       if (target.closest('[data-action="toggle-strip-issues"]')) {
         state.stripIssuesOpen = !state.stripIssuesOpen;
         render(true);
@@ -5553,7 +5604,7 @@ async function boot(): Promise<void> {
       }
 
       const runBtn = target.closest('[data-session-row][data-run-id]') as HTMLElement | null;
-      if (runBtn && runBtn.dataset.runId && !runBtn.dataset.action) {
+      if (runBtn && runBtn.dataset.runId && !runBtn.dataset.action && !target.closest('[data-action]')) {
         selectRun(runBtn.dataset.runId);
         return;
       }
@@ -5727,16 +5778,20 @@ async function boot(): Promise<void> {
           }
         });
         const doctorRefresh = loadDoctor(forceDoctor).finally(() => render());
+        const enginesRefresh = state.activeTab === 'engines'
+          ? refreshGatewayQuotasApi()
+              .then(applyUnifiedPoolPayload)
+              .catch(() => undefined)
+              .then(() => Promise.all([loadEnginesOverview(), loadGateways(), loadDshPools()]))
+          : Promise.all([loadEnginesOverview(), loadGateways(), loadDshPools()]);
         void Promise.allSettled([
           updateRefresh,
           runsRefresh,
           doctorRefresh,
           loadResponsibilities(),
-          loadGateways(),
+          enginesRefresh,
           loadScopes(),
           loadRuntimes(false),
-          loadEnginesOverview(),
-          loadDshPools(),
           loadCodexAccounts(state.activeTab === 'engines'),
           state.activeTab === 'stats'
             ? loadTabStats(Boolean(state.doctor?.backends?.codex?.authenticated || (state.codexAccounts?.length ?? 0) > 0), true, true)
@@ -5846,9 +5901,9 @@ async function boot(): Promise<void> {
         return;
       }
 
-      if (target.closest('[data-testid="codex-network-access-toggle"]')) {
-        const cur = state.doctor?.defaults?.codex_network_access !== false;
-        void applyConfigPatch({ codex_network_access: !cur });
+      if (target.closest('[data-testid="sandbox-network-access-toggle"], [data-testid="codex-network-access-toggle"]')) {
+        const cur = (state.doctor?.defaults?.sandbox_network_access ?? state.doctor?.defaults?.codex_network_access) !== false;
+        void applyConfigPatch({ sandbox_network_access: !cur });
         return;
       }
 
@@ -5954,8 +6009,7 @@ async function boot(): Promise<void> {
 
       if (target.closest('[data-action="request-cancel-run"]')) {
         const btn = target.closest('[data-action="request-cancel-run"]') as HTMLElement;
-        state.cancelConfirmRunId = btn.dataset.runId || state.selectedRunId;
-        render();
+        void handleCancelRun(btn.dataset.runId || state.selectedRunId);
         return;
       }
 
@@ -7061,6 +7115,12 @@ async function boot(): Promise<void> {
         return;
       }
 
+      if (target.closest('[data-action="codex-toggle-add-menu"]')) {
+        state.codexAddMenuOpen = !state.codexAddMenuOpen;
+        render();
+        return;
+      }
+
       if (target.closest('[data-action="import-codex-login"]')) {
         if (state.codexImporting) return;
         state.codexImporting = true;
@@ -7599,6 +7659,7 @@ async function boot(): Promise<void> {
         void testGatewayApi(id)
           .then((res) => {
             state.gatewayTestResult = res;
+            applyUnifiedPoolPayload(res);
           })
           .catch((err) => {
             state.gatewayTestResult = {

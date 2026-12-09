@@ -2249,8 +2249,8 @@ test('DSH UI surfaces: engine-neutral composers/config/rules, browser stream & a
   // 814b070 deltas: DSH model full effort list (including xhigh/max) & curated stats model ranking
   assert.deepEqual(getEffortChoices('dsh', 'minimax-m4', baseState), ['low', 'medium', 'high', 'xhigh', 'max']);
   const sorted = ['gpt-4o', 'kimi-k3.1-pro', 'deepseek-v4.1-flash', 'minimax-m4'].sort(compareModelSlugs);
-  assert.equal(sorted[0], 'kimi-k3.1-pro');
-  assert.equal(visibleModelCount(['kimi-k3.1-pro', 'minimax-m4', 'gpt-4o'], 5) <= 3, true);
+  assert.equal(sorted[0], 'deepseek-v4.1-flash');
+  assert.equal(visibleModelCount(['kimi-k3.1-pro', 'minimax-m4', 'gpt-4o'], 5), 3);
 });
 
 test('image HTML/attribute escaping prevents XSS and followup queue strips base64 and batches >8 images safely', async () => {
@@ -4027,5 +4027,190 @@ test('running tool rows spin with the dedicated spinner while completed subagent
   const icons = readFileSync(join(__dirname, '../sidecars/agy-hub/web/icons.ts'), 'utf8');
   assert.match(icons, /M8 1\.8L9\.6 6\.4L14\.2 8L9\.6 9\.6L8 14\.2L6\.4 9\.6L1\.8 8L6\.4 6\.4Z/);
   assert.match(icons, /class="tool-spinner-svg"/);
+});
+
+test('config pane uses one sandbox network toggle and shows per-engine readiness', async () => {
+  const { renderConfigPane } = await import('../sidecars/agy-hub/dist/web/views/controls.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+  const t = createTranslator('zh');
+  const base = {
+    lang: 'zh',
+    settingsTimeoutDraft: null,
+    settingsTimeoutCustomOpen: false,
+    doctor: {
+      ok: true,
+      mode: 'windows',
+      backends: {
+        codex: { id: 'codex', enabled: true, found: true, version: '0.1.0', authenticated: false, auth_text: 'Codex CLI not logged in' },
+        dsh: { id: 'dsh', enabled: true, found: true, version: '0.2.2', authenticated: true, auth_text: '2 providers ready' },
+      },
+      auth: { authenticated: true, status_text: '2 providers ready' },
+      defaults: {
+        sandbox_network_access: false, codex_network_access: true, engine_enabled: { codex: true, dsh: true },
+        timeout_seconds: 600, auto_update_engines: true, model: 'gpt-5', reasoning_effort: 'medium', sandbox: 'workspace-write',
+      },
+      codex_cli: { found: true, version: '0.1.0' },
+      dsh_cli: { found: true, version: '0.2.2' },
+      models_catalog: [],
+      issues: [],
+    },
+  };
+  const html = renderConfigPane(base, t);
+  assert.match(html, /aria-checked="false" data-testid="sandbox-network-access-toggle"/);
+  assert.doesNotMatch(html, /data-testid="codex-network-access-toggle"/);
+  assert.match(html, /工作区沙箱允许联网/);
+  assert.match(html, /Codex[\s\S]*?0\.1\.0 · 未配置（可选）/);
+  assert.match(html, /DSH[\s\S]*?0\.2\.2 · 2 个服务商已就绪/);
+  assert.match(html, /class="diag-ico is-muted"[^>]*aria-hidden="true"/);
+  assert.match(html, /class="diag-ico is-ok"[^>]*aria-hidden="true"/);
+
+  const legacyHtml = renderConfigPane({
+    ...base,
+    doctor: { ...base.doctor, defaults: { ...base.doctor.defaults, sandbox_network_access: undefined, codex_network_access: false } },
+  }, t);
+  assert.match(legacyHtml, /aria-checked="false" data-testid="sandbox-network-access-toggle"/);
+});
+
+test('engines Codex header groups add actions behind one quiet menu and keeps refresh disabled', async () => {
+  const { renderEnginesPane } = await import('../sidecars/agy-hub/dist/web/views/engines.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+  const t = createTranslator('zh');
+  const account = {
+    id: 'acct-1', account_id: 'org-1', email: 'one@example.test', label: 'Main', plan_type: 'pro',
+    enabled: true, order: 0, cooldown_until: null, cooldown_reason: '', last_quota: null,
+    created_at: '2026-12-03T00:00:00Z', updated_at: '2026-12-03T00:00:00Z',
+  };
+  const overview = {
+    ok: true,
+    backends: {
+      codex: { id: 'codex', found: true, installed_version: '1.0.0' },
+      dsh: { id: 'dsh', found: true, installed_version: '0.2.2' },
+    },
+    gateways: [], engine_models: [],
+    running_counts: { total: 0, by_engine: { codex: 0, dsh: 0 }, by_gateway: {}, by_model: {} },
+    host_codex_login_available: true, auto_update_engines: true, engine_enabled: { codex: true, dsh: true },
+  };
+  const html = renderEnginesPane({
+    lang: 'zh', gateways: [], codexAccounts: [account], codexAccountsRefreshing: true,
+    codexAddMenuOpen: true, enginesOverview: overview,
+  }, t);
+  assert.match(html, /<button[^>]*class="quiet-btn"[^>]*data-testid="codex-add-menu-btn"[^>]*aria-expanded="true"/);
+  assert.doesNotMatch(html, /class="btn-xs btn-primary"[^>]*data-testid="codex-add-menu-btn"/);
+  assert.match(html, /data-testid="codex-add-bar"/);
+  assert.match(html, /data-testid="codex-login-btn"[^>]*>浏览器登录</);
+  assert.match(html, /data-testid="codex-device-login-btn"/);
+  assert.match(html, /data-testid="import-codex-login-btn"/);
+  assert.match(html, /data-testid="codex-import-json-btn"/);
+  assert.match(html, /data-testid="codex-refresh-accounts-btn"[^>]*disabled/);
+  assert.doesNotMatch(html, /class="btn-xs btn-primary"[^>]*data-testid="codex-login-btn"/);
+});
+
+test('engines restore Peak 2x badges for DSH peak providers and DeepSeek-model gateways', async () => {
+  const { renderEnginesPane } = await import('../sidecars/agy-hub/dist/web/views/engines.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+  const t = createTranslator('zh');
+  const gateway = (id, patch) => ({
+    id, name: id, protocol: 'openai-completions', enabled: true, has_secret: true,
+    base_url: 'https://generic.example/v1', default_model: 'gpt-5', models: ['gpt-5'], order: 0, ...patch,
+  });
+  const gateways = [
+    gateway('opencode', { base_url: 'https://opencode.ai/inference/go/v1' }),
+    gateway('deepseek', { base_url: 'https://api.deepseek.com/v1' }),
+    gateway('workbuddy', { name: 'WorkBuddy', base_url: 'https://workbuddy.example/v1' }),
+    gateway('ds-model', { default_model: 'deepseek-v4.1-flash', models: ['deepseek-v4.1-flash'] }),
+    gateway('plain', {}),
+    gateway('no-peak', { base_url: 'https://opencode.ai/inference/go/v1', peak_2x_window: 'none' }),
+  ];
+  const overview = {
+    backends: { codex: { found: true }, dsh: { found: true } }, gateways: [], engine_models: [],
+    running_counts: { total: 0, by_engine: { codex: 0, dsh: 0 }, by_gateway: {}, by_model: {} },
+    host_codex_login_available: false, auto_update_engines: true, engine_enabled: { codex: true, dsh: true },
+  };
+  const html = renderEnginesPane({ lang: 'zh', gateways, enginesOverview: overview, codexAccounts: [],
+    codexAddMenuOpen: false, dshPoolIsPeak2x: true }, t);
+  for (const id of ['opencode', 'deepseek', 'workbuddy', 'ds-model']) {
+    assert.match(html, new RegExp(`data-testid="dsh-gw-peak-${id}"`), id);
+  }
+  assert.doesNotMatch(html, /data-testid="dsh-gw-peak-plain"/);
+  assert.doesNotMatch(html, /data-testid="dsh-gw-peak-no-peak"/);
+
+  const fresh = renderEnginesPane({ lang: 'zh', codexAccounts: [], enginesOverview: overview,
+    gateways: [gateway('fresh', { last_quota: { is_peak_2x: true, fetched_at: new Date().toISOString() } })],
+    dshPoolIsPeak2x: false }, t);
+  assert.match(fresh, /data-testid="dsh-gw-peak-fresh"/);
+});
+
+test('running detail footer and session rows stop directly without an inline confirmation', async () => {
+  const { renderDetailFooter } = await import('../sidecars/agy-hub/dist/web/views/run-detail.js');
+  const { renderSessionTree } = await import('../sidecars/agy-hub/dist/web/views/run-tree.js');
+  const { createTranslator } = await import('../sidecars/agy-hub/dist/web/i18n.js');
+  const t = createTranslator('zh');
+  const run = {
+    run_id: 'run-stop', timestamp: '2026-12-03T02:00:00Z', status: 'running', duration_ms: 0,
+    session_id: 'sid-stop', title: 'Stop run', prompt_preview: 'Stop', error: '', model: 'gpt-5',
+    reasoning_effort: 'max', sandbox: 'workspace-write',
+  };
+  const state = {
+    lang: 'zh', selectedRunId: run.run_id, gateways: [], expandedPrompts: new Set(),
+    followupQueue: [], filesCache: new Map(), followupModel: '', followupEffort: '', followupSandbox: '',
+    followupDraft: '', followupAction: 'resume', followupSending: false, cancelConfirmRunId: run.run_id,
+    doctor: { defaults: { model: 'gpt-5', reasoning_effort: 'medium', sandbox: 'workspace-write' }, models_catalog: [] },
+    sessions: [{ session_key: 'session:codex:sid-stop', latest_run_id: run.run_id, runs: [run], status: 'running' }],
+    detailCache: new Map([[run.run_id, { run, events: [], workedBlocks: [] }]]),
+  };
+  const footer = renderDetailFooter(state, t);
+  assert.match(footer, /class="composer-stop is-icon"[^>]*data-action="confirm-cancel-run"/);
+  assert.match(footer, /data-testid="cancel-run-btn"/);
+  assert.doesNotMatch(footer, /inline-confirm|data-action="request-cancel-run"|data-action="abort-cancel-run"|confirm-cancel-run-btn/);
+  assert.match(footer, /class="composer-send is-icon"[^>]*data-testid="queue-followup-btn"/);
+
+  const treeState = {
+    lang: 'zh', sessions: state.sessions, gateways: [], scopeFilter: 'all', sourceFilter: '', onlyErrors: false,
+    searchQuery: '', conversationId: '', conversations: {}, workspaceUris: [],
+    collapsedConvGroups: new Set(), collapsedProjectGroups: new Set(), pendingApprovals: [], cancelConfirmRunId: run.run_id,
+  };
+  const tree = renderSessionTree(treeState, t);
+  assert.match(tree, /data-action="confirm-cancel-run"[^>]*data-testid="list-stop-run-stop"/);
+  assert.doesNotMatch(tree, /inline-confirm|data-action="request-cancel-run"|data-action="abort-cancel-run"|list-confirm-stop/);
+
+  const done = { ...run, status: 'completed' };
+  const doneFooter = renderDetailFooter({
+    ...state, cancelConfirmRunId: '', sessions: [{ ...state.sessions[0], status: 'completed', runs: [done] }],
+    detailCache: new Map([[run.run_id, { run: done, events: [], workedBlocks: [] }]]),
+  }, t);
+  assert.doesNotMatch(doneFooter, /composer-stop|cancel-run-btn/);
+  assert.match(doneFooter, /class="composer-send is-icon"[^>]*data-testid="send-followup-btn"/);
+});
+
+test('composer and queue controls keep single-line alignment and session rows guard stop clicks', () => {
+  const { readFileSync } = require('node:fs');
+  const { join } = require('node:path');
+  const css = readFileSync(join(__dirname, '../sidecars/agy-hub/web/styles.css'), 'utf8');
+  assert.match(css, /\.composer-bar\s*\{[^}]*flex-wrap:\s*nowrap;/s);
+  assert.match(css, /\.composer-queue-row\s*\{[^}]*line-height:\s*20px;/s);
+  assert.match(css, /\.composer-queue-tag\s*\{[^}]*font-size:\s*var\(--fs-sub\);[^}]*line-height:\s*20px;/s);
+  assert.match(css, /\.composer-queue-steer,\s*\.composer-queue-del\s*\{[^}]*width:\s*22px;[^}]*height:\s*22px;/s);
+  assert.match(css, /\.composer-stop\.is-icon\s*\{[^}]*width:\s*30px;[^}]*height:\s*30px;[^}]*border-radius:\s*50%;/s);
+  const app = readFileSync(join(__dirname, '../sidecars/agy-hub/web/app.ts'), 'utf8');
+  assert.match(app, /const runBtn = target\.closest\('\[data-session-row\]\[data-run-id\]'\)/);
+  assert.match(app, /runBtn\.dataset\.runId && !runBtn\.dataset\.action && !target\.closest\('\[data-action\]'\)/);
+});
+
+test('model ranking is dynamic and no curated rank table remains in core or web code', async () => {
+  const { rankModelSlug, visibleModelCount } = await import('../sidecars/agy-hub/dist/web/api.js');
+  const { rankModelSlug: rankCore } = await import('../dist/core/doctor.js');
+  for (const rank of [rankModelSlug, rankCore]) {
+    assert.ok(rank('claude-opus-5') > rank('claude-sonnet-5'));
+    assert.ok(rank('claude-sonnet-5') > rank('claude-haiku-5'));
+    assert.ok(rank('gpt-6.2-astra') > rank('gpt-6.2-sol'));
+    assert.ok(rank('vendor-9') > rank('vendor-4'));
+  }
+  assert.equal(visibleModelCount(['a', 'b', 'c', 'd', 'e'], 3), 3);
+  const { readFileSync } = require('node:fs');
+  const { join } = require('node:path');
+  for (const rel of ['src/core/doctor.ts', 'sidecars/agy-hub/web/api.ts']) {
+    const source = readFileSync(join(__dirname, '..', rel), 'utf8');
+    assert.doesNotMatch(source, /CURATED_MODEL_RANK/, rel);
+  }
 });
 

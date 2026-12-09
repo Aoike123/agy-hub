@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { atomicWriteText } from '../core/fs-atomic.js';
 import { approvalDirForRun } from '../core/approvals.js';
 import { steerDirForRun } from '../core/steer.js';
+import { formatDshWindowsAclHint, isDshWindowsAclError } from '../core/windows-sandbox.js';
 import { resolveOfficialDeepSeekSearch } from '../core/gateways.js';
 import { dshImageModels, KNOWN_DSH_IMAGE_MODELS } from '../core/model-pool.js';
 import { getIsolatedHomeDir } from '../core/paths.js';
@@ -32,6 +33,7 @@ interface ActiveDshCall {
 
 interface DshStreamTracker {
   rootId?: string;
+  aclHintEmitted?: boolean;
   reasoningStarted: boolean;
   reasoningPendingWs: string;
   textStarted: boolean;
@@ -47,6 +49,7 @@ function getTracker(state: AdapterStreamState): DshStreamTracker {
   let tracker = dshTrackers.get(state);
   if (!tracker) {
     tracker = {
+      aclHintEmitted: false,
       reasoningStarted: false,
       reasoningPendingWs: '',
       textStarted: false,
@@ -58,6 +61,13 @@ function getTracker(state: AdapterStreamState): DshStreamTracker {
     dshTrackers.set(state, tracker);
   }
   return tracker;
+}
+
+function emitWindowsAclHint(tracker: DshStreamTracker, out: ParsedLineOutput, text: string): void {
+  if (tracker.aclHintEmitted || !isDshWindowsAclError(text)) return;
+  tracker.aclHintEmitted = true;
+  out.events.push({ kind: 'warning', title: 'Windows sandbox ACL',
+    text: formatDshWindowsAclHint('', 'zh'), raw_type: 'windows_acl_hint' });
 }
 
 function resetReasoning(tracker: DshStreamTracker): void {
@@ -466,6 +476,14 @@ const PTC_ONLY_DISABLED_PLUGIN_IDS = [
   'tool-workflow',
 ] as const;
 
+const NETWORK_DISABLED_PLUGIN_IDS = [
+  'tool-web',
+  'web',
+  'web-search-deepseek',
+  'web-deepseek-api',
+  'web-fetch-http',
+] as const;
+
 function cleanupLegacyBrokenConfig(isolatedHomeDir: string): void {
   try {
     const legacySettings = join(isolatedHomeDir, 'settings.yaml');
@@ -507,11 +525,12 @@ export const dshAdapter = {
   ]),
 
   prepareIsolation({ dataDir, gateway, secret, model, reasoningEffort, sandbox, dshSessionMode, baseEnv,
-    browser, subagent, browserPath, approvalPolicy, runId }: Parameters<BackendAdapter['prepareIsolation']>[0]): DshIsolation {
+    browser, subagent, browserPath, approvalPolicy, runId, networkAccess }: Parameters<BackendAdapter['prepareIsolation']>[0]): DshIsolation {
     const env: NodeJS.ProcessEnv = { ...baseEnv };
     const secrets: string[] = [];
     const sessionMode: DshSessionMode = dshSessionMode ?? 'standard';
     const search = resolveOfficialDeepSeekSearch(dataDir, baseEnv, { gateway, secret });
+    const effectiveSearch = sandbox !== 'danger-full-access' && networkAccess === false ? null : search;
     delete env.AGY_HUB_DEEPSEEK_SEARCH_KEY;
     delete env.AGY_HUB_APPROVAL_DIR;
     delete env.AGY_HUB_STEER_DIR;
@@ -524,9 +543,9 @@ export const dshAdapter = {
       env.AGY_HUB_DATA_DIR = resolve(dataDir);
       env.AGY_HUB_APPROVAL_DIR = approvalDirForRun(dataDir, runId);
     }
-    if (search) {
-      env.AGY_HUB_DEEPSEEK_SEARCH_KEY = search.key;
-      secrets.push(search.key);
+    if (effectiveSearch) {
+      env.AGY_HUB_DEEPSEEK_SEARCH_KEY = effectiveSearch.key;
+      secrets.push(effectiveSearch.key);
     }
 
     const isolatedHomeDir = getIsolatedHomeDir(dataDir, 'dsh', gateway.id);
@@ -555,8 +574,9 @@ export const dshAdapter = {
     const disabledIds: string[] = [...new Set([
       ...HEADLESS_ALWAYS_DISABLED_PLUGIN_IDS,
       ...(!subagentEnabled ? SUBAGENT_PLUGIN_IDS : []),
+      ...(effectiveSearch === null ? NETWORK_DISABLED_PLUGIN_IDS : []),
       ...(sessionMode === 'compact' ? COMPACT_ONLY_DISABLED_PLUGIN_IDS.filter(
-        id => !search || !['tool-web', 'web', 'web-search-deepseek'].includes(id),
+        id => !effectiveSearch || !['tool-web', 'web', 'web-search-deepseek'].includes(id),
       ) : []),
       ...(sessionMode === 'ptc' ? PTC_ONLY_DISABLED_PLUGIN_IDS : []),
     ])];
@@ -623,11 +643,11 @@ export const dshAdapter = {
         : []),
       ...disabledIds.flatMap((id) => [`- id: ${id}`, '  disabled: true']),
       ...executorPinLines,
-      ...(search ? [
+      ...(effectiveSearch ? [
         '- id: web-search-deepseek',
         '  config:',
         '    apiKeyEnv: "AGY_HUB_DEEPSEEK_SEARCH_KEY"',
-        `    baseURL: ${yamlQuote(search.baseURL)}`,
+        `    baseURL: ${yamlQuote(effectiveSearch.baseURL)}`,
       ] : []),
       ...(browser === true && sandbox !== 'read-only'
         ? chromeStdio(dataDir, isolatedHomeDir, env, browserPath, runId, imageCapable)
@@ -936,6 +956,7 @@ export const dshAdapter = {
         return out;
       }
       const resultTool = tool ?? activeCall?.tool ?? media?.tool;
+      emitWindowsAclHint(tracker, out, resultText);
       if (exitCode === 0 && (resultTool === 'subagent' || resultTool === 'subagent_fork')) {
         const child = activeCall?.spawn?.agentId || /^started subagent\s+(\S+)/i.exec(resultText.trim())?.[1];
         if (child) {
@@ -984,6 +1005,7 @@ export const dshAdapter = {
         ?? textVal,
       ).trim() || 'DSH execution error';
       out.errors.push(errMsg);
+      emitWindowsAclHint(tracker, out, errMsg);
       out.events.push({ kind: 'error', title: 'Error', text: errMsg, raw_type: evType });
       return out;
     }

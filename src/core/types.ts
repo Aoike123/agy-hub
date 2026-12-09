@@ -97,6 +97,7 @@ export interface GatewayProfile {
   auth_invalid_at?: string;
   auth_invalid_reason?: string;
   deepseek_official?: boolean;
+  peak_2x_window?: 'auto' | 'deepseek' | 'none';
   id: string;
   name: string;
   protocol: GatewayProtocol;
@@ -164,6 +165,7 @@ export interface ResponsibilityConfig {
   preset: ResponsibilityPreset;
   active_template_id?: string;
   custom_templates?: CustomResponsibilityTemplate[];
+  preset_overrides?: Partial<Record<'flagship' | 'balanced' | 'budget', ResponsibilityRule[]>>;
   usage_priority?: UsagePriority;
   execution_baseline?: ExecutionBaselineConfig;
   default_delegation_model: DelegationModel;
@@ -242,11 +244,14 @@ export interface RuntimeConfig {
   guard_dirs: string[];
   param_priority: ParamPriority;
   auto_update_engines: boolean;
+  sandbox_network_access: boolean;
   codex_network_access: boolean;
   mcp_auto_approve: McpAutoApproveMode;
   engine_enabled: Record<BackendId, boolean>;
   dsh_session_mode: DshSessionMode;
   model_params: Record<string, ModelParamConfig>;
+  dsh_model_efforts?: Record<string, string[]>;
+  dsh_image_models?: string[];
   prompt_lang?: PromptLang;
   updated_at: string;
 }
@@ -273,11 +278,14 @@ export interface ConfigPatch {
   hook_enabled?: boolean;
   param_priority?: ParamPriority;
   auto_update_engines?: boolean;
+  sandbox_network_access?: boolean;
   codex_network_access?: boolean;
   mcp_auto_approve?: McpAutoApproveMode;
   engine_enabled?: Partial<Record<BackendId, boolean>>;
   dsh_session_mode?: DshSessionMode;
   model_params?: Record<string, ModelParamConfig | null>;
+  dsh_model_efforts?: Record<string, string[] | null> | null;
+  dsh_image_models?: string[] | null;
   prompt_lang?: PromptLang;
 }
 
@@ -593,6 +601,7 @@ export interface QuotaGuard {
 export interface BackendDoctorInfo {
   id: BackendId;
   display_name: string;
+  enabled?: boolean;
   found: boolean;
   source: RuntimeSource;
   bin: string;
@@ -602,6 +611,16 @@ export interface BackendDoctorInfo {
   authenticated: boolean;
   auth_text: string;
   supported_protocols: GatewayProtocol[];
+}
+
+export interface WindowsWorkspaceAclCheckResult {
+  supported: boolean;
+  ok: boolean;
+  path: string;
+  missing_write_owner?: boolean;
+  missing_write_dac?: boolean;
+  detail?: string;
+  repair_script_path?: string;
 }
 
 export interface DoctorReport {
@@ -631,6 +650,7 @@ export interface DoctorReport {
     wait_mode: WaitMode;
     param_priority?: ParamPriority;
     auto_update_engines?: boolean;
+    sandbox_network_access: boolean;
     codex_network_access?: boolean;
     mcp_auto_approve?: McpAutoApproveMode;
     engine_enabled?: Record<BackendId, boolean>;
@@ -652,6 +672,7 @@ export interface DoctorReport {
   data_dir: string;
   quota_guard: QuotaGuard | null;
   models_catalog: ModelCatalogEntry[];
+  windows_sandbox?: WindowsWorkspaceAclCheckResult;
   issues: string[];
 }
 

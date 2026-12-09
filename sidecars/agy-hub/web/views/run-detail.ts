@@ -2417,22 +2417,14 @@ export function renderDetailFooter(state: AppState, t: Translator): string {
 
   const composerPlaceholder = isRunning ? t('composerBusy')
     : action === 'retry' ? t('composerPhRetry') : t('composerPhResume');
-  const confirmingCancel = state.cancelConfirmRunId === run.run_id;
   const cancelling = state.cancellingRunId === run.run_id;
-  const stopOrConfirmHtml = confirmingCancel
-    ? [
-        '<div class="inline-confirm">',
-        `  <button type="button" class="btn-danger-xs" data-action="confirm-cancel-run" data-run-id="${esc(run.run_id)}" data-testid="confirm-cancel-run-btn"${cancelling ? ' disabled' : ''}>${esc(cancelling ? t('stopping') : t('confirmStop'))}</button>`,
-        `  <button type="button" class="quiet-btn" data-action="abort-cancel-run">${esc(t('cancelStop'))}</button>`,
-        '</div>',
-      ].join('')
-    : `<button type="button" class="composer-stop" data-action="request-cancel-run" data-run-id="${esc(run.run_id)}" data-testid="cancel-run-btn">${STOP_SVG}<span>${esc(t('stopRun'))}</span></button>`;
-  const queueBtnHtml = `<button type="button" class="composer-send" data-action="send-followup-submit" data-testid="queue-followup-btn" aria-label="${esc(t('queueBtn'))}" title="${esc(t('sendHint'))}"${busyAttr}>${SEND_SVG}<span>${esc(t('queueBtn'))}</span></button>`;
+  const stopBtnHtml = `<button type="button" class="composer-stop is-icon" data-action="confirm-cancel-run" data-run-id="${esc(run.run_id)}" data-testid="cancel-run-btn" title="${esc(cancelling ? t('stopping') : t('stopRun'))}" aria-label="${esc(cancelling ? t('stopping') : t('stopRun'))}"${cancelling ? ' disabled' : ''}>${STOP_SVG}</button>`;
+  const queueBtnHtml = `<button type="button" class="composer-send is-icon" data-action="send-followup-submit" data-testid="queue-followup-btn" aria-label="${esc(t('queueBtn'))}" title="${esc(t('queueBtn'))}"${busyAttr}>${SEND_SVG}</button>`;
   const retryActHtml = (isFailure || !hasSid)
     ? `<button type="button" class="btn-xs" data-action="followup-retry" data-testid="followup-retry-btn" aria-pressed="${action === 'retry'}"${retryDisabledAttr}>${esc(t('retryBtn'))}</button>`
     : '';
   const composerActHtml = isRunning
-    ? `${queueBtnHtml}${stopOrConfirmHtml}`
+    ? `${queueBtnHtml}${stopBtnHtml}`
     : `${retryActHtml}<button type="button" class="composer-send is-icon" data-action="send-followup-submit" data-testid="send-followup-btn" aria-label="${esc(state.followupSending ? t('sendingBtn') : t('sendBtn'))}" title="${esc(t('sendHint'))}"${busyAttr}>${SEND_SVG}</button>`;
 
   const sessionKey = sess?.session_key || '';

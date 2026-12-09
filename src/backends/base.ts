@@ -103,6 +103,7 @@ export interface BackendAdapter {
     secret: string;
     model: string;
     sandbox: SandboxMode;
+    networkAccess?: boolean;
     reasoningEffort: ReasoningEffort;
     dshSessionMode?: DshSessionMode;
     baseEnv: NodeJS.ProcessEnv;

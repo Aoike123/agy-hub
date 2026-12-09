@@ -103,7 +103,7 @@ export function renderConfigPane(state: AppState, t: Translator): string {
 
   const currentTimeout = doc?.defaults?.timeout_seconds ?? 600;
   const autoUpdateEngines = doc?.defaults?.auto_update_engines !== false;
-  const codexNetworkAccess = doc?.defaults?.codex_network_access !== false;
+  const sandboxNetworkAccess = (doc?.defaults?.sandbox_network_access ?? doc?.defaults?.codex_network_access) !== false;
   const currentBrowserPolicy = doc?.defaults?.browser_policy || (doc?.defaults?.dsh_browser_enabled ? 'always' : 'on_demand');
   const currentSubagentPolicy = doc?.defaults?.subagent_policy || 'auto';
   const currentMcpAutoApprove = doc?.defaults?.mcp_auto_approve || 'safe';
@@ -117,8 +117,12 @@ export function renderConfigPane(state: AppState, t: Translator): string {
     ? `<p class="wake-note${state.configNoteErr ? ' err' : ' ok'}" data-testid="config-note">${esc(noteText)}</p>`
     : '';
 
-  const cliOk = Boolean(doc?.codex_cli?.found);
-  const dshOk = Boolean(doc?.dsh_cli?.found);
+  const codexBackend = doc?.backends?.codex;
+  const dshBackend = doc?.backends?.dsh;
+  const codexEnabled = codexBackend?.enabled ?? (doc?.defaults?.engine_enabled?.codex !== false);
+  const dshEnabled = dshBackend?.enabled ?? (doc?.defaults?.engine_enabled?.dsh !== false);
+  const codexFound = codexBackend?.found ?? Boolean(doc?.codex_cli?.found);
+  const dshFound = dshBackend?.found ?? Boolean(doc?.dsh_cli?.found);
   const authOk = Boolean(doc?.auth?.authenticated);
 
   const rawIssues = doc?.issues && doc.issues.length > 0
@@ -128,17 +132,43 @@ export function renderConfigPane(state: AppState, t: Translator): string {
     .map((raw) => ({ raw, text: fmtDoctorIssue(raw, state.lang) }))
     .filter((item) => Boolean(item.text));
 
-  const diagItems: Array<{ label: string; ok: boolean; text: string }> = [
-    { label: t('diagRuntime'), ok: true, text: fmtMode(mode, state.lang) },
-    { label: 'Codex', ok: cliOk, text: cliOk ? (doc?.codex_cli?.version || t('doctorOk')) : t('cliMissing') },
-    { label: 'DSH', ok: dshOk, text: dshOk ? (doc?.dsh_cli?.version || t('doctorOk')) : t('cliMissing') },
-    { label: t('diagAuth'), ok: authOk, text: doc?.auth ? fmtAuthStatus(doc.auth.status_text, authOk, state.lang) : '—' },
+  const engineDiagStatus = (authenticated: boolean, enabled: boolean): 'ok' | 'muted' | 'err' => (
+    authenticated && enabled ? 'ok' : (authOk ? 'muted' : 'err')
+  );
+  const codexVersion = codexFound
+    ? ((codexBackend?.version || doc?.codex_cli?.version) || t('doctorOk'))
+    : t('cliMissing');
+  const dshVersion = dshFound
+    ? ((dshBackend?.version || doc?.dsh_cli?.version) || t('doctorOk'))
+    : t('cliMissing');
+  const codexAuthSummary = !codexEnabled
+    ? t('engineDisabledMuted')
+    : codexBackend?.authenticated
+      ? fmtAuthStatus(codexBackend.auth_text || '', true, state.lang)
+      : authOk
+        ? t('engineOptionalMuted')
+        : fmtAuthStatus(codexBackend?.auth_text || '', false, state.lang);
+
+  const diagItems: Array<{ label: string; status: 'ok' | 'muted' | 'err'; text: string }> = [
+    { label: t('diagRuntime'), status: 'ok', text: fmtMode(mode, state.lang) },
+    {
+      label: 'Codex',
+      status: engineDiagStatus(Boolean(codexBackend?.authenticated), codexEnabled),
+      text: `${codexVersion} · ${codexAuthSummary}`,
+    },
+    {
+      label: 'DSH',
+      status: engineDiagStatus(Boolean(dshBackend?.authenticated), dshEnabled),
+      text: `${dshVersion} · ${fmtAuthStatus(dshBackend?.auth_text || '', Boolean(dshBackend?.authenticated), state.lang)}`,
+    },
   ];
 
   const diagListHtml = diagItems.map((item) => {
-    const icon = item.ok
+    const icon = item.status === 'ok'
       ? `<span class="diag-ico is-ok" aria-hidden="true">${CHECK_SVG}</span>`
-      : `<span class="diag-ico is-err" aria-hidden="true">${CROSS_SVG}</span>`;
+      : item.status === 'muted'
+        ? `<span class="diag-ico is-muted" aria-hidden="true">${CROSS_SVG}</span>`
+        : `<span class="diag-ico is-err" aria-hidden="true">${CROSS_SVG}</span>`;
     return [
       '<li class="diag-check-item">',
       '  <div class="diag-check-row">',
@@ -217,12 +247,12 @@ export function renderConfigPane(state: AppState, t: Translator): string {
     '      </div>',
     '      <div class="ctrl-stack">',
     '        <div class="ctrl-row">',
-    `          <span class="ctrl-lbl">${esc(t('codexNetworkAccessLbl'))}</span>`,
-    `          <button type="button" class="wake-toggle" role="switch" aria-checked="${codexNetworkAccess}" data-testid="codex-network-access-toggle"${disabledAttr}>`,
+    `          <span class="ctrl-lbl">${esc(t('sandboxNetworkAccessLbl'))}</span>`,
+    `          <button type="button" class="wake-toggle" role="switch" aria-checked="${sandboxNetworkAccess}" data-testid="sandbox-network-access-toggle"${disabledAttr}>`,
     '            <span class="switch-track" aria-hidden="true"></span>',
     '          </button>',
     '        </div>',
-    `        <p class="ctrl-hint">${esc(t('codexNetworkAccessHint'))}</p>`,
+    `        <p class="ctrl-hint">${esc(t('sandboxNetworkAccessHint'))}</p>`,
     '      </div>',
     '      <div class="ctrl-row">',
     `        <span class="ctrl-lbl">${esc(t('autoUpdateEnginesLbl'))}</span>`,
@@ -237,7 +267,7 @@ export function renderConfigPane(state: AppState, t: Translator): string {
     `    <details class="cfg-diag-details"${issues.length > 0 ? ' open' : ''}>`,
     '      <summary class="cfg-diag-summary">',
     '        <span class="cfg-diag-left">',
-    `          <span class="conc-dot ${cliOk && dshOk && authOk && issues.length === 0 ? 'is-ok' : 'is-warn'}" aria-hidden="true"></span>`,
+    `          <span class="conc-dot ${authOk && issues.length === 0 ? 'is-ok' : 'is-warn'}" aria-hidden="true"></span>`,
     `          <span>${esc(t('cfgSystemSummary'))}</span>`,
     `          <span class="dim num">${esc(issues.length > 0 ? t('issuesCount', issues.length) : t('doctorOk'))}</span>`,
     '        </span>',

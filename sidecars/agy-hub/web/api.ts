@@ -53,37 +53,8 @@ import type {
 
 export { esc };
 
-const CURATED_MODEL_RANK: Array<[RegExp, number]> = [
-  [/^claude[-_.]?(opus|fable)[-_.]?5/i, 96000],
-  [/^claude[-_.]?sonnet[-_.]?5/i, 95000],
-  // WorkBuddy pool: ordered by 2026-12 benchmark (3-ability average, then communication ease)
-  [/^kimi[-_.]?k3\.1[-_.]?pro/i, 94500],
-  [/^step[-_.]?5$/i, 94300],
-  [/^minimax[-_.]?m4$/i, 94200],
-  [/^deepseek[-_.]?v4\.1[-_.]?flash/i, 94000],
-  [/^glm[-_.]?5\.3[-_.]?flash/i, 93000],
-  [/^hy4std$/i, 91000],
-  [/^glm[-_.]?5\.3$/i, 88000],
-  [/^hy4flash[-_.]?free/i, 87000],
-  // Low-utility / avoid models demoted into "More models" fold (rank <= 54000)
-  [/^hy4flash$/i, 54000],
-  [/^mimo[-_.]?/i, 50000],
-  [/^glm[-_.]?5\.4$/i, 48000],
-  [/^minimax[-_.]?/i, 44000],
-  [/^space[-_.]?bunny$/i, 42000],
-  [/^deepseek[-_.]?v4[-_.]?pro/i, 40000],
-  [/^kimi[-_.]?k2\.8/i, 39000],
-  [/^glm[-_.]?5\.2$/i, 38000],
-  [/^kimi[-_.]?k3([-_.]1)?$/i, 37000],
-];
-
-// Menus cap the visible count, and explicitly demoted models always start the fold.
 export function visibleModelCount(sortedSlugs: string[], limit: number): number {
-  const firstDemoted = sortedSlugs.slice(0, limit).findIndex(slug => {
-    const rank = CURATED_MODEL_RANK.find(([pattern]) => pattern.test(slug.trim()));
-    return rank !== undefined && rank[1] <= 54000;
-  });
-  return firstDemoted < 0 ? Math.min(limit, sortedSlugs.length) : firstDemoted;
+  return Math.min(limit, sortedSlugs.length);
 }
 
 export function rankModelSlug(slug: string): number {
@@ -103,8 +74,16 @@ export function rankModelSlug(slug: string): number {
     return 100_000 + major * 1000 + minor * 100 + tier;
   }
 
-  for (const [re, score] of CURATED_MODEL_RANK) {
-    if (re.test(s)) return score;
+  const claudeMatch = s.match(/^claude[-_.]?(opus|fable|sonnet|haiku)[-_.]?(\d+)(?:\.(\d+))?/i);
+  if (claudeMatch) {
+    const family = (claudeMatch[1] || '').toLowerCase();
+    const major = Number(claudeMatch[2] || 0);
+    const minor = Number(claudeMatch[3] || 0);
+    let tier = 50;
+    if (family === 'opus' || family === 'fable') tier = 90;
+    else if (family === 'sonnet') tier = 70;
+    else if (family === 'haiku') tier = 30;
+    return 90_000 + major * 1000 + minor * 100 + tier;
   }
 
   const verMatch = s.match(/(\d+)(?:\.(\d+))?/);
@@ -113,8 +92,9 @@ export function rankModelSlug(slug: string): number {
     const minor = Number(verMatch[2] || 0);
     let tier = 40;
     if (/(astra|pro|opus|max|reasoner)/i.test(s)) tier = 70;
-    else if (/(sol|sonnet|std)/i.test(s)) tier = 55;
-    else if (/(flash|mini|free|preview|lite)/i.test(s)) tier = 30;
+    else if (/(sol|fable|sonnet|std)/i.test(s)) tier = 55;
+    else if (/(terra|codex)/i.test(s)) tier = 50;
+    else if (/(luna|flash|mini|free|preview|lite)/i.test(s)) tier = 30;
     return 10_000 + major * 1000 + minor * 100 + tier;
   }
 
@@ -289,12 +269,19 @@ export async function postJson<T = unknown>(path: string, body: unknown): Promis
   return (await resp.json()) as T;
 }
 
-export function fetchDoctor(force = false): Promise<DoctorReport> {
+export function fetchDoctor(refresh = false, workspace?: string): Promise<DoctorReport> {
   return getJson<DoctorReport>(
     '/api/doctor',
-    force ? { refresh: '1' } : undefined,
-    force ? SLOW_GET_TIMEOUT_MS : DEFAULT_GET_TIMEOUT_MS,
+    {
+      ...(refresh ? { refresh: '1' } : {}),
+      ...(workspace && workspace.trim() ? { workspace: workspace.trim() } : {}),
+    },
+    refresh ? SLOW_GET_TIMEOUT_MS : DEFAULT_GET_TIMEOUT_MS,
   );
+}
+
+export function repairWindowsWorkspaceAclApi(path: string): Promise<{ ok: boolean; message?: string; error?: string }> {
+  return postJson<{ ok: boolean; message?: string; error?: string }>('/api/windows-acl/repair', { path });
 }
 
 export function fetchRuns(limit = 100, conversationId = '', since = ''): Promise<RunsApiResponse> {
@@ -531,6 +518,13 @@ export interface GatewayTestApiResponse {
   latency_ms: number;
   models: string[];
   error: string;
+  gateways?: MaskedGatewayProfile[];
+  dsh_pools?: DshPoolEntry[];
+  dsh_unified_models?: UnifiedDshModel[];
+  dsh_gateway_occupancy?: DshGatewayOccupancy;
+  dsh_pool_occupancy?: DshPoolOccupancy;
+  dsh_pool_strategy?: DshPoolStrategy;
+  is_peak_2x?: boolean;
 }
 
 export function fetchGateways(): Promise<GatewaysApiResponse> {
